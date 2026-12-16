@@ -21,9 +21,9 @@ use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::tools::call_tool_with;
 use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tools::{call_tool_with, text_result};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -269,6 +269,14 @@ whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
 back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
@@ -313,6 +321,14 @@ did not touch. Sizes and positions of holes and bosses come from `body_topology`
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
+Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
@@ -394,15 +410,28 @@ fn side_probe(side: &Mutex<Option<Side>>) -> Option<Side> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_CANCELS: usize = 256;
 
-/// JSON-RPC request `id`s carried by one incoming line (one for a single request object, or every
-/// request's id in a JSON-RPC batch array). Notifications and invalid JSON yield none.
+/// Cap the requests a headless `running` lists, for the same reason: requests read behind the
+/// first 256 still waiting are answered as ever but not listed.
 #[cfg(not(target_arch = "wasm32"))]
-fn request_ids(line: &str) -> Vec<Value> {
+const MAX_LISTED: usize = 256;
+
+/// The JSON-RPC requests carried by one incoming line (one for a single request object, or every
+/// request in a JSON-RPC batch array), each as `{id, method, tool?}`: how a headless `running`
+/// lists it, never with its arguments. Notifications and invalid JSON yield none.
+#[cfg(not(target_arch = "wasm32"))]
+fn requests(line: &str) -> Vec<Value> {
     let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
     let one = |v: &Value| {
         let o = v.as_object()?;
-        o.get("method").and_then(Value::as_str)?;
-        o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64())).cloned()
+        let method = o.get("method").and_then(Value::as_str)?;
+        let id = o.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?;
+        let mut row = json!({"id": id, "method": method.chars().take(64).collect::<String>()});
+        if method == "tools/call"
+            && let Some(tool) = o.get("params").and_then(|p| p.get("name")).and_then(Value::as_str)
+        {
+            row["tool"] = json!(tool.chars().take(64).collect::<String>());
+        }
+        Some(row)
     };
     match &msg {
         Value::Object(_) => one(&msg).into_iter().collect(),
@@ -419,19 +448,36 @@ struct FlightState {
     current_cancel: Arc<AtomicBool>,
     queued_ids: Vec<Value>,
     cancelled_queued: Vec<Value>,
+    /// Requests read and not yet answered, as [`requests`] lists them, with when each was read
+    /// (at most [`MAX_LISTED`]).
+    unanswered: Vec<(Value, Instant)>,
+    /// The options tools run with now, for a reply sent from the stdin reader: kept up to date
+    /// as each message is taken and answered.
+    options: Options,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FlightState {
-    fn new() -> Self {
-        Self { current_ids: Vec::new(), current_cancel: Arc::new(AtomicBool::new(false)), queued_ids: Vec::new(), cancelled_queued: Vec::new() }
+    fn new(options: Options) -> Self {
+        Self {
+            current_ids: Vec::new(),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            queued_ids: Vec::new(),
+            cancelled_queued: Vec::new(),
+            unanswered: Vec::new(),
+            options,
+        }
     }
 
-    fn enqueue(&mut self, ids: &[Value]) {
-        self.queued_ids.extend(ids.iter().cloned());
+    fn enqueue(&mut self, requests: &[Value]) {
+        let now = Instant::now();
+        self.queued_ids.extend(requests.iter().map(|r| r["id"].clone()));
+        let room = MAX_LISTED.saturating_sub(self.unanswered.len());
+        self.unanswered.extend(requests.iter().take(room).map(|r| (r.clone(), now)));
     }
 
-    fn start(&mut self, ids: Vec<Value>) -> Arc<AtomicBool> {
+    fn start(&mut self, ids: Vec<Value>, options: Options) -> Arc<AtomicBool> {
+        self.options = options;
         let mut already_cancelled = false;
         for id in &ids {
             if let Some(pos) = self.queued_ids.iter().position(|q| q == id) {
@@ -448,9 +494,31 @@ impl FlightState {
         flag
     }
 
-    fn finish(&mut self) {
-        self.current_ids.clear();
+    fn finish(&mut self, options: Options) {
+        self.options = options;
+        let answered = std::mem::take(&mut self.current_ids);
+        // By id: a client that reuses the id of a request still waiting (against JSON-RPC) loses
+        // that one from the listing too, nothing worse.
+        self.unanswered.retain(|(r, _)| !answered.contains(&r["id"]));
         self.current_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    /// What `running` answers in a headless session while a call is being handled: this client's
+    /// requests, that one and those behind it, with `running_s`, `queued` and `self` as the app
+    /// gives them; each names its JSON-RPC `method` (and `tool`) where the app names a command.
+    fn running(&self) -> Value {
+        let rows: Vec<Value> = self
+            .unanswered
+            .iter()
+            .map(|(request, since)| {
+                let mut row = request.clone();
+                row["running_s"] = json!((since.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                row["queued"] = json!(!self.current_ids.contains(&request["id"]));
+                row["self"] = json!(true);
+                row
+            })
+            .collect();
+        json!({"running": rows})
     }
 
     /// Record a `notifications/cancelled` for `request_id`. Returns `true` when `request_id`
@@ -476,17 +544,18 @@ impl FlightState {
 enum ServeEvent {
     Message(Incoming, Vec<Value>),
     ReaderClosed,
+    WriterClosed,
     ExternalChange(ChangeEvent),
 }
 
-/// Sends [`ServeEvent::ReaderClosed`] whenever the stdin reader thread exits, even on error.
+/// Sends a [`ServeEvent`] whenever a worker thread exits, even on error.
 #[cfg(not(target_arch = "wasm32"))]
-struct ReaderDoneGuard<'a>(&'a mpsc::Sender<ServeEvent>);
+struct EventDoneGuard<'a>(&'a mpsc::Sender<ServeEvent>, fn() -> ServeEvent);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for ReaderDoneGuard<'_> {
+impl Drop for EventDoneGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.0.send(ServeEvent::ReaderClosed);
+        let _ = self.0.send((self.1)());
     }
 }
 
@@ -532,6 +601,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    step_log: Option<crate::StepLog>,
     /// True while [`Server::serve`] manages remote change subscriptions, avoiding a redundant
     /// synchronous `document.revision` baseline probe inside `on_initialized` / `subscribe_resource`.
     defer_remote_baseline: bool,
@@ -733,7 +804,7 @@ impl Tools for Agent {
             self.ensure_design_baseline();
         }
         let options = self.listed;
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
+        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
         let backend = self.backend.as_mut();
@@ -913,6 +984,132 @@ fn start_thread<'scope, T: Send + 'scope>(
     std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
 }
 
+/// Spawn a detached thread with the same test-only thread-refusal hook as [`start_thread`].
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_thread<T: Send + 'static>(
+    refuse: &Refuse,
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    #[cfg(test)]
+    if refuse.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    #[cfg(not(test))]
+    let _ = refuse;
+    std::thread::Builder::new().name(name.into()).spawn(work)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_stdin_reader(
+    mut input: impl std::io::BufRead + Send,
+    in_flight: &AtomicUsize,
+    flight: &Mutex<FlightState>,
+    side: &Mutex<Option<Side>>,
+    shutdown: &AtomicBool,
+    reader_tx: &mpsc::Sender<ServeEvent>,
+    reader_out: &mpsc::Sender<String>,
+    refuse: &Refuse,
+) -> std::io::Result<()> {
+    let _done = EventDoneGuard(reader_tx, || ServeEvent::ReaderClosed);
+    std::thread::scope(|scope| {
+        while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Incoming::Line(line) = &incoming {
+                if let Some(cancelled) = cancelled_notification(line) {
+                    let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
+                    if cancel_remote
+                        && !shutdown.load(Ordering::SeqCst)
+                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                    {
+                        let sent = start_thread(refuse, "mcp cancel", scope, move || {
+                            if !shutdown.load(Ordering::SeqCst) {
+                                let _ = remote.cancel_side_channel();
+                            }
+                        });
+                        // A cancel with no thread of its own is sent from here: it must
+                        // reach the app (#26214).
+                        if sent.is_err()
+                            && !shutdown.load(Ordering::SeqCst)
+                            && let Some((mut remote, _, _, _)) = side_probe(side)
+                        {
+                            let _ = remote.cancel_side_channel();
+                        }
+                    }
+                    continue;
+                }
+                // A call whose arguments its tool's schema refuses is not answered here: it
+                // takes its turn and gets that refusal, as it does when nothing is in
+                // flight. Answered here it ran with the argument dropped.
+                if in_flight.load(Ordering::SeqCst) > 0
+                    && !shutdown.load(Ordering::SeqCst)
+                    && let Some((id, tool_name, args)) = side_call(line)
+                    && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
+                    && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
+                {
+                    let side_out = reader_out.clone();
+                    let own_args = with_own_document(&tool_name, &args, own.as_deref());
+                    // A side call with no thread of its own takes its turn below, as when
+                    // nothing is in flight (#26214).
+                    let answered = start_thread(refuse, "mcp side call", scope, move || {
+                        if shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let args = own_args.as_ref().unwrap_or(&args);
+                        let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
+                        say_own_tab_gone(&mut result, own_args.as_ref());
+                        if options.structured {
+                            structure(&mut result);
+                        }
+                        // The client may be gone; the main loop sees that on its own write.
+                        let _ = side_out.send(response(id, result).to_string());
+                    });
+                    if answered.is_ok() {
+                        continue;
+                    }
+                }
+                // No side to ask means a headless session. (`Auto` gets one once it
+                // bridges to an app, but `side` is refreshed only around calls: if it
+                // bridges during the call in flight, this lists this client's requests
+                // only.) The session answers nothing until its call returns, but this
+                // server has read that call: `running` lists it at once instead of
+                // waiting behind it.
+                if in_flight.load(Ordering::SeqCst) > 0
+                    && side.lock().is_ok_and(|s| s.is_none())
+                    && let Some((id, tool_name, _)) = side_call(line)
+                    && tool_name == "running"
+                {
+                    let (listing, options) =
+                        flight.lock().map(|f| (f.running(), f.options)).unwrap_or_else(|_| (json!({"running": []}), Options::default()));
+                    let mut result = text_result(&listing, false, options);
+                    if options.structured {
+                        structure(&mut result);
+                    }
+                    // The client may be gone; the main loop sees that on its own write.
+                    let _ = reader_out.send(response(id, result).to_string());
+                    continue;
+                }
+            }
+            let requests = match &incoming {
+                Incoming::Line(line) => requests(line),
+                Incoming::Refused(_) => Vec::new(),
+            };
+            if let Ok(mut f) = flight.lock() {
+                f.enqueue(&requests);
+            }
+            let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// SolidCraft's MCP server over a [`Backend`].
 pub struct Server {
     inner: solidcraft_mcp_server::Server<Agent>,
@@ -943,6 +1140,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            step_log: None,
             defer_remote_baseline: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_call_succeeded: false,
@@ -972,7 +1170,20 @@ impl Server {
     /// `SOLIDCRAFT_MCP_COMPACT=1` turn on compact output, docs/mcp.md). The app's Preferences can
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
-        self.inner.tools().options = options;
+        let agent = self.inner.tools();
+        agent.options = options;
+        // Until something is listed, a call shapes its reply by these: one answered on the side
+        // channel never asks for a definition first (#30774).
+        agent.listed = options;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn listed_options(&mut self) -> Options {
+        self.inner.tools().listed
+    }
+    /// Log each step that gets a `delta` to `log` (`--step-log`, `crate::step_log`).
+    pub fn with_step_log(mut self, log: Option<crate::StepLog>) -> Self {
+        self.inner.tools().step_log = log;
         self
     }
     /// Attach a sink that receives every server-to-client JSON-RPC notification as it is emitted.
@@ -1024,17 +1235,11 @@ impl Server {
     /// stdin reader thread and the bridge to the app, which the browser build has neither of.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn serve(&mut self, input: impl std::io::BufRead + Send, output: impl std::io::Write + Send) -> std::io::Result<()> {
-        // Messages read and not yet answered by the main loop: counted when the reader queues one,
-        // not when the loop takes it, so a `running` read right behind a `batch` the loop has not
-        // picked up yet is not queued behind it. A `running` answered apart is never queued, so it
-        // never counts.
         let in_flight = AtomicUsize::new(0);
-        let flight = Mutex::new(FlightState::new());
-        // How to reach the app apart from the call in progress, and the options its tools run with:
-        // known before the first message, and refreshed as each one is taken (the backend may
-        // bridge to an app that started since).
+        let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         let side: Mutex<Option<Side>> = Mutex::new(self.side());
         let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
@@ -1047,8 +1252,10 @@ impl Server {
         #[cfg(not(test))]
         let refuse = Refuse;
         let result = std::thread::scope(|outer| {
+            let writer_tx = tx.clone();
             // With no thread to write or read on there is no session: an error, not a panic (#26214).
             let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
+                let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
                 let mut output = output;
                 for line in out_rx {
                     output.write_all(line.as_bytes())?;
@@ -1064,111 +1271,16 @@ impl Server {
                     return Err(e);
                 }
             };
+            let shutdown = AtomicBool::new(false);
             let read = std::thread::scope(|scope| {
-                let (in_flight, flight, side) = (&in_flight, &flight, &side);
-                let (tx, rx) = mpsc::channel::<ServeEvent>();
+                let (in_flight, flight, side, shutdown) = (&in_flight, &flight, &side, &shutdown);
                 let reader_out = out_tx.clone();
                 let reader_tx = tx.clone();
                 let refuse = &refuse;
-                let reader = start_thread(refuse, "mcp stdin reader", scope, move || -> std::io::Result<()> {
-                    let _done = ReaderDoneGuard(&reader_tx);
-                    let mut input = input;
-                    while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
-                        if let Incoming::Line(line) = &incoming {
-                            if let Some(cancelled) = cancelled_notification(line) {
-                                let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                                if cancel_remote && let Some((mut remote, _, _, _)) = side_probe(side) {
-                                    let sent = start_thread(refuse, "mcp cancel", scope, move || {
-                                        let _ = remote.cancel_side_channel();
-                                    });
-                                    // A cancel with no thread of its own is sent from here: it must
-                                    // reach the app (#26214).
-                                    if sent.is_err()
-                                        && let Some((mut remote, _, _, _)) = side_probe(side)
-                                    {
-                                        let _ = remote.cancel_side_channel();
-                                    }
-                                }
-                                continue;
-                            }
-                            // A call whose arguments its tool's schema refuses is not answered here: it
-                            // takes its turn and gets that refusal, as it does when nothing is in
-                            // flight. Answered here it ran with the argument dropped.
-                            if in_flight.load(Ordering::SeqCst) > 0
-                                && let Some((id, tool_name, args)) = side_call(line)
-                                && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
-                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
-                            {
-                                let side_out = reader_out.clone();
-                                let own_args = with_own_document(&tool_name, &args, own.as_deref());
-                                // A side call with no thread of its own takes its turn below, as when
-                                // nothing is in flight (#26214).
-                                let answered = start_thread(refuse, "mcp side call", scope, move || {
-                                    let args = own_args.as_ref().unwrap_or(&args);
-                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
-                                    say_own_tab_gone(&mut result, own_args.as_ref());
-                                    if options.structured {
-                                        structure(&mut result);
-                                    }
-                                    // The client may be gone; the main loop sees that on its own write.
-                                    let _ = side_out.send(response(id, result).to_string());
-                                });
-                                if answered.is_ok() {
-                                    continue;
-                                }
-                            }
-                        }
-                        let ids = match &incoming {
-                            Incoming::Line(line) => request_ids(line),
-                            Incoming::Refused(_) => Vec::new(),
-                        };
-                        if let Ok(mut f) = flight.lock() {
-                            f.enqueue(&ids);
-                        }
-                        in_flight.fetch_add(1, Ordering::SeqCst);
-                        if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(())
+                let reader = start_thread(refuse, "mcp stdin reader", scope, move || {
+                    run_stdin_reader(input, in_flight, flight, side, shutdown, &reader_tx, &reader_out, refuse)
                 })?;
-                let mut watch = WatchMode::Idle;
-                let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
-                while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
-                    let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids));
-                    self.inner.tools().cancel = cancel_flag;
-                    self.inner.tools().remote_call_succeeded = false;
-                    if let Ok(mut s) = side.lock() {
-                        *s = self.side();
-                    }
-                    let reply = match incoming {
-                        Incoming::Line(line) => self.inner.handle_line(&line),
-                        Incoming::Refused(reply) => Some(reply),
-                    };
-                    // Before the reply goes out: a read sent after it, while this call still counts
-                    // as in flight, acts on the tab the call turned to (#27584).
-                    if let Ok(mut s) = side.lock() {
-                        *s = self.side();
-                    }
-                    self.inner.tools().cancel = None;
-                    if let Ok(mut f) = flight.lock() {
-                        f.finish();
-                    }
-                    let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
-                    if remote_ok {
-                        self.last_failed_poll = None;
-                        if matches!(watch, WatchMode::Backoff { .. }) {
-                            watch = WatchMode::Idle;
-                        }
-                    }
-                    let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(&out_tx);
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                    if !sent {
-                        break;
-                    }
-                    use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
-                }
-                drop(watch);
+                self.run_serve_loop(&rx, &tx, &out_tx, in_flight, flight, side, shutdown);
                 reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdin reader stopped")))
             });
             self.inner.set_notifier(None);
@@ -1178,6 +1290,138 @@ impl Server {
         });
         self.inner.tools().defer_remote_baseline = false;
         result
+    }
+    /// Like [`Server::serve`] for owned stdio handles (`solidcraft-cli mcp`): if the client closes
+    /// stdout while leaving stdin open, this releases every control connection and returns at once
+    /// instead of hanging forever in `stdin` (#32652).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn serve_stdio(
+        &mut self,
+        input: impl std::io::BufRead + Send + 'static,
+        output: impl std::io::Write + Send + 'static,
+    ) -> std::io::Result<()> {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let flight = Arc::new(Mutex::new(FlightState::new(self.inner.tools().listed)));
+        let side: Arc<Mutex<Option<Side>>> = Arc::new(Mutex::new(self.side()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<ServeEvent>();
+        let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
+        self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
+            if let Ok(tx) = notify_tx.lock() {
+                let _ = tx.send(msg.to_string());
+            }
+        })));
+        self.inner.tools().defer_remote_baseline = true;
+        #[cfg(test)]
+        let refuse: Refuse = Arc::clone(&self.refuse_threads);
+        #[cfg(not(test))]
+        let refuse = Refuse;
+        let writer_tx = tx.clone();
+        let writer = match spawn_thread(&refuse, "mcp stdout writer", move || -> std::io::Result<()> {
+            let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
+            let mut output = output;
+            for line in out_rx {
+                output.write_all(line.as_bytes())?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+            }
+            Ok(())
+        }) {
+            Ok(writer) => writer,
+            Err(e) => {
+                self.inner.set_notifier(None);
+                self.inner.tools().defer_remote_baseline = false;
+                return Err(e);
+            }
+        };
+        let reader_in_flight = Arc::clone(&in_flight);
+        let reader_flight = Arc::clone(&flight);
+        let reader_side = Arc::clone(&side);
+        let reader_shutdown = Arc::clone(&shutdown);
+        let reader_tx = tx.clone();
+        let reader_out = out_tx.clone();
+        #[cfg(test)]
+        let reader_refuse = Arc::clone(&refuse);
+        #[cfg(not(test))]
+        let reader_refuse = Refuse;
+        let reader = match spawn_thread(&refuse, "mcp stdin reader", move || {
+            run_stdin_reader(input, &reader_in_flight, &reader_flight, &reader_side, &reader_shutdown, &reader_tx, &reader_out, &reader_refuse)
+        }) {
+            Ok(reader) => reader,
+            Err(e) => {
+                self.inner.set_notifier(None);
+                drop(out_tx);
+                let _ = writer.join();
+                self.inner.tools().defer_remote_baseline = false;
+                return Err(e);
+            }
+        };
+        let reader_closed = self.run_serve_loop(&rx, &tx, &out_tx, &in_flight, &flight, &side, &shutdown);
+        self.inner.set_notifier(None);
+        drop(out_tx);
+        let written = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdout writer stopped")));
+        let read = if reader_closed { reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdin reader stopped"))) } else { Ok(()) };
+        self.inner.tools().defer_remote_baseline = false;
+        written.and(read)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_serve_loop(
+        &mut self,
+        rx: &mpsc::Receiver<ServeEvent>,
+        tx: &mpsc::Sender<ServeEvent>,
+        out_tx: &mpsc::Sender<String>,
+        in_flight: &AtomicUsize,
+        flight: &Mutex<FlightState>,
+        side: &Mutex<Option<Side>>,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        let mut watch = WatchMode::Idle;
+        let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
+        let mut reader_closed = false;
+        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
+            let listed = self.inner.tools().listed;
+            let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
+            self.inner.tools().cancel = cancel_flag;
+            self.inner.tools().remote_call_succeeded = false;
+            if let Ok(mut s) = side.lock() {
+                *s = self.side();
+            }
+            let reply = match incoming {
+                Incoming::Line(line) => self.inner.handle_line(&line),
+                Incoming::Refused(reply) => Some(reply),
+            };
+            // Before the reply goes out: a read sent after it, while this call still counts
+            // as in flight, acts on the tab the call turned to (#27584).
+            if let Ok(mut s) = side.lock() {
+                *s = self.side();
+            }
+            self.inner.tools().cancel = None;
+            if let Ok(mut f) = flight.lock() {
+                f.finish(self.inner.tools().listed);
+            }
+            let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
+            if remote_ok {
+                self.last_failed_poll = None;
+                if matches!(watch, WatchMode::Backoff { .. }) {
+                    watch = WatchMode::Idle;
+                }
+            }
+            let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(out_tx);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            if !sent {
+                break;
+            }
+            use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut s) = side.lock() {
+            *s = None;
+        }
+        drop(watch);
+        self.inner.tools().backend.disconnect();
+        reader_closed
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn backend_target(&mut self) -> Option<String> {
@@ -1239,6 +1483,7 @@ impl Server {
         out_tx: &mpsc::Sender<String>,
         watch: &mut WatchMode,
         use_poll_timeout: &mut bool,
+        reader_closed: &mut bool,
     ) -> Option<(Incoming, Vec<Value>)> {
         loop {
             let item = if *use_poll_timeout {
@@ -1261,7 +1506,11 @@ impl Server {
             };
             match item {
                 ServeEvent::Message(incoming, ids) => return Some((incoming, ids)),
-                ServeEvent::ReaderClosed => return None,
+                ServeEvent::ReaderClosed => {
+                    *reader_closed = true;
+                    return None;
+                }
+                ServeEvent::WriterClosed => return None,
                 ServeEvent::ExternalChange(ev) => {
                     if !self.handle_external_change(ev, watch, out_tx, use_poll_timeout) {
                         return None;
@@ -1371,6 +1620,19 @@ impl Server {
         let agent = self.inner.tools();
         agent.own_tabs = false;
         agent.own_document = None;
+    }
+    /// Give every HTTP session a fresh server made on the dispatch thread. As in shared
+    /// HTTP mode, use OS-generated session ids unless the caller supplied a generator.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn serve_http_sessions(
+        listener: std::net::TcpListener,
+        config: solidcraft_mcp_server::HttpConfig,
+        idle: Duration,
+        mut make: impl FnMut() -> std::io::Result<Self>,
+    ) -> std::io::Result<()> {
+        let config =
+            if config.session_id_generator.is_none() { config.with_session_id_generator(solidcraft_control::server::new_token) } else { config };
+        solidcraft_mcp_server::Server::serve_http_sessions(listener, config, idle, || make().map(|server| server.inner))
     }
     /// Serve MCP Streamable HTTP on an already-bound loopback `listener` until `config.shutdown`
     /// is triggered. Multiple local MCP clients share this warm session in strict FIFO order.

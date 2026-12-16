@@ -191,3 +191,29 @@ fn optional_glass_material_lane_grows_only_authored_uploads() {
         assert_eq!(super::model_bytes_per_triangle(&modeled), 16);
     }
 }
+
+/// A glass check that refuses a body names it, and the triangle where it knows it, so a design
+/// with several glass bodies shows which one to fix (#30319).
+#[test]
+fn a_refused_glass_body_is_named_with_its_triangle() {
+    // A needle: triangle 4 has two corners 0.5 nm apart, which weld into one, and a nonzero area.
+    let mut needle = seam_tetra(Vec3::new(5e-7, 0.0, 0.0));
+    let mesh = Arc::make_mut(&mut needle.meshes[0].mesh);
+    mesh.triangles.push([0, 4, 3]);
+    mesh.tri_face.push(0);
+    let error = flatten(&needle, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+    assert_eq!(error.message, "glass triangle collapses at the 1e-6 mm topology tolerance: original seam tetrahedron triangle 4");
+    // A degenerate triangle before it is skipped, and the index is still the mesh's own.
+    let mesh = Arc::make_mut(&mut needle.meshes[0].mesh);
+    mesh.triangles.insert(0, [0, 0, 0]);
+    mesh.tri_face.insert(0, 0);
+    let error = flatten(&needle, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+    assert_eq!(error.message, "glass triangle collapses at the 1e-6 mm topology tolerance: original seam tetrahedron triangle 5");
+    // The shell checks after the weld name the body too.
+    let mut inward = seam_tetra(Vec3::ZERO);
+    for tri in &mut Arc::make_mut(&mut inward.meshes[0].mesh).triangles {
+        tri.swap(1, 2);
+    }
+    let error = flatten(&inward, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+    assert!(error.message.ends_with(": original seam tetrahedron"), "{error}");
+}

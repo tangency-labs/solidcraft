@@ -16,7 +16,7 @@ mod common;
 use common::{all_fixes, built, edge_at};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::math::Point3;
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
 use solidcore_ops::{
@@ -941,6 +941,68 @@ fn unequal_chamfers_at_a_vertex_beside_a_cylinder_build() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// A notch in a 28 x 28 x 12 block between a flat wall (`y = 0`) and a hollow cone wall (about
+/// the z line through (18, 0), radius 18 at the top face, half-angle 15 degrees, so
+/// `tan = 2 - sqrt 3`), the concave edge between the walls chamfered 1.
+fn cone_notch() -> Body {
+    let tan = 2.0 - 3.0_f64.sqrt();
+    let b = built(|k| {
+        let block = create_box(k, Point3::new(-14.0, -14.0, -12.0), 28.0, 28.0, 12.0)?;
+        let base = Point3::new(18.0, 0.0, -20.0);
+        let cone = create_cone(k, base, 18.0 + 20.0 * tan, 18.0 - 15.0 * tan, 35.0)?;
+        let half = create_box(k, Point3::new(-60.0, 0.0, -40.0), 120.0, 60.0, 60.0)?;
+        let notch = boolean_intersection(k, cone, half)?;
+        boolean_difference(k, block, notch)
+    });
+    let concave = edge_at(&b, [-5.0 * tan, 0.0, -5.0]);
+    let sizes = [1.0];
+    blend(&b, Blend::Chamfer, &[concave], &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// [`cone_notch`], then the cone's top edge, convex, also chamfered 1. At the corner they share,
+/// the concave chamfer's face is extended past its edge; its straight rows' weights grow so fast
+/// that their length saturates, and the net grew past 30 GB. The second chamfer is a valid
+/// solid with less volume, or it is refused and the body is as it was.
+#[test]
+fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
+    all_fixes();
+    let b = cone_notch();
+    let before = b.volume(1e-8).unwrap();
+    // on the circle of radius 18 in the top face, at y = 6
+    let e = edge_at(&b, [18.0 - 288.0_f64.sqrt(), 6.0, 0.0]);
+    let second = blend(&b, Blend::Chamfer, &[e], &[1.0], &[], Corners::Filled);
+    let after = b.volume(1e-8).unwrap();
+    match second {
+        Ok(_) => assert!(after < before, "{after} vs {before}"),
+        Err(e) => assert!((after - before).abs() < 1e-6, "{e}: {after} vs {before}"),
+    }
+    b.check_solid().unwrap();
+}
+
+/// [`cone_notch`], then the flat wall's top edge chamfered `d`: it ends on the concave chamfer's
+/// face, continued along its straight rows. The prism it takes has the section `d^2 / 2` and
+/// runs from that face to the block's side at `x = 14`. The edge starts where the concave
+/// chamfer leaves it, 1 to 1.1 from the notch's corner at `x = 0` (the chamfer's width on the
+/// flat wall, measured square to the edge, which leans 15 degrees: at most `1 / cos 15` and the
+/// cone's bend), and the face leaves the edge at less than 45 degrees on either hand, so the
+/// prism's mean length is within `d` of the edge's, 12.9 to 13. One face is added.
+#[test]
+fn a_flat_wall_s_top_chamfer_ends_on_the_concave_chamfer_beside_a_cone() {
+    all_fixes();
+    for d in [0.1, 0.25, 0.5, 1.0] {
+        let b = cone_notch();
+        let (before, faces) = (b.volume(1e-10).unwrap(), b.counts().unwrap()[0]);
+        let e = edge_at(&b, [6.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e}"));
+        let length = (before - b.volume(1e-10).unwrap()) / (0.5 * d * d);
+        assert!((12.9 - d..=13.0 + d).contains(&length), "{d}: {length}");
+        assert_eq!(b.counts().unwrap()[0], faces + 1, "{d}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+    }
+}
+
 /// The pyramid of base 20 about (0, 0, 10): three of its four apex edges chamfered 1.5. The
 /// expected result is a solid; the brief gives no volume to pin, so only that it is one.
 #[test]
@@ -1588,6 +1650,20 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
     (before - b.volume(1e-12).unwrap(), b.counts().unwrap())
 }
 
+/// `issue_25628_notched_spline_rim.record.json.gz`.
+fn notched_spline_rim() -> solidcore_record::brep::Brep {
+    use std::io::Read as _;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
 /// #25628 (stress corpus S4162): a closed spline 1000 x 200 extruded 1, its top rim rounded 0.2,
 /// the notch cut through the round where the outline runs along x at its top, as SolidCraft
 /// 0.54.0 builds it (`issue_25628_notched_spline_rim.record.json.gz`, the chamfer's operand
@@ -1605,17 +1681,8 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
 /// (about 0.29 mm^2) about its near rail, sweeping at most `0.29 x 3.35e-4 / 2 = 4.9e-5`.
 #[test]
 fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
-    use std::io::Read as _;
     all_fixes();
-    let case = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
-    );
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    let record = notched_spline_rim();
     let rim = 90.000_054_7;
     let want = notch_chamfers_take(rim);
     let [app, chain] = notch_picks(rim).map(|picks| {
@@ -1625,6 +1692,24 @@ fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
     assert_eq!(app.1, chain.1);
     assert!((app.0 - chain.0).abs() <= 1e-6, "{} vs {}", app.0, chain.0);
     assert!((app.0 - want).abs() <= 1e-4, "{} vs {want}", app.0);
+}
+
+/// #25628: the edge at (0, -110, 1) of the notched rim, where the round runs on into the top
+/// face, is one a blend refuses as smooth, and the test says so before the blend is tried; the
+/// notch's back edge, its walls square, is not. An index past the order is refused.
+#[test]
+fn a_rounds_edge_with_the_top_face_is_smooth_to_a_blend() {
+    use solidcore_ops::tangent::blend_finds_smooth_ordered;
+    all_fixes();
+    let record = notched_spline_rim();
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let at = [[0.0, -109.8, 1.0], [0.0, 89.76, 1.0]];
+    let picked = solidcore_ops::pick::edges(&b, &at, 1e-2).unwrap().unwrap();
+    assert_eq!(
+        blend_finds_smooth_ordered(&b, &order, &picked).unwrap(),
+        [true, false]
+    );
+    assert!(blend_finds_smooth_ordered(&b, &order, &[record.edges.len()]).is_err());
 }
 
 /// [`chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order`]'s notch through

@@ -11,7 +11,7 @@ pub(crate) use solidcore_cadir::{Written, read_bodies};
 /// (`solidcore-cadir`'s writer). A record CADIR cannot hold is refused with solidcore's words.
 #[cfg(feature = "cadir")]
 pub(crate) fn write_body(
-    model: &mut cadmpeg_ir::document::Model,
+    model: &mut cadmpeg_ir::document::Topology,
     record: &solidcraft_kernel::api::record::brep::Brep,
     id_prefix: &str,
     name: Option<&str>,
@@ -64,12 +64,12 @@ mod off {
 
     /// Every body refused, with why.
     pub(crate) fn read_bodies<T: ?Sized>(ir: &CadIr, _trims: Option<&T>) -> Bodies {
-        let failures = ir.model.bodies.iter().map(|b| Failure { body: b.id.as_str().to_string(), message: WHY.into() }).collect();
+        let failures = ir.geometry.bodies.iter().map(|b| Failure { body: b.id.as_str().to_string(), message: WHY.into() }).collect();
         Bodies { read: Vec::new(), failures }
     }
 
     /// Nothing written: the caller writes the body's mesh, or says why it could not.
-    pub(crate) fn write_body(_: &mut cadmpeg_ir::document::Model, _: &Brep, _: &str, _: Option<&str>) -> Result<Written, String> {
+    pub(crate) fn write_body(_: &mut cadmpeg_ir::document::Topology, _: &Brep, _: &str, _: Option<&str>) -> Result<Written, String> {
         Err(WHY.into())
     }
 }

@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "curves",
             "extend",
+            "keep_name_at",
             "line",
             "name",
             "participants",

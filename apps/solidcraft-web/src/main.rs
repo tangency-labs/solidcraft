@@ -27,6 +27,8 @@ mod install;
 mod keep;
 #[cfg(target_arch = "wasm32")]
 mod linked;
+#[cfg(target_arch = "wasm32")]
+mod mesh_loader;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -112,16 +114,6 @@ impl Launch {
         }
         url.to_string()
     }
-}
-
-/// A design just opened from a link is a clean copy under the link's name: its saved state is
-/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
-/// design is dirty) records nothing until the first edit (#17519).
-#[cfg(any(target_arch = "wasm32", test))]
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
-    session.path = None;
-    session.doc_mut().name = name;
-    session.mark_saved();
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -325,21 +317,18 @@ mod web {
     /// distance from the eye (#1434). egui's own pass has none: the scene is drawn offscreen.
     const DEPTH_BITS: u8 = 32;
 
-    /// The loading animation (assets/styles/web/loading-logo.svg) settles into the finished mark
-    /// about 3.2 s after the page starts; this adds a short hold. The app doesn't land before it.
-    const LOADING_MIN_MS: f64 = 3600.0;
+    /// The tone (`dark` or `light`) the loading screen in index.html opens with: the app's last.
+    const LOADING_TONE_KEY: &str = "solidcraft.loading-tone";
     /// The fade from the loading screen into the app.
     const LOADING_FADE_MS: i32 = 300;
 
-    /// Take the loading screen away once the animation has played to the finished mark: wait out
-    /// what is left of `LOADING_MIN_MS`, fade it, then remove it.
+    /// Take the loading screen (index.html: the logo and the download's numbers) away on the next
+    /// animation frame, after the app's first frame has painted under it: fade it, then remove it.
     fn dismiss_loading(el: web_sys::Element) {
         let Some(window) = web_sys::window() else {
             el.remove();
             return;
         };
-        let now = window.performance().map_or(LOADING_MIN_MS, |p| p.now());
-        let wait = (LOADING_MIN_MS - now).max(0.0) as i32;
         let fade = wasm_bindgen::closure::Closure::once_into_js(move || {
             let _ = el.set_attribute("class", "done");
             let gone = wasm_bindgen::closure::Closure::once_into_js(move || el.remove());
@@ -347,7 +336,7 @@ mod web {
                 let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(gone.unchecked_ref(), LOADING_FADE_MS);
             }
         });
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(fade.unchecked_ref(), wait);
+        let _ = window.request_animation_frame(fade.unchecked_ref());
     }
 
     /// Seconds between autosaves of unsaved work.
@@ -518,6 +507,7 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -578,6 +568,8 @@ mod web {
         /// (#10198): the answer to come and what follows it ([`Shell::restored`]).
         restoring: Option<(std::sync::mpsc::Receiver<serde_json::Value>, keep::AfterOpen)>,
         form_restoring: Option<FormRestoring>,
+        /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
+        loading_tone: Option<bool>,
     }
 
     impl Shell {
@@ -640,6 +632,19 @@ mod web {
         /// closed, or the page going away ([`keep_when_hidden`], #23271). Other pages of the app
         /// keep theirs in the same entry, so what is stored now is read first and this page's
         /// changes go on top. Changes the storage refuses (full) stay, and go with the next one.
+        /// Keep the theme's tone for the next start's loading screen (index.html reads
+        /// `LOADING_TONE_KEY` before anything else draws), so it opens light or dark as the app will.
+        fn store_loading_tone(&mut self, ctx: &egui::Context) {
+            let dark = ctx.global_style().visuals.dark_mode;
+            if !self.launch.persists() || self.loading_tone == Some(dark) {
+                return;
+            }
+            self.loading_tone = Some(dark);
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                let _ = storage.set_item(LOADING_TONE_KEY, if dark { "dark" } else { "light" });
+            }
+        }
+
         fn store_view_memory(&mut self) {
             use solidcraft_ui_egui::documents::{view_memory_changed, view_memory_saved, view_memory_to_save};
             if !view_memory_changed(&self.app) {
@@ -775,6 +780,7 @@ mod web {
                 let (from, name, _) = self.rename_pending.remove(i);
                 if let Err(e) = result {
                     self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    files::rename_settled(&self.files, &from);
                     continue;
                 }
                 // Recent designs follow the new name.
@@ -794,6 +800,8 @@ mod web {
                 // An open tab of that file keeps its path and, when the name came from the file,
                 // the title that matches the file list (#11375).
                 solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+                // Only now, with the tabs on the new name, may the two names be saved again.
+                files::rename_settled(&self.files, &from);
             }
         }
 
@@ -1555,6 +1563,7 @@ mod web {
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
             self.store_view_memory();
+            self.store_loading_tone(ctx);
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
@@ -1585,6 +1594,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.meshes.tick(&mut self.app, ui.ctx(), self.launch.persists());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1868,6 +1878,7 @@ mod web {
                             app,
                             launch,
                             linked,
+                            meshes: Default::default(),
                             full_url,
                             api,
                             form_check_worker,
@@ -1904,6 +1915,7 @@ mod web {
                             all_kept: false,
                             restoring: None,
                             form_restoring: None,
+                            loading_tone: None,
                         }))
                     }),
                 )
@@ -1990,16 +2002,6 @@ mod tests {
         let viewer = Launch::parse("?embed=viewer&open=https://example.org/a.sc");
         assert!(viewer.embed && !viewer.editor, "any other value is the viewer embed, as before");
         assert!(!Launch::parse("?other=editor").editor);
-    }
-
-    #[test]
-    fn a_design_opened_from_a_link_is_clean_until_edited() {
-        let mut session = solidcraft_engine::Session::default();
-        adopt_linked_design(&mut session, "arm".into());
-        assert_eq!(session.doc.name, "arm");
-        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
-        session.doc_mut().name = "arm 2".into();
-        assert!(session.is_dirty(), "an edit makes it unsaved");
     }
 
     #[test]

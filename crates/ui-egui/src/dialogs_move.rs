@@ -919,10 +919,12 @@ fn is_grounded(app: &SolveApp, id: u64) -> bool {
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
+/// A grounded component carries the parts joined to it the same way (`carried_group`), so the
+/// preview and a move left for Capture Position take them along, not only the captured result.
 fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let mut expanded: Vec<Vec<u64>> = Vec::new();
     for path in places {
-        let group = app.session.drag_group(path).unwrap_or_else(|_| vec![path.clone()]);
+        let group = app.session.carried_group(path).unwrap_or_else(|_| vec![path.clone()]);
         for member in group {
             if let Some(&occ) = member.last()
                 && !expanded.iter().any(|p| p.last() == Some(&occ))
@@ -1159,6 +1161,12 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             };
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
+        }
+        // A component's origin is no construction feature: its key names the placement (#32392).
+        // The origin of a component being moved goes with the move made so far.
+        Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
+            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)));
+            app.session.origin_point(name).map(|p| carried(d, moved, p))
         }
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
@@ -1700,15 +1708,22 @@ pub fn step_value_field(d: &mut Dialog, step: i64) {
 
 /// Show the value `handle` drives in the box: the distance along an arrow, the angle of a ring
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
-pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) {
+/// Whether the box now shows the handle's value.
+pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(d, handle) else { return false };
+    d.extra.insert("value_field".into(), json!(field));
+    true
+}
+
+/// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
+/// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
+pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
         crate::gizmo::Handle::Axis(i) => i.min(2),
         crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
-        _ => return,
+        _ => return None,
     };
-    if fields(d).contains(&field) {
-        d.extra.insert("value_field".into(), json!(field));
-    }
+    fields(d).contains(&field).then_some(field)
 }
 
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
@@ -1721,6 +1736,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
         let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
         d.extra.insert("drag0".into(), json!(v));
+        d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
     if g.started || !d.extra.contains_key("drag0") {
         snapshot(d);
@@ -1741,21 +1757,37 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     // Once the ring has turned, a drag back to where it started is a real zero.
     let turning = d.extra.contains_key("ring_set");
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            crate::length_input::model(&app.session.doc, mm)
+        } else {
+            crate::canvas::format_len_triad_drag(
+                &app.session.doc,
+                mm,
+                crate::canvas::snap_step(app.cam.half_height()),
+                app.preferences.length_decimals,
+            )
+        }
+    };
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
             let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
-            if let Some(idx) = j.free_translate[0] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[0] + proj(j.frame[0]));
-                *x = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[1] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[1] + proj(j.frame[1]));
-                *y = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[2] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[2] + proj(j.frame[2]));
-                *z = crate::length_input::model(&app.session.doc, d_val);
+            for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
+                let Some(idx) = free else { continue };
+                let delta = proj(j.frame[i]);
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                    continue;
+                }
+                let requested = v0[i] + delta;
+                let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
+                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
@@ -1769,9 +1801,17 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
             }
         }
         (Change::Translate(t), _) => {
-            *x = crate::length_input::model(&app.session.doc, v0[0] + t.x);
-            *y = crate::length_input::model(&app.session.doc, v0[1] + t.y);
-            *z = crate::length_input::model(&app.session.doc, v0[2] + t.z);
+            for (i, (slot, delta)) in [x, y, z].into_iter().zip([t.x, t.y, t.z]).enumerate() {
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            }
         }
         (Change::Rotate { axis, angle }, _) => {
             let i = axis.min(2);
@@ -1783,7 +1823,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
     }
     if g.done {
-        for key in ["drag0", "ring_set"] {
+        for key in ["drag0", "drag0_fields", "ring_set"] {
             d.extra.remove(key);
         }
     }
@@ -1846,8 +1886,9 @@ pub fn for_feature(
         .iter()
         .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
-    // dialog works in world space while the reference stays as saved, so it is not carried there.
-    let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
+    // dialog shows the pivot and axis in world space while the reference stays as saved: the
+    // command finds it in the component's own frame, as it saved it.
+    let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {

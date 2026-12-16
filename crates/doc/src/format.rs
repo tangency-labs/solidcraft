@@ -136,7 +136,7 @@
 
 //! - 19: editable associative offset-distance dimensions. Older offsets retain their saved
 //!   fixed distances; migration does not invent dimensions or change geometry.
-//!   Under the same version, a fillet's style can be `curvature` (a G2 quintic blend; `radius`
+//!   Under the same version, a fillet's style can be `curvature` (a G2 blend; `radius`
 //!   is the equivalent circular setback). Fillets of the other styles save as before; 0.9.0
 //!   would refuse the unknown style.
 //! - 20: an Extrude can be thin (`thin`: `curves`, `thickness`, optional `side` and
@@ -268,6 +268,7 @@ impl From<solidcraft_format::FormatError> for DocError {
         match e {
             solidcraft_format::FormatError::Invalid(why) => DocError::Invalid(why),
             solidcraft_format::FormatError::Cancelled => DocError::Invalid("cancelled".into()),
+            too_large @ solidcraft_format::FormatError::TooLarge { .. } => DocError::Invalid(too_large.to_string()),
         }
     }
 }
@@ -968,7 +969,8 @@ fn finish_decode(
     // Each folder's chain of parents ends at the top, walked once: a chain stops at a folder
     // already known to end there. Walking every chain with a search per step took minutes on a
     // design with 10 000 nested folders.
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect();
+    let parents: std::collections::BTreeMap<crate::ids::ObjectId, Option<crate::ids::ObjectId>> =
+        d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect();
     let mut ends = std::collections::BTreeSet::new();
     for group in &d.timeline_groups {
         if group.parent.is_some_and(|parent| !group_ids.contains(&parent)) {
@@ -2148,7 +2150,7 @@ mod tests {
         doc.plastic.rules.push(housing);
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let canvas = doc.allocate_id().unwrap();
+        let canvas = doc.new_object_id().unwrap();
         doc.canvases.push(crate::canvas::Canvas {
             id: canvas,
             name: "Canvas1".into(),
@@ -2249,6 +2251,31 @@ mod tests {
         let reopened = read(&new.to_json()).unwrap();
         assert_eq!(reopened, new);
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
+    }
+
+    /// A move's typed offset and a component's quantity follow a renamed parameter too: `g`
+    /// alone would otherwise open as one gram.
+    #[test]
+    fn older_offsets_and_quantities_follow_a_parameter_named_after_a_unit() {
+        let mut doc = Document::new("old");
+        doc.set_param("qqg", "4", Some(""), None).unwrap();
+        doc.add_component(Some("Part"), 0).unwrap();
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("qqg", "g")).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["occurrences"][0]["expressed_moves"] = serde_json::json!([{"translate": ["g", null, null], "at": [4.0, 0.0, 0.0]}]);
+        file["components"][0]["metadata"] = serde_json::json!({"bom_quantity": "g"});
+        // The first part is grounded as it is made, and a grounded part stays put.
+        file["occurrences"][0]["grounded"] = Value::from(false);
+
+        let mut opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.occurrences[0].expressed_moves[0].translate[0].as_deref(), Some("g_param"));
+        assert_eq!(opened.components[0].metadata.bom_quantity(), Some("g_param"));
+        // Nothing moves as it opens, and the move still follows the parameter.
+        assert!(opened.expressed_move_shifts().is_empty());
+        opened.set_param("g_param", "6", None, None).unwrap();
+        let shifts = opened.expressed_move_shifts();
+        assert_eq!(shifts.first().map(|s| s.shift.x), Some(2.0));
     }
 
     /// A reader that saved an affected design with the units migration already stamped must
@@ -2355,6 +2382,8 @@ mod tests {
             end_setback: None,
             start_extension: None,
             end_extension: None,
+            k_factor: None,
+            bend_allowance: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -3012,9 +3041,14 @@ mod tests {
                 Some("Box1"),
             )
             .unwrap();
-        let group = d.allocate_id().unwrap();
+        let group = d.new_object_id().unwrap();
         d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
         d.configs.columns = vec![Column::SuppressFolder(group)];
+        // The folder and its column hold the folder's id as a number, as before.
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        let number = group.number().unwrap();
+        let expected = (&serde_json::json!(number), &serde_json::json!({"suppress_folder": number}));
+        assert_eq!((&saved["timeline_groups"][0]["id"], &saved["configs"]["columns"][0]), expected);
         d.configs.rows = vec![
             std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] }),
             std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] }),
@@ -3905,6 +3939,14 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
+            if field == "canvases" {
+                // A canvas's id saves as the number it loaded as (#1017), and a text id does not load.
+                let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
+                assert_eq!(saved["canvases"][0]["id"], json!(100));
+                let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
+                assert_ne!(text, json, "the canvas's id is in the file");
+                assert!(read(&text).is_err(), "a canvas's text id is refused");
+            }
             back.browser_groups.clear();
             back.timeline_groups.clear();
             back.canvases.clear();

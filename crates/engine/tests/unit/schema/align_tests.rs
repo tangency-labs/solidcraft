@@ -47,6 +47,7 @@ fn schemas_and_the_key_check_agree() {
             "bodies",
             "body_name",
             "body_names",
+            "coaxial",
             "flip",
             "from",
             "from_face",

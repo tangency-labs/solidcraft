@@ -38,8 +38,12 @@ pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
+pub use ops::Overflow;
+pub use ops::OverflowScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::overflow;
+pub use ops::overflow_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,9 +56,9 @@ pub enum Error {
     Empty,
     /// SMLib reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
-    /// Selection point `point` is farther than the tolerance from every edge (face).
+    /// Selection point `point` is farther than the tolerance from every candidate vertex, edge or face.
     NoMatch { point: usize },
-    /// Selection point `point` is equally near to two edges (faces).
+    /// Selection point `point` is equally near to two candidate vertices, edges or faces.
     Ambiguous { point: usize },
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
@@ -82,8 +86,9 @@ pub enum Error {
     /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore builds its
     /// estimate once, at the blend's own rigor); else `size` is solidcore's estimate of the
     /// largest that fits, not shown to build, or 0 where that estimate was built and refused
-    /// (no size named).
-    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool },
+    /// (no size named). `below` preserves an open geometric bound independently of
+    /// whether a complete blend has been built at a smaller size.
+    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool, below: Option<f64> },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
     /// the least setback solidcore's fill takes, `at` the corner's point when solidcore gives
@@ -195,8 +200,8 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
             Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
-            Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
-            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
+            Error::NoMatch { point } => write!(f, "selection point {} is not near any vertex, edge or face", point + 1),
+            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two vertices, edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
             // solidcore-ops' own words, once
             &Error::WallLeavesNoRoom { wall, needs, deepest, unproved } => {
@@ -207,7 +212,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a face's outline touches itself at ({x:.5}, {y:.5}, {z:.5}), where a corner of one of its loops lies on another, and the offset does not build walls that meet at a point; the kernel's failure: {detail}"
             ),
-            Error::TooLarge { size, kind, at, face, why, builds } => {
+            Error::TooLarge { size, kind, at, face, why, builds, below } => {
                 write!(f, "the blend is larger than its faces allow")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at the edge at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -222,6 +227,8 @@ impl std::fmt::Display for Error {
                     write!(f, "; it builds at a {} of {size}", kind.word())
                 } else if *size > 0.0 {
                     write!(f, "; the largest {} that fits is {size}", kind.word())
+                } else if let Some(limit) = below.filter(|v| v.is_finite() && *v > 0.0) {
+                    write!(f, "; the geometry limits the {} to {limit}; a smaller size may still fail at corners", kind.word())
                 } else {
                     Ok(())
                 }
@@ -422,6 +429,14 @@ impl Brep {
         let r = core::transform::copy(self.core()).map(Brep::made_core);
         trace::made("copy", &[self], &r, || serde_json::json!({}));
         r
+    }
+
+    /// Runs `f` with this body, as it is now, told checked: SMLib's whole check of it passed
+    /// (the caller's own check of the same body). The first blend `f` makes of it, unchanged,
+    /// takes it as checked rather than checking it again; any other blend checks its input.
+    /// Tell only a pass.
+    pub fn with_input_checked<R>(&self, f: impl FnOnce() -> R) -> R {
+        core::blend::input_checked_within(self.core(), f)
     }
 
     /// This body moved by the affine `matrix` (column-major: columns 0–2 the images of x, y and

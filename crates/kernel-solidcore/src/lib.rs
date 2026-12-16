@@ -73,6 +73,8 @@ pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
+#[cfg(test)]
+mod closing_groups_tests;
 mod continuity;
 mod continuity_order;
 #[cfg(test)]
@@ -97,8 +99,11 @@ pub mod failure;
 mod fair;
 mod fill;
 #[cfg(test)]
+mod fillet_hole_corner_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
+pub mod revolve_plane;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
@@ -108,6 +113,7 @@ pub mod fuzz;
 mod heal;
 mod held;
 mod held_kernel;
+pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
@@ -129,6 +135,14 @@ mod issue_13455_tests;
 mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
+#[cfg(test)]
+mod issue_29693_tests;
+#[cfg(test)]
+mod issue_29710_tests;
+#[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
+mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
@@ -174,6 +188,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
@@ -187,6 +202,7 @@ pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
+mod kernel_case;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -222,6 +238,7 @@ mod sphere_area_tests;
 mod sphere_lens_tests;
 pub mod splitface;
 mod step;
+mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
@@ -285,6 +302,7 @@ pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
 pub use blend::scale_fit_note;
+pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
@@ -292,6 +310,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
+pub use blend::{FilletOverflow, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -305,11 +324,11 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
 pub use body::EdgeInfo;
-pub use body::EdgeLines;
 pub use body::FaceInfo;
 pub use body::FacePaint;
 pub use body::FaceSource;
@@ -318,13 +337,11 @@ pub use body::MeshSpec;
 pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
+pub use body::PhysicalMaterial;
 pub use body::PlanStats;
-pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
-pub use body::SeamExtreme;
-pub use body::SeamExtremes;
 pub use body::SectionNearest;
 pub use body::ShapeLimit;
 pub use body::SketchPlane;
@@ -337,6 +354,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
+pub use body::{CurvedFaces, FaceModes, PlanarFaces};
 pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
@@ -359,6 +377,7 @@ pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
+pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
 pub use build::half_planes_about;
@@ -403,12 +422,14 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
+pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::body_distance;
+pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
@@ -511,6 +532,7 @@ pub use meshbody::mesh_body;
 pub use meshbody::mesh_body_with_fan_diagonals;
 pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
+pub use meshbody::reduce_mesh_with_cleanup;
 pub use native::body_from_smlib;
 pub use native::brep_record;
 pub use native::encode_native_body;
@@ -522,10 +544,15 @@ pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
+pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
+pub use ops::behind_planes_with;
 pub use ops::half_space;
+pub use ops::half_space_body_sized;
+pub use ops::half_space_body_sized_with;
+pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
@@ -546,6 +573,9 @@ pub use point_path::directions_parallel;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::piece_points;
+pub use point_path::piece_spans;
+pub use point_path::point_path_points;
 pub use point_path::polyline_fraction_at;
 pub use point_path::polyline_point_at;
 pub use point_path::project_onto_face;
@@ -560,7 +590,7 @@ pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::{
-    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
     plane_section_regions, region_place, region_reach_lower, regions_overlap,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
@@ -587,7 +617,7 @@ pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -609,7 +639,12 @@ pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
+pub use solidcraft_kernel_api::body_values::EdgeLines;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
+pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
+pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
+/// What [`fillet_overflow_scope`] holds.
+pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -623,6 +658,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -631,14 +667,18 @@ pub use solidcraft_smlib::profiled;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
+pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_crossing::SolidcoreStepCrossing;
+pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -673,6 +713,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
@@ -722,6 +763,7 @@ pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
+pub use surface_extend::extend_surface_growing_target;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -729,8 +771,10 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
+pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -745,12 +789,14 @@ pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::rim_circle;
 pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
+pub use surface_kind::weld_section_ends;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -807,7 +853,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
@@ -844,8 +890,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
@@ -943,14 +991,28 @@ impl<T: Cause + ?Sized> Cause for &T {
     }
 }
 
+/// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
+/// than an answer about the input; a call made inside another stays a failure
+/// ([`crate::body::ops_stopped`]).
+pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
+    match e {
+        solidcraft_smlib::Error::Cancelled(_) => true,
+        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
+        _ => false,
+    }
+}
+
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
 /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-/// so the engine reports it as one; any other error of the wrapper is the operation's failure
-/// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
-/// failure in its words.
+/// so the engine reports it as one; work that was stopped ([`smlib_stopped`]) is
+/// [`KernelError::Stopped`], so the caller passes it on; any other error of the wrapper is the
+/// operation's failure with that error kept whole ([`KernelError::Wrapper`]), and any other
+/// cause the operation's failure in its words.
 pub(crate) fn smlib_error(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
     match (e.panic(), e.wrapper()) {
         (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+        // Stopped work is no answer: passed on as a stop, in the words the wrapper's error had.
+        (None, Some(error)) if smlib_stopped(error) => KernelError::Stopped(format!("{context}: {error}")),
         (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
         (None, None) => KernelError::Failed(format!("{context}: {e}")),
     }

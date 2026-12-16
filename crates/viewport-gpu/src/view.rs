@@ -20,6 +20,7 @@ use crate::pbr;
 
 mod ao;
 pub use ao::GroundAo;
+mod cell_occlusion;
 mod clouds;
 mod edges;
 mod gl_shader;
@@ -127,6 +128,8 @@ pub struct Material {
     /// direction, in the scene's frame. Brushed metal's grooves run around it (rings on a round
     /// face, circles on a flat face across it). `None`: the shader picks a world axis.
     pub turn: Option<[[f32; 3]; 2]>,
+    /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
+    pub sphere: bool,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -144,6 +147,7 @@ impl Material {
             pbr: true,
             two_sided: false,
             turn: None,
+            sphere: false,
         }
     }
 
@@ -154,7 +158,16 @@ impl Material {
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
-            [at[0], at[1], at[2], if self.turn.is_some() { 1.0 } else { 0.0 }],
+            [
+                at[0],
+                at[1],
+                at[2],
+                match (self.turn.is_some(), self.sphere) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                },
+            ],
             [along[0], along[1], along[2], 0.0],
         ]
     }
@@ -381,12 +394,12 @@ fn octahedral6(n: [f32; 3]) -> u32 {
 }
 /// The shader's `U`: the view-projection matrix, 3 `vec4`s, the section's
 /// [`MAX_SECTION_PLANES`] planes, 6 more `vec4`s (the last carries the ambient occlusion
-/// radius), the 8 analysis colours, their flags, the depth direction, the model matrix, the two
+/// radius), the 10 analysis colours, their flags, the depth direction, the model matrix, the two
 /// whole-body highlight colours, the section hatch colours, the product lights (a flag and
 /// count, then 21 lights of 4 `vec4`s), the inverse of the view-projection matrix, each section
 /// plane's hatch and the sky (`uniform_bytes`).
 const UNIFORM_SIZE: u64 =
-    480 + 16 * (2 * MAX_SECTION_PLANES as u64 - 1) + 16 * solidcraft_viewport::hatch::HATCH_COLOURS as u64 + 16 + 21 * 64 + 16 + 64;
+    512 + 16 * (2 * MAX_SECTION_PLANES as u64 - 1) + 16 * solidcraft_viewport::hatch::HATCH_COLOURS as u64 + 16 + 21 * 64 + 16 + 64;
 
 /// The identity, column-major: a scene drawn where it was built.
 const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -912,6 +925,9 @@ fn push_edge_seg(out: &mut Vec<u8>, a: [f32; 3], b: [f32; 3], flags: u32, edge: 
 /// highlight scene (hover, selection, the origin widget) changes often and is small.
 #[derive(Default, Clone)]
 pub struct GpuScene {
+    /// Every block line outlines a shaded face. Adaptive motion can defer those outlines
+    /// without losing wire bodies, markers or other geometry drawn only as lines.
+    pub defer_block_edges: bool,
     /// The colours every vertex, line and instance index into.
     pub palette: Arc<Palette>,
     /// The highlight scene's whole hovered body that the model draws lit in place (see
@@ -1705,7 +1721,7 @@ pub struct Frame {
     /// high end; size) and the pull / access / zebra bar direction.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
-    pub analysis_colors: [f32; 36],
+    pub analysis_colors: [f32; 44],
     /// Accessibility: the depth map seen from the access direction.
     pub access: Option<AccessMap>,
     /// Draw silhouette outlines around the model (visual styles with edges).
@@ -1721,6 +1737,8 @@ pub struct Frame {
     /// How far (pixels) an instanced part's edges may stray where drawn: [`EDGE_PX`] for a still
     /// picture, [`EDGE_PX_MOVING`] while the view moves.
     pub edge_px: f32,
+    /// Optional triangle error in physical pixels for spatial culling and adaptive detail.
+    pub coarse_lod_px: Option<f32>,
     /// The view is moving: the GPU cull leaves out the placements the last frame's depth hides
     /// ([`hiz`]). A part that comes into view may be missing for a frame; a still view (false)
     /// draws every placement in view.
@@ -1870,6 +1888,9 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
+        Some(A::Thickness { low, high, clip_low, focus }) => {
+            [8.0, low as f32, high as f32, 0.0, if clip_low { 1.0 } else { 0.0 }, if focus { 1.0 } else { 0.0 }, 1.0, 0.0]
+        }
         Some(A::Access { dir }) => {
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]
@@ -1963,7 +1984,11 @@ pub fn placement_stretch(rows: &[[f32; 4]; 3], bounds: &[[f32; 3]; 2], vp: &[[f3
 /// The coarsest level whose error (mm; level 0, the full triangles, has none) stays under
 /// [`LOD_PX`] at `scale` pixels per millimetre.
 pub fn level_for(errors: &[f32], scale: f32) -> usize {
-    errors.iter().rposition(|e| *e * scale <= LOD_PX).unwrap_or(0)
+    level_for_error(errors, scale, LOD_PX)
+}
+
+fn level_for_error(errors: &[f32], scale: f32, tolerance: f32) -> usize {
+    errors.iter().rposition(|e| *e * scale <= tolerance).unwrap_or(0)
 }
 
 /// Whether a box (`bounds`, min and max) moved by a placement (`rows`, see [`INSTANCE_SIZE`])
@@ -2024,6 +2049,23 @@ impl<'a> PlacedBox<'a> {
             }
         }
         !out.iter().any(|o| *o)
+    }
+
+    fn subpixel(&self, size: [f32; 2]) -> bool {
+        let Some(corners) = self.corners.as_ref() else { return false };
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        for p in corners {
+            if !p.iter().all(|v| v.is_finite()) || p[3] <= 1e-6 || p[2] < 0.0 {
+                return false;
+            }
+            for axis in 0..2 {
+                let x = p[axis] / p[3] * size[axis] * 0.5;
+                lo[axis] = lo[axis].min(x);
+                hi[axis] = hi[axis].max(x);
+            }
+        }
+        (0..2).all(|i| hi[i] - lo[i] < 1.0)
     }
 
     /// Pixels a millimetre along each axis of the box covers where it is nearest the eye, in a
@@ -2208,10 +2250,59 @@ enum ClassGpu {
     Unindexed(Batch),
 }
 
+/// A leaf of the display-only spatial partition. Members share a motion transform.
+#[derive(Clone)]
+struct SpatialCell {
+    bounds: [[f32; 3]; 2],
+    motion: u32,
+    members: Vec<usize>,
+}
+
+fn spatial_cells(bodies: &[BodySpan]) -> Vec<SpatialCell> {
+    let mut groups = std::collections::BTreeMap::<u32, Vec<usize>>::new();
+    for (i, body) in bodies.iter().enumerate() {
+        groups.entry(body.motion).or_default().push(i);
+    }
+    let mut cells = Vec::new();
+    for (motion, members) in groups {
+        let mut pending = vec![members];
+        while let Some(mut members) = pending.pop() {
+            let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+            for b in members.iter().filter_map(|&i| bodies.get(i)) {
+                // An unknown bound must stay visible, just as in the per-body frustum test.
+                if (0..3).any(|i| !b.bounds[0][i].is_finite() || !b.bounds[1][i].is_finite() || b.bounds[0][i] > b.bounds[1][i]) {
+                    bounds = [[f32::NAN; 3]; 2];
+                    break;
+                }
+                let [lower, upper] = &mut bounds;
+                for (edge, value) in lower.iter_mut().zip(b.bounds[0]) {
+                    *edge = edge.min(value);
+                }
+                for (edge, value) in upper.iter_mut().zip(b.bounds[1]) {
+                    *edge = edge.max(value);
+                }
+            }
+            if members.len() <= 16 {
+                cells.push(SpatialCell { bounds, motion, members });
+            } else {
+                let extent = |i: usize| bounds[1][i] - bounds[0][i];
+                let axis = (0..3).max_by(|&a, &b| extent(a).total_cmp(&extent(b))).unwrap_or(0);
+                let center = |i: usize| bodies.get(i).map_or(0.0, |b| b.bounds[0][axis] + b.bounds[1][axis]);
+                let mid = members.len() / 2;
+                members.select_nth_unstable_by(mid, |a, b| center(*a).total_cmp(&center(*b)));
+                pending.push(members.split_off(mid));
+                pending.push(members);
+            }
+        }
+    }
+    cells
+}
+
 /// A scene block on the GPU, with the bytes it was uploaded from. Each artifact is kept while
 /// its `Arc` comes back, so an opacity class change uploads nothing for a class drawn by runs.
 #[derive(Clone)]
 struct BlockGpu {
+    cells: std::sync::OnceLock<Vec<SpatialCell>>,
     bytes: Arc<BlockBytes>,
     vertices: Option<wgpu::Buffer>,
     opaque: Option<ClassGpu>,
@@ -2226,6 +2317,8 @@ struct BlockGpu {
     /// The runs of each class (opaque, glass, faded, PBR) without the bodies out of the view, while
     /// some are ([`Batches::cull`]); `None`: every body is drawn.
     culled: Option<[Vec<std::ops::Range<u32>>; 4]>,
+    /// One indexed draw for the currently visible opaque runs, shared while their ranges match.
+    visible_opaque: Option<ClassGpu>,
 }
 
 fn class_gpu(
@@ -2261,6 +2354,23 @@ fn class_gpu(
     let count = u32::try_from(bytes.len() / 4).unwrap_or(u32::MAX);
     let indices = buffer_init(device, "sc_block_indices", &bytes, wgpu::BufferUsages::INDEX)?;
     Some(ClassGpu::Indexed { indices, count })
+}
+
+/// Pack visible vertex indices in their original draw order. Limit the upload on a moving
+/// camera to 64 KiB per draw eliminated, and at most 1 MiB for a block.
+fn visible_indices(runs: &[std::ops::Range<u32>]) -> Option<Vec<u8>> {
+    let saved_draws = runs.len().checked_sub(1)?;
+    let budget = saved_draws.min(16) * (64 << 10);
+    let count = runs.iter().try_fold(0usize, |n, run| n.checked_add(run.len()))?;
+    let bytes = count.checked_mul(4)?;
+    if bytes == 0 || bytes > budget {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(bytes);
+    for i in runs.iter().cloned().flatten() {
+        indices.extend_from_slice(&i.to_le_bytes());
+    }
+    Some(indices)
 }
 
 impl BlockGpu {
@@ -2299,7 +2409,7 @@ impl BlockGpu {
         };
         let lines = keep(old.as_ref(), |b| &b.lines, |b| b.lines.as_ref()).or_else(|| fresh(&bytes.lines, "sc_block_lines"));
         let hidden = keep(old.as_ref(), |b| &b.hidden, |b| b.hidden.as_ref()).or_else(|| fresh(&bytes.hidden, "sc_block_hidden"));
-        BlockGpu { bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None }
+        BlockGpu { cells: Default::default(), bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None, visible_opaque: None }
     }
 
     fn class(&self, class: TriClass) -> Option<&ClassGpu> {
@@ -2313,7 +2423,8 @@ impl BlockGpu {
 
     /// Draw `class`'s triangles with the pipeline already set (`tally`: what is counted).
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, class: TriClass, tally: &Tally) {
-        self.draw_runs(pass, self.class(class), self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
+        let draw = if class == TriClass::Opaque { self.visible_opaque.as_ref().or(self.opaque.as_ref()) } else { self.class(class) };
+        self.draw_runs(pass, draw, self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
     }
 
     /// Draw the closed bodies' opaque and see-through triangles ([`BlockBytes::closed`]), as
@@ -2323,6 +2434,10 @@ impl BlockGpu {
     }
 
     fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, runs: Option<&ClassGpu>, culled: Option<&Vec<std::ops::Range<u32>>>, tally: &Tally) {
+        // Even an indexed or split buffer needs no draw when its entire class was culled.
+        if culled.is_some_and(Vec::is_empty) {
+            return;
+        }
         match runs {
             Some(ClassGpu::Runs(runs)) => {
                 let Some(vertices) = &self.vertices else { return };
@@ -2336,9 +2451,16 @@ impl BlockGpu {
             Some(ClassGpu::Indexed { indices, count }) => {
                 let Some(vertices) = &self.vertices else { return };
                 pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..*count, 0, 0..1);
-                tally.triangles(*count, 1);
+                // A single remaining run costs the same draw as the packed index buffer.
+                // Address it directly to avoid processing the culled vertices.
+                if let Some([run]) = culled.map(Vec::as_slice) {
+                    pass.draw(run.clone(), 0..1);
+                    tally.triangles(run.len() as u32, 1);
+                } else {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*count, 0, 0..1);
+                    tally.triangles(*count, 1);
+                }
             }
             Some(ClassGpu::Unindexed(batch)) => {
                 for (buffer, count) in &batch.parts {
@@ -2653,7 +2775,10 @@ struct Batches {
     glass_cpu: Vec<u8>,
     glass_sorted_for: Option<[f32; 3]>,
     /// The view the blocks' bodies were last culled for ([`Batches::cull`]).
-    blocks_culled_for: Option<([[f32; 4]; 4], u64)>,
+    blocks_culled_for: Option<([[f32; 4]; 4], u64, Option<[f32; 2]>, Option<cell_occlusion::View>)>,
+    /// The scene's own lines, without the shaded blocks' edges, when they can be deferred.
+    /// An empty batch means all lines are edges. Shares buffers with `lines`.
+    motion_lines: Option<Batch>,
     lines: Option<Batch>,
     hidden: Option<Batch>,
     overlays: Option<Batch>,
@@ -2968,6 +3093,7 @@ impl Batches {
                 return;
             }
             let blocks: Vec<&BlockGpu> = self.block_order.iter().filter_map(|k| self.blocks.get(k)).collect();
+            self.motion_lines = sc.defer_block_edges.then(|| own_lines.clone().unwrap_or_else(|| Batch { parts: Vec::new(), chunk: 0 }));
             self.lines = joined(blocks.iter().map(|b| &b.lines), own_lines);
             self.hidden = joined(blocks.iter().map(|b| &b.hidden), own_hidden);
             // Without order-independent transparency one global glass stream is sorted per view,
@@ -3119,19 +3245,65 @@ impl Batches {
     /// Leave the blocks' bodies that are out of the view `vp` out of their draws: each class's
     /// runs without those bodies' vertices. Worked out again only when the view changes; a block
     /// with every body in view draws its runs as they are.
-    fn cull_blocks(&mut self, vp: &[[f32; 4]; 4], motions: &Motions) {
-        let culled_for = (*vp, motions.key());
+    fn cull_blocks(
+        &mut self,
+        device: &wgpu::Device,
+        vp: &[[f32; 4]; 4],
+        motions: &Motions,
+        coarse_size: Option<[f32; 2]>,
+        occlusion: Option<cell_occlusion::View>,
+    ) {
+        let culled_for = (*vp, motions.key(), coarse_size, occlusion);
         if self.blocks_culled_for == Some(culled_for) {
             return;
         }
         self.blocks_culled_for = Some(culled_for);
+        let faces = occlusion.zip(coarse_size).map(|(v, s)| cell_occlusion::faces(self, v, s)).unwrap_or_default();
         for block in self.blocks.values_mut() {
             // Each body where its motion draws it.
-            let hidden: Vec<std::ops::Range<u32>> =
-                block.bytes.bodies.iter().filter(|b| !placed_box_in_view(&motions.of(b.motion), &b.bounds, vp)).map(|b| b.vertices.clone()).collect();
-            block.culled = (!hidden.is_empty()).then(|| {
+            let hidden = if let Some(size) = coarse_size {
+                let cells = block.cells.get_or_init(|| spatial_cells(&block.bytes.bodies));
+                let mut hidden = Vec::new();
+                for cell in cells {
+                    let rows = motions.of(cell.motion);
+                    let bounds = PlacedBox::new(rows, &cell.bounds, vp);
+                    let skip = !bounds.in_view()
+                        || bounds.subpixel(size)
+                        || occlusion.is_some_and(|v| {
+                            !faces.is_empty() && cell_occlusion::hidden(&faces, v, &PlacedBox::new(rows, &cell.bounds, &v.vp), size)
+                        });
+                    for &index in &cell.members {
+                        if let Some(body) = block.bytes.bodies.get(index)
+                            && (skip || !placed_box_in_view(&rows, &body.bounds, vp))
+                        {
+                            hidden.push(body.vertices.clone());
+                        }
+                    }
+                }
+                hidden.sort_unstable_by_key(|r| r.start);
+                hidden
+            } else {
+                block.bytes.bodies.iter().filter(|b| !placed_box_in_view(&motions.of(b.motion), &b.bounds, vp)).map(|b| b.vertices.clone()).collect()
+            };
+            let culled = (!hidden.is_empty()).then(|| {
                 [TriClass::Opaque, TriClass::Glass, TriClass::Faded, TriClass::Pbr].map(|class| runs_without(block.bytes.runs(class), &hidden))
             });
+            let opaque = culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]);
+            if coarse_size.is_none() || opaque.is_none() {
+                block.visible_opaque = None;
+            } else if opaque != block.culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]) || block.visible_opaque.is_none() {
+                block.visible_opaque = opaque.and_then(|runs| {
+                    let ClassGpu::Runs(original) = block.opaque.as_ref()? else { return None };
+                    if runs.len() <= original.len() {
+                        return None;
+                    }
+                    let bytes = visible_indices(runs)?;
+                    let count = u32::try_from(bytes.len() / 4).ok()?;
+                    let indices = optional_buffer_init(device, "sc_visible_opaque", &bytes, wgpu::BufferUsages::INDEX)?;
+                    Some(ClassGpu::Indexed { indices, count })
+                });
+            }
+            block.culled = culled;
         }
     }
 
@@ -3156,6 +3328,7 @@ impl Batches {
         size: [f32; 2],
         table: &MotionTable,
         edge_px: f32,
+        coarse_lod_px: Option<f32>,
         hidden: Option<(&hiz::Hiz, bool)>,
         hover: Option<&str>,
     ) {
@@ -3167,7 +3340,10 @@ impl Batches {
         if let Some((d, row)) = flagged {
             set_hover_flag(&mut self.instanced, d, row, false);
         }
-        self.cull_blocks(vp, motions);
+        let lod_px = match coarse_lod_px {
+            Some(0.0) if cfg!(target_arch = "wasm32") => 0.0,
+            other => other.unwrap_or(LOD_PX).clamp(LOD_PX, 8.0),
+        };
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
             if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
@@ -3201,7 +3377,7 @@ impl Batches {
             }
         }
         self.hover_cpu = on_cpu;
-        let (changed, edges_changed) = self.cull_placements(queue, vp, size, motions, edge_px);
+        let (changed, edges_changed) = self.cull_placements(queue, vp, size, motions, edge_px, lod_px);
         // The GPU cull's scene holds every draw's placements in order: the hovered one is the
         // count before its draw plus its row.
         let hover = on_gpu.and_then(|(d, row)| {
@@ -3210,7 +3386,23 @@ impl Batches {
         });
         if let (Some(g), Some(indirect)) = (self.gpu_cull.as_mut(), self.indirect.as_mut()) {
             let palette = self.palette.as_ref().map(|p| &p.texture);
-            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette, edge_px);
+            g.run(
+                device,
+                queue,
+                encoder,
+                vp,
+                size,
+                hidden,
+                changed,
+                &self.instanced,
+                indirect,
+                self.edges.as_mut(),
+                hover,
+                table,
+                palette,
+                edge_px,
+                lod_px,
+            );
             return;
         }
         if let Some(indirect) = self.indirect.as_mut()
@@ -3239,7 +3431,15 @@ impl Batches {
     /// levels (`shown`, `edges_shown`), those not drawn indirectly written to their levels'
     /// buffers. With a GPU cull, only the draws it leaves (see-through), and no edges. Whether
     /// the placements and the edges' placements changed.
-    fn cull_placements(&mut self, queue: &wgpu::Queue, vp: &[[f32; 4]; 4], size: [f32; 2], motions: &Motions, edge_px: f32) -> (bool, bool) {
+    fn cull_placements(
+        &mut self,
+        queue: &wgpu::Queue,
+        vp: &[[f32; 4]; 4],
+        size: [f32; 2],
+        motions: &Motions,
+        edge_px: f32,
+        lod_px: f32,
+    ) -> (bool, bool) {
         let gpu = self.gpu_cull.as_ref();
         let mut changed = false;
         let f = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|x| x.try_into().ok()).map_or(0.0, f32::from_le_bytes);
@@ -3280,7 +3480,7 @@ impl Batches {
                 if let (Some(list), Some(e)) = (edges_shown.as_mut(), edge_levels.as_ref()) {
                     list.push((i as u32, edges::level_for(e, PlacedBox::stretch_of(axes), edge_px)));
                 }
-                let level = if errors.len() > 1 { level_for(&errors, PlacedBox::scale_of(axes)) } else { 0 };
+                let level = if lod_px > 0.0 && errors.len() > 1 { level_for_error(&errors, PlacedBox::scale_of(axes), lod_px) } else { 0 };
                 shown.push((i as u32, u8::try_from(level).unwrap_or(0)));
             }
             if let Some(list) = edges_shown
@@ -3767,7 +3967,8 @@ pub fn supersampled_size(size: [f32; 2], factor: f32, max_side: u32, samples: u3
 fn supersampled_within(size: [f32; 2], factor: f32, max_side: u32, samples: u32, budget: u64) -> Option<[u32; 2]> {
     let [w, h] = size;
     if w >= 1.0 && h >= 1.0 && factor > 0.0 && factor < 1.0 {
-        return Some([((w * factor).floor() as u32).clamp(1, max_side.max(1)), ((h * factor).floor() as u32).clamp(1, max_side.max(1))]);
+        let size = [w, h].map(|side| ((side * factor).floor() as u32).clamp(1, max_side.max(1)));
+        return Some(fitted_size(size, samples, budget));
     }
     if !(w >= 1.0 && h >= 1.0 && factor.is_finite() && factor > 1.0) {
         return None;
@@ -5112,6 +5313,15 @@ fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu:
     }
 }
 
+/// An optional batch can fall back to the original runs. Respect an earlier
+/// scene failure, but do not record a new one for a refused optimization.
+fn optional_buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+    if upload_refused() {
+        return None;
+    }
+    crate::buffer_init(device, label, contents, usage).ok()
+}
+
 /// As [`buffer_init`], written through `queue` ([`crate::buffer_write`]).
 fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
     if upload_refused() {
@@ -5292,6 +5502,16 @@ fn can_reuse(ss_ready: bool, cached: Option<u64>, key: u64) -> bool {
 /// selection tints. The same key draws the same picture (pipelines and shaders are fixed for the
 /// renderer).
 pub fn frame_key(cb: &Frame) -> u64 {
+    picture_key(cb, cb.occlusion)
+}
+
+// WebGL restores full detail at rest even if the requested budget stays
+// fixed. The picture cache and the instance draw must agree on that switch.
+fn effective_lod_px(cb: &Frame, browser: bool) -> Option<f32> {
+    if browser && (!cb.occlusion || cb.coarse_lod_px.is_none() || cb.product) { Some(0.0) } else { cb.coarse_lod_px }
+}
+
+fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     use std::hash::Hash as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cb.product.hash(&mut h);
@@ -5330,8 +5550,10 @@ pub fn frame_key(cb: &Frame) -> u64 {
     if let Some(ground) = &cb.ground {
         format!("{ground:?}").hash(&mut h);
     }
+    cb.coarse_lod_px.map(f32::to_bits).hash(&mut h);
+    effective_lod_px(cb, cfg!(target_arch = "wasm32")).map(f32::to_bits).hash(&mut h);
     cb.edge_px.to_bits().hash(&mut h);
-    cb.occlusion.hash(&mut h);
+    temporal_occlusion.hash(&mut h);
     // A drag's layer: the scene it holds and where it is drawn.
     match &cb.moving {
         Some(m) => {
@@ -5489,7 +5711,9 @@ impl Renderer {
             res.pic.cached = None;
         }
         res.refused_upload = None;
-        let key = frame_key(cb);
+        // WebGL and scenes without GPU placement culling draw from the current camera alone.
+        // The motion timer expiring need not invalidate such a picture.
+        let key = picture_key(cb, cb.occlusion && res.pic.model.gpu_cull.is_some());
         if can_reuse(res.pic.ss_ready && res.pic.ss.is_some(), res.pic.ss_key, key) {
             // A still frame shows the picture as it is; the first one filters it down once.
             let filter = res.pic.ss_scaled && res.pic.cached.is_none();
@@ -5605,7 +5829,33 @@ impl Renderer {
             .as_ref()
             .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
             .map(|h| (h, reversed));
-        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &res.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
+        let used_history = hidden.is_some() && res.pic.model.gpu_cull.is_some();
+        // Coverage margins must be at least one raster pixel, including a moving frame
+        // drawn below the viewport resolution. Keep the logical size for supersampling.
+        let coarse_size = cb.coarse_lod_px.map(|_| own.map_or(cb.size_px, |[w, h]| [cb.size_px[0].min(w as f32), cb.size_px[1].min(h as f32)]));
+        let occlusion = (coarse_size.is_some()
+            && !cb.product
+            && res.target.depth.is_some()
+            && cb.clip.iter().all(|p| p[..3] == [0.0; 3])
+            && res.motions.held().is_empty()
+            && !res.pic.moving_on
+            && cb.size_px.iter().all(|s| s.is_finite() && *s >= 1.0))
+        .then(|| cell_occlusion::View { vp: gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed), reversed });
+        res.pic.model.cull_blocks(device, &cb.view_proj, res.motions.held(), coarse_size, occlusion);
+        res.pic.model.cull(
+            device,
+            queue,
+            encoder,
+            &cb.view_proj,
+            cb.size_px,
+            &res.motions,
+            cb.edge_px,
+            // Browser levels are new and only for adaptive movement. Retain the
+            // complete shared mesh for the settled frame and for captures.
+            effective_lod_px(cb, cfg!(target_arch = "wasm32")),
+            hidden,
+            cb.hover_body.as_deref(),
+        );
         // The frame's own ground (under bodies drawn moved) before the model scene's.
         let ground = cb.ground.or(res.pic.model.ground_input);
         let ground_visible = ground.is_some_and(|ground| ground.visible_from(cb.back));
@@ -5690,7 +5940,7 @@ impl Renderer {
         res.build_depth_pyramid(device, queue, encoder, cb);
         // A picture drawn with occlusion is not cached: an identical frame would reuse it before
         // the cull could draw a placement the previous pyramid hid.
-        res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none() && !cb.occlusion).then_some(key);
+        res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none() && !used_history).then_some(key);
     }
 
     /// Draw the frame into `pass` within `viewport` (x, y, width, height in physical pixels):
@@ -6119,7 +6369,12 @@ impl Renderer {
         }
         lines(pass, &res.line_hidden, &h.hidden);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-        lines(pass, &res.line, &m.lines);
+        // On devices without shared edge draws, each segment costs six vertex shader
+        // invocations even if its face hides it. The adaptive downscaled frame keeps the
+        // shaded faces and feedback. The full-size frame reuses every original line.
+        let defer = !cb.product && cb.coarse_lod_px.is_some() && cb.ssaa < 1.0;
+        let model_lines = if defer && m.motion_lines.is_some() { &m.motion_lines } else { &m.lines };
+        lines(pass, &res.line, model_lines);
         in_moving(pass, &|pass, mv| lines(pass, &res.line, &mv.lines));
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         instanced_edges(pass, m, false);
@@ -6197,7 +6452,7 @@ impl Renderer {
         // where there are any: the edges are drawn a second time.
         let see_through = m.see_through() || moving.is_some_and(|mv| mv.see_through()) || sk.trans.is_some() || h.trans.is_some();
         if see_through {
-            lines(pass, &res.line_depth, &m.lines);
+            lines(pass, &res.line_depth, model_lines);
             in_moving(pass, &|pass, mv| lines(pass, &res.line_depth, &mv.lines));
             // And the instanced bodies' edges.
             let edge_depth = |pass: &mut wgpu::RenderPass<'static>, b: &Batches| {
@@ -6827,15 +7082,15 @@ fn inverse(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 }
 
 /// The shader's analysis colours (`ana_c`: draft positive, between, negative; reachable,
-/// blocked; curvature flat, middle, tight; alpha 1) and flags (`ana_f.x`: 1 to stripe the bad
-/// faces).
-pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
-    let mut v = [0.0; 36];
-    let colors = c.draft.iter().chain(&c.access).chain(&c.curvature).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
+/// blocked; curvature flat, middle, tight; thickness clip below-min, above-max; alpha 1) and
+/// flags (`ana_f.x`: 1 to stripe the bad faces).
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
+    let mut v = [0.0; 44];
+    let colors = c.draft.iter().chain(&c.access).chain(&c.curvature).chain(&c.thickness_clip).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
     for (slot, x) in v.iter_mut().zip(colors) {
         *slot = x;
     }
-    v[32] = if c.hatch { 1.0 } else { 0.0 };
+    v[40] = if c.hatch { 1.0 } else { 0.0 };
     v
 }
 
@@ -6880,8 +7135,10 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
-        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let held =
+            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let finish =
+            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -7075,7 +7332,10 @@ mod tests {
         assert!(upload_with(&device, "sc_short_circuit_upload", &[0; 288], PBR_SIZE, bad_usage).is_none());
         assert!(upload_write(&device, &queue, "sc_short_circuit_upload_write", &[0; 288], TRI_SIZE).is_none());
         assert!(pollster::block_on(scope.pop()).is_none(), "short-circuited uploads must not call device.create_buffer");
+        assert!(optional_buffer_init(&device, "sc_optional_skipped", &[0; 64], wgpu::BufferUsages::INDEX).is_none());
         assert_eq!(take_upload_failure().as_deref(), Some("GPU out of memory"));
+        assert!(optional_buffer_init(&device, "sc_optional_refused", &[0; 64], bad_usage).is_none());
+        assert!(!upload_refused(), "the fallback runs and later uploads remain usable");
 
         // Verify `upload_scene` skips trailing buffers and `glass_cpu`, and `Batches::take` does
         // not re-attempt the same failed scene key until a different key arrives.
@@ -7223,6 +7483,63 @@ mod tests {
         assert!(placed_box_in_view(&at(-0.5, -0.5, -20.0), &[[0.0, 0.0, 0.0], [1.0, 1.0, 21.0]], &persp), "from in front of the eye to behind it");
         // A box that is not finite is drawn (never culled by mistake).
         assert!(placed_box_in_view(&at(30.0, 0.0, -10.0), &[[f32::NAN; 3], [1.0; 3]], &persp));
+    }
+
+    #[test]
+    fn spatial_cell_occlusion_requires_full_coverage_current_camera_and_separated_depth() {
+        use super::{cell_occlusion::*, *};
+        let screen = [800.0, 600.0];
+        let triangle = [[-0.9, -0.9, 0.2], [0.9, -0.9, 0.2], [0.0, 0.9, 0.2]];
+        for reversed in [false, true] {
+            let occluded = |matrix, bounds| {
+                let view = View { vp: gpu_view_proj(matrix, reversed), reversed };
+                let face = Face::new(view, triangle, screen).unwrap();
+                hidden(&[face], view, &PlacedBox::new(motions::UNMOVED, &bounds, &view.vp), screen)
+            };
+            let behind = [[-0.1, -0.1, 0.7], [0.1, 0.1, 0.8]];
+            assert!(occluded(IDENTITY, behind));
+            assert!(!occluded(IDENTITY, [[0.0, 0.0, 0.7], [0.6, 0.6, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, 0.1], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, -0.2], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[f32::NAN; 3]; 2]));
+            let mut side_view = IDENTITY;
+            side_view[2][0] = 2.0;
+            assert!(!occluded(side_view, behind));
+        }
+    }
+
+    #[test]
+    fn spatial_cells_cover_every_body_and_share_its_motion() {
+        let bodies: Vec<_> = (0..128)
+            .map(|i| super::BodySpan { vertices: i * 3..i * 3 + 3, bounds: [[i as f32, 1.0, 2.0], [i as f32 + 0.5, 2.0, 3.0]], motion: i % 2 })
+            .collect();
+        let cells = super::spatial_cells(&bodies);
+        let mut seen = Vec::new();
+        for cell in cells {
+            assert!(cell.members.len() <= 16);
+            for i in cell.members {
+                let body = &bodies[i];
+                assert_eq!(body.motion, cell.motion);
+                for axis in 0..3 {
+                    assert!(cell.bounds[0][axis] <= body.bounds[0][axis] && cell.bounds[1][axis] >= body.bounds[1][axis]);
+                }
+                seen.push(i);
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..bodies.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn coarse_view_culls_subpixel_cells_only_wholly_in_front_of_the_near_plane() {
+        let camera = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let small = [[0.0, 0.0, 0.4], [0.002, 0.002, 0.5]];
+        let cell = super::PlacedBox::new(pose, &small, &camera);
+        assert!(cell.in_view() && cell.subpixel([640.0, 480.0]));
+        assert!(!cell.subpixel([1600.0, 1200.0]));
+        let near = [[0.0, 0.0, -0.1], small[1]];
+        assert!(!super::PlacedBox::new(pose, &near, &camera).subpixel([640.0, 480.0]));
     }
 
     /// A placement's pixels per millimetre: in an orthographic view the same anywhere, along the
@@ -7561,6 +7878,27 @@ mod tests {
                     assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
                     saw_invariant_vertex += 1;
                 }
+                // Intel Ivy Bridge OpenGL 4.0 drivers (`ig7icd64.dll`) crash in `glLinkProgram`
+                // (null deref) when a `const vecN` is subscripted dynamically.
+                for line in glsl_out.lines() {
+                    let trimmed = line.trim_start();
+                    let Some(rest) = trimmed.strip_prefix("const ") else { continue };
+                    let mut parts = rest.split_whitespace();
+                    let Some(ty) = parts.next() else { continue };
+                    if !matches!(
+                        ty,
+                        "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4" | "bvec2" | "bvec3" | "bvec4"
+                    ) {
+                        continue;
+                    }
+                    let Some(ident) = parts.next() else { continue };
+                    let subscript = format!("{ident}[");
+                    assert!(
+                        !glsl_out.contains(&subscript),
+                        "{name}::{} subscripts const vector `{ident}` (crashes Intel Ivy Bridge GL 4.0 linker):\n{glsl_out}",
+                        ep.name
+                    );
+                }
             }
         }
         assert_eq!(saw_invariant_vertex, 4);
@@ -7712,7 +8050,7 @@ mod tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             hover_tint: [0.0; 3],
             selection_all: false,
@@ -7725,6 +8063,7 @@ mod tests {
             eye: [0.0; 4],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -7780,8 +8119,8 @@ mod tests {
             f.motions = motions;
             let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
             let at = |i: usize| bytes.get(i..i + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
-            // `depth` is the uniform's floats 112 to 115, `screen` its floats 20 to 23.
-            (at(4 * 115), at(4 * 22))
+            // `depth` is the uniform's floats 120 to 123, `screen` its floats 20 to 23.
+            (at(4 * 123), at(4 * 22))
         };
         assert_eq!(range(super::Motions::default()), (Some(0.0), Some(0.0)));
         assert_eq!(range(super::Motions::new([(3, shift(1.0)), (9, shift(1.0))])), (Some(3.0), Some(10.0)));
@@ -8198,6 +8537,14 @@ mod glass_tests {
     /// Bodies out of the view are cut out of a class's runs, wherever they fall in them: inside
     /// a run, over its ends, across two runs, or not at all.
     #[test]
+    fn batching_preserves_visible_triangle_order_and_bounds_uploads() {
+        let expected: Vec<_> = [3u32, 4, 5, 12, 13, 14, 15, 16, 17].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(super::visible_indices(&[3..6, 12..18]).unwrap(), expected);
+        assert!(super::visible_indices(&[]).is_none());
+        assert!(super::visible_indices(&[0..60000, 90000..90003]).is_none());
+    }
+
+    #[test]
     fn runs_without_hidden_bodies() {
         let r = |v: &[(u32, u32)]| v.iter().map(|&(a, b)| a..b).collect::<Vec<_>>();
         let cut = |runs: &[(u32, u32)], hidden: &[(u32, u32)]| runs_without(&r(runs), &r(hidden));
@@ -8403,7 +8750,8 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None };
+            let material =
+                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8451,8 +8799,16 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
         let bytes = b.freeze();
-        let material =
-            |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let material = |roughness: f32| Material {
+            base: [0.5, 0.3, 0.2],
+            metallic: 1.0,
+            roughness,
+            ior: 1.5,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+            sphere: false,
+        };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
             blocks: vec![SceneBlock { key: 3, bytes: bytes.clone() }],
@@ -8619,12 +8975,13 @@ mod glass_tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -8826,7 +9183,7 @@ mod glass_tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             hover_tint: [0.0; 3],
             selection_all: false,
@@ -8839,6 +9196,7 @@ mod glass_tests {
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -9408,12 +9766,18 @@ mod glass_tests {
         let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
         // Supersampled: the picture is drawn into a texture, so it can be cached.
         let mut frame = test_frame(test_scene(), 2.0);
+        frame.occlusion = true;
         let first = render_frame(&mut r, &device, &queue, &frame, true);
         assert!(r.pic.ss_ready && r.pic.ss_scaled, "the first frame is drawn supersampled");
         let again = render_frame(&mut r, &device, &queue, &frame, true);
         assert!(r.pic.cached.is_some(), "the still frame's filtered picture is cached");
         // The cached picture goes through one more 8-bit texture than the direct filter.
         assert!(first.iter().zip(&again).all(|(a, b)| a.abs_diff(*b) <= 1), "a reused frame draws the same picture");
+        assert_eq!(r.pic.ss_stats.triangles, 0, "a repeated moving pose only blits");
+        frame.occlusion = false;
+        let settled = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(settled, again);
+        assert_eq!(r.pic.ss_stats.triangles, 0, "settling without a detail change only blits");
         // A moved camera is a new picture: the cache is dropped and the scene drawn again.
         frame.view_proj[3][0] += 0.5;
         let moved = render_frame(&mut r, &device, &queue, &frame, true);
@@ -9544,6 +9908,151 @@ mod glass_tests {
         assert!(split.pic.ss_ready, "the split frame is drawn offscreen");
         let max = drawn.iter().zip(&shown).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(max <= 1, "the blitted picture matches the direct one (max difference {max})");
+    }
+
+    #[test]
+    fn browser_restores_full_detail_even_with_a_fixed_coarse_budget() {
+        let mut frame = test_frame(test_scene(), 1.0);
+        frame.coarse_lod_px = Some(2.0);
+        frame.occlusion = true;
+        assert_eq!(effective_lod_px(&frame, true), Some(2.0));
+        frame.occlusion = false;
+        assert_eq!(effective_lod_px(&frame, true), Some(0.0));
+        assert_eq!(effective_lod_px(&frame, false), Some(2.0));
+    }
+
+    #[test]
+    fn adaptive_motion_defers_only_shaded_block_edges_and_restores_them_at_rest() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        let mut r = Renderer::new(&device, target, None);
+        let mut scene = test_scene();
+        let glass = scene.color([0, 0, 255, 128]);
+        for p in [[-5., -5., 0.5], [5., -5., 0.5], [0., 5., 0.5]] {
+            scene.glass_tri(p, [0., 0., 1.], glass);
+        }
+        let color = scene.color([0, 255, 0, 255]);
+        let mut block = BlockBuilder::default();
+        block.line([-4.0, 0.0, 1.0], [4.0, 0.0, 1.0], color, 2.0);
+        scene.blocks.push(SceneBlock { key: 1, bytes: block.freeze() });
+        scene.line([-4.0, 3.0, 1.0], [4.0, 3.0, 1.0], color, 2.0, false);
+        scene.defer_block_edges = true;
+        let mut frame = test_frame(scene.clone(), 1.0);
+        frame.coarse_lod_px = Some(2.0);
+        let original = render_frame(&mut r, &device, &queue, &frame, true);
+        let stats = r.stats();
+        // With glass, each visible line is submitted for both color and depth.
+        assert_eq!(stats.lock().unwrap().line_segments, 4);
+        frame.ssaa = 0.75;
+        let moving = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(stats.lock().unwrap().line_segments, 2);
+        frame.ssaa = 1.0;
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), original);
+        // A deferred edge must leave no depth trace on the glass behind it.
+        let mut without_block = scene.clone();
+        without_block.blocks.clear();
+        frame.ssaa = 0.75;
+        frame.key += 1;
+        *frame.slot.lock().unwrap() = Some(without_block);
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), moving);
+        scene.defer_block_edges = false;
+        frame.key += 1;
+        *frame.slot.lock().unwrap() = Some(scene);
+        frame.ssaa = 0.75;
+        render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(stats.lock().unwrap().line_segments, 4);
+    }
+
+    #[test]
+    fn one_visible_body_in_an_indexed_class_draws_only_its_triangles() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        let scene = |bodies| {
+            let mut b = BlockBuilder::default();
+            for i in 0..bodies {
+                let x = if i == 0 { 0.0 } else { 10.0 };
+                let tri = [[x - 0.5, -0.5, 0.5], [x + 0.5, -0.5, 0.5], [x, 0.5, 0.5]];
+                b.begin_body();
+                for class in [TriClass::Opaque, TriClass::Faded] {
+                    b.triangle(tri, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+                }
+                b.end_body();
+            }
+            let mut frame = test_frame(
+                GpuScene {
+                    blocks: vec![SceneBlock { key: bodies as u64, bytes: b.freeze() }],
+                    palette: Arc::new(Palette::with_stable(vec![[255, 0, 0, 255]])),
+                    ..Default::default()
+                },
+                1.0,
+            );
+            frame.view_proj = IDENTITY;
+            frame.key = bodies as u64;
+            frame
+        };
+        let mut r = Renderer::new(&device, target, None);
+        let reference = render_frame(&mut r, &device, &queue, &scene(1), true);
+        let before = *r.stats().lock().unwrap();
+        assert!(before.triangles > 0);
+        assert_eq!(render_frame(&mut r, &device, &queue, &scene(MAX_RUNS + 1), true), reference);
+        let after = *r.stats().lock().unwrap();
+        assert_eq!((after.draw_calls, after.triangles), (before.draw_calls, before.triangles));
+    }
+
+    #[test]
+    fn occluded_cell_saves_a_draw_with_identical_pixels_and_reappears_on_camera_move() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        let block = |key, radius: f32, z, color| {
+            let mut b = BlockBuilder::default();
+            b.begin_body();
+            b.triangle([[-radius, -radius, z], [radius, -radius, z], [0.0, radius, z]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(color), TriClass::Opaque);
+            b.end_body();
+            SceneBlock { key, bytes: b.freeze() }
+        };
+        let mut frame = test_frame(
+            GpuScene {
+                blocks: vec![block(1, 0.9, 0.2, 0), block(2, 0.1, 0.8, 1)],
+                palette: Arc::new(Palette::with_stable(vec![[255, 0, 0, 255], [0, 0, 255, 255]])),
+                ..Default::default()
+            },
+            1.0,
+        );
+        frame.view_proj = IDENTITY;
+        let mut r = Renderer::new(&device, target, None);
+        let reference = render_frame(&mut r, &device, &queue, &frame, true);
+        let before = *r.stats().lock().unwrap();
+        frame.coarse_lod_px = Some(2.0);
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), reference);
+        let after = *r.stats().lock().unwrap();
+        assert_eq!(after.triangles + 1, before.triangles);
+        assert_eq!(after.draw_calls + 1, before.draw_calls);
+        frame.view_proj[2][0] = 1.0;
+        let revealed = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(r.stats().lock().unwrap().triangles, before.triangles);
+        frame.coarse_lod_px = None;
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), revealed);
     }
 
     /// A GT 740 had no video memory left for the viewport's frame, and the app closed with "wgpu
