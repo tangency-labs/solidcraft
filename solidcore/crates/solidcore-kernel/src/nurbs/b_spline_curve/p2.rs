@@ -633,8 +633,30 @@ impl BSplineCurve {
             // we have a Bezier span, if line then recompute from start,end
             let tol = EFF_ZERO * (1.0 + pnt.max_dimension());
 
-            // note: can be a degree 2 or 3 'line'
-            if let Some((is_line_pnt, _)) = self.is_line(4, tol)? {
+            // note: can be a degree 2 or 3 'line'. Its ends bound it only where it runs one way
+            // along the line: a Bezier span whose control points' positions along the line rise
+            // (or fall) all the way is monotone along it (the variation-diminishing property,
+            // which holds for positive weights too); one whose positions turn back can run
+            // past its ends (a quartic with control points at 0, 7/4, -2, 9/4, 1 along x reaches
+            // 1.2214 though it ends at 1), and takes the control polygon's box below instead.
+            let line = self.is_line(4, tol)?;
+            let monotone = match line {
+                Some((_, dir)) => {
+                    let mut along = Vec::new();
+                    for i in start_point..start_point + num_points {
+                        along.push(to_euclid(cpt(i)?).dot(dir));
+                    }
+                    let slack = tol * dir.length();
+                    along
+                        .windows(2)
+                        .all(|w| matches!(w, [a, b] if *b >= *a - slack))
+                        || along
+                            .windows(2)
+                            .all(|w| matches!(w, [a, b] if *b <= *a + slack))
+                }
+                None => false,
+            };
+            if let (Some((is_line_pnt, _)), true) = (line, monotone) {
                 // compute line's bboxes and return (EvaluatePoint statuses ignored)
                 let line_pnt = self.evaluate_point(interval.min()).unwrap_or(is_line_pnt);
                 if req.normal {
@@ -2327,6 +2349,72 @@ mod tests {
         // degeneracy shown (FALSE), where upstream reads a NULL NURB.
         let c = BSplineCurve::new(3);
         assert!(!c.is_degenerate(&Kernel::default(), 1e-6, None).unwrap());
+    }
+
+    /// SCX's truth catalogue (brett19), entry 141: a quartic Bezier whose control points lie on
+    /// the x axis at 0, 7/4, -2, 9/4, 1 is a "line" (its points are on one line) but turns back
+    /// along it, reaching x = 1.2214 past its end at 1. Its box came from its
+    /// ends alone, [0, 1]. The box must hold every point of the curve.
+    #[test]
+    fn a_line_spline_that_turns_back_along_its_line_is_boxed_whole() {
+        let xs = [0.0, 1.75, -2.0, 2.25, 1.0];
+        let cpts: Vec<CPoint> = xs.iter().map(|&x| CPoint::new(x, 0.0, 0.0, NOW)).collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let c = BSplineCurve::from_nurb(Curve::new(cpts, 4, u).unwrap(), 3, false);
+        assert!(c.is_line(4, 1e-12).unwrap().is_some(), "taken for a line");
+        let req = BoundingBoxRequest {
+            normal: true,
+            pseudo: true,
+            polar: false,
+        };
+        let boxes = c
+            .calculate_bounding_box(&c.natural_interval(), req)
+            .unwrap();
+        let normal = boxes.normal.unwrap();
+        let pseudo = boxes.pseudo.unwrap();
+        // the quartic in Bernstein form, x(t) = sum x_i B_i(t)
+        let x_at = |t: f64| {
+            let s = 1.0 - t;
+            let b = [
+                s * s * s * s,
+                4.0 * t * s * s * s,
+                6.0 * t * t * s * s,
+                4.0 * t * t * t * s,
+                t * t * t * t,
+            ];
+            b.iter().zip(xs).map(|(b, x)| b * x).sum::<f64>()
+        };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..=10000 {
+            let x = x_at(f64::from(i) / 10000.0);
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+        assert!(hi > 1.2214, "the curve's own reach: {lo} {hi}");
+        assert!(
+            normal.min().x <= lo && normal.max().x >= hi,
+            "{normal:?} vs [{lo}, {hi}]"
+        );
+        for i in 0..=100 {
+            let p = c.evaluate_point(f64::from(i) / 100.0).unwrap();
+            assert!(pseudo.contains_point(p, 1e-12), "pseudo box misses {p:?}");
+        }
+        // a monotone line keeps its tight box from its ends
+        let mono: Vec<CPoint> = [0.0, 0.5, 1.0, 1.5, 2.0]
+            .iter()
+            .map(|&x| CPoint::new(x, 0.0, 0.0, NOW))
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let m = BSplineCurve::from_nurb(Curve::new(mono, 4, u).unwrap(), 3, false);
+        let nb = m
+            .calculate_bounding_box(&m.natural_interval(), req)
+            .unwrap()
+            .normal
+            .unwrap();
+        assert!(
+            (nb.min().x - 0.0).abs() < 1e-12 && (nb.max().x - 2.0).abs() < 1e-12,
+            "{nb:?}"
+        );
     }
 
     #[test]
