@@ -2949,6 +2949,20 @@ fn blend_impl(
         input_checked: false,
         ..options
     };
+    // (not upstream, tangency-labs/solidcraft#33640) the body as asked, where an asked edge can
+    // be dropped: the blend of several edges at once whose larger round, overflowing, went first
+    let before = if edges.len() > 1
+        && matches!(kind, Blend::Round | Blend::Chamfer)
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+    {
+        match order {
+            Some(o) => body.copy_with_order(o).map(|(c, m)| Some((c, Some(m))))?,
+            None => body.copy().map(|c| Some((c, None)))?,
+        }
+    } else {
+        None
+    };
     let made = blend_impl_in(
         body,
         order,
@@ -2961,6 +2975,21 @@ fn blend_impl(
         options,
         InTurn::No,
     );
+    let made = match (made, before) {
+        (Ok(blended), Some((before, mapped))) if blended.dropped.iter().any(|&d| d) => {
+            keep_dropped_blends(
+                body,
+                &before,
+                mapped.as_ref(),
+                kind,
+                edges,
+                sizes,
+                options,
+                blended,
+            )
+        }
+        (made, _) => made,
+    };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -3080,6 +3109,132 @@ fn blend_impl(
     // the estimate does not build: the refusal keeps where and why, and names no size (0)
     // rather than one not shown to build
     Err(too_large(0.0, false))
+}
+
+/// (not upstream, tangency-labs/solidcraft#33640) The blends of `blended` that a larger blend,
+/// overflowing and built first, left nothing of (`dropped`), built after all. Each blend of
+/// several edges is, on the body as asked, every edge's blend at once: a blend that takes
+/// material off (a convex edge's) leaves the body less every blend's region, and one that adds
+/// material (a concave edge's) adds its region. Two rounds of one size meet where their
+/// surfaces cross (on a block's top front edge and front upright, the plane x + z = 3 at r 3.5
+/// on a 3-high block). The edge the first blend took off whole has no blend of its own left to
+/// build on what it left, so each dropped edge is blended alone on `before` (the body as asked,
+/// its edges at `edges` through `mapped`) and that body is intersected with `body` (a convex
+/// edge) or joined to it (a concave one). Where an edge alone is refused or a boolean gives
+/// nothing, `blended` stands as it was (the edge dropped, as before). `body` takes the result;
+/// the faces each blend made are among [`Blended::made`].
+#[allow(clippy::too_many_arguments)]
+fn keep_dropped_blends(
+    body: &Body,
+    before: &Body,
+    mapped: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    options: BlendOptions,
+    blended: Blended,
+) -> Result<Blended> {
+    let mark = |b: &Body, made: &[usize]| {
+        with_body("keep_dropped_blends", b, |_, brep| {
+            let faces = brep.face_list().to_vec();
+            for &i in made {
+                if let Some(&f) = faces.get(i) {
+                    brep.add_attribute(
+                        EntityRef::Face(f),
+                        Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+                    )?;
+                }
+            }
+            Ok(Ok::<_, Error>(()))
+        })?
+    };
+    let mut out = body.copy()?;
+    mark(&out, &blended.made)?;
+    let mut dropped = blended.dropped.clone();
+    for (i, gone) in blended.dropped.iter().enumerate() {
+        if !gone {
+            continue;
+        }
+        let (Some(&edge), Some(&size)) = (edges.get(i), sizes.get(i).or_else(|| sizes.first()))
+        else {
+            continue;
+        };
+        let alone = match mapped {
+            Some(o) => before.copy_with_order(o).map(|(c, m)| (c, Some(m)))?,
+            None => (before.copy()?, None),
+        };
+        let (alone, alone_order) = alone;
+        // a convex edge's blend takes material off, a concave edge's adds it
+        let concave = with_body("keep_dropped_blends", &alone, |k, b| {
+            let list = alone_order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(&e) = list.get(edge) else {
+                return Ok(Ok::<_, Error>(None));
+            };
+            Ok(Ok(Some(is_concave_edge(k, b, e)?)))
+        })??;
+        let Some(concave) = concave else {
+            continue;
+        };
+        let made = match blend_impl_in(
+            &alone,
+            alone_order.as_ref(),
+            kind,
+            &[edge],
+            &[size],
+            &[],
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+        ) {
+            Ok(made) => made.made,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => continue,
+        };
+        mark(&alone, &made)?;
+        let op = if concave {
+            crate::BooleanOp::Union
+        } else {
+            crate::BooleanOp::Intersect
+        };
+        let Some(joined) = crate::boolean::boolean(out.copy()?, alone, op)? else {
+            continue;
+        };
+        out = joined;
+        if let Some(flag) = dropped.get_mut(i) {
+            *flag = false;
+        }
+    }
+    if dropped == blended.dropped {
+        // nothing built after all: the blend as it was (its made faces unmarked)
+        return Ok(blended);
+    }
+    let made = with_body("keep_dropped_blends", &out, |_, b| {
+        let mut made = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(Ok::<_, Error>(made))
+    })??;
+    body.take_from(&out);
+    Ok(Blended {
+        dropped,
+        holes: blended.holes,
+        made,
+    })
 }
 
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
