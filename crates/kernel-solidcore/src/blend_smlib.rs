@@ -841,7 +841,7 @@ mod imp {
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
                         _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
-                            "; the geometry limits the {} to {} mm",
+                            "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
                             kind.word(), crate::blend::trimmed_mm(limit)
                         )).unwrap_or_default(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
