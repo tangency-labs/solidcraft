@@ -2892,33 +2892,25 @@ fn center_mark_tool_marks_a_circle_beside_a_fillets_outline() {
     assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty(), "paper beside the disc has no circle");
 }
 
-/// The rim a fillet's outline traces is marked in a turned view and in a broken one too: a rounded
-/// end seen along its axis, where no edge is drawn under the outline.
+/// The rim a fillet's outline traces is marked in a turned view too: a rounded end seen along its
+/// axis, where no edge is drawn under the outline. (A broken view takes no center marks.)
 #[test]
-fn center_mark_tool_marks_the_traced_rim_in_turned_and_broken_views() {
-    let tongue = |length: f64| {
-        vec![
-            ("solid.box", json!({"length": length, "width": 20, "height": 8, "corner": [0, -10, 0], "body_name": "Tongue"})),
-            ("solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "operation": "join", "targets": ["Tongue"]})),
-            ("solid.fillet", json!({"edges": [[-10, 0, 8], [-10, 0, 0]], "radius": 2})),
-        ]
-    };
-    let turned = |turn: f64| Some(("drawing.view.edit", json!({"set": {"rotation": turn}})));
-    let bands = json!({"angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 140, "gap_mm": 5}]});
+fn center_mark_tool_marks_the_traced_rim_in_turned_views() {
+    let tongue = [
+        ("solid.box", json!({"length": 30, "width": 20, "height": 8, "corner": [0, -10, 0], "body_name": "Tongue"})),
+        ("solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "operation": "join", "targets": ["Tongue"]})),
+        ("solid.fillet", json!({"edges": [[-10, 0, 8], [-10, 0, 0]], "radius": 2})),
+    ];
     // Where the round end's far point is on paper, to search for it from: 20 left of the view's
-    // centre, turned about it; and 4 outside the left end of the 210 long broken view.
-    for (what, length, then, from, step) in [
-        ("turned 30", 30.0, turned(30.0), (119.21, 168.0), (0.0433, 0.025)),
-        ("turned 90", 30.0, turned(90.0), (140.0, 156.0), (0.0, 0.05)),
-        ("broken", 200.0, Some(("drawing.view.break", bands)), (31.0, 180.0), (0.05, 0.0)),
-    ] {
-        let (mut h, _) = top_view_dimensioning(&tongue(length), then);
+    // centre, turned about it.
+    for (turn, from, step) in [(30.0, (119.21, 168.0), (0.0433, 0.025)), (90.0, (140.0, 156.0), (0.0, 0.05))] {
+        let (mut h, _) = top_view_dimensioning(&tongue, Some(("drawing.view.edit", json!({"set": {"rotation": turn}}))));
         assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
         h.frames(4);
         let (x, y) = first_line(&mut h, from, step, 200, |s| s["kind"] == "silhouette");
         click_paper(&mut h, x, y);
         let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.len();
-        assert_eq!((marks, status(&h)), (1, None), "{what}");
+        assert_eq!((marks, status(&h)), (1, None), "turned {turn}");
     }
 }
 
