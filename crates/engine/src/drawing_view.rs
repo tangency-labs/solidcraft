@@ -47,10 +47,10 @@ mod threads;
 pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
 pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
-pub(crate) use lines::chain_line;
 pub use lines::{
     CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines, phantom_items,
 };
+pub(crate) use lines::{centred as centred_dashes, chain_line};
 pub use threads::ThreadLine;
 
 #[path = "drawing_view_flat.rs"]
@@ -877,17 +877,16 @@ pub fn check_centre_view(d: &Drawing, view: u64, what: &str, cmd: &str) -> Resul
     }
 }
 
-/// Why a cutting line of `kind` can't be cut yet, if it can't (#13046): only full and offset
+/// Why a cutting line of `kind` can't be cut yet, if it can't (#13046): full, half and offset
 /// sections are cut so far.
 pub fn not_cut_yet_kind(kind: SectionKind) -> Option<&'static str> {
     match kind {
-        SectionKind::Full | SectionKind::Offset => None,
-        SectionKind::Half => Some("not supported yet: a half section"),
+        SectionKind::Full | SectionKind::Half | SectionKind::Offset => None,
         SectionKind::Aligned => Some("not supported yet: an aligned section"),
     }
 }
 
-/// Why section view `view` can't be drawn yet, if it can't (#13046): only full and offset sections'
+/// Why section view `view` can't be drawn yet, if it can't (#13046): full, half and offset sections'
 /// lines are cut so far, and a shaded part's picture isn't. The sheet scene refuses it; its settings stay
 /// editable. Pictures leave out every section view for now.
 pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
@@ -896,6 +895,23 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
         return Some(why);
     }
     (view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()).then_some("not supported yet: a shaded section view")
+}
+
+/// Why section view `id` of `drawing` cuts nothing, if it doesn't (#19405): its cutting line, carried
+/// on past its ends, crosses none of the parts its parent shows, so the exact cut ([`measured`])
+/// hatches nothing and keeps each part whole or takes it all away. A section is refused for it as
+/// it is made; a model change that leaves a saved line cutting nothing draws the placeholder. A view
+/// with nothing to measure for another reason, or with a part it can't cut (a mesh, a failed cut),
+/// is not judged here.
+pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
+    let view = drawn_view(s, drawing, id).ok()?;
+    let shown = shown_by(&mut ViewSessions::new(s), &view);
+    let misses = match measured(&shown, &view) {
+        Err(Unmeasured::CutAway) => true,
+        Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+        Err(_) => false,
+    };
+    misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
 }
 
 /// Why saved view `view` can't be drawn yet, if it can't, as it draws its parts apart (#13048): its
@@ -1002,7 +1018,7 @@ pub(crate) fn measured_with_section<'a>(
         return Err(Unmeasured::NothingChosen);
     }
     let set = match &view.cut {
-        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => match section {
+        Some(cut) if not_cut_yet_kind(cut.line.kind()).is_none() => match section {
             Some(kept) => retained_section(&set, cut, kept)?,
             None => Cow::Owned(sectioned(&set, cut)?),
         },
@@ -1059,7 +1075,7 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 }
 
 /// What a section view along `cut` shows of `set`: each model body cut along the line (by its plane
-/// for a full section, by its kept region for an offset one; [`ModelBody::section`] and
+/// for a full section, by its kept region for a half or offset one; [`ModelBody::section`] and
 /// [`ModelBody::offset_section`] remember it), the side its arrows point to kept, and a body with nothing
 /// on that side left out. Reference parts show whole around the cut, as context. Mesh bodies have no
 /// faces to cut, so they show whole, and so does a body whose cut fails: [`ShownSet::uncut`] says
@@ -1071,7 +1087,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
 /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
 /// cutting it again; with what each body's cut came to now, for the next.
 fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
-    let offset = cut.line.kind() == SectionKind::Offset;
+    let offset = cut.line.kind().cuts_by_region();
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
@@ -1610,6 +1626,31 @@ mod tests {
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
+    }
+
+    /// A half section keeps three quarters (#13046). On the front view (paper x is model X, paper y
+    /// is model Z) the line runs along Z = 10 to X = 20, then turns up, away from its arrows below
+    /// it: the 40 x 20 x 20 box loses its upper left quarter (X < 20, Z > 10), 4 000 of 16 000 mm³.
+    /// Only the first part cuts, so the box's one cut face is hatched, and the whole half still
+    /// reaches the box's far end.
+    #[test]
+    fn a_half_section_keeps_three_quarters() {
+        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine};
+        use solidcraft_geom::drawing_view::NamedView;
+
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20})).unwrap();
+        let set = shown(&s).unwrap();
+        let points = vec![Vec2::new(-10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(20.0, 30.0)];
+        let cut = Cut { parent: NamedView::Front.basis(), line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap() };
+        assert_eq!(not_cut_yet_kind(SectionKind::Half), None);
+
+        let half = sectioned(&set, &cut).unwrap();
+        assert_eq!((half.bodies.len(), half.cut.len(), half.uncut.as_deref()), (1, 1, None));
+        let kept = half.body(&half.bodies[0]).unwrap();
+        assert!((kept.volume().unwrap() - 12_000.0).abs() < 1e-6, "{:?}", kept.volume());
+        let bounds = kept.body.exact_bounds().unwrap();
+        assert!((bounds.max.x - 40.0).abs() < 1e-9 && (bounds.max.z - 20.0).abs() < 1e-9, "{bounds:?}");
     }
 
     #[test]
