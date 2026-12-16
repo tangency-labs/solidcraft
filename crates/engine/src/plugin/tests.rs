@@ -1231,6 +1231,9 @@ fn read_only_grant_refuses_step_split_to_files() {
     source.execute("file.export_step", &json!({"path":source_path})).unwrap();
     let source_bytes = std::fs::read(&source_path).unwrap();
     let mut host = SolidCraftHost {
+        program_declarations: Vec::new(),
+        program_approvals: Vec::new(),
+        program_dirs: Vec::new(),
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
