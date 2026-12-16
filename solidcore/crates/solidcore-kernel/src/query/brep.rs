@@ -1084,15 +1084,13 @@ pub fn face_hits_kept(
         kept.frame = None;
         kept.boxes.clear();
     }
-    let (corners, tolerance) = match kept.frame {
-        Some(frame) => frame,
-        None => {
-            let corners =
-                calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
-            let frame = (corners, brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
-            kept.frame = Some(frame);
-            frame
-        }
+    let (corners, tolerance) = if let Some(frame) = kept.frame {
+        frame
+    } else {
+        let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+        let frame = (corners, brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+        kept.frame = Some(frame);
+        frame
     };
     let distances = corners.map(|c| c.distance(ray.origin));
     // (checked one by one: `f64::max` below passes a NaN over)
@@ -1119,13 +1117,12 @@ pub fn face_hits_kept(
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
     let far_end = ray.origin + ray.direction * far;
     for &f in &faces {
-        let face_box = match kept.boxes.get(&f) {
-            Some(face_box) => *face_box,
-            None => {
-                let face_box = face_ray_box(k, b, f)?;
-                kept.boxes.insert(f, face_box);
-                face_box
-            }
+        let face_box = if let Some(face_box) = kept.boxes.get(&f) {
+            *face_box
+        } else {
+            let face_box = face_ray_box(k, b, f)?;
+            kept.boxes.insert(f, face_box);
+            face_box
         };
         if ray_clear_of_box(face_box, ray, solve_reach) {
             continue;
