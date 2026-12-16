@@ -548,7 +548,7 @@ pub struct ViewportState {
     /// (`preview_row_hover`).
     pub(crate) hover_preview_body: Option<String>,
     /// The member tube body under the pointer in the view while the Joint Plate dialog is open
-    /// (`preview_row_hover`): highlights its row(s) in MEMBER REACH.
+    /// (`preview_row_hover`): lights the joint cards that have it.
     pub(crate) hover_joint_plate_tube: Option<String>,
     /// The origin or construction plane whose browser row is under the cursor: lit as if the
     /// pointer were on it in the view.

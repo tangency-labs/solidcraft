@@ -6048,6 +6048,49 @@ fn joint_plate_takes_full_height_and_flags_offending_joint_only() {
     assert!(w1.is_none(), "shared-member neighbour must not be flagged: {w1:?}");
 }
 
+/// The pointer on a ticked joint's card, or on a member's reach in it, names what to light in the
+/// view; a tube under the pointer in the view lights the cards that have it.
+#[test]
+fn joint_plate_cards_follow_the_pointer_both_ways() {
+    let (app, m) = joint_plate_k();
+    let mut h = tall_harness();
+    *h.app = app;
+    let face = chord_top(&h.app, &m[0]);
+    let mut d = joint_plate_dialog(&mut h.app, face);
+    let title = joint_plate(&mut d).joints[0].members.join(", ");
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let hover = |h: &mut crate::scenario::Harness, at: egui::Pos2| {
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(2);
+        let k = joint_plate(h.app.dialog.as_mut().unwrap());
+        (k.hover_joint, k.hover_reach.clone())
+    };
+    let rect = |part: &str| crate::scenario::rect_of(&format!("dialog:reference:joint_plate_joint:{part}"));
+    let header = rect("0").unwrap().center();
+    assert_eq!(hover(&mut h, header).0, Some(0));
+    let unticked = rect("1").unwrap().center();
+    assert_eq!(hover(&mut h, unticked).0, None, "an unticked joint has no plate to light");
+    // Member Reach starts folded.
+    assert!(rect("0/reach/reach:1").is_none());
+    let section = rect("0/reach").unwrap();
+    h.step(&json!({"click": [section.center().x, section.top() + 12.0]})).unwrap();
+    h.frames(3);
+    let reach = rect("0/reach/reach:1").expect("the section opened").center();
+    let member = joint_plate(h.app.dialog.as_mut().unwrap()).joints[0].members[1].clone();
+    assert_eq!(hover(&mut h, reach).1, Some((0, member)));
+
+    let lit = || crate::scenario::rects("dialog:lit:").into_iter().map(|r| r.0).collect::<Vec<_>>();
+    assert!(lit().is_empty(), "{:?}", lit());
+    h.app.set_origin_shown(false);
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    h.step(&json!({"move": {"world": [-450, 0, 50]}})).unwrap();
+    h.frames(2);
+    assert_eq!(lit(), [format!("dialog:lit:{title}")]);
+}
+
 /// Bidirectional Joint Plate hover helpers map ticked joint rows (skipping unticked rows) to their
 /// preview plates, map Member Reach rows to both their tube and their joint's plate(s), and filter
 /// viewport tube hover to members of ticked joints.
