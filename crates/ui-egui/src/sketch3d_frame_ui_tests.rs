@@ -1368,6 +1368,11 @@ fn included_3d_wire_from_another_sketch_works_in_constraint_tools() {
     assert_eq!(crate::tools::held_include(&h.app, s2, &ext, "sketch.constraint.perpendicular"), Some((inc.clone(), true)));
     assert_eq!(crate::tools::held_include(&h.app, s2, &ext, "sketch.constraint.equal"), None);
 
+    // Included foreign points must not reuse their Include wire in Coincident (#30282 Project path).
+    let ext_pt = json!({"sketch": s1, "point": format!("{l1}.end")});
+    h.app.run("sketch.include_3d", json!({"refs": [ext_pt.clone()]})).unwrap();
+    assert_eq!(crate::tools::held_include(&h.app, s2, &ext_pt, "sketch.constraint.coincident"), None);
+
     // Preselection of an external sketch curve seeds the Parallel tool.
     h.app.session.selection = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch: s1, id: l1.clone() }];
     h.app.start("sketch.constraint.parallel");

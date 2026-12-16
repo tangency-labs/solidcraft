@@ -1530,7 +1530,9 @@ fn foreign_pick(app: &mut SolveApp, hits: &[Hit], cmd: &str) -> Option<String> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "point": id})),
         _ => None,
     })?;
-    if let Some((held, _)) = held_include(app, active, &r, cmd) {
+    if r.get("curve").is_some()
+        && let Some((held, _)) = held_include(app, active, &r, cmd)
+    {
         return Some(held);
     }
     if let Some((held, _)) = held_projection(app, active, &r, false) {
@@ -1597,9 +1599,11 @@ fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Opti
     held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Project, frozen, None)
 }
 
-/// The 3D-included wire (or in-plane linked curve/point) sketch `active` already holds of another
-/// sketch's entity `r` (#29799), reused as a wire only when `cmd` accepts that 3D wire.
+/// The 3D-included wire (or in-plane linked curve) sketch `active` already holds of another
+/// sketch's curve `r` (#29799), reused as a wire only when `cmd` accepts that 3D wire and the
+/// link is not placement-specific.
 pub(crate) fn held_include(app: &SolveApp, active: u64, r: &Value, cmd: &str) -> Option<(String, bool)> {
+    r.get("curve")?;
     held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Include, false, Some(cmd))
 }
 
@@ -1618,7 +1622,7 @@ fn held_link(
     let link = sk.links.iter().find(|l| {
         l.kind == kind
             && l.frozen == frozen
-            && (kind != LinkKind::Include || !l.lost)
+            && (kind != LinkKind::Include || (!l.lost && l.placement.is_none()))
             && match &l.source {
                 LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
                 LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),
@@ -1628,7 +1632,7 @@ fn held_link(
     if kind == LinkKind::Include
         && sk.view.three_d
         && let Some(wire) = sk.link_wires(&link.id).first().and_then(|i| sk.wires.get(*i))
-        && cmd.is_some_and(|c| takes_drawn_3d_curve(c, Some(sk), &wire.id) || (wire.pts.len() == 1 && takes_drawn_3d_point(c)))
+        && cmd.is_some_and(|c| takes_drawn_3d_curve(c, Some(sk), &wire.id))
     {
         return Some((wire.id.clone(), wire.pts.len() > 1));
     }
