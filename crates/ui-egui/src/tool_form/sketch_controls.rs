@@ -154,19 +154,51 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             });
         }
-        Control::CommittedSlider { label, value, range, step, changed } => {
+        Control::CommittedSlider { label, value, range, step, units, suffix, decimals, changed } => {
             let id = ui.scope_id().with("committed_slider");
-            let mut draft = ui.ctx().data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(*value);
+            let frame = ui.ctx().cumulative_frame_nr();
+            // A skipped frame (hidden or folded row) abandons the interaction. Disabled rows
+            // also discard it, even when the pointer is still held down.
+            let previous = ui.ctx().data_mut(|data| data.get_temp::<(u64, f64)>(id));
+            let mut draft = previous.filter(|(last, _)| last.saturating_add(1) == frame && ui.is_enabled()).map_or(*value, |(_, v)| v);
+            ui.ctx().data_mut(|data| data.remove::<(u64, f64)>(id));
             ui_kit::row(ui, label, |ui| {
-                let response = ui_kit::slider(ui, &mut draft, range, ui_kit::Slider { step, ..Default::default() });
+                let has_unit = units.is_some() || !suffix.is_empty();
+                let options = ui_kit::Slider { step, format: |v| v.to_string(), show_value: !has_unit, ..Default::default() };
+                let response = if has_unit {
+                    let size = egui::vec2(ui.available_width() * 0.6, ui_kit::row_height());
+                    ui.allocate_ui(size, |ui| ui_kit::slider(ui, &mut draft, range.clone(), options)).inner
+                } else {
+                    ui_kit::slider(ui, &mut draft, range.clone(), options)
+                };
                 crate::scenario::publish_rect("dialog:committed_slider", response.rect);
                 crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                let editor = has_unit.then(|| {
+                    let speed = step.unwrap_or(0.1);
+                    if let Some(units) = units {
+                        ui_kit::bounded_length_field(ui, &mut draft, units, decimals, range.clone(), speed)
+                    } else {
+                        ui_kit::number_field(ui, &mut draft, range.clone(), speed, suffix)
+                    }
+                });
                 *changed = false;
+                if !ui.is_enabled() {
+                    return;
+                }
                 if response.dragged() || response.is_pointer_button_down_on() {
-                    ui.ctx().data_mut(|data| data.insert_temp(id, draft));
-                } else if response.drag_stopped() || response.changed() {
-                    ui.ctx().data_mut(|data| data.remove::<f64>(id));
-                    *changed = *value != draft;
+                    ui.ctx().data_mut(|data| data.insert_temp(id, (frame, draft)));
+                } else if response.drag_stopped()
+                    || response.clicked()
+                    || response.changed()
+                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || editor.as_ref().is_some_and(|r| r.changed() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                {
+                    if let Some(step) = step.filter(|s| s.is_finite() && *s > 0.0) {
+                        draft = (*range.start() + ((draft - *range.start()) / step).round() * step).clamp(*range.start(), *range.end());
+                    }
+                    // Acceptance matters even when an empty field's temporary value was already
+                    // the minimum (including a single-value range).
+                    *changed = true;
                     *value = draft;
                 }
             });

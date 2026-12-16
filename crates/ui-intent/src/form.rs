@@ -735,6 +735,9 @@ pub enum Control<'a> {
     },
     /// Keep a drag local to the renderer and report one edit when it is released.
     CommittedSlider {
+        units: Option<&'a str>,
+        suffix: &'a str,
+        decimals: u8,
         label: &'a str,
         value: &'a mut f64,
         range: RangeInclusive<f64>,

@@ -20,8 +20,13 @@ pub fn slider_bounds(property: &Value) -> Option<(f64, f64)> {
     if property.get(WIDGET_KEY)?.as_str()? != "slider" || property.get("type")?.as_str()? != "number" {
         return None;
     }
-    let lo = property.get("minimum")?.as_f64()?;
-    let hi = property.get("maximum")?.as_f64()?;
+    let mut lo = property.get("minimum")?.as_f64()?;
+    let mut hi = property.get("maximum")?.as_f64()?;
+    if let Some(step) = property.get("multipleOf").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0) {
+        // JSON Schema measures multiples from zero, rather than from the lower bound.
+        lo = (lo / step).ceil() * step;
+        hi = (hi / step).floor() * step;
+    }
     (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
 }
 
