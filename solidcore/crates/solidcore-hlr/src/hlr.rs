@@ -1611,6 +1611,10 @@ fn lines_of_within(
     // 3. Crossings between projected curves (and each curve with itself), but for those
     // between two curves whose pieces nothing needs.
     (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx, &needed)?;
+    // A silhouette ends on an edge of its own faces where the face turns from facing the eye to
+    // facing away (a cylinder's side line on its rim): the edge's visibility can change there
+    // with no crossing to cut it at, so it is cut at the silhouette's end (#2455).
+    contact_splits(&mut tracks, &ctx, &needed);
     // Faces left out (freeform or with an unsupported trim) draw no silhouettes to cut at, so
     // the curves are cut where they cross each such face's screen box instead, and below a
     // piece inside a box and behind its nearest point is uncertain: it may be hidden.
@@ -4253,6 +4257,97 @@ fn needed_tracks(
         return Ok(vec![true; tracks.len()]);
     }
     Ok(flags)
+}
+
+/// Cuts each edge at the ends of the silhouettes of its own faces that lie on it: there the
+/// face turns from facing the eye to facing away along the edge, and the edge's visibility can
+/// change where nothing crosses it (the silhouette only touches it). The parameter is the
+/// edge's nearest to the silhouette's end (within `1e-7 + 1e-9` of the scene of it), found by
+/// sampling and then golden-section search on the distance. Without the cut the change is
+/// found only by sampling a piece between other cuts, which misses one in a piece's first or
+/// last tenth (by a rim's seam) and places the others at the classifier's own-face margin.
+/// Edges whose pieces nothing needs (`needed`) are left alone.
+fn contact_splits(tracks: &mut [Track], ctx: &Ctx, needed: &[bool]) {
+    let tol = 1e-7 + 1e-9 * ctx.scale;
+    let mut found: Vec<(usize, f64)> = Vec::new();
+    // the edges each placement draws, so a silhouette looks at its own placement's alone
+    let mut edges_of: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (ei, edge) in tracks.iter().enumerate() {
+        if matches!(edge.source, Source::Edge { .. }) && needed.get(ei) != Some(&false) {
+            edges_of.entry(edge.placement).or_default().push(ei);
+        }
+    }
+    for sil in tracks.iter() {
+        if !matches!(sil.source, Source::Silhouette { .. }) {
+            continue;
+        }
+        let ends = [sil.c3().at(sil.range[0]), sil.c3().at(sil.range[1])];
+        let Some(place) = ctx.scene.get(sil.placement) else {
+            continue;
+        };
+        let on_screen = ends.map(|p| ctx.view.screen(place.apply(p)));
+        for &ei in edges_of.get(&sil.placement).into_iter().flatten() {
+            let Some(edge) = tracks.get(ei) else {
+                continue;
+            };
+            if !edge.own.iter().any(|f| sil.own.contains(f)) {
+                continue;
+            }
+            // the edge's screen box, grown by its chords' sag and the tolerance: an end outside
+            // it is not on the edge, and no search is made for it
+            let sag = edge.sags.iter().fold(0., |m: f64, v| m.max(*v)) + tol;
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for (_, [x, y]) in &edge.samples {
+                lo = [lo[0].min(*x), lo[1].min(*y)];
+                hi = [hi[0].max(*x), hi[1].max(*y)];
+            }
+            for (&p, [x, y]) in ends.iter().zip(on_screen) {
+                let inside =
+                    x >= lo[0] - sag && x <= hi[0] + sag && y >= lo[1] - sag && y <= hi[1] + sag;
+                if !inside {
+                    continue;
+                }
+                if let Some(t) = nearest_param(edge.c3(), edge.range, p, tol) {
+                    found.push((ei, t));
+                }
+            }
+        }
+    }
+    for (ei, t) in found {
+        if let Some(edge) = tracks.get_mut(ei) {
+            // a cut at the edge's own end changes nothing
+            let span = edge.range[1] - edge.range[0];
+            if t > edge.range[0] + 1e-12 * span && t < edge.range[1] - 1e-12 * span {
+                edge.splits.push(t);
+            }
+        }
+    }
+}
+
+/// The parameter in `range` of `c`'s point nearest `p`, where that point is within `tol` of it:
+/// the best of 64 samples, then golden-section search on the distance between its neighbours.
+fn nearest_param(c: &C3, range: [f64; 2], p: Vec3, tol: f64) -> Option<f64> {
+    const N: u32 = 64;
+    let (a, b) = (range[0], range[1]);
+    if !(a.is_finite() && b.is_finite() && b > a) {
+        return None;
+    }
+    let at = |i: u32| a + (b - a) * f64::from(i) / f64::from(N);
+    let dist = |t: f64| c.at(t).dist(p);
+    let best = (0..=N).min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))?;
+    let (mut lo, mut hi) = (at(best.saturating_sub(1)), at((best + 1).min(N)));
+    let g = 0.5 * (5f64.sqrt() - 1.);
+    for _ in 0..80 {
+        let (m1, m2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(m1) <= dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    (dist(t) <= tol).then_some(t)
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {

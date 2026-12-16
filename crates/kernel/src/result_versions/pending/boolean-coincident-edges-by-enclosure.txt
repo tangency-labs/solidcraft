@@ -1,0 +1,1 @@
+boolean: the check reads two edges as coincident only where the enclosures prove them within the tolerance, so a boss overhanging an edge by the tolerance sum keeps its sliver (#30012)
