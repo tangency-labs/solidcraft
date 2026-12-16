@@ -45,6 +45,8 @@ pub(crate) struct Counts {
     pub mesh_digested: usize,
     pub joint_faces: usize,
     pub faces_at: usize,
+    /// Measurements [`ModelBody::edge_measures`] made of a body's edges (`model.edges`).
+    pub edge_measures: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
     /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
@@ -123,6 +125,7 @@ thread_local! {
             mesh_digested: 0,
             joint_faces: 0,
             faces_at: 0,
+            edge_measures: 0,
             smooth_edges: 0,
             edge_lookups: 0,
             measures: 0,
@@ -345,6 +348,7 @@ pub(crate) fn add(delta: Counts) {
         mesh_digested,
         joint_faces,
         faces_at,
+        edge_measures,
         smooth_edges,
         edge_lookups,
         measures,
@@ -397,6 +401,7 @@ pub(crate) fn add(delta: Counts) {
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
+        c.edge_measures += edge_measures;
         c.smooth_edges += smooth_edges;
         c.edge_lookups += edge_lookups;
         c.measures += measures;
@@ -701,6 +706,90 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// `model.edges` measures a body's edges once per geometry and tolerance (#29328): every call
+/// answers what measuring them again answers, bit for bit, errors included; snapshots share the
+/// measurement, and a replaced body is measured anew.
+mod edge_measures {
+    use super::*;
+
+    /// What `model.edges` measured on every call before: [`kernel::Body::edges`], then each
+    /// edge's `mid` and `length` on its exact curve where the kernel gives one, from
+    /// `arc_length` and `point_at_arc_length` called one after the other. `Debug` of an `f64`
+    /// round-trips, so equal text is equal bits.
+    fn measured_again(body: &kernel::Body, tol: f64) -> std::result::Result<String, String> {
+        let exact = |index: usize| -> Option<(Vec3, f64)> {
+            let exact = body.edge_exact(index)?;
+            let interval = Some(exact.interval);
+            let curve = exact.form.unwrap_or(exact.curve);
+            let length = kernel::curves::arc_length(&curve, interval).ok()?;
+            if !(length.is_finite() && length > 0.0) {
+                return None;
+            }
+            let mid = Vec3::from(kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point);
+            mid.is_finite().then_some((mid, length))
+        };
+        let edges = body.edges(tol).map_err(|e| e.to_string())?;
+        let old: Vec<EdgeMeasure> = edges
+            .iter()
+            .map(|e| {
+                let (mid, length) = exact(e.index).unwrap_or((e.mid, e.length));
+                EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
+            })
+            .collect();
+        Ok(format!("{old:?}"))
+    }
+
+    fn listed(body: &ModelBody, tol: f64) -> std::result::Result<String, String> {
+        body.edge_measures(tol).map(|edges| format!("{edges:?}")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn edges_are_measured_once_per_body_and_tolerance() {
+        let mut state = ModelState::default();
+        state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
+        let snapshot = state.clone();
+        let expected = measured_again(&state.bodies[0].body, 0.02);
+        let work = counted(|| {
+            for _ in 0..8 {
+                assert_eq!(listed(&state.bodies[0], 0.02), expected);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "every call and every snapshot shares one measurement: {work:?}");
+
+        // Body is public; a clone's old measurement must never mask a direct replacement.
+        state.bodies[0].body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        let replaced = measured_again(&state.bodies[0].body, 0.02);
+        assert_ne!(replaced, expected);
+        let work = counted(|| {
+            for _ in 0..3 {
+                assert_eq!(listed(&state.bodies[0], 0.02), replaced);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "only the replaced body is measured, and the snapshot keeps its own: {work:?}");
+    }
+
+    /// Straight edges, circles and a hole's rims, at any tolerance (hostile ones included): the
+    /// same answer or the same error as measuring again, and a bounded number kept.
+    #[test]
+    fn edges_answer_as_measuring_them_again_at_any_tolerance() {
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let bore = kernel::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
+        let holed = kernel::boolean(&plate, &bore, kernel::BoolOp::Cut).unwrap().unwrap();
+        for body in [plate, bore, holed] {
+            let model_body = ModelBody::new("B".into(), body.clone(), 0);
+            for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e-3, 0.08, 1e300] {
+                let direct = measured_again(&body, tol);
+                for _ in 0..2 {
+                    assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
+                }
+            }
+            assert_eq!(model_body.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+        }
+    }
 }
 
 /// A point inside display edge `edge` of `body`: halfway along a straight edge, or a middle
@@ -2141,11 +2230,11 @@ fn a_cams_profile_is_meshed_once() {
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 1, "the cam's body is meshed once: {work:?}");
+    assert_eq!(work.cam_meshes, 1, "the retained curves are sampled once: {work:?}");
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 0, "the mesh of the cam's body is kept: {work:?}");
+    assert_eq!(work.cam_meshes, 0, "the retained curve samples are kept: {work:?}");
 }
 
 #[test]
@@ -7279,6 +7368,73 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }
 
+/// A refused fillet keeping its edges (#30466) is built again rolling past them only where
+/// keeping them changed what the kernel did. A round r 6 of every edge of a 10 mm box is one
+/// blend of twelve edges, which rolls past whatever is asked: asked to keep its edges it is one
+/// refused blend with the refusal rolling past gives, as rolling past is, not built again. The
+/// R7 round of the hollowed case's outer top edge
+/// ([`a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits`]) is a blend of
+/// one edge, which keeps the edges asked to: refused keeping them, then built again rolling
+/// past, one blend more than rolling past alone, and refused as rolling past refuses it.
+#[test]
+fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() {
+    let every_edge_r6 = |overflow| {
+        let mut doc = Document::new("a box");
+        block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let body = model.state().bodies[0].body.clone();
+        let fillet = round_of_every_edge(&mut doc, &body, "6");
+        if let FeatureKind::Fillet { overflow: o, .. } = &mut doc.feature_mut(fillet).unwrap().kind {
+            *o = overflow;
+        }
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges allow")), "{error:?}");
+        (work.blends, error)
+    };
+    let hollow_rim_r7 = |overflow| {
+        let mut doc = Document::new("thin wall");
+        block(&mut doc, "Case", Vec3::new(-52.0, -32.0, 0.0), [104.0, 64.0, 42.0]);
+        let hollow = FeatureKind::Box {
+            corner: point_expr(Vec3::new(-50.0, -30.0, -1.0)),
+            length: "100".into(),
+            width: "60".into(),
+            height: "41".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(hollow, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(0.0, 32.0, 42.0))],
+            radius: "7".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("into the hollow behind it")), "{error:?}");
+        (work.blends, error)
+    };
+    let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
+    assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
+    let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
+    assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
+    assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
+}
+
 /// Whether a pattern's copies take material is read from the cut's own history first (#18396):
 /// a copy whose tool leaves a wall in the body, on a surface the body did not have, took
 /// material, and is neither probed with the kernel's point classifications (#11257) nor
@@ -9209,6 +9365,21 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
         assert!(super::replaced(before, after).is_empty());
         assert_eq!(after.added_bytes(before), 0);
     }
+}
+
+/// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
+/// is cloned, sharing nothing), so the cache's estimates count it, and count it in full in what
+/// a state adds over the one before it, even when that one holds the same report.
+#[test]
+fn rebuild_reports_are_counted_in_the_cache_budget() {
+    let plain = super::ModelState::default();
+    let mut reported = super::ModelState::default();
+    let edge = kernel::nets::EdgeEdited { edge: 0, kind: kernel::nets::EdgeEdit::Free, moved_at_most: 0.0, angle_after_deg: None };
+    reported.net_edits.insert(7, kernel::nets::NetEdited { faces: Vec::new(), edges: vec![edge; 1000] });
+    let at_least = 1000 * std::mem::size_of::<kernel::nets::EdgeEdited>();
+    assert!(reported.retained_bytes() >= plain.retained_bytes() + at_least);
+    assert!(reported.added_bytes(&plain) >= at_least);
+    assert!(reported.added_bytes(&reported.clone()) >= at_least, "each state's copy of the map is its own");
 }
 
 /// Fast-path model renames (`rename_body`, `rename_feature`, `rename_param`) update results
@@ -12707,6 +12878,163 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// A Mirror of the first body in the plane YZ, after a body from `make`: its id and the model.
+fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
+    let mut doc = Document::new("mirror of a body");
+    make(&mut doc);
+    let name = built(&doc).state().bodies[0].name.clone();
+    let id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec![name.as_str().into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let model = built(&doc);
+    assert_eq!(model.state().bodies.len(), 2);
+    (doc, id, model)
+}
+
+/// The Mirror's chain fingerprint as it was before the torus salt, and the saved model's.
+fn mirror_fingerprint_before_salt(doc: &Document, id: u64, model: &Model) -> u64 {
+    let vals = super::evaluation_values(doc).0;
+    let f = doc.feature(id).unwrap();
+    let before = &model.results[model.results.len() - 2];
+    super::chain_fingerprint_unsalted(
+        doc,
+        &vals,
+        f,
+        before.fingerprint,
+        false,
+        &ImportDigests::default(),
+        Some(&before.state),
+        &super::construction_indices(doc),
+        &super::FeatureComponents::new(doc),
+    )
+}
+
+fn torus_at_x10(doc: &mut Document) {
+    let kind =
+        FeatureKind::Torus { center: point_expr(Vec3::new(10.0, 0.0, 4.0)), major: "40".into(), minor: "12".into(), operation: Operation::NewBody };
+    doc.add_feature(kind, None).unwrap();
+}
+
+/// #26246: a Mirror of a body with a torus face keeps that face a torus, so a design saved
+/// before it, whose Mirror holds the old copy under the old fingerprint, evaluates that Mirror
+/// again once (to the torus, so its drawing comes out exact) and a saved Mirror of a body without
+/// a torus face keeps its fingerprint and its saved result.
+#[test]
+fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
+    let (doc, id, model) = mirrored_in_yz(torus_at_x10);
+    let has_torus = |m: &Model| {
+        let copy = m.state().bodies[1].body.clone();
+        (0..copy.face_count()).any(|i| matches!(kernel::face_surface(&copy, i), Some(kernel::FaceSurface::Torus { .. })))
+    };
+    assert!(has_torus(&model), "the mirrored copy holds a torus face");
+    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::mirror_torus_salt());
+    assert_ne!(now, old);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a Mirror of a torus saved under the old fingerprint is evaluated again");
+    let rebuilt = built(&doc);
+    assert!(has_torus(&rebuilt));
+    assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
+
+    // No torus: nothing is added to the fingerprint, so the saved result stands.
+    let (doc, id, model) = mirrored_in_yz(|doc| block(doc, "Block", Vec3::new(10.0, 0.0, 0.0), [20.0, 10.0, 5.0]));
+    assert_eq!(model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model));
+    let saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok());
+}
+
+/// A Mirror of features reflects each source's tool, not a body: a groove cut by a torus (a
+/// revolve of a circle works the same) is mirrored with no body made by the source in the model.
+/// Its Mirror is salted all the same, as the Mirror of bodies is, and one of a box is not (#26246).
+#[test]
+fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
+    let mirrored = |cutter: FeatureKind| {
+        let mut doc = Document::new("mirror of a cut");
+        block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
+        let cut = doc.add_feature(cutter, None).unwrap();
+        let id = doc
+            .add_feature(
+                FeatureKind::Mirror {
+                    features: vec![crate::FeatureId(cut)],
+                    plane: PlaneRef::Origin { name: "YZ".into() },
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let model = built(&doc);
+        let now = model.result(id).unwrap().fingerprint;
+        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        (now, old)
+    };
+    let torus =
+        FeatureKind::Torus { center: point_expr(Vec3::new(15.0, 0.0, 10.0)), major: "10".into(), minor: "3".into(), operation: Operation::Cut };
+    let (now, old) = mirrored(torus);
+    assert_eq!(now, old ^ super::mirror_torus_salt());
+    let cutter = FeatureKind::Box {
+        corner: point_expr(Vec3::new(10.0, 0.0, 5.0)),
+        length: "5".into(),
+        width: "5".into(),
+        height: "10".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    let (now, old) = mirrored(cutter);
+    assert_eq!(now, old);
+}
+
+/// A Mirror of a Combine reflects the Combine's tool bodies, which hold a torus the Combine's own
+/// result does not name: a Ring cut out of a plate is mirrored with the groove, and is salted.
+#[test]
+fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
+    let mut doc = Document::new("mirror of a combine");
+    block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
+    let torus =
+        FeatureKind::Torus { center: point_expr(Vec3::new(15.0, 0.0, 5.0)), major: "10".into(), minor: "3".into(), operation: Operation::NewBody };
+    doc.add_feature(torus, None).unwrap();
+    let st = built(&doc).state();
+    let (plate, ring) = (st.bodies[0].name.clone(), st.bodies[1].name.clone());
+    let combine = FeatureKind::Combine {
+        target: plate.into(),
+        tools: vec![ring.into()],
+        operation: Operation::Cut,
+        keep_tools: true,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let combine = doc.add_feature(combine, None).unwrap();
+    let kind = FeatureKind::Mirror {
+        features: vec![crate::FeatureId(combine)],
+        plane: PlaneRef::Origin { name: "YZ".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    let model = built(&doc);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,
@@ -14771,8 +15099,10 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         slow_cut: None,
         grown: None,
         tab_slot: None,
+        living_hinge: None,
         mating: None,
         pattern_left_out: None,
+        moved: None,
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
@@ -16562,7 +16892,7 @@ fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     assert!(before >= 10 * after, "{before} faces read before, {after} now");
 }
 
-/// The walls found are the ones found before, bit for bit and in the same order, for holes of
+/// The walls found are the ones found before, within projection round-off and in the same order, for holes of
 /// several sizes asked with their own radius and sizes a tolerance off, entries on the axes and
 /// a tolerance off them, tilted and reversed directions, short reaches, random lines, and
 /// numbers that are not finite.
@@ -16619,10 +16949,60 @@ fn a_tapped_wall_is_found_as_before() {
     for (entry, inward, radius, reach) in asks {
         let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
-        assert_eq!(wall_bits(&walls), wall_bits(&old), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
+            // The fixture's rims are planar, so tessellation introduces no axial
+            // approximation. It does round their coordinates and the subsequent
+            // subtract/dot/reconstruct operations. Bound 32 rounded operations by
+            // gamma(32) < 64*EPSILON, allowing another factor two for both paths.
+            // Use the fixture's 120 mm span as well as the entry's magnitude to
+            // cover cancellation (notably the exact 10 - 7 = 3 mm counterbore).
+            let bound = 128.0 * f64::EPSILON * (120.0 + entry.length());
+            for (a, b) in [(*lo, *old_lo), (*hi, *old_hi), (p.x, old_p.x), (p.y, old_p.y), (p.z, old_p.z)] {
+                if a.is_finite() && b.is_finite() {
+                    assert!((a - b).abs() <= bound, "{a} versus {b}, bound {bound}, at {entry:?}");
+                } else {
+                    // Hostile inputs retain exactly the same non-finite result.
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
         found += walls.len();
     }
     assert!(found > 100, "the asks find walls ({found})");
+}
+
+/// A plate occupies z = 0..10; the first bore's counterbore occupies z = 7..10.
+/// Thus its radius-2 cylindrical wall starts 3 mm below z=10 and ends 10 mm below.
+/// Removing that face's reference triangles simulates a tessellation omitting the narrow
+/// wall: the old mesh query loses it, while its B-rep extent must remain exactly [3, 10].
+/// Match the cylinder radius with the production query's tolerance: the Boolean
+/// surface frame can round the nominal radius, so bit equality can leave its triangles.
+#[test]
+fn tapped_wall_extent_ignores_reference_triangles() {
+    let (model, holes) = holed_plate_sized(|_| 2.0);
+    let mut st = (*model.state()).clone();
+    let (centre, radius) = holes[0];
+    let entry = centre + Vec3::Z * 10.0;
+    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0);
+    assert_eq!(expected.len(), 1);
+    assert_eq!((expected[0].0, expected[0].1), (3.0, 10.0));
+    for body in &mut st.bodies {
+        let mut mesh = (*body.mesh()).clone();
+        let keep: Vec<bool> = mesh
+            .tri_face
+            .iter()
+            .map(|&face| {
+                !matches!(kernel::face_surface(&body.body, face as usize),
+                Some(kernel::FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() <= radius * 1e-6)
+            })
+            .collect();
+        mesh.triangles = mesh.triangles.into_iter().zip(&keep).filter_map(|(t, keep)| keep.then_some(t)).collect();
+        mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
+        body.mesh = Arc::new(std::sync::OnceLock::from(Arc::new(mesh)));
+    }
+    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
+    assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
 }
 
 /// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
@@ -18489,4 +18869,99 @@ fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
     assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
     let solved = joints::solve(&lost, &model.state());
     assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
+}
+
+#[test]
+fn cam_profile_uses_retained_curves() {
+    use crate::joints::cam::CamProfile;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("cam");
+    let comp = doc.add_component(Some("Cam"), 0).unwrap();
+    // A 10 by 10 by 10 box has four retained edges in its top loop.
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "10".into(),
+        width: "10".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let st = model.state();
+    let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    // The joint that turns the cam, and the profile picked on the cam's body.
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let joint = Joint {
+        id: 1,
+        name: "Cam".into(),
+        kind: JointKind::Revolute,
+        a: origin(0),
+        b: origin(occurrence),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+    };
+    let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
+    let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
+    // Intersecting z = 10 with [0, 10]^3 gives precisely these four vertices.
+    // Subdividing the reference mesh's straight edges would add intermediate
+    // points to the old mesh-derived loop, changing this exact list and its length.
+    assert_eq!(placed, occurrence);
+    let mut points = points;
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
+}
+
+/// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a
+/// hole, the same solid as its flanks in half turns: the joined flank walls meet the shaft's and
+/// the hole's cylinders where the Boolean reads them right, and the screw-wall rule
+/// (`solidcore` `boolean::screw_edge_run`) refuses none of them. The half-turn layout's cut is
+/// the one measured against the closed form in `solidcore-ops`' sweep tests.
+#[test]
+fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
+    for designation in ["M8", "1/4-20 UNC"] {
+        let t = crate::thread_forms::read_thread(designation).unwrap();
+        let (d, p) = (t.major_diameter, t.pitch);
+        let h = 8.0 * p;
+        for internal in [false, true] {
+            let volume_with = |continuous: bool| {
+                let mut doc = Document::new("thread");
+                let pick = if internal {
+                    block(&mut doc, "Part", Vec3::ZERO, [3.0 * d, 3.0 * d, h]);
+                    doc.add_feature(cutter(Vec3::new(1.5 * d, 1.5 * d, -1.0), (d - p) / 2.0, h + 2.0), None).unwrap();
+                    Vec3::new(1.5 * d + (d - p) / 2.0, 1.5 * d, h / 2.0)
+                } else {
+                    shaft(&mut doc, "Part", Vec3::ZERO, d / 2.0, h);
+                    Vec3::new(d / 2.0, 0.0, h / 2.0)
+                };
+                let mut kind = marking(pick);
+                if let FeatureKind::Thread { designation: des, modeled, continuous_flanks, series, .. } = &mut kind {
+                    *des = Some(designation.into());
+                    *modeled = true;
+                    *continuous_flanks = continuous;
+                    *series = t.series;
+                }
+                doc.add_feature(kind, None).unwrap();
+                volume(&built(&doc), "Part")
+            };
+            let (joined, pieces) = (volume_with(true), volume_with(false));
+            assert!((joined - pieces).abs() <= 1e-9 * pieces.abs(), "{designation} internal {internal}: continuous {joined}, half turns {pieces}");
+        }
+    }
 }
