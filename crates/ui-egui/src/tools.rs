@@ -1209,11 +1209,10 @@ pub(crate) fn takes_plane_pick(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.tangent")
 }
 
-/// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
-/// solver holds such a point to another point, a line or a circle (`coincident_3d`), which only
-/// Coincident does. The other tools see the curve under the node.
+/// Whether the constraint tool takes a node of a drawn 3D curve as a point operand.
+/// Other tools see the curve under the node.
 pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.coincident")
+    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.perpendicular")
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
@@ -1488,12 +1487,12 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
     let active = app.session.active_sketch?;
     hits.iter().find_map(|h| match h {
         // A node of a drawn 3D curve of this sketch is one of its points (#29210). The viewport
-        // names it `{wire}:{index}`; the commands read `{wire}.{index}`. Only a tool that takes
+        // names it `{wire}:{index}`; the commands read `{wire}@{index}`. Only a tool that takes
         // a 3D point takes it: for every other tool the node stays the curve under it, as a 2D
         // point does for the tools that take no point.
         Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && takes_drawn_3d_point(cmd) => {
             let (wire, index) = id.rsplit_once(':')?;
-            let r = format!("{wire}.{index}");
+            let r = format!("{wire}@{index}");
             let st = crate::open_meshing::session_world(&app.session);
             let sk = &st.sketch(active)?.sketch;
             // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
