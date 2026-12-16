@@ -469,6 +469,7 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         height: 10.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: TextStyle::default(),
         exprs: Default::default(),
     };

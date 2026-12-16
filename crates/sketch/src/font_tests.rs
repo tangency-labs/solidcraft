@@ -700,6 +700,7 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
         height: 10.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -774,6 +775,7 @@ fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
         height: 10.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -792,6 +794,7 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
         height: 7.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: TextStyle { bold, ..TextStyle::default() },
         exprs: Default::default(),
     };
@@ -882,6 +885,7 @@ fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_l
         height: 10.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: TextStyle::default(),
         exprs: Default::default(),
     };
