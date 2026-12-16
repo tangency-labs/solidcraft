@@ -23,7 +23,7 @@ use solidcraft_kernel_api::{
     RailFit, RevolveSides, Taper, TrimKeep,
 };
 
-use crate::{Body, FaceSetRefusal, FaceSetTool, KernelError, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
+use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
