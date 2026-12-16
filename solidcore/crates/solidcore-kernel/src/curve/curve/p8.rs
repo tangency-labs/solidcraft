@@ -5156,4 +5156,113 @@ mod tests {
             }
         }
     }
+
+    /// solidcraft#33642: when a coincident range ends at `ivl2.max()` and starts after
+    /// `ivl2.min()`, trimming must shrink `ivl2` (not clobber `ivl1` with `ivl2`'s prefix) so
+    /// the subsequent general curve/curve solve still finds transverse crossings on the
+    /// remaining part of `ivl1`.
+    #[test]
+    fn issue_33642_coincident_tail_on_second_curve_trims_ivl2() {
+        let polyline = |pts: &[[f64; 3]], knots: &[f64]| -> Curve {
+            let mut cur = allocate_nurb_curve(pts.len() - 1, 1, knots.len() - 1).unwrap();
+            for (d, &[x, y, z]) in cur.cpts_mut().iter_mut().zip(pts) {
+                d.x = x;
+                d.y = y;
+                d.z = z;
+                d.w = 1.0;
+            }
+            cur.knots_mut().copy_from_slice(knots);
+            Curve::from(BSplineCurve::from_nurb(cur, 3, false))
+        };
+        let k = Kernel::default();
+
+        // Case 1 & 2: c1 and c2 share the segment (0,0,0)-(1,0,0) at c1's start and c2's end,
+        // and cross transversely at (0, 0.5, 0) on c1's remaining tail and c2's remaining prefix.
+        // Tested with both matching ([0, 2] vs [0, 2]) and disjoint ([10, 12] vs [0, 2]) domains,
+        // and in both operand orders.
+        for &(t0, want_t) in &[(0.0_f64, 1.5_f64), (10.0, 11.5)] {
+            let c1 = polyline(
+                &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 1.0, 0.0]],
+                &[t0, t0, t0 + 1.0, t0 + 2.0, t0 + 2.0],
+            );
+            let c2 = polyline(
+                &[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                &[0.0, 0.0, 1.0, 2.0, 2.0],
+            );
+            let ivl1 = Extent1d::from_min_max(t0, t0 + 2.0);
+            let ivl2 = Extent1d::from_min_max(0.0, 2.0);
+
+            // (c1, c2) hits the fourth coincidence trim case directly (ends at ivl2.max).
+            let sols = c1
+                .global_curve_intersect(&k, &ivl1, &c2, &ivl2, 1e-6, &opts())
+                .unwrap();
+            let has_range = sols
+                .as_slice()
+                .iter()
+                .any(|s| s.solution_type == SolutionType::RangeOfValues);
+            let has_crossing = sols.as_slice().iter().any(|s| {
+                s.solution_type == SolutionType::SingleValue
+                    && (s.start.parameters[0] - want_t).abs() < 1e-6
+                    && (s.start.parameters[1] - 0.5).abs() < 1e-6
+            });
+            assert!(
+                has_range,
+                "t0={t0} (c1, c2): missing coincident range: {sols:?}"
+            );
+            assert!(
+                has_crossing,
+                "t0={t0} (c1, c2): missing crossing at ({want_t}, 0.5): {sols:?}"
+            );
+
+            // Swapped order (c2, c1) must find the same coincident range and crossing (0.5, want_t).
+            let swapped = c2
+                .global_curve_intersect(&k, &ivl2, &c1, &ivl1, 1e-6, &opts())
+                .unwrap();
+            let has_swapped_crossing = swapped.as_slice().iter().any(|s| {
+                s.solution_type == SolutionType::SingleValue
+                    && (s.start.parameters[0] - 0.5).abs() < 1e-6
+                    && (s.start.parameters[1] - want_t).abs() < 1e-6
+            });
+            assert!(
+                has_swapped_crossing,
+                "t0={t0} (c2, c1): missing crossing at (0.5, {want_t}): {swapped:?}"
+            );
+        }
+
+        // Case 3: antiparallel coincidence ending at ivl2.max, disjoint domains ([10, 13] vs [0, 2]).
+        // c1: (1,0,0)->(0,0,0)->(0,1,0)->(1,0.5,0); c2: (0.5,1,0)->(0,0,0)->(1,0,0).
+        // Exact transverse crossing at (0.4, 0.8, 0): t = 12.4, u = 0.2.
+        let c1 = polyline(
+            &[
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.5, 0.0],
+            ],
+            &[10.0, 10.0, 11.0, 12.0, 13.0, 13.0],
+        );
+        let c2 = polyline(
+            &[[0.5, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            &[0.0, 0.0, 1.0, 2.0, 2.0],
+        );
+        let sols = c1
+            .global_curve_intersect(
+                &k,
+                &Extent1d::from_min_max(10.0, 13.0),
+                &c2,
+                &Extent1d::from_min_max(0.0, 2.0),
+                1e-6,
+                &opts(),
+            )
+            .unwrap();
+        let has_crossing = sols.as_slice().iter().any(|s| {
+            s.solution_type == SolutionType::SingleValue
+                && (s.start.parameters[0] - 12.4).abs() < 1e-6
+                && (s.start.parameters[1] - 0.2).abs() < 1e-6
+        });
+        assert!(
+            has_crossing,
+            "antiparallel tail: missing crossing at (12.4, 0.2): {sols:?}"
+        );
+    }
 }
