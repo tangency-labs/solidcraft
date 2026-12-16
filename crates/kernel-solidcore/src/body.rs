@@ -2774,6 +2774,23 @@ impl Body {
         })
     }
 
+    /// Two extreme points of the exact trim curves of `faces` in the direction `axis`.
+    pub fn face_boundary_ends(&self, faces: &[usize], axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        let form = self.ops_body_result("face boundary ends", || KernelError::Invalid("face boundary ends need an exact body".into()))?;
+        let (body, order) = &*form;
+        body.face_boundary_ends(order, faces, axis.into())
+            .map(|ends| ends.map(|ends| ends.map(Vec3::from)))
+            .map_err(|why| ops_failure("face boundary ends", why))
+    }
+
+    /// Whether a cylinder generator reaches the selected trims. The plane contains the generator and cylinder axis.
+    pub fn cylinder_generator_meets_faces(&self, faces: &[usize], through: Vec3, axis: Vec3, plane_normal: Vec3, tolerance: f64) -> Result<bool> {
+        let form = self.ops_body_result("line on faces", || KernelError::Invalid("line on faces needs an exact body".into()))?;
+        let (body, order) = &*form;
+        body.cylinder_generator_meets_faces(order, faces, through.into(), axis.into(), plane_normal.into(), tolerance)
+            .map_err(|why| ops_failure("line on faces", why))
+    }
+
     /// Exact polyline samples for each non-seam edge bordering `face` of `self`.
     pub fn face_edge_polylines(&self, face: usize) -> Vec<Vec<Vec3>> {
         if self.is_mesh() {
@@ -6051,33 +6068,47 @@ impl Body {
         Ok(Some(parts.into_iter().map(with_sources).collect()))
     }
 
-    /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
-    /// `other` is a body, or a pair of a [`ContactMeshes`] ([`ContactMeshes::meets`]): the two
-    /// meshes are then the ones it keeps for the pairs among its bodies, made here when it has
-    /// none yet.
-    pub fn meets<'b>(&self, other: impl Into<MeetsWith<'b>>) -> Result<bool> {
-        let MeetsWith { other, shared } = other.into();
-        self.require_brep("contact test")?;
-        other.require_brep("contact test")?;
-        let tol = contact_tolerance(self, other);
-        let gap = 2.0 * tol;
-        if exact_boxes_separate(self, other, gap, tol) {
-            return Ok(false);
-        }
-        let t = MeshTolerance::chord(tol);
-        let mesh = |of_other: bool| {
-            let body = if of_other { other } else { self };
-            match shared {
-                Some((contact, i, j)) => contact.mesh(if of_other { j } else { i }, &t, || body.mesh(&t)),
-                None => body.mesh(&t).map(std::sync::Arc::new),
+    /// Whether the two bodies share material or come within twice a ten-thousandth
+    /// of the larger body's size, with a minimum reach of 2e-6 mm.
+    ///
+    /// An undecided contact is returned as [`KernelError::ContactUndecided`].
+    pub fn meets(&self, other: &Body) -> Result<bool> {
+        const WHAT: &str = "contact test";
+        crate::guard(WHAT, || {
+            self.require_brep_query(WHAT)?;
+            other.require_brep_query(WHAT)?;
+            let scale = (self.size().max(other.size()) * 1e-4).max(1e-6);
+            self.record_failed(WHAT)?;
+            other.record_failed(WHAT)?;
+            let reach = 2.0 * scale;
+            if let (Some(a), Some(b)) = (self.held_body(), other.held_body())
+                && a.backend() == b.backend()
+                && let Some(meets) = a.meets(b, reach)
+            {
+                return meets.map_err(KernelError::from);
             }
-        };
-        let (a, b) = (mesh(false)?, mesh(true)?);
-        shell_groups::meshes_meet(&a, &b, gap)
+            self.require_brep(WHAT)?;
+            other.require_brep(WHAT)?;
+            self.meets_exact(other, reach)
+        })
     }
 
-    /// The same contact test for several tools, reusing this unchanged body's
-    /// fine mesh at each required tolerance. No contact threshold is relaxed.
+    /// Ask solidcore about the two exact forms at the specified reach.
+    pub(crate) fn meets_exact(&self, other: &Body, reach: f64) -> Result<bool> {
+        const WHAT: &str = "contact test";
+        if reach.is_finite() && reach > 0.0 && exact_boxes_separate(self, other, reach) {
+            return Ok(false);
+        }
+        let a = self.exact_form(WHAT)?;
+        let b = other.exact_form(WHAT)?;
+        crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| match e {
+            e @ solidcore_ops::Error::ContactUndecided { .. } => KernelError::ContactUndecided(format!("{WHAT} at {reach} mm: {e}")),
+            e => ops_failure(WHAT, e),
+        })
+    }
+
+    /// Contact with several tools, reusing this unchanged body's fine mesh
+    /// at each required tolerance.
     pub fn meets_each(&self, others: &[Body]) -> Result<Vec<bool>> {
         if others.len() > 1024 {
             return Err(KernelError::Invalid("too many contact tools".into()));
@@ -6090,7 +6121,8 @@ impl Body {
             other.require_brep("contact test")?;
             let tol = (size.max(other.size()) * 1e-4).max(1e-6);
             let gap = 2.0 * tol;
-            if exact_boxes_separate(self, other, gap, tol) {
+            // The two meshes can each deviate from their exact box by the chord.
+            if exact_boxes_separate(self, other, gap + 2.0 * tol) {
                 contacts.push(false);
                 continue;
             }
@@ -6109,135 +6141,10 @@ impl Body {
     }
 }
 
-/// The chord of the meshes [`Body::meets`] tests `a` and `b` with: a ten-thousandth of the larger.
-fn contact_tolerance(a: &Body, b: &Body) -> f64 {
-    (a.size().max(b.size()) * 1e-4).max(1e-6)
-}
-
-/// Meshes kept at most at once by [`ContactMeshes`], in bytes.
-const CONTACT_MESH_BYTES: usize = 256 << 20;
-
-/// What [`Body::meets`] tests a body against: another body, alone, or with the meshes a
-/// [`ContactMeshes`] keeps for the pair `i`, `j` of its bodies (the body tested and `other`).
-pub struct MeetsWith<'b> {
-    other: &'b Body,
-    shared: Option<(&'b ContactMeshes<'b>, usize, usize)>,
-}
-
-impl<'b> From<&'b Body> for MeetsWith<'b> {
-    fn from(other: &'b Body) -> Self {
-        MeetsWith { other, shared: None }
-    }
-}
-
-/// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes:
-/// each body is meshed once at each chord its pairs need, rather than once for every pair it is
-/// in, and its mesh is let go after the last pair listed for it. The answers are
-/// [`Body::meets`]'s, to the bit: the meshes are the ones it makes. At most
-/// [`CONTACT_MESH_BYTES`] of meshes are kept at once; past that, a mesh serves only the pairs
-/// testing with it at that moment.
-pub struct ContactMeshes<'a> {
-    bodies: Vec<&'a Body>,
-    kept: std::sync::Mutex<ContactKept>,
-}
-
-/// The meshes a [`ContactMeshes`] keeps, by body position and chord bits.
-#[derive(Default)]
-struct ContactKept {
-    slots: std::collections::HashMap<(usize, u64), ContactSlot>,
-    bytes: usize,
-}
-
-/// One body's mesh at one chord: the listed pairs still to test with it, and the mesh once made.
-#[derive(Default)]
-struct ContactSlot {
-    left: usize,
-    mesh: std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Mesh>>>>,
-    bytes: usize,
-}
-
-impl<'a> ContactMeshes<'a> {
-    /// For the contact tests of `pairs`, positions in `bodies`.
-    pub fn new(bodies: Vec<&'a Body>, pairs: &[(usize, usize)]) -> Self {
-        let mut kept = ContactKept::default();
-        for key in pairs.iter().filter_map(|&(i, j)| contact_keys(&bodies, i, j)).flatten() {
-            kept.slots.entry(key).or_default().left += 1;
-        }
-        ContactMeshes { bodies, kept: std::sync::Mutex::new(kept) }
-    }
-
-    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it. Each listed pair is
-    /// tested, or [`ContactMeshes::skip`]ped, once.
-    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
-        let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
-            return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
-        };
-        let r = a.meets(MeetsWith { other: b, shared: Some((self, i, j)) });
-        self.skip(i, j);
-        r
-    }
-
-    /// A listed pair done with, or not tested after all: its meshes are no longer kept for it.
-    pub fn skip(&self, i: usize, j: usize) {
-        let Some(keys) = contact_keys(&self.bodies, i, j) else { return };
-        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for key in keys {
-            let Some(slot) = kept.slots.get_mut(&key) else { continue };
-            slot.left = slot.left.saturating_sub(1);
-            if slot.left == 0
-                && let Some(gone) = kept.slots.remove(&key)
-            {
-                kept.bytes = kept.bytes.saturating_sub(gone.bytes);
-            }
-        }
-    }
-
-    /// Body `k`'s mesh at `t`: the one kept, else the one `make` makes ([`Body::meets`] meshes
-    /// the body), kept while within the budget.
-    fn mesh(&self, k: usize, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<std::sync::Arc<Mesh>> {
-        let key = (k, t.chord.to_bits());
-        let cell = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.get(&key).map(|s| s.mesh.clone());
-        let Some(cell) = cell else {
-            return make().map(std::sync::Arc::new);
-        };
-        cell.get_or_init(|| {
-            let made = make().map(std::sync::Arc::new);
-            if let Ok(m) = &made {
-                let bytes = crate::mesh_cache::bytes(m);
-                let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if kept.bytes.saturating_add(bytes) > CONTACT_MESH_BYTES {
-                    // Over the budget: the pairs testing with it now share it, later ones mesh afresh.
-                    kept.slots.remove(&key);
-                } else if let Some(slot) = kept.slots.get_mut(&key) {
-                    slot.bytes = bytes;
-                    kept.bytes = kept.bytes.saturating_add(bytes);
-                }
-            }
-            made
-        })
-        .clone()
-    }
-
-    /// The meshes kept now.
-    #[cfg(test)]
-    fn kept(&self) -> usize {
-        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.values().filter(|s| s.mesh.get().is_some()).count()
-    }
-}
-
-/// The keys ([`ContactMeshes`]) of the two meshes the pair `i`, `j` of `bodies` is tested with.
-fn contact_keys(bodies: &[&Body], i: usize, j: usize) -> Option<[(usize, u64); 2]> {
-    let (a, b) = (bodies.get(i)?, bodies.get(j)?);
-    let chord = contact_tolerance(a, b).to_bits();
-    Some([(i, chord), (j, chord)])
-}
-
-/// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact
-/// meshes' chord deviation (`2 * tol`) and record tolerances, proving their `tol`-chord meshes
-/// cannot meet within `gap` without meshing either. Checks cheap inner boxes first so overlapping
-/// bodies skip measuring `exact_bounds`.
-fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
-    let margin = gap + 2.0 * tol + a.tolerance() + b.tolerance();
+/// Whether the exact boxes are separated by more than `reach` plus both record tolerances.
+/// Checks cheap inner boxes first so overlapping bodies skip measuring `exact_bounds`.
+fn exact_boxes_separate(a: &Body, b: &Body, reach: f64) -> bool {
+    let margin = reach + a.tolerance() + b.tolerance();
     if !margin.is_finite() {
         return false;
     }
@@ -6552,10 +6459,6 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
-
-#[cfg(test)]
-#[path = "contact_meshes_tests.rs"]
-mod contact_meshes_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]

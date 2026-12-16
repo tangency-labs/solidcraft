@@ -158,6 +158,10 @@ Use this report for inspection. For import, use the default export or keep only 
 A matching feature parameter name can change an existing input, and a read-only driven dimension
 can cause the entire import to fail.
 
+Without `include_model`, the reply counts the feature inputs and sketch dimensions it left out
+(`not_exported`), and when it wrote no parameter at all it says why (`note`), which the
+Parameters window shows.
+
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.

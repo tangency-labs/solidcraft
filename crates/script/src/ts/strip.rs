@@ -34,6 +34,12 @@ impl<'s> Blanker<'s> {
             self.refused = Some((at, format!("{what} is not erasable TypeScript: write it as plain JavaScript")));
         }
     }
+    /// `import` and `import()`: a script loads no module; what it can call is already global.
+    fn refuse_modules(&mut self, at: u32) {
+        if self.refused.is_none() {
+            self.refused = Some((at, "a script can't import modules: every command and helper it can call is already a global".to_owned()));
+        }
+    }
     /// `**` and `**=` run the platform's `pow`, not the host's deterministic one that `Math.pow` is.
     fn refuse_pow(&mut self, at: u32) {
         if self.refused.is_none() {
@@ -185,7 +191,19 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
             _ => walk::walk_statement(self, it),
         }
     }
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        self.refuse_modules(it.span.start);
+    }
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        // A value import (a type-only one is removed before this): a script has no modules.
+        let only_types = it.specifiers.as_ref().is_some_and(|list| {
+            !list.is_empty() && list.iter().all(|s| matches!(s, ImportDeclarationSpecifier::ImportSpecifier(x) if x.import_kind.is_type()))
+        });
+        if !only_types {
+            self.refuse_modules(it.span.start);
+        }
+        // `import { type A } from "a"` imports nothing at run time: the whole statement goes.
+        self.cut_stmt(it.span);
         // `import { type A, b }`: blank `type A` and its comma.
         if let Some(list) = &it.specifiers {
             for s in list {
