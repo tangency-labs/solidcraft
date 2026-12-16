@@ -235,6 +235,40 @@ mod weld_tests {
         assert_eq!(s.doc, before);
     }
     #[test]
+    fn a_built_weld_s_bead_is_drawn_in_a_design_with_components() {
+        // #24180 W77: with a component placed, the weld's bead is drawn as before, where its
+        // parts are (a weld is no component's, so the root's place, the identity), and is still
+        // no body of the world
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let c = s.execute("component.create", &json!({"name": "Bracket", "grounded": false})).unwrap();
+        let occ = c["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"corner":[200,0,0],"length":10,"width":10,"height":10,"body_name":"Lug"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": occ, "translate": [0, 50, 0]})).unwrap();
+        assert!(!s.doc.occurrences.is_empty());
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        let id =
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
+        let names = |st: &solidcraft_doc::ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        let world = s.world_state().unwrap();
+        assert!(!names(&world).iter().any(|n| n.contains("bead")), "{:?}", names(&world));
+        let drawn = s.drawn_world_state().unwrap();
+        assert_eq!(names(&drawn), [names(&world), vec!["W1 bead".to_owned()]].concat());
+        // where the builder made it, along the joint between the root's parts
+        let bead = drawn.body("W1 bead").unwrap().mesh().bounds();
+        let built = s.weld_beads()[0].body.mesh().bounds();
+        assert_eq!((bead.min, bead.max), (built.min, built.max));
+        assert!(bead.min.y > 39.0 && bead.max.y <= 45.0 + 1e-6 && bead.min.z >= 10.0 - 1e-6, "{bead:?}");
+        // the Lug is placed by its occurrence as before
+        assert!((drawn.body("Lug").unwrap().mesh().bounds().min.y - 50.0).abs() < 1e-9);
+        // the same picture until the world or the beads change: meshed once
+        assert!(std::sync::Arc::ptr_eq(&drawn, &s.drawn_world_state().unwrap()));
+        s.execute("weld.delete", &json!({"id": id})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&s.drawn_world_state().unwrap(), &s.world_state().unwrap()));
+    }
+    #[test]
     fn a_built_weld_s_bead_is_shown_but_not_measured_or_exported() {
         // #15131: a fillet weld in a tee's corner builds its bead for the Welds folder, display
         // only: not a body of the design, not in the volume, the STEP file or the STL file;
