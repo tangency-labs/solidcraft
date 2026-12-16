@@ -18839,7 +18839,7 @@ fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at:
 }
 
 // Pick an actual cylindrical wall, not a depth derived from its radius: a large pipe bore can
-// be shallow or pass through a thin plate. Sampling its finite face also skips a wider entry
+// be shallow or pass through a thin plate. Reading its finite face also skips a wider entry
 // pocket and keeps metadata attached to the narrow cylindrical bore.
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
@@ -18859,12 +18859,10 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
         }
         #[cfg(test)]
         cost_tests::count(|c| c.tapped_wall += 1);
-        let mut mesh = None;
         for face in 0..body.body.face_count() {
             // The face's radius and axis are its own cylinder's, the ones `cylinder_face` gives
             // unchanged: a face not of this radius on the hole's axis is left before its extent
-            // and side are read from the mesh, which scans every triangle of the body for each
-            // face (#28618).
+            // and side are read from its exact boundary curves and oriented surface.
             let Some(kernel::FaceSurface::Cylinder { origin, axis, radius: r }) = kernel::face_surface(&body.body, face) else { continue };
             let offset = entry - origin;
             if (r - radius).abs() > tol || axis.dot(inward).abs() < 1.0 - 1e-8 || (offset - axis * offset.dot(axis)).len() > tol {
@@ -18872,8 +18870,7 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             }
             #[cfg(test)]
             cost_tests::count(|c| c.tapped_wall_faces += 1);
-            let mesh: &Mesh = mesh.get_or_insert_with(|| body.mesh());
-            let Some(c) = kernel::cylinder_face(&body.body, mesh, face) else { continue };
+            let Some(c) = kernel::exact_cylinder_face(&body.body, face) else { continue };
             if !c.internal {
                 continue;
             }
