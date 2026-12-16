@@ -4138,7 +4138,7 @@ pub struct Model {
     evaluated_values: Option<Arc<BTreeMap<String, Value>>>,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
-    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    /// The design's weld beads, display only, built on the final state ([`Model::lay_weld_beads`]).
     beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
@@ -6796,7 +6796,7 @@ impl EvalKey {
         });
         // An import's key of what it reads holds whatever bodies come before it already
         // ([`ImportChange`]): it has no relative form of its own.
-        let relative = reads.as_ref().filter(|(_, read)| !read.import).map(|(_, read)| {
+        let relative = reads.as_ref().filter(|(_, read)| !read.import && !matches!(&f.kind, FeatureKind::Pattern { pattern: crate::PatternKind::Rectangular { distance1, distance2, .. }, .. } if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)).map(|(_, read)| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             "relative".hash(&mut h);
             own_inputs(doc, vals, f, local, shared, steps, &mut h);
@@ -10345,21 +10345,9 @@ impl Model {
         self.results.iter().any(|r| r.unkept)
     }
 
-    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
+    /// The final model state. The welds' beads are not in it: they are shown apart, in the
+    /// Welds folder ([`Model::weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
-        let base = self.state_without_beads();
-        self.beads.shown_on(&base).unwrap_or(base)
-    }
-
-    /// What weld `id`'s builder said of it when its beads were last laid
-    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
-    /// state replaced since, as a rename replaces it, gives none) or it did not build.
-    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
-        self.beads.notices_on(&self.state_without_beads(), id)
-    }
-
-    /// The final model state without the weld beads: what the welds are built on.
-    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
@@ -10367,16 +10355,39 @@ impl Model {
         }
     }
 
-    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
-    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
-    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
-    /// not change is not built again.
+    /// What weld `id`'s builder said of it when its beads were last laid
+    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
+    /// state replaced since, as a rename replaces it, gives none) or it did not build.
+    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
+        self.beads.notices_on(&self.state(), id)
+    }
+
+    /// Builds the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld
+    /// built where its picks' names find its parts. [`Model::evaluate`] does it; call it again
+    /// when only the welds changed and the timeline was not evaluated. A weld whose settings and
+    /// parts did not change is not built again.
     pub fn lay_weld_beads(&mut self, doc: &Document) {
         if self.shown_only {
             return;
         }
-        let base = self.state_without_beads();
+        let base = self.state();
         self.beads.lay(doc, &base);
+    }
+
+    /// What the viewport draws: [`Model::state`] with the welds' beads after its bodies, the same
+    /// state (the same `Arc`) until the beads are laid again. For drawing only: the beads are
+    /// still not bodies of the model, so measuring, exports and the Bodies list read
+    /// [`Model::state`].
+    pub fn drawn_state(&self) -> Arc<ModelState> {
+        let state = self.state();
+        self.beads.drawn_on(&state).unwrap_or(state)
+    }
+
+    /// The welds' beads on the final state, shown in the Welds folder: display only, not bodies
+    /// of the model. They are not in [`Model::state`], so mass properties and exports leave
+    /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.
+    pub fn weld_beads(&self) -> Arc<[ModelBody]> {
+        self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -13679,7 +13690,7 @@ fn absorb_sheet_cuts(
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
         let (mut sk, built) = match absorbed {
-            crate::sheet_surface_cuts::Absorbed::Read(sk, built) => (*sk, built),
+            crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
@@ -18875,7 +18886,7 @@ fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at:
 }
 
 // Pick an actual cylindrical wall, not a depth derived from its radius: a large pipe bore can
-// be shallow or pass through a thin plate. Sampling its finite face also skips a wider entry
+// be shallow or pass through a thin plate. Reading its finite face also skips a wider entry
 // pocket and keeps metadata attached to the narrow cylindrical bore.
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
@@ -18895,12 +18906,10 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
         }
         #[cfg(test)]
         cost_tests::count(|c| c.tapped_wall += 1);
-        let mut mesh = None;
         for face in 0..body.body.face_count() {
             // The face's radius and axis are its own cylinder's, the ones `cylinder_face` gives
             // unchanged: a face not of this radius on the hole's axis is left before its extent
-            // and side are read from the mesh, which scans every triangle of the body for each
-            // face (#28618).
+            // and side are read from its exact boundary curves and oriented surface.
             let Some(kernel::FaceSurface::Cylinder { origin, axis, radius: r }) = kernel::face_surface(&body.body, face) else { continue };
             let offset = entry - origin;
             if (r - radius).abs() > tol || axis.dot(inward).abs() < 1.0 - 1e-8 || (offset - axis * offset.dot(axis)).len() > tol {
@@ -18908,8 +18917,7 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             }
             #[cfg(test)]
             cost_tests::count(|c| c.tapped_wall_faces += 1);
-            let mesh: &Mesh = mesh.get_or_insert_with(|| body.mesh());
-            let Some(c) = kernel::cylinder_face(&body.body, mesh, face) else { continue };
+            let Some(c) = kernel::exact_cylinder_face(&body.body, face) else { continue };
             if !c.internal {
                 continue;
             }
@@ -24692,6 +24700,13 @@ fn occurrences_from(doc: &Document, from: u64, ids: &[u64]) -> Option<Mat> {
 /// design's unit (#8523).
 pub fn pattern_matrices(doc: &Document, st: &ModelState, p: &crate::PatternKind) -> Result<Vec<[[f64; 4]; 4]>> {
     let vals = doc.evaluation_values();
+    if let crate::PatternKind::Rectangular { distance1, distance2, .. } = p
+        && (*distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)
+    {
+        let direct = doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::Pattern { pattern, .. } if std::ptr::eq(pattern, p)));
+        let f = direct.ok_or_else(|| DocError::Invalid("total length requires the saved pattern feature and its seeds".into()))?;
+        return own_copies(doc, &vals, st, f);
+    }
     pattern_transforms(doc, &vals, st, 0, p, None)
 }
 
@@ -24707,7 +24722,7 @@ impl PatternKind {
         else {
             return Ok(1);
         };
-        if reference2.is_some() {
+        if reference2.is_some() || *distance2 == crate::PatternDistance::CountTotal {
             return pattern_count(vals, count2.as_deref().ok_or_else(|| DocError::Invalid("the second reference needs a quantity".into()))?);
         }
         if (distance2.uses_count() && count2.is_none())
@@ -25098,6 +25113,7 @@ pub fn pattern_row(
             let step = val(vals, spacing.ok_or_else(|| missing("spacing"))?, Kind::Length)?;
             Ok(PatternRow { count: n, step, end: None, gaps: Vec::new() })
         }
+        D::CountTotal => Err(DocError::Invalid("total length requires measured seed width".into())),
         D::CountExtent => {
             let n = pattern_count(vals, count.ok_or_else(|| missing("count"))?)?;
             let extent = positive(extent, "extent")?;
@@ -25286,6 +25302,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     }
     // Active occurrences (seeds + generated) belonging to each reconciled pattern feature.
     let mut pattern_all_occurrences: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    let mut errors = Vec::new();
     for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
         if inactive {
             continue;
@@ -25297,7 +25314,15 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             }
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
-        let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
+        let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
+            Ok(mats) => mats,
+            // Keep updating unrelated patterns, but preserve the reason for the caller
+            // to report rather than silently retaining the failed pattern's placements.
+            Err(e) => {
+                errors.push(format!("component pattern {feature_id}: {e}"));
+                continue;
+            }
+        };
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
@@ -25464,7 +25489,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         }
         pattern_all_occurrences.insert(feature_id, full);
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(DocError::Invalid(errors.join("; "))) }
 }
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
@@ -25559,6 +25584,8 @@ fn source_pattern_transforms(
     p: &crate::PatternKind,
     sources: PatternSources<'_>,
 ) -> Result<Vec<Mat>> {
+    let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
+    let p = &resolved;
     let PatternSources { features, bodies, placements, seed, copier } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
@@ -27211,6 +27238,116 @@ fn copy_plan<'a>(
     let mut remaining = max_choices;
     walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining, copier, copier)?;
     Ok(out)
+}
+
+/// Resolve occupied length into travel at rebuild time, so seed edits remain parametric.
+/// Rotate the actual bodies before asking for tight bounds: projecting their original
+/// axis-aligned boxes would overestimate the width of curved or oblique seeds.
+fn pattern_total_extent(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    sources: &PatternSources<'_>,
+    pattern: &crate::PatternKind,
+) -> Result<crate::PatternKind> {
+    use crate::PatternDistance as D;
+    let mut resolved = pattern.clone();
+    let crate::PatternKind::Rectangular { dir1, dir2, distance1, distance2, extent1, extent2, count1, count2, spacing1, spacing2, .. } =
+        &mut resolved
+    else {
+        return Ok(resolved);
+    };
+    if *distance1 != D::CountTotal && *distance2 != D::CountTotal {
+        return Ok(resolved);
+    }
+    let PatternSources { bodies, placements, features, seed, .. } = sources;
+    if seed.is_some() {
+        return Err(DocError::Invalid("total length requires body or feature seeds".into()));
+    }
+    let inverse = crate::mat_inverse(&doc.component_transform(component)).ok_or_else(|| DocError::Invalid("singular pattern frame".into()))?;
+    let mut seeds = Vec::new();
+    if !bodies.is_empty() {
+        for (i, name) in bodies.iter().enumerate() {
+            let path = placements.get(i).map(Vec::as_slice);
+            let Some(mb) = body_index_for_placement(doc, st, name, path).and_then(|i| st.bodies.get(i)) else {
+                // The normal body-pattern evaluator reports the missing seed as a warning.
+                continue;
+            };
+            let frame = match mirrored_placement(doc, component, mb, path)? {
+                Some((_, _, source)) => source,
+                None => crate::mat_mul(&inverse, &body_world(doc, mb)),
+            };
+            seeds.push((mb.body.clone(), frame));
+        }
+    } else {
+        for src in replayed_sources(doc, features) {
+            let _frames = ToolFrames::install(doc, src, st);
+            let tools =
+                feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).map_err(|e| {
+                    DocError::Invalid(format!(
+                        "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch",
+                        src.name
+                    ))
+                })?;
+            if tools.is_empty() {
+                return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
+            }
+            let frame = tools_component(doc, src).map_or(crate::IDENTITY, |c| component_in(doc, component, c).unwrap_or(crate::IDENTITY));
+            seeds.extend(tools.into_iter().map(|tool| (tool.body, frame)));
+        }
+    }
+    if *distance2 == D::CountTotal && (dir2.is_none() || count2.is_none() || extent2.is_none()) {
+        *distance2 = D::CountSpacing;
+        *count2 = None;
+        *spacing2 = None;
+    }
+    // Resolving Direction 1 must not complete an otherwise incomplete Direction 2.
+    let mut unused_spacing: crate::Expr = "0 mm".into();
+    let second_spacing = if *distance2 == D::CountTotal { spacing2.get_or_insert_with(|| "0 mm".into()) } else { &mut unused_spacing };
+    for (distance, extent, count, dir, spacing) in
+        [(distance1, extent1, Some(count1.as_str()), Some(*dir1), spacing1), (distance2, extent2, count2.as_deref(), *dir2, second_spacing)]
+    {
+        if *distance != D::CountTotal {
+            continue;
+        }
+        if dir.is_none() || count.is_none() || extent.is_none() {
+            *distance = D::CountSpacing;
+            continue;
+        }
+        let dir = dir.ok_or_else(|| DocError::Invalid("total length requires a direction".into()))?;
+        let n = pattern_count(vals, count.ok_or_else(|| DocError::Invalid("pattern count is missing".into()))?)?;
+        let total = val(vals, extent.as_deref().ok_or_else(|| DocError::Invalid("total length is missing".into()))?, Kind::Length)?;
+        let invalid = |e: kernel::api::affine::AffineRefused| DocError::Invalid(e.to_string());
+        let [x, y] = solidcraft_kernel::affine::orthonormal_axes(dir.0.into(), [0.0, 1.0, 0.0]).map_err(invalid)?;
+        let [z, _] = solidcraft_kernel::affine::frame_axes(y, x).map_err(invalid)?;
+        // Columns are the query axes: this expresses a body in the direction's frame.
+        let query = [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let mut bounds: Option<solidcraft_geom::Aabb3> = None;
+        for (body, frame) in &seeds {
+            let moved = kernel::transform_matrix(body, crate::mat_mul(&query, frame))?;
+            let bb = moved.exact_bounds()?;
+            bounds = Some(match bounds {
+                None => bb,
+                Some(old) => bb.union(&old),
+            });
+        }
+        let Some(bb) = bounds else {
+            *distance = D::CountSpacing;
+            continue;
+        };
+        let width = solidcraft_kernel::affine::extent_along(bb.min.into(), bb.max.into(), &crate::IDENTITY, [1.0, 0.0, 0.0])
+            .map_err(|e| DocError::Invalid(format!("invalid seed bounds: {e:?}")))?;
+        let travel = total - width;
+        if !total.is_finite() || total <= 0.0 || total >= 1e9 || !travel.is_finite() || travel < 0.0 || (n == 1 && travel.abs() > 1e-9) {
+            return Err(DocError::Invalid("total length must fit the seed width (and equal it for one instance)".into()));
+        }
+        // CountSpacing allows zero travel (coincident copies), unlike CountExtent.
+        // Store only in this transient copy: the saved total expression stays unchanged.
+        *distance = D::CountSpacing;
+        *spacing = format!("{} mm", if n > 1 { travel / (n - 1) as f64 } else { 0.0 }).into();
+    }
+    Ok(resolved)
 }
 
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
@@ -31813,6 +31950,42 @@ pub(crate) fn lost_sheet_face(plane: &PlaneRef) -> DocError {
     DocError::Invalid(format!("lost face attachment: the sheet face `{name}` no longer exists; reattach the sketch to a face"))
 }
 
+/// Recover only a single-panel old flange pick, verified against its rebuilt cap and trim.
+/// Ordinals from a multi-panel feature cannot establish identity.
+pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(Plane, Option<String>)> {
+    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    let fail = || lost_sheet_face(plane);
+    let PlaneRef::Face { name: Some(name), at, plane: picked, anchor: None, .. } = plane else { return Err(fail()) };
+    let (body_name, face) = crate::sheet::split_sheet_face_name(name).ok_or_else(fail)?;
+    let (panel, side) = face.rsplit_once(':').ok_or_else(fail)?;
+    let feature = panel.strip_prefix('F').and_then(|p| p.strip_suffix(".0")).and_then(|p| p.parse::<u64>().ok()).ok_or_else(fail)?;
+    if !matches!(side, "top" | "bottom") {
+        return Err(fail());
+    }
+    let mut sheets = st.surface_sheets.iter().filter(|s| s.body == body_name);
+    let (Some(sheet), None) = (sheets.next(), sheets.next()) else { return Err(fail()) };
+    let mut recipes = sheet.recipes.iter().filter(|(_, made)| made.feature() == feature);
+    let (Some((key, PanelMade::Bend { .. })), None) = (recipes.next(), recipes.next()) else { return Err(fail()) };
+    let body = st.body(body_name).ok_or_else(fail)?;
+    let on_point = crate::name_lookup::faces_at_saved_point(body, *at);
+    let faces = body.body.faces((body.body.size() * 1e-3).max(1e-3))?;
+    // Older sheets used the opposite top/bottom convention on some converted panels.
+    // The unchanged oriented plane and exact saved point must identify one cap themselves.
+    let mut caps = sheet.parts.iter().enumerate().filter(|(index, part)| {
+        part.as_ref().is_some_and(|p| matches!(&p.part, SheetPart::Cap { panel, .. } if panel == key))
+            && crate::naming::face_name_exact(body, *index)
+            && on_point.iter().any(|(i, _)| i == index)
+            && faces
+                .iter()
+                .any(|f| f.index == *index && f.plane_normal.is_some_and(|n| picked.matches_oriented_face(f.centroid, n, 1.0 - 1e-9, 1e-6)))
+    });
+    if !matches!((caps.next(), caps.next()), (Some(_), None)) {
+        return Err(fail());
+    }
+    // Preserve the old sketch's in-plane frame, including its origin outside the cap.
+    Ok((*picked, Some(format!("sheet face `{name}` recovered from its single flange panel and verified saved point"))))
+}
+
 /// The plane of the body face a sketch sits on, found again: the face its stored `name` finds,
 /// which must still be planar and face the picked plane's way (else the sketch fails, asking for
 /// its face to be picked again); without a name, among planar faces with the picked plane's
@@ -33271,7 +33444,13 @@ fn eval_feature_kind(
                     pl
                 }
                 // On a flat face of a sheet by the sheet's name for it: no such face now.
-                None if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+                None if crate::sheet::plane_sheet_face(plane).is_some() => {
+                    let (pl, note) = legacy_flange_plane(st, plane)?;
+                    if let Some(note) = note {
+                        append_warning(warning, note);
+                    }
+                    pl
+                }
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
@@ -35226,7 +35405,7 @@ fn eval_sketch(
     let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
         // A flat face of a sheet by the sheet's name for it: no such face now.
-        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => legacy_flange_plane(&fst, plane)?,
         (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => face_plane(&fst, picked, *at, name.as_deref())?,
         (None, other) => {
             (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
