@@ -15066,6 +15066,7 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
 /// hole's: a cylinder of radius r cut by two parallel planes t apart at 30 degrees from its
 /// normal section is pi r^2 t / cos 30.
 #[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle
 fn a_leaning_drill_keeps_its_carried_trims_within_tolerance() {
     let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
     let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
