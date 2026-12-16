@@ -636,8 +636,7 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
 /// where its faces meet. `None` where a face cannot be measured.
 pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
     let bounds = result.exact_bounds().ok()?;
-    let centre = (bounds.min + bounds.max) * 0.5;
-    let centre = [centre.x, centre.y, centre.z];
+    let centre = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z]))?;
     let mut offset = vec![false; h.faces.len()];
     for (i, f) in h.faces.iter_mut().enumerate() {
         let [FaceOrigin::Face { operand: 0, face }] = f.origins[..] else { continue };
