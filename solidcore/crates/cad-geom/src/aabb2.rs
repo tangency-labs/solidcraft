@@ -171,7 +171,8 @@ pub struct EdgeSnap {
 }
 
 impl EdgeSnap {
-    /// The sides of `targets`; an empty box, or one that isn't finite, gives none.
+    /// The sides of `targets`, each line once (a line two boxes share, such as a title block's in a
+    /// border's corner, is measured once per step); an empty box, or one that isn't finite, gives none.
     #[must_use]
     pub fn new(targets: impl IntoIterator<Item = Aabb2>) -> EdgeSnap {
         let mut snap = EdgeSnap::default();
@@ -180,6 +181,10 @@ impl EdgeSnap {
                 snap.xs.extend([b.min.x, b.max.x]);
                 snap.ys.extend([b.min.y, b.max.y]);
             }
+        }
+        for lines in [&mut snap.xs, &mut snap.ys] {
+            lines.sort_by(f64::total_cmp);
+            lines.dedup();
         }
         snap
     }
@@ -203,7 +208,7 @@ impl EdgeSnap {
         }
         // On one axis: the line nearest either moved side, within reach, and how far past the
         // pointer's way that side has to go to lie on it. Each distance measured is counted: the step's
-        // work, a fixed eight per target box (four lines, two moved sides each) whatever the drag.
+        // work, two per distinct line (both moved sides), so at most eight per target box, whatever the drag.
         let mut compared = 0;
         let mut axis = |lines: &[f64], low: f64, high: f64| {
             lines
@@ -232,7 +237,7 @@ pub struct Snapped {
     /// The target line its side lies on, across x then y.
     pub lines: [Option<f64>; 2],
     /// How many line distances the step measured: its work, two per target line (one per moved
-    /// side), so eight per target box (0 when nothing could snap).
+    /// side), so at most eight per target box (0 when nothing could snap).
     pub compared: usize,
 }
 
@@ -270,6 +275,13 @@ mod tests {
             snap.snap(table, Vec2::new(90.0, -70.0), 3.0).compared,
             8,
             "the same work anywhere"
+        );
+        assert_eq!(
+            EdgeSnap::new([border, border])
+                .snap(table, Vec2::ZERO, 3.0)
+                .compared,
+            8,
+            "a line two boxes share is measured once"
         );
         let free = snap.snap(table, Vec2::ZERO, 1.0);
         assert_eq!(
