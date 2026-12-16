@@ -219,15 +219,19 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
-/// Both operands must represent their own geometry at the finer resolution. Each
-/// keeps any larger tolerance its actual edge and vertex gaps require.
-fn resolve_distinct_imprints(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let rims = distinct_circular_rims(k, a, b)?;
-    let need = zone_tolerance(FEATURE_MARGIN * first.min(second).min(rims));
-    if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
+    tighten_for_clearance(k, a, b, first.min(second))
+}
+
+/// Both operands must represent their own geometry at the finer resolution. Each
+/// keeps any larger tolerance its actual edge and vertex gaps require.
+fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    let zone = a.tolerance().min(b.tolerance());
+    if need > 0.0 && need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
         tightened(k, a, need)?;
         tightened(k, b, need)?;
     }
@@ -270,14 +274,16 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 
 /// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
 /// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
-/// distinct boundaries require a finer imprint ([`resolve_distinct_imprints`]), then at a vertex
+/// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_imprints(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b)?;
+    let rim_clearance = distinct_circular_rims(k, a, b)?;
+    tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
