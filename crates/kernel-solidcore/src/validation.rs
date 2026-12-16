@@ -393,7 +393,9 @@ const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "
 /// [`inherited_untouched_curve_cusps`] accepts them ONLY when (1) every operand's check succeeds,
 /// (2) the result's cusp count does not exceed the operands' total cusp count, and (3)
 /// [`failing_check_local`] proves zero failures on every face and edge created or modified by the
-/// operation according to its [`crate::history::History`].
+/// operation according to its [`crate::history::History`]. A stitch's waiver of them
+/// ([`carried_curve_faults_of_stitch`]) is judged per curve instead: a result curve fails them
+/// only where its history names an operand edge that fails the same test on its own curve.
 const INHERITED_CURVE_CUSP_TESTS: &[&str] = &["SmBSplineCurve::Test #13 Bad CurveCusp", "SmBSplineCurve::Test #14 Bad CurveCusp"];
 
 fn matches_named_test(name: &str, list: &[&str]) -> bool {
@@ -531,22 +533,31 @@ pub(crate) fn inherited_untouched_curve_cusps(
     matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
+/// The near-kink curve warnings a curve carries on itself (the slow first-derivative and
+/// curvature-cusp tests of `SmBSplineCurve`): a stitch's result fails them only where the curves
+/// it sewn carried them in on, and the stitch's waiver of them is judged per curve
+/// ([`carried_curve_faults_of_stitch`]).
+const CURVE_SHAPE_TESTS: &[&str] = &[
+    "SmBSplineCurve::Test #11 Bad SpeedPt",
+    "SmBSplineCurve::Test #12 Bad SpeedPt",
+    "SmBSplineCurve::Test #13 Bad CurveCusp",
+    "SmBSplineCurve::Test #14 Bad CurveCusp",
+];
+
+/// Whether the check text `text` fails any of [`CURVE_SHAPE_TESTS`].
+fn has_curve_shape_failure(text: &str) -> bool {
+    test_names(text).is_some_and(|names| names.iter().any(|n| matches_named_test(n, CURVE_SHAPE_TESTS)))
+}
+
 /// Whether `detail`, the check of a step's result, fails only curve tests the bodies the step was
 /// made from already fail (`operands`, their checks, as [`inherited`] takes them): the storage
-/// tests ([`STORAGE_TESTS`]) the operands' checks fail too, and the near-kink curve warnings (the
-/// slow first-derivative and curvature-cusp tests of `SmBSplineCurve`) no more of than the
-/// operands' checks do. Those tests measure a curve on its own (its box, its speed and its radius
-/// of curvature), never the body it sits in, so a stitch's result fails them only where the
-/// curves it sewn carried them in on: the stitch carried the faults over rather than making them.
-/// An operand whose check could not run refuses, as [`inherited`] does. Any other test, or a
-/// storage test the operands pass, is the stitch's own and refuses.
+/// tests ([`STORAGE_TESTS`]) the operands' checks fail too, and the near-kink curve warnings
+/// ([`CURVE_SHAPE_TESTS`]) no more of than the operands' checks do. An operand whose check could
+/// not run refuses, as [`inherited`] does. The curve warnings are counted, not attributed to
+/// curves here; the stitch's waiver of them is [`carried_curve_faults_of_stitch`], which adds
+/// that attribution. Any other test, or a storage test the operands pass, is the step's own and
+/// refuses.
 pub(crate) fn carried_curve_faults(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
-    const CARRIED_CURVE_SHAPE_TESTS: &[&str] = &[
-        "SmBSplineCurve::Test #11 Bad SpeedPt",
-        "SmBSplineCurve::Test #12 Bad SpeedPt",
-        "SmBSplineCurve::Test #13 Bad CurveCusp",
-        "SmBSplineCurve::Test #14 Bad CurveCusp",
-    ];
     let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
     let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
     let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
@@ -556,13 +567,73 @@ pub(crate) fn carried_curve_faults(detail: &str, operands: &[solidcraft_smlib::R
             if !had.contains(n) {
                 return false;
             }
-        } else if matches_named_test(n, CARRIED_CURVE_SHAPE_TESTS) {
+        } else if matches_named_test(n, CURVE_SHAPE_TESTS) {
             *carried.entry(n).or_insert(0) += 1;
         } else {
             return false;
         }
     }
     carried.iter().all(|(n, &count)| had.iter().filter(|&&h| h == *n).count() >= count)
+}
+
+/// The SMLib index of record edge `e` (`SMLib`'s own order through `order`, as
+/// [`failing_check_local`] maps them); `None` when the order does not cover it.
+fn smlib_edge_of(order: Option<&solidcraft_smlib::history::Order>, e: usize) -> Option<usize> {
+    match order {
+        None => Some(e),
+        Some(o) if o.pieces.is_empty() => o.edges.iter().position(|&c| c == e),
+        Some(_) => None,
+    }
+}
+
+/// Whether the curve of record edge `e` of `body`'s record fails a near-kink warning
+/// ([`CURVE_SHAPE_TESTS`]) in SMLib's own view of it. `false` when the record's edge order cannot
+/// be proven (`smlib_record_ordered` without pieces).
+fn edge_fails_curve_shape_test(body: &Body, e: usize) -> bool {
+    let Ok((brep, order)) = crate::native::smlib_record_ordered(body.record()) else { return false };
+    let Some(at) = smlib_edge_of(order.as_ref(), e) else { return false };
+    brep.check_local(&[], &[at], CheckLevel::All).map(|c| has_curve_shape_failure(&c.text)).unwrap_or(false)
+}
+
+/// Whether `detail`, the check of the body a stitch made (`sewn`, its history `h` over
+/// `operands`' records), fails only curve faults the bodies sewn carried in on, judged per curve:
+/// [`carried_curve_faults`] takes the storage tests and the counts of the near-kink warnings, and
+/// every result curve that fails a near-kink warning must be an operand's own curve — the edge it
+/// fails on carries an operand edge in its history, and that operand edge fails the same test too
+/// (its own local check). Sewing merges the two copies of a shared edge into one curve, so the
+/// operands' checks count a fault on it twice where the result counts it once; per curve, a
+/// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
+/// the stitch could not prove, an edge whose order cannot be proven, an operand whose check could
+/// not run: all refuse.
+pub(crate) fn carried_curve_faults_of_stitch(sewn: &Record, h: Option<&crate::history::History>, operands: &[&Record], detail: &str) -> bool {
+    let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
+        operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+    if !carried_curve_faults(detail, &checks) {
+        return false;
+    }
+    let Some(h) = h else { return false };
+    let sewn_body = match Body::from_record(sewn.clone()) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let operand_bodies: Vec<Option<Body>> = operands.iter().map(|r| Body::from_record((*r).clone()).ok()).collect();
+    for (e, edge) in h.edges.iter().enumerate() {
+        if !edge_fails_curve_shape_test(&sewn_body, e) {
+            continue;
+        }
+        // The curve is the operands' own only where its history says an operand edge made it, and
+        // that operand edge carries the same fault on its own curve.
+        let mut carried = false;
+        for o in &edge.origins {
+            let crate::history::EdgeOrigin::Edge { operand, edge } = o else { continue };
+            let Some(operand) = operand_bodies.get(*operand).and_then(|b| b.as_ref()) else { return false };
+            carried |= edge_fails_curve_shape_test(operand, *edge);
+        }
+        if !carried {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
@@ -617,10 +688,15 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 return Ok(());
             }
             // A stitch left its check here with the bodies it sewn: curve faults their own
-            // curves carry in are the stitch's carried over, not its making
-            // ([`carried_curve_faults`]). A stitch has no cut target, so this cannot shadow
-            // a near-tangent cut's face naming below.
-            if what == "SMLib stitch" && carried_curve_faults(&detail, &checks) {
+            // curves carry in are the stitch's carried over, not its making, judged per curve
+            // ([`carried_curve_faults_of_stitch`]). A stitch has no cut target, so this cannot
+            // shadow a near-tangent cut's face naming below.
+            if what == "SMLib stitch"
+                && body.is_some_and(|b| {
+                    let recs: Vec<&Record> = operands.iter().map(|o| o.record().as_ref()).collect();
+                    carried_curve_faults_of_stitch(b.record(), b.history(), &recs, &detail)
+                })
+            {
                 return Ok(());
             }
             let face = cut_target.and_then(|id| {
@@ -1297,6 +1373,87 @@ mod tests {
         // its check holds the tolerance pass to the stitch's scope, as its inline check did.
         let kept = body.left_unchecked("SMLib stitch", &[]);
         validating(Validation::EachFeature, || check_kept(&kept)).0.unwrap();
+    }
+
+    #[test]
+    fn a_cusp_the_stitch_makes_refuses_where_the_operands_counts_leave_slack() {
+        use crate::stitch;
+        use crate::surfaces::patch_region;
+        use solidcore_record::brep as b;
+        use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+        use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
+
+        // The two patches of stitch_takes_its_operands_curve_faults: they share the near-kink
+        // cubic, and each operand's check refuses its own copy of it.
+        let bad_side = |plane: &Plane, up: bool| {
+            let (start, cusp) = if up { (10.0, 10.0 + 1e-7) } else { (0.0, 1e-7) };
+            let cubic = Seg2::Cubic { p0: Vec2::new(10.0, start), p1: Vec2::new(5.0, start), p2: Vec2::new(0.0, start), p3: Vec2::new(0.0, cusp) };
+            let rest = if up {
+                vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, 0.0) },
+                ]
+            } else {
+                vec![
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(10.0, -10.0), b: Vec2::new(10.0, 0.0) },
+                ]
+            };
+            patch_region(plane, &Region2 { outer: Loop2 { segs: rest }, holes: vec![] }).unwrap()
+        };
+        let bad = bad_side(&Plane::XY, true);
+        let side = bad_side(&Plane { origin: Vec3::new(0.0, 10.0, 0.0), ..Plane::XZ }, false);
+        let sewn = stitch(&[&bad, &side], 1e-6).unwrap();
+        let detail_of = |r: &b::Brep| {
+            let check = SmBrep::from_record(r, true).unwrap().check(CheckLevel::All).unwrap();
+            assert!(!check.is_valid(), "{check}");
+            check.to_string()
+        };
+        let check_of = |r: &b::Brep| SmBrep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All));
+        let spline_edge = |r: &b::Brep| r.edges.iter().position(|e| !matches!(e.curve, b::Curve::Line { .. })).unwrap();
+
+        // The merged cubic counts once where the operands' checks count it twice; the counts of
+        // the near-kink warnings alone take a further near-kink the stitch made. The rule for
+        // curves, not counts, is what refuses it: a curve the stitch made carries no operand edge
+        // in its history, however spare the counts the merge left.
+        let made = sewn.record().clone();
+        let cubic_in_made = spline_edge(&made);
+        let cubic_in_bad = spline_edge(bad.record());
+        let cubic_in_side = spline_edge(side.record());
+        let made_detail = detail_of(&made);
+        let made_checks = vec![check_of(bad.record()), check_of(side.record())];
+        assert!(crate::validation::carried_curve_faults(&made_detail, &made_checks), "{made_detail}");
+
+        // The history: the merged cubic is the operands' own (both copies), or the stitch's own
+        // (no operand edge made it).
+        let history = |carried: bool| {
+            let origins = |i: usize| -> Vec<EdgeOrigin> {
+                if i == cubic_in_made && carried {
+                    vec![EdgeOrigin::Edge { operand: 0, edge: cubic_in_bad }, EdgeOrigin::Edge { operand: 1, edge: cubic_in_side }]
+                } else if i == cubic_in_made {
+                    vec![]
+                } else {
+                    vec![EdgeOrigin::Edge { operand: 0, edge: 0 }]
+                }
+            };
+            History {
+                operands: 2,
+                faces: made
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| FaceProv { origins: vec![FaceOrigin::Face { operand: i, face: 0 }], change: Change::Kept })
+                    .collect(),
+                edges: (0..made.edges.len()).map(|i| EdgeProv { faces: vec![], origins: origins(i) }).collect(),
+            }
+        };
+        assert!(crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(true)), &[bad.record(), side.record()], &made_detail));
+        assert!(!crate::validation::carried_curve_faults_of_stitch(&made, Some(&history(false)), &[bad.record(), side.record()], &made_detail));
     }
 
     #[test]

@@ -2545,16 +2545,23 @@ mod imp {
     /// [`checked`] for a body a stitch produced: its gaps are held to the sums of the zones they
     /// span, each proven to reach no topology it does not bound (`Brep::check_stitched`). A result
     /// whose check refuses only curve faults `input` (the body sewn, the operands joined) already
-    /// fails is taken ([`crate::validation::carried_curve_faults`]): the sewn curves are the
+    /// fails is taken ([`crate::validation::carried_curve_faults_of_stitch`], per curve over `h`,
+    /// the record-level history `stitched_with` proves before this runs): the sewn curves are the
     /// operands' own, so the stitch carried those faults over rather than making them. Anything
     /// else the check refuses is the stitch's own.
-    fn checked_stitched(input: &SmBrep, sewn: &SmBrep, what: &'static str) -> Result<Brep> {
+    fn checked_stitched(input: &SmBrep, sewn: &SmBrep, what: &'static str, h: Option<&crate::history::History>) -> Result<Brep> {
         let check = sewn.check_stitched(CheckLevel::All).map_err(sm(what))?;
         if !check.is_valid() {
-            let carried = match input.check(CheckLevel::All) {
-                Ok(own) => crate::validation::carried_curve_faults(&check.to_string(), &[Ok(own)]),
-                // the input's check could not run: nothing says the faults were carried in
-                Err(_) => false,
+            let carried = match (input.to_native(), h) {
+                (Ok(input), Some(h)) => crate::validation::carried_curve_faults_of_stitch(
+                    &sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))?,
+                    Some(h),
+                    &[&input],
+                    &check.to_string(),
+                ),
+                // the input's record or the stitch's history could not be proven: nothing says
+                // the faults were carried in
+                _ => false,
             };
             if !carried {
                 return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
@@ -2567,20 +2574,20 @@ mod imp {
     /// of the body the stitch keeps runs at the feature's end instead, with the stitch's operands
     /// ([`crate::validation::check_kept`]).
     pub(super) fn stitched_deferred(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, _| Ok(()))
+        stitched_with(r, tol, true, |_, _, _| Ok(()))
     }
 
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does.
     pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |input, sewn| checked_stitched(input, sewn, "stitch").map(|_| ()))
+        stitched_with(r, tol, true, |input, sewn, h| checked_stitched(input, sewn, "stitch", h).map(|_| ()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _| Ok(())) } else { stitched(r, tol) }
+        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _, _| Ok(())) } else { stitched(r, tol) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -2594,7 +2601,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after| {
+        let (body, h) = stitched_with(r, tol, false, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -2666,17 +2673,25 @@ mod imp {
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
-    /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    /// result, and the record-level history over `r`) does; sewn with the body's tolerance raised
+    /// over its widest item when `cover`.
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
-        accept(&brep, &sewn)?;
+        // The record-level history the carried-fault verdict judges per curve is proven before the
+        // result is accepted, so the check of the result sees the same history the body keeps.
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
+        accept(&brep, &sewn, h.as_ref())?;
         Ok((Body::from_smlib_record(record)?, h))
     }
 
