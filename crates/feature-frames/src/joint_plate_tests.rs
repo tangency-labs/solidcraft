@@ -4,7 +4,7 @@ use super::*;
 
 fn m(deg: f64, through: bool, start: f64, reach: f64) -> Member {
     let a = deg.to_radians();
-    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, reach }
+    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, ends: None, reach }
 }
 
 const STRAIGHT: OutlineSpec = OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0 };
@@ -908,7 +908,7 @@ fn an_outline_whose_area_overflows_is_refused() {
 
 /// A member laid along x, its body running `along`.
 fn laid_along(through: bool, along: (f64, f64)) -> Laid {
-    let member = Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 100.0, flat: 80.0, through, start: along.0, reach: 260.0 };
+    let member = Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 100.0, flat: 80.0, through, start: along.0, ends: None, reach: 260.0 };
     Laid { member, along, top: 0.0, bottom: -100.0 }
 }
 
