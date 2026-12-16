@@ -27056,7 +27056,7 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
-/// T-7073 (`predictable-blends-2026-12-16.md`, rule 1): an equal chamfer on an open edge whose
+/// T-7073: an equal chamfer on an open edge whose
 /// wedge varies holds its setback at every station, not one offset measured at the edge's middle.
 /// A 40 mm block, its top at z = 0, cut by a cylinder of radius 8 whose axis passes through (0, 20,
 /// 0) on the block's side face and leans 30 degrees about y: the top's rim is half an ellipse,
