@@ -1,0 +1,1 @@
+blend: a blend ends past the point where a neighbour's rim is split by its seam or its circle's start, and a short piece of a ball's rim there joins the next (#32239, #32240, #32241)
