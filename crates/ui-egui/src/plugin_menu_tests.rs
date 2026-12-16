@@ -6169,7 +6169,14 @@ fn entry_number_slider_commits_only_on_release() {
             commits += usize::from(changed);
         });
         output.textures_delta.clear();
-        (rect, match input { Input::Number(value) => value, _ => panic!("slider input") }, commits)
+        (
+            rect,
+            match input {
+                Input::Number(value) => value,
+                _ => panic!("slider input"),
+            },
+            commits,
+        )
     };
     let (rect, _, _) = frame(vec![]);
     let start = egui::pos2(rect.left() + 20.0, rect.center().y);
