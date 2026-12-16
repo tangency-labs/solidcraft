@@ -1743,52 +1743,75 @@ fn trim_closed_ellipse(
     Ok((curve, final_ivl))
 }
 
-/// Trims a closed `BSplineCurve` across its seam `[t_hi, u_max]` joined with `[u_min, t_lo]`
-/// and orients it from `t0` to `t1`.
+/// Trims a closed `BSplineCurve` across its seam, `[t_hi, u_max]` joined with `[u_min, t_lo]`,
+/// and orients it from `start` to `end` (each a parameter and its foot on the curve).
+///
+/// A piece is left out only where it collapses as a span does in [`trim_curve_between_points`]:
+/// within the parameter bound and its ends within `tol` of each other in model units (the arc
+/// then ends at the seam, within `tol` of the foot asked for). The parameter bound alone
+/// scales with the parametrisation: on a closed circle's NURB 10 in radius it spans more than
+/// 3 `tol` at `tol` 1e-5, so a seam-crossing arc 3 `tol` long lost both pieces and came back as
+/// the whole loop (tangency-labs/solidcraft#32958). Where both pieces collapse, the arc is the longer one
+/// while the feet are more than `tol` apart, and collapses (an error) where they are not; a
+/// requested arc is never the loop.
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] where the arc collapses; propagates evaluation, trim, join and
+/// reversal errors.
 fn trim_closed_bspline_across_seam(
     k: &Kernel,
     bsp: &BSplineCurve,
     ivl: Extent1d,
-    t0: f64,
-    t1: f64,
+    start: (f64, Point3),
+    end: (f64, Point3),
     tol: f64,
 ) -> Result<(Curve, Extent1d)> {
     let u_min = ivl.min();
     let u_max = ivl.max();
     let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-    let (lo, hi, reverse) = if t0 <= t1 {
+    let ((t0, q0), (t1, q1)) = (start, end);
+    let (lo, hi, q_lo, q_hi, reverse) = if t0 <= t1 {
         // Crossing seam from `t0` down to `u_min` (= `u_max`) down to `t1`:
         // build `[t1, u_max] + [u_min, t0]` then reverse.
-        (t0, t1, true)
+        (t0, t1, q0, q1, true)
     } else {
         // Crossing seam from `t0` up to `u_max` (= `u_min`) up to `t1`:
         // build `[t0, u_max] + [u_min, t1]`.
-        (t1, t0, false)
+        (t1, t0, q1, q0, false)
     };
 
-    let has_upper = u_max - hi > param_tol;
-    let has_lower = lo - u_min > param_tol;
-    let mut joined = if has_upper && has_lower {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
-        upper
-    } else if has_upper {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        upper
-    } else if has_lower {
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        lower
-    } else {
-        bsp.clone()
+    let piece = |from: f64, to: f64| -> Result<BSplineCurve> {
+        let mut out = bsp.clone();
+        let mut span = Extent1d::from_min_max(from, to);
+        out.trim(k, &mut span, TrimMode::Silent)?;
+        Ok(out)
+    };
+    let upper_len = q_hi.distance(bsp.evaluate_point(u_max)?);
+    let lower_len = bsp.evaluate_point(u_min)?.distance(q_lo);
+    let upper_collapses = u_max - hi <= param_tol && upper_len <= tol;
+    let lower_collapses = lo - u_min <= param_tol && lower_len <= tol;
+    let mut joined = match (upper_collapses, lower_collapses) {
+        (false, false) => {
+            let mut upper = piece(hi, u_max)?;
+            let mut lower = piece(u_min, lo)?;
+            upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
+            upper
+        }
+        (false, true) => piece(hi, u_max)?,
+        (true, false) => piece(u_min, lo)?,
+        (true, true) => {
+            if q0.distance(q1) <= tol {
+                return Err(failed(OffsetFailure::Defect {
+                    why: "trim_curve_between_points collapsed a seam-crossing arc to a point",
+                }));
+            }
+            if upper_len >= lower_len {
+                piece(hi, u_max)?
+            } else {
+                piece(u_min, lo)?
+            }
+        }
     };
 
     let j_ivl = joined.natural_interval();
@@ -1883,7 +1906,8 @@ fn reanchor_closed_curve(
 /// (tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
 /// are within `tol` of each other in model units, as for a line; the parameter bound alone
 /// would scale with the parametrisation (on a closed circle's NURB 10 in radius it refused a
-/// span 3 `tol` long at `tol` 1e-5).
+/// span 3 `tol` long at `tol` 1e-5). Each piece of a seam-crossing arc on a closed B-spline is
+/// judged the same way, so that arc is never returned as the loop either.
 ///
 /// # Errors
 ///
@@ -1961,7 +1985,7 @@ pub fn trim_curve_between_points(
         };
         if take_wrap {
             if let CurveKind::BSpline(bsp) = curve.kind() {
-                return trim_closed_bspline_across_seam(k, bsp, ivl, t0, t1, tol);
+                return trim_closed_bspline_across_seam(k, bsp, ivl, (t0, q0), (t1, q1), tol);
             }
         }
     }

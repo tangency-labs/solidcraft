@@ -2223,6 +2223,72 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
             closed.kind()
         );
     }
+
+    // 9. The same short arc across the seam (review of #32958): each piece of it on the closed
+    //    NURB is under the parameter bound, which alone dropped both and returned the loop. Both
+    //    pieces longer than tol are kept, ends exact; a piece within tol is left out (the arc
+    //    ends at the seam, within tol of its point); two pieces each within tol give the longer,
+    //    never the loop. Both directions, on the circle and on its NURB.
+    let on_circle = |turns_of_tol: f64| {
+        let a = turns_of_tol * tol / r;
+        Point3::new(r * det::cos(a), r * det::sin(a), 0.0)
+    };
+    let seam = Point3::new(r, 0.0, 0.0);
+    assert!(
+        closed_nurb
+            .evaluate_point(&k, nurb_ivl.min())
+            .unwrap()
+            .distance(seam)
+            < 1e-9
+    );
+    let param_tol = 1e-6 * (1.0 + nurb_ivl.length());
+    let (t_before, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(-1.5), tol).unwrap();
+    let (t_after, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(1.5), tol).unwrap();
+    assert!(
+        nurb_ivl.max() - t_before <= param_tol,
+        "{t_before} in {nurb_ivl:?}"
+    );
+    assert!(
+        t_after - nurb_ivl.min() <= param_tol,
+        "{t_after} in {nurb_ivl:?}"
+    );
+    // (point before the seam, point after it, how near each end must be, how far from the seam
+    // the arc may go)
+    for (before, after, end_tol, reach) in [
+        (-1.5, 1.5, 1e-9, 1.5),
+        (-0.4, 2.6, 0.4 * tol, 2.6),
+        (-2.6, 0.4, 0.4 * tol, 2.6),
+        (-0.6, 0.6, 0.6 * tol, 0.6),
+    ] {
+        let (p_before, p_after) = (on_circle(before), on_circle(after));
+        for (from, to) in [(p_before, p_after), (p_after, p_before)] {
+            for closed in [&full_circle, &closed_nurb] {
+                let case = format!("{before} to {after} tol, {:?}", closed.kind());
+                let (arc, arc_ivl) = trim_curve_between_points(
+                    &k,
+                    closed,
+                    closed.natural_interval(),
+                    from,
+                    to,
+                    None,
+                    tol,
+                )
+                .unwrap();
+                let at = |s: f64| arc.evaluate_point(&k, arc_ivl.evaluate(s)).unwrap();
+                assert!(at(0.0).distance(from) <= end_tol, "start, {case}");
+                assert!(at(1.0).distance(to) <= end_tol, "end, {case}");
+                for i in 0..=10 {
+                    let q = at(f64::from(i) / 10.0);
+                    assert!(
+                        q.distance(seam) <= reach * tol * (1.0 + 1e-6),
+                        "the seam-crossing arc is the short one, not the loop: {q:?}, {case}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
