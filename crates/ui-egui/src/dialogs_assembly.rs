@@ -3370,7 +3370,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.record();
+                let record = b.body.try_record().map_err(|e| e.to_string())?;
                 let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
                 let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
