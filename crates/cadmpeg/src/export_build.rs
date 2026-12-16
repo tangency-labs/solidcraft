@@ -396,7 +396,13 @@ impl<'a> Builder<'a> {
     /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
     /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
     /// or none. A cylinder is written as the hull, with a warning.
-    fn add_collider(&mut self, b: &ExportBody, body: &BodyId, shape: solidcraft_doc::CollisionShape) -> Result<(), String> {
+    fn add_collider(
+        &mut self,
+        b: &ExportBody,
+        body: &BodyId,
+        shape: solidcraft_doc::CollisionShape,
+        contact: Option<&(String, solidcraft_doc::ContactProperties)>,
+    ) -> Result<(), String> {
         use cadmpeg_ir::physics::{Collider, ColliderShape, PhysicsTarget};
         use solidcraft_doc::CollisionShape as Shape;
         let shape = match shape {
@@ -417,10 +423,28 @@ impl<'a> Builder<'a> {
             target: cadmpeg_ir::references::InstanceTarget::new(PhysicsTarget::Body { body: body.clone() }),
             shape,
             enabled: true,
-            material: None,
+            material: contact.map(|(name, c)| self.physics_material(name, c)).transpose()?,
         };
         self.ir.model.colliders.push(collider);
         Ok(())
+    }
+
+    /// The physics material of material `name` with contact properties `c`, made the first time.
+    fn physics_material(&mut self, name: &str, c: &solidcraft_doc::ContactProperties) -> Result<cadmpeg_ir::ids::PhysicalMaterialId, String> {
+        use cadmpeg_ir::scalar::NonNegativeReal;
+        if let Some(m) = self.ir.model.physical_materials.iter().find(|m| m.name.as_deref() == Some(name)) {
+            return Ok(m.id.clone());
+        }
+        let id: cadmpeg_ir::ids::PhysicalMaterialId = id("physics-material", self.ir.model.physical_materials.len())?;
+        self.ir.model.physical_materials.push(cadmpeg_ir::physics::PhysicalMaterial {
+            id: id.clone(),
+            name: clean(name),
+            density: None,
+            static_friction: NonNegativeReal::new(c.static_friction),
+            dynamic_friction: NonNegativeReal::new(c.dynamic_friction),
+            restitution: NonNegativeReal::new(c.restitution),
+        });
+        Ok(id)
     }
 
     fn add_mass(&mut self, b: &ExportBody, mass: &Option<Result<Option<BodyMass>, String>>, component: u64) {
@@ -756,7 +780,7 @@ impl<'a> Builder<'a> {
                 }
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
-                    self.add_collider(b, &id, part.collision)?;
+                    self.add_collider(b, &id, part.collision, part.contact.as_ref())?;
                 }
                 list.push(id);
             }

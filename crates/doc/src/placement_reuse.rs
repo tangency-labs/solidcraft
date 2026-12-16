@@ -1132,6 +1132,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         edgeless_bodies: _,
         triangle_edge_bodies: _,
         user_materials,
+        material_contacts: _,
         appearances,
         body_components,
         body_offsets,

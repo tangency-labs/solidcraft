@@ -7188,6 +7188,11 @@ pub struct Document {
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
+    /// How each material touches others in a simulation (`material.contact`), by material name,
+    /// built-in or this design's: its friction and restitution. A material not here has none,
+    /// and the simulator uses its own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub material_contacts: std::collections::BTreeMap<String, ContactProperties>,
     /// Appearance colour per body (by body name, sRGB); it overrides the material's look.
     #[serde(default, skip_serializing_if = "crate::appearance::Appearances::is_empty")]
     pub appearances: crate::appearance::Appearances,
@@ -7742,6 +7747,7 @@ impl Document {
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
+            material_contacts: Default::default(),
             appearances: Default::default(),
             favorites: Default::default(),
             canvases: Vec::new(),
@@ -8103,6 +8109,7 @@ impl Document {
             edgeless_bodies,
             triangle_edge_bodies,
             user_materials,
+            material_contacts,
             appearances,
             body_components,
             body_offsets,
@@ -8183,6 +8190,7 @@ impl Document {
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *user_materials == other.user_materials
+            && *material_contacts == other.material_contacts
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
             && *cable_routes == other.cable_routes
@@ -8658,6 +8666,14 @@ impl Document {
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
+    }
+
+    /// The contact properties of the material `body` is made of, with that material's name, when
+    /// it has usable ones (`material.contact`).
+    pub fn body_contact(&self, body: &str) -> Option<(String, ContactProperties)> {
+        let material = self.body_material(body);
+        let (name, contact) = self.material_contacts.iter().find(|(name, _)| name.eq_ignore_ascii_case(&material))?;
+        contact.is_sane().then(|| (name.clone(), *contact))
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {
@@ -10389,6 +10405,29 @@ pub struct UserMaterial {
     /// Candidate engineering data; independent of assigned mass density and optics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_card: Option<crate::physical_material::ValidatedCard>,
+}
+
+/// How a material touches others in a simulation (`material.contact`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContactProperties {
+    /// The friction coefficient before sliding starts.
+    pub static_friction: f64,
+    /// The friction coefficient while sliding.
+    pub dynamic_friction: f64,
+    /// The share of the approach speed a bounce keeps, 0 to 1.
+    #[serde(default)]
+    pub restitution: f64,
+}
+
+impl ContactProperties {
+    /// The largest friction coefficient one can hold.
+    pub const MAX_FRICTION: f64 = 100.0;
+
+    /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    pub fn is_sane(&self) -> bool {
+        let friction = |f: f64| f.is_finite() && (0.0..=Self::MAX_FRICTION).contains(&f);
+        friction(self.static_friction) && friction(self.dynamic_friction) && (0.0..=1.0).contains(&self.restitution)
+    }
 }
 
 /// Bound design-owned definitions consistently in commands and normal file loading.

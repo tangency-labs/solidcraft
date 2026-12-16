@@ -1007,6 +1007,43 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     assert!(line.contains("armature=\"2e-5\""), "{line}");
 }
 
+/// `material.contact` gives a material, built-in or the design's, its friction and restitution;
+/// an OpenUSD physics export writes it once as a physics material bound to the colliders of the
+/// bodies made of it (`material:binding:physics`). Bodies of other materials get none. Out of
+/// range numbers are refused, and `clear` takes it off.
+#[test]
+fn physics_writes_a_materials_contact_as_a_physics_material() {
+    let dir = temp_dir("contact");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let reply = run(&mut s, "material.contact", json!({"material": "steel", "static_friction": 0.8, "dynamic_friction": 0.6, "restitution": 0.1}));
+    assert_eq!(reply["material"], "Steel", "{reply}");
+    for part in ["K1", "T1"] {
+        let body = body_of(&s, part);
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
+    }
+    for bad in [
+        json!({"material": "Steel", "static_friction": -1, "dynamic_friction": 0.5}),
+        json!({"material": "Steel", "static_friction": 1}),
+        json!({"material": "Nothing", "clear": true}),
+    ] {
+        assert!(s.execute("material.contact", &bad).is_err(), "{bad}");
+    }
+    let path = dir.join("leg.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("\"PhysicsMaterialAPI\"").count(), 1, "{text}");
+    // The physics material's prim, wherever the looks put theirs.
+    let at = text.find("\"PhysicsMaterialAPI\"").unwrap();
+    for (line, want) in [("float physics:staticFriction = ", 0.8), ("float physics:dynamicFriction = ", 0.6), ("float physics:restitution = ", 0.1)] {
+        assert!((value_after(&text, at, line)[0] - want).abs() < 1e-6, "{text}");
+    }
+    assert_eq!(text.matches("rel material:binding:physics").count(), 2, "{text}");
+    run(&mut s, "material.contact", json!({"material": "Steel", "clear": true}));
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("PhysicsMaterialAPI"));
+}
+
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
 /// the grounded base is on: here B of one hinge and A of the other.
 #[test]

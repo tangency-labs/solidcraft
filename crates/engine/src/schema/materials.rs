@@ -209,6 +209,45 @@ pub struct MaterialEditParams {
     pub physical_card: Option<Value>,
 }
 
+/// Set how a material, built-in or this design's, touches others in a simulation: its friction
+/// and restitution, or clear them. The OpenUSD physics export writes them as a physics material on
+/// the colliders of the bodies made of it. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MaterialContactParams {
+    /// The material, built-in or this design's.
+    pub material: String,
+    /// The friction coefficient before sliding starts, 0 to 100.
+    #[serde(default)]
+    pub static_friction: Option<f64>,
+    /// The friction coefficient while sliding, 0 to 100.
+    #[serde(default)]
+    pub dynamic_friction: Option<f64>,
+    /// The share of the approach speed a bounce keeps, 0 to 1. Default: 0.
+    #[serde(default)]
+    pub restitution: Option<f64>,
+    /// True clears the material's contact properties. Default: false.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+
+/// A material's contact properties as `material.contact` returns them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MaterialContact {
+    pub static_friction: f64,
+    pub dynamic_friction: f64,
+    pub restitution: f64,
+}
+
+/// What `material.contact` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MaterialContactResult {
+    /// The material's name.
+    pub material: String,
+    /// Its contact properties now; null when cleared.
+    pub contact: Option<MaterialContact>,
+}
+
 /// Read a material, built-in or this design's: its density, default look and physical card,
 /// with the card's check and how its density compares. The design doesn't change.
 #[derive(Debug, Deserialize, JsonSchema)]

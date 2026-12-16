@@ -72,7 +72,8 @@ position drive as a `UsdPhysics` drive limited by the effort, the armature and s
 PhysX joint attributes, and the friction as PhysX's per-axis friction effort; `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
+static and dynamic friction, restitution) has them bound to its collider as a physics material. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.

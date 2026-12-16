@@ -555,6 +555,8 @@ pub struct Part {
     pub mass: Option<Result<Option<BodyMass>, String>>,
     /// What it is to a simulator (`body.collision`).
     pub collision: solidcraft_doc::CollisionShape,
+    /// Its material's name and contact properties, when the material has them.
+    pub contact: Option<(String, solidcraft_doc::ContactProperties)>,
 }
 
 /// A placement of a component in another (or in the design).
