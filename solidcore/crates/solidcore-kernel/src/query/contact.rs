@@ -928,25 +928,49 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     if let Some(scale) = box_union_scale(body_box(k, &a)?, body_box(k, &b)?) {
         for cyl in candidate_separating_cylinders(k, &a, &b, scale)? {
             let overlap = cad_geom::interval::round_up(2.0 * cyl.eps);
-            if body_inside_cylinder(k, &a, &pa, &cyl)? {
+            if body_inside_cylinder(k, &a, &pa, &cyl, None)? {
                 if overlap <= tol && body_outside_cylinder(k, &mut b, &pb, &cyl)? {
                     return Ok((0.0, overlap));
                 }
                 cylinders_a.push(cyl);
             }
-            if body_inside_cylinder(k, &b, &pb, &cyl)? {
+            if body_inside_cylinder(k, &b, &pb, &cyl, None)? {
                 if overlap <= tol && body_outside_cylinder(k, &mut a, &pa, &cyl)? {
                     return Ok((0.0, overlap));
                 }
                 cylinders_b.push(cyl);
             }
+            if let Some(upper) = cylindrical_overlap_bound(k, &a, &pa, &mut b, &pb, &cyl, tol)? {
+                return Ok((0.0, upper));
+            }
+            if let Some(upper) = cylindrical_overlap_bound(k, &b, &pb, &mut a, &pa, &cyl, tol)? {
+                return Ok((0.0, upper));
+            }
         }
     }
     let a_depth = directed_penetration(
-        k, &mut a, &pa, &mut b, &pb, &normals, &cylinders_b, tol, ceiling, 0.0,
+        k,
+        &mut a,
+        &pa,
+        &mut b,
+        &pb,
+        &normals,
+        &cylinders_b,
+        tol,
+        ceiling,
+        0.0,
     )?;
     let b_depth = directed_penetration(
-        k, &mut b, &pb, &mut a, &pa, &normals, &cylinders_a, tol, ceiling, a_depth.0,
+        k,
+        &mut b,
+        &pb,
+        &mut a,
+        &pa,
+        &normals,
+        &cylinders_a,
+        tol,
+        ceiling,
+        a_depth.0,
     )?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
 }
@@ -2012,12 +2036,14 @@ fn candidate_separating_cylinders(
     Ok(cyls)
 }
 
-/// Whether every face of `brep` is certified to lie inside the closed cylinder `r <= cyl.radius + cyl.eps`.
+/// Whether every face lies in the cylinder or the optional axial half-space.
+/// Their union need not be bounded, but its complement is connected and unbounded.
 fn body_inside_cylinder(
     k: &Kernel,
     brep: &Brep,
     prepared: &Prepared,
     cyl: &CylSpec,
+    half_space: Option<(Point3, Vec3, f64)>,
 ) -> Result<bool> {
     let limit = cyl.radius + cyl.eps;
     for fp in &prepared.faces {
@@ -2026,6 +2052,13 @@ fn body_inside_cylinder(
             .is_some_and(|(_, r_max)| r_max <= limit)
         {
             continue;
+        }
+        if let Some((origin, axis, eps)) = half_space {
+            if face_nurbs_max_along(prepared.origin, fp, origin, axis)?
+                .is_some_and(|upper| upper <= eps)
+            {
+                continue;
+            }
         }
         match fp.surface.kind() {
             SurfaceKind::Cone(cone) if cone.is_cylinder() => {
@@ -2107,6 +2140,57 @@ fn body_inside_cylinder(
         }
     }
     Ok(true)
+}
+
+/// Bound the depth between a bored solid and a solid with a shoulder. If the bored
+/// solid stays outside the shaft's cylinder, a point common to both bodies stays
+/// outside it too. Travel parallel to the cylinder axis reaches the exterior of
+/// either body within the overlap of the shoulder and the bored solid's slab.
+fn cylindrical_overlap_bound(
+    k: &Kernel,
+    shaft: &Brep,
+    ps: &Prepared,
+    bore: &mut Brep,
+    pb: &Prepared,
+    cyl: &CylSpec,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let inner = CylSpec {
+        radius: cyl.radius - 3.0 * cyl.eps,
+        ..*cyl
+    };
+    if inner.radius <= 0.0 {
+        return Ok(None);
+    }
+    let Some((lo, hi)) = depth_extent_along(k, bore, pb, cyl.axis)? else {
+        return Ok(None);
+    };
+    for face in &ps.faces {
+        k.check_cancelled("query::contact::penetration")?;
+        let SurfaceKind::Plane(plane) = face.surface.kind() else {
+            continue;
+        };
+        let placement = plane.position();
+        if placement.z_axis() != cyl.axis && placement.z_axis() != -cyl.axis {
+            continue;
+        }
+        let origin = placement.origin();
+        let relative = origin - pb.origin;
+        let coordinate = relative.dot(cyl.axis);
+        let eps = cyl.eps + gamma(32) * (relative.length() + origin.length());
+        for (axis, at, edge) in [(cyl.axis, coordinate, lo), (-cyl.axis, -coordinate, -hi)] {
+            let overlap =
+                cad_geom::interval::round_up(at - edge + eps + gamma(4) * (at.abs() + edge.abs()))
+                    .max(0.0);
+            if overlap <= tol
+                && body_inside_cylinder(k, shaft, ps, &inner, Some((origin, axis, eps)))?
+                && body_outside_cylinder(k, bore, pb, cyl)?
+            {
+                return Ok(Some(overlap));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Minimum distance from the 2D origin `(0, 0)` to line segment `a..b`.
@@ -2305,10 +2389,10 @@ fn analytic_separating_cylinder_certifies_disjoint(
     let cyls = candidate_separating_cylinders(k, a, b, scale)?;
     for cyl in &cyls {
         k.check_cancelled(OP)?;
-        if body_inside_cylinder(k, a, pa, cyl)? && body_outside_cylinder(k, b, pb, cyl)? {
+        if body_inside_cylinder(k, a, pa, cyl, None)? && body_outside_cylinder(k, b, pb, cyl)? {
             return Ok(true);
         }
-        if body_inside_cylinder(k, b, pb, cyl)? && body_outside_cylinder(k, a, pa, cyl)? {
+        if body_inside_cylinder(k, b, pb, cyl, None)? && body_outside_cylinder(k, a, pa, cyl)? {
             return Ok(true);
         }
     }
