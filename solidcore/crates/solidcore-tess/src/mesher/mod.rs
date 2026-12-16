@@ -821,18 +821,7 @@ fn plan_with_stations(
         return Err(e);
     }
     // Edges a bound of their sampling stopped, named with how far their chords lie off them.
-    for (edge, n) in nodes.iter().enumerate() {
-        if let Some((cap, sag, excess)) = n.capped {
-            stats.edges_capped.push(crate::CappedEdge {
-                edge,
-                cap,
-                sag,
-                excess,
-                tol: n.tol,
-                within: sag <= n.tol,
-            });
-        }
-    }
+    stats.edges_capped.extend(nodes.iter().enumerate().filter_map(|(edge, n)| capped_edge(edge, n)));
     plan.edges = nodes
         .into_iter()
         .map(|n| n.points.into_iter().map(kernel::record_vec3).collect())
@@ -2729,6 +2718,15 @@ fn relax_crowded_faces(
 /// The share of a narrow band's width (see [`keep_narrow_faces_open`]) its edges' chords may sag:
 /// half, so the chords of its two sides, each sagging toward the other, can't cross.
 const NARROW_SHARE: f64 = 1.0 / 2.0;
+
+/// Edge `edge` named with the bound that stopped its sampling, if one did: its sag is judged
+/// against the tolerance the edge was sampled to, a narrow band's finer one included (#33085),
+/// never the plan's, which would call a chord within the plan's tolerance but past the edge's
+/// own within.
+fn capped_edge(edge: usize, n: &edges::Nodes) -> Option<crate::CappedEdge> {
+    let (cap, sag, excess) = n.capped?;
+    Some(crate::CappedEdge { edge, cap, sag, excess, tol: n.tol, within: sag <= n.tol })
+}
 
 /// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
 /// [`keep_narrow_faces_open`]). A chord's sag on a small arc grows with the square of its length,

@@ -647,6 +647,19 @@ fn the_spline_coil_keeps_its_triangles() {
 }
 
 
+/// A capped edge sampled to a narrow band's finer tolerance is judged against that tolerance, not
+/// the plan's: a sag of 0.005 mm on an edge sampled to 0.001 mm is past it (#33085 review), though
+/// within a plan tolerance of 0.01 mm. Judged against the plan's it would read as within.
+#[test]
+fn a_capped_edge_is_judged_against_its_own_tolerance() {
+    let n = edges::Nodes { capped: Some((crate::EdgeCap::Depth, 0.005, 5.0)), tol: 0.001, ..Default::default() };
+    let Some(c) = capped_edge(3, &n) else { panic!("a capped edge is named") };
+    assert_eq!((c.edge, c.cap, c.tol), (3, crate::EdgeCap::Depth, 0.001), "{c:?}");
+    assert!(!c.within, "0.005 mm is past the edge's own 0.001 mm: {c:?}");
+    let uncapped = edges::Nodes { tol: 0.001, ..Default::default() };
+    assert!(capped_edge(3, &uncapped).is_none());
+}
+
 mod refusals {
     use crate::fixtures::{fixture, size_of};
     use crate::{MeshTolerance, Result, TessPlan, plan};
