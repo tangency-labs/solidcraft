@@ -2222,7 +2222,7 @@ impl core::fmt::Display for OffsetFailure {
                         kind.name()
                     )?;
                 }
-                write!(f, "), so the faces are moved apart")
+                f.write_str(")")
             }
             Self::ShellLeavesNoCavity { distance } => write!(
                 f,
@@ -3439,6 +3439,40 @@ mod tests {
             // their own, raised where no status was returned
             assert_eq!(o.replaces_upstream_status(), *replaces, "{o:?}");
         }
+    }
+
+    /// A joined offset that could not be closed says what was found and where, and nothing
+    /// more: the constructor builds no body, so the message claims no apart result (a caller
+    /// that moves the faces apart says so with its own result).
+    #[test]
+    fn a_sheet_not_joined_says_what_was_found_and_builds_nothing() {
+        let not_joined = |cause, unextended| OffsetFailure::SheetNotJoined {
+            defect: "CurveOffSheet",
+            stage: "the closedness check (S2)",
+            cause,
+            face: Some(FaceId::from_index(1)),
+            edge: Some(EdgeId::from_index(2)),
+            unextended,
+        };
+        assert_eq!(
+            not_joined(None, None).to_string(),
+            "the joined offset could not be closed at edge 2 of face 1 in the closedness \
+             check (S2) (CurveOffSheet)"
+        );
+        assert_eq!(
+            not_joined(
+                Some(ErrorKind::Failed),
+                Some((ErrorKind::OffsetFolds, "extend"))
+            )
+            .to_string(),
+            format!(
+                "the joined offset could not be closed at edge 2 of face 1 in the closedness \
+                 check (S2) (CurveOffSheet, {}; beside it a face's unmoved copy was not \
+                 extended: extend, {})",
+                ErrorKind::Failed.name(),
+                ErrorKind::OffsetFolds.name()
+            )
+        );
     }
 
     #[test]
