@@ -155,6 +155,7 @@ use crate::query::edge::{
     lamina_side_classify_at_edge, radial_sector_classify_at_edge, radial_sector_of_curve_classify,
     CurveSectorClass, RadialSectorClass,
 };
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg as BrepNotifyArg};
@@ -2003,8 +2004,7 @@ pub fn is_seam_of_surface(
 
 /// Whether `e` joins the face `f` to the face `g` across a seam of one surface: the
 /// first edge use on each lies on it with UV trim midpoints that differ (the test of
-/// [`is_seam_of_surface`], without its closed-surface and shared-surface gates, which the
-/// caller has settled).
+/// [`is_seam_of_surface`], with its closed-surface gate, but over the two named faces).
 ///
 /// # Errors
 ///
@@ -2016,6 +2016,32 @@ pub fn joins_faces_across_a_seam(
     f: FaceId,
     g: FaceId,
 ) -> Result<bool> {
+    // one analytic surface, placement and all, on both faces (not just its equation)
+    let form = |b: &Brep, face: FaceId| -> Result<Option<AnalyticSupport>> {
+        Ok(b.face(face)?.surface.as_ref().and_then(AnalyticSupport::of))
+    };
+    let (sf, sg) = (form(b, f)?, form(b, g)?);
+    if sf.is_none() || sf != sg {
+        return Ok(false);
+    }
+    // the surface must be closed (a plane never is): two flat patches that differ only
+    // in their parameter scales are not a seam
+    let surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| null("joins_faces_across_a_seam: face without surface"))?;
+    let edge_tol = tolerance(b, e)?;
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    if !(surface
+        .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
+        .0
+        || surface
+            .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
+            .0)
+    {
+        return Ok(false);
+    }
     let mut uses = Vec::new();
     for face in [f, g] {
         for eu in edgeuses(b, e, None, None)? {

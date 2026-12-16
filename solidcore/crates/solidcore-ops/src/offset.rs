@@ -42,7 +42,6 @@ use solidcore::offset::thin_features::shell_brep;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
-use solidcore::surface::implicit::{AnalyticSupport, Implicit};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
@@ -503,20 +502,6 @@ fn with_seam_siblings(
             };
             let g = if *x == f { *y } else { *x };
             if g == f || out.contains(&g) || (*x != f && *y != f) {
-                continue;
-            }
-            let same = {
-                let form = |face: FaceId| -> solidcore::Result<Option<Implicit>> {
-                    Ok(b.face(face)?
-                        .surface
-                        .as_ref()
-                        .and_then(AnalyticSupport::of)
-                        .map(|a| a.implicit()))
-                };
-                let (sf, sg) = (form(f)?, form(g)?);
-                sf.is_some() && sf == sg
-            };
-            if !same {
                 continue;
             }
             // the kernel's seam test: the edge joins the surface to itself
