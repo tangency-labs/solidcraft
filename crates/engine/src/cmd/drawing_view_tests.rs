@@ -1657,8 +1657,7 @@ fn a_cylinder_in_iso_has_bounded_rims_and_exact_sides() {
 /// tangent point in one view or another: each side ends where a visible piece of its bottom rim ends
 /// (to 1e-6), and both its ends lie on a rim (within `chord_mm`). With hidden lines, the bottom rim's
 /// hidden half starts at a side's end too. Every view is checked before the test fails, so its
-/// message lists each side that misses. Listed in tests/KNOWN_FAILING_TESTS until `hlr` splits a rim
-/// where a side line touches it (#2455).
+/// message lists each side that misses. `hlr` cuts a rim where a side line touches it (#2455).
 #[test]
 fn a_cylinders_sides_meet_its_rims_from_every_corner() {
     let mut s = Session::default();
@@ -1800,6 +1799,60 @@ fn a_mirrored_body_is_drawn_exact() {
         (centres[0] + centres[1] - 2.0 * point(&v["boundary_mm"]["min"]).x.midpoint(point(&v["boundary_mm"]["max"]).x)).abs() < 1e-9,
         "{centres:?}: {v}"
     );
+}
+
+/// A quarter bend (a circle of diameter 24 whose centre is 40 from the Z axis, revolved a quarter
+/// turn about it) and its mirror image in the plane x = -30 are both drawn by exact hidden lines:
+/// the copy's tube is a torus as the bend's is, not a face only the mesh can draw (#26246). Asked
+/// to certify, the view draws nothing from the mesh.
+#[test]
+fn a_mirrored_bend_is_drawn_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `mirrored-bend-0.64.0.sc` was saved by the released SolidCraft 0.64.0 (`solidcraft-cli run`,
+/// headless) from the design of the test above: the bend's mirror was then a surface of
+/// revolution, not a torus, and the file keeps that result (0.64.0 itself draws it approximate).
+/// Opened now, it is evaluated again and the view is drawn exact (#26246). This does not need the
+/// Mirror's torus salt: the model cache of a build with another evaluation source (any change
+/// under `solidcore/` or the evaluation crates) is `CacheStanding::Stale`, never adopted as the
+/// model, so the whole design is evaluated; `native_cache.rs` `standing`.
+#[test]
+fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-bend-0.64.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `bent-arms-hidden-lines-26246.sc` is the design #26246 was reported on (a swept pipe along a
+/// line and an arc, mirrored and joined, then shelled; saved by 0.54.1): its front and top views
+/// with hidden lines are drawn by hidden lines alone, none from the mesh projection that printed
+/// the hidden edges along the bends solid. The lines are still `approximate` (the shell's
+/// extents come from the display mesh, and some pieces are sampled), so only the provenance is
+/// asserted.
+#[test]
+fn the_reported_bent_arms_draw_no_hidden_edge_from_the_mesh() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bent-arms-hidden-lines-26246.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for view in ["front", "top"] {
+        let v = snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden"}));
+        assert_eq!(v["status"]["provenance"], "hidden_lines", "{view}: {}", v["status"]);
+    }
 }
 
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
