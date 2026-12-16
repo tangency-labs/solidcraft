@@ -8824,6 +8824,67 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
     }
 }
 
+/// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
+/// two full discs and top annulus make five faces. Moving the operands cannot detach the tube
+/// or collapse it onto the bore. A cut the kernel cannot resolve must report a refusal.
+#[test]
+fn a_coaxial_cut_keeps_its_thin_tube_attached_or_is_refused() {
+    all_fixes();
+    let outer_radius = 10_000.0;
+    let half_height = 15_000.0;
+    let cylinder = |center, radius, height| {
+        // `solid.cylinder` extrudes one circle with its seam away from the frame axes.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    for [x, y, z] in [[100_000.0, -200_000.0, 50_000.0], [0.0; 3]] {
+        for wall in [0.0001, 0.00001] {
+            let bore_radius = outer_radius - wall;
+            let stock = cylinder([x, y, z], outer_radius, 2.0 * half_height);
+            let tool = cylinder([x, y, z + half_height], bore_radius, half_height);
+            let at = format!("wall {wall} at [{x}, {y}, {z}]");
+            let cut = match boolean(stock, tool, BooleanOp::Subtract) {
+                Ok(Some(cut)) => cut,
+                Err(Error::Refused { .. } | Error::LoopLeftOpen(_) | Error::NotSolid)
+                    if wall == 0.00001 =>
+                {
+                    continue;
+                }
+                other => panic!("{at}: expected one solid or a typed refusal, got {other:?}"),
+            };
+            assert_eq!(cut.solid_count().unwrap(), 1, "{at}");
+            assert_eq!(cut.counts().unwrap()[0], 5, "{at}");
+            assert!(cut.is_manifold_solid().unwrap(), "{at}");
+            let want_area = TAU
+                * (outer_radius * outer_radius + half_height * (2.0 * outer_radius + bore_radius));
+            let want_volume = PI
+                * half_height
+                * (outer_radius * outer_radius + wall * (outer_radius + bore_radius));
+            assert!(near(cut.area(1e-8).unwrap(), want_area), "{at}");
+            assert!(
+                (volume(&cut) - want_volume).abs() <= 1e-10 * want_volume,
+                "{at}"
+            );
+        }
+    }
+}
+
 /// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
 /// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
 /// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
