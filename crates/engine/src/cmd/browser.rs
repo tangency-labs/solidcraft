@@ -8209,7 +8209,7 @@ mod tests {
         // Roll back so `Pat` is unbuilt, add `"B"` as a source, and set an override on `A (2)` (#4942821809).
         run(&mut s, "timeline.rollback", json!({"position": 2}));
         if let solidcraft_doc::FeatureKind::Pattern { bodies, .. } = &mut s.doc_mut().feature_mut(pat_id).unwrap().kind {
-            bodies.push(solidcraft_doc::BodyRef("B".into()));
+            bodies.push(solidcraft_doc::BodyName::from("B"));
         }
         s.doc_mut().materials.insert("A (2)".into(), "Aluminum".into());
         let st = s.model.state();
