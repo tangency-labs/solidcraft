@@ -507,7 +507,10 @@ pub enum OffsetFailure {
     /// The two met at an angle before the move (a plane moved off a round it was tangent to
     /// is not this: a wall closes that gap). `largest` is how far the plane could move and
     /// still meet the side: the distance from its old place to the side's extent there
-    /// (#18564). Refused before anything changes.
+    /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
+    /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
+    /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
+    /// before their circles there part (solidcraft#29693). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
