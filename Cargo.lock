@@ -7405,6 +7405,13 @@ version = "0.66.0"
 dependencies = [
  "cad-geom",
  "image",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
+ "rquickjs",
  "serde_json",
  "solidcraft-control",
  "solidcraft-engine",

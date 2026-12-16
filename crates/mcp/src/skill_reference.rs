@@ -103,6 +103,12 @@ fn file_of(skill: &'static Skill, file: &str) -> Result<&'static str, String> {
 pub(crate) fn read(args: &Map<String, Value>) -> Result<Value, String> {
     let name = args.get("skill").and_then(Value::as_str).ok_or("`skill` is required and must be a string")?;
     let skill = find(name)?;
+    // SPIKE (RFC #32260): the modelling skill asked for without a file answers with a short index
+    // that sends run_script builds straight to writing the program (every fresh agent read the
+    // 28 KB reference first, about half of all it read).
+    if name == "solidcraft-modeling" && matches!(args.get("file"), None | Some(Value::Null)) {
+        return Ok(Value::String(MODELING_INDEX.into()));
+    }
     let file = match args.get("file") {
         None | Some(Value::Null) => {
             if skill.files.iter().any(|(name, _)| *name == "reference.md") {
@@ -116,3 +122,7 @@ pub(crate) fn read(args: &Map<String, Value>) -> Result<Value, String> {
     };
     file_of(skill, file).map(|text| Value::String(text.into()))
 }
+
+/// SPIKE (RFC #32260): what `skill_reference {skill: "solidcraft-modeling"}` answers without a file:
+/// the TypeScript page (its worked example is checked by the spike's demo).
+const MODELING_INDEX: &str = include_str!("ts/modeling_ts_page.md");

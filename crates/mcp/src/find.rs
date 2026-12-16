@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_LIMIT: usize = 5;
 pub(crate) const MAX_LIMIT: usize = 25;
 /// How much of a command's parameter notes a match carries unless `detail` asks for all of it.
 const DOC_CHARS: usize = 400;
+/// SPIKE: notes longer than this are not sent whole with `detail` (solid.hole's are 11 KB).
+const LONG_DOC: usize = 2500;
 /// Longest query read; the rest is ignored.
 const MAX_QUERY_CHARS: usize = 200;
 /// Most issues one refused `call_command` names.
@@ -81,12 +83,48 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
     }
     let limit = a.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |n| (n as usize).clamp(1, MAX_LIMIT));
     let detail = a.get("detail").and_then(Value::as_bool).unwrap_or(false);
+    // SPIKE (RFC #32260): `params: [names]` gives only those parameters' notes, in full: the
+    // short form an agent needs to use one option of a long command (solid.hole's notes are 11 KB).
+    let only: Option<Vec<String>> =
+        a.get("params").and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect());
     let mut ranked: Vec<(f64, &CommandSpec)> = specs.iter().map(|s| (score(s, &query, &q), *s)).filter(|(s, _)| *s > 0.0).collect();
     // Best first; among equals the shorter id (the plainer command), then the id itself, so the
     // same query always lists the same commands in the same order.
     ranked.sort_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(b.id)));
     let total = ranked.len();
-    let matches: Vec<Value> = ranked.iter().take(limit).map(|(_, spec)| entry(spec, detail)).collect();
+    // A query that is exactly a command id gives that command alone.
+    let exact = ranked.iter().position(|(_, s)| s.id == query.trim());
+    let limit = if exact.is_some() && a.get("limit").is_none() { 1 } else { limit };
+    let chosen: Vec<&CommandSpec> = match exact {
+        Some(i) if limit == 1 => vec![ranked[i].1],
+        _ => ranked.iter().take(limit).map(|(_, s)| *s).collect(),
+    };
+    let matches: Vec<Value> = chosen
+        .into_iter()
+        .map(|spec| {
+            let mut e = entry(spec, detail);
+            // SPIKE (RFC #32260): full notes longer than this come back as their start plus the
+            // parameter names, asking for the ones needed (`params`), unless `full: true`.
+            let full = a.get("full").and_then(Value::as_bool).unwrap_or(false);
+            if detail && only.is_none() && !full && spec.params.chars().count() > LONG_DOC {
+                e["doc"] = json!(clip(spec.params, DOC_CHARS * 2));
+                e["parameters"] = json!(all_param_names(spec.params));
+                e["more"] = json!(format!(
+                    "{} chars of notes: ask for the ones you need, find_commands {{\"query\": \"{}\", \"params\": [names]}} (or \"full\": true for all)",
+                    spec.params.chars().count(),
+                    spec.id
+                ));
+            }
+            if let Some(names) = &only {
+                let (notes, missing) = param_notes(spec.params, names);
+                e["doc"] = json!(notes);
+                if !missing.is_empty() {
+                    e["params_missing"] = json!(missing);
+                }
+            }
+            e
+        })
+        .collect();
     let mut reply = json!({"matches": matches, "total": total});
     if q.iter().any(|w| PICTURE_WORDS.contains(&w.as_str())) {
         reply["screenshot"] = json!(PICTURE_HINT);
@@ -116,6 +154,118 @@ fn entry(spec: &CommandSpec, detail: bool) -> Value {
         e["doc"] = json!(if detail { spec.params.to_string() } else { clip(spec.params, DOC_CHARS) });
     }
     e
+}
+
+/// The parts of a command's parameter notes that describe `names`: the notes split at `; `
+/// outside brackets, each part kept when a name it starts with (before its `:`) is asked for.
+fn param_notes(params: &str, names: &[String]) -> (String, Vec<String>) {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    let bytes = params.as_bytes();
+    for (i, c) in params.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth <= 0 && bytes.get(i + 1) == Some(&b' ') => {
+                parts.push(&params[start..i]);
+                start = i + 2;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    let mut found = vec![false; names.len()];
+    let mut out = Vec::new();
+    for part in parts {
+        let keys = part_keys(part);
+        let mut hit = false;
+        for (i, n) in names.iter().enumerate() {
+            if keys.iter().any(|k| k == n) {
+                found[i] = true;
+                hit = true;
+            }
+        }
+        if hit {
+            out.push(part.trim());
+        }
+    }
+    let missing = names.iter().zip(found).filter(|(_, f)| !f).map(|(n, _)| n.clone()).collect();
+    (out.join("; "), missing)
+}
+
+/// Every parameter name the notes define, in order, once each.
+fn all_param_names(params: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in split_parts(params) {
+        for k in part_keys(part) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// The notes split at `; ` outside brackets.
+fn split_parts(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    let bytes = params.as_bytes();
+    for (i, c) in params.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth <= 0 && bytes.get(i + 1) == Some(&b' ') => {
+                parts.push(&params[start..i]);
+                start = i + 2;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
+}
+
+/// The parameter names a part of the notes defines: outside brackets, the names before its
+/// first `:` (`a, b?`, `diameter | thread`) and every later `name:` or `name?:` (`| clearance: "M6"`).
+fn part_keys(part: &str) -> Vec<String> {
+    let mut top = String::new();
+    let mut depth = 0i32;
+    for c in part.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if depth <= 0 => top.push(c),
+            _ => {}
+        }
+    }
+    let word = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !w.is_empty();
+    let mut keys: Vec<String> = Vec::new();
+    let lead = top.split(':').next().unwrap_or_default();
+    for w in lead.split(|c: char| c == '|' || c == ',' || c.is_whitespace()) {
+        let w = w.trim_end_matches('?');
+        if word(w) {
+            keys.push(w.to_owned());
+        }
+    }
+    let chars: Vec<char> = top.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] != ':' {
+            continue;
+        }
+        let mut j = i;
+        if j > 0 && chars[j - 1] == '?' {
+            j -= 1;
+        }
+        let mut k = j;
+        while k > 0 && (chars[k - 1].is_ascii_alphanumeric() || chars[k - 1] == '_') {
+            k -= 1;
+        }
+        if k < j {
+            keys.push(chars[k..j].iter().collect());
+        }
+    }
+    keys
 }
 
 /// `s` cut to at most `n` characters, with an ellipsis when cut.

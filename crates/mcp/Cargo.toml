@@ -19,6 +19,14 @@ solidcraft-engine = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 serde_json = { workspace = true }
+# SPIKE (RFC #32260): the TypeScript runtime, as the code-mode eval's host had it.
+rquickjs = { version = "=0.15.0" }
+oxc_allocator = "=0.161.0"
+oxc_ast = "=0.161.0"
+oxc_ast_visit = "=0.161.0"
+oxc_parser = "=0.161.0"
+oxc_span = "=0.161.0"
+oxc_syntax = "=0.161.0"
 
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no

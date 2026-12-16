@@ -40,6 +40,8 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "pending",
     "preferences",
     "quit_app",
+    "run_script",
+    "model_as_code",
     "running",
     "screenshot",
     "skill_reference",

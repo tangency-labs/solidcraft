@@ -237,7 +237,9 @@ fn say_own_tab_gone(result: &mut Value, own_args: Option<&Value>) {
 const INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD app, and these tools drive it: when its window is \
 open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
 with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
-Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
+Code: `run_script` runs a TypeScript program inside SolidCraft that builds, measures and checks in one call; \
+its description is a complete reference for its verbs and the common commands, and `model_as_code` reads a design back as that code. \
+Start: write the run_script program straight away from its description; it lists every verb and command a part like a plate, bracket or housing needs. Only for other commands, `find_commands` or the modelling skill (skill_reference) has the details (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
 Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \

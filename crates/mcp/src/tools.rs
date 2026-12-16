@@ -87,8 +87,19 @@ fn default_word(step_mode: bool) -> &'static str {
 /// and call pair, which reach every command, and the session tools an agent uses on most calls,
 /// `screenshot` among them: an agent asked for a picture of the design must see this server's own
 /// tool, or it reaches for another server's. The others still answer when called by name, and `--all-tools` lists them.
-pub const CORE_TOOLS: &[&str] =
-    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"];
+pub const CORE_TOOLS: &[&str] = &[
+    "find_commands",
+    "call_command",
+    "batch",
+    "run_script",
+    "model_as_code",
+    "inspect_design",
+    "measure",
+    "body_topology",
+    "screenshot",
+    "pending",
+    "skill_reference",
+];
 
 /// External-client tools for driving the desktop app's built-in per-tab Assistant.
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
@@ -164,7 +175,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "query": string("Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\""),
                     "limit": {"type": "integer", "minimum": 1, "maximum": crate::find::MAX_LIMIT, "description": "At most this many matches (default 5)"},
-                    "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false)"},
+                    "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false); notes over 2,500 characters come back as their start and the parameter names, to ask for with `params`"},
+                    "full": {"type": "boolean", "description": "With detail: all of the notes however long (default false)"},
+                    "params": {"type": "array", "items": {"type": "string"}, "description": "Only these parameters' notes, in full (e.g. [\"clearance\", \"head\"]): the short way to look up one option of a long command. A query that is exactly a command id gives that command alone"},
                 }),
                 &["query"],
             ),
@@ -270,6 +283,23 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::Files,
         ),
+        // SPIKE (RFC #32260): TypeScript run_script and model_as_code.
+        tool(
+            "run_script",
+            "Run a TypeScript script",
+            crate::ts::RUN_SCRIPT_DESCRIPTION,
+            object(
+                json!({
+                    "code": string("The TypeScript script"),
+                    "rollback": {"type": "boolean", "description": "Put the design back where it started when the script fails (default true)"},
+                    "report": {"type": "boolean", "description": "Add `report`: what the script changed, as batch's `report` (default false)"},
+                    "allow_failing": {"type": "boolean", "description": "Keep a script that went through but left features failing (default false: it rolls back and names them)"},
+                }),
+                &["code"],
+            ),
+            Effect::Files,
+        ),
+        tool("model_as_code", "Read the model as code", crate::ts::MODEL_AS_CODE_DESCRIPTION, object(json!({}), &[]), Effect::ReadOnly),
         inspect_design_tool(opts),
         tool(
             "measure",
@@ -804,7 +834,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "skill_reference",
             "Skill reference",
-            "Read a document of SolidCraft's bundled agent skills (solidcraft-modeling, solidcraft-mechanisms, \
+            "Not needed to build with run_script, whose description lists its verbs and the common commands. Read a document of SolidCraft's bundled agent skills (solidcraft-modeling, solidcraft-mechanisms, \
              solidcraft-editing, solidcraft-checking, solidcraft-reporting, solidcraft-sheetmetal) from the copy built into SolidCraft. \
              `file` defaults to reference.md, or SKILL.md for skills without reference.md; each skill also has SKILL.md. \
              Unknown skills or files are refused with the available ones.",
@@ -835,6 +865,8 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
         "call_command"
             | "execute"
             | "batch"
+            | "run_script"
+            | "model_as_code"
             | "inspect_design"
             | "measure"
             | "body_topology"
@@ -1226,7 +1258,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
                 opts,
             );
         }
-        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let target =
+            if matches!(name, "batch" | "run_script" | "model_as_code") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
@@ -1262,6 +1295,8 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "screenshot" => return screenshot(b, a),
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
+        "run_script" => return crate::ts::run_script(b, a, opts, ctx),
+        "model_as_code" => return crate::ts::model_as_code(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
@@ -1546,7 +1581,7 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params})).map_err(|error| command_error(command, error))
 }
 
@@ -2259,6 +2294,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
+        "run_script" | "model_as_code" => Err("`run_script` and `model_as_code` are tools, not commands: call them on their own".into()),
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),
@@ -2312,6 +2348,8 @@ fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
 
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
+    "model_as_code",
+    "run_script",
     "agent_cursor",
     "assistant_list",
     "assistant_read",
@@ -2598,7 +2636,7 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 }
 
 /// How a failed batch goes back to where it started.
-enum Undo {
+pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
     Checkpoint(u64),
     /// An app without checkpoints: undo as many steps as the batch added (wrong once the undo
@@ -2608,7 +2646,7 @@ enum Undo {
 }
 
 impl Undo {
-    fn begin(b: &mut dyn Backend) -> Undo {
+    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
         match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
@@ -2618,7 +2656,7 @@ impl Undo {
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
     /// for (#3242).
-    fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
             Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
                 Ok(_) => (true, steps as u64),
@@ -2641,7 +2679,7 @@ impl Undo {
     }
 
     /// The batch went through: forget the checkpoint.
-    fn finish(self, b: &mut dyn Backend) {
+    pub(crate) fn finish(self, b: &mut dyn Backend) {
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
         }

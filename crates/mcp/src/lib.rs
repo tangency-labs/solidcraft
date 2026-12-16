@@ -25,6 +25,8 @@ mod skill_reference;
 mod step_delta;
 mod step_log;
 mod tools;
+/// SPIKE (RFC #32260): TypeScript run_script and model_as_code.
+mod ts;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Auto;
