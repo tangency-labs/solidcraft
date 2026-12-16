@@ -115,7 +115,7 @@ pub struct Exported {
 pub struct Header {
     /// Part number for a single-part export; empty uses the product name.
     pub part_number: String,
-    /// Revision for a single-part export; empty means unspecified.
+    /// Revision in `PRODUCT_DEFINITION_FORMATION.id` for a single-part export; empty means unspecified.
     pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
@@ -386,6 +386,14 @@ pub fn products_with_face_names(
         let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(&p.revision), s(""), r(prod)]);
         let d = w.add_distinct("PRODUCT_DEFINITION", &[s("design"), s(""), r(pdf), r(pdctx)]);
         let pds = w.add_distinct("PRODUCT_DEFINITION_SHAPE", &[s(""), s(""), r(d)]);
+        // A named property distinguishes an explicit identifier such as BODY-1 from a
+        // generated display name used as PRODUCT.id when no part number was supplied.
+        if !p.part_number.is_empty() {
+            let property = w.add_distinct("PROPERTY_DEFINITION", &[s("part_number"), s(""), r(d)]);
+            let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(""), s(&p.part_number)]);
+            let rep = w.add_distinct("REPRESENTATION", &[s(""), refs(&[item]), r(ctx)]);
+            w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(property), r(rep)]);
+        }
         let mut items = vec![origin];
         items.extend(placements.get(pi).into_iter().flatten().copied());
         let srep = w.add_distinct("SHAPE_REPRESENTATION", &[s(&name), refs(&items), r(ctx)]);

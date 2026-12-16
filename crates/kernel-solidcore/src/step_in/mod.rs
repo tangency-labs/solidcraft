@@ -1595,13 +1595,13 @@ impl Reader {
             props.insert(key, value);
         }
         let part_number = [
-            fields.product_id.as_str(),
-            props.get("part_number").map(String::as_str).unwrap_or(""),
-            props.get("drawing_number").map(String::as_str).unwrap_or(""),
+            (fields.product_id.as_str(), false),
+            (props.get("part_number").map(String::as_str).unwrap_or(""), true),
+            (props.get("drawing_number").map(String::as_str).unwrap_or(""), true),
         ]
         .into_iter()
-        .find(|v| usable_identifier(v) && metadata_text_ok(v))
-        .map(str::to_string);
+        .find(|(v, explicit)| !placeholder_identifier(v) && (*explicit || !generic_name(v)) && metadata_text_ok(v))
+        .map(|(v, _)| v.to_string());
         let description = [
             fields.pd_description.as_str(),
             fields.product_description.as_str(),
@@ -1953,14 +1953,14 @@ fn usable(text: &str) -> bool {
 fn placeholder_identifier(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    generic_name(n)
+    n.is_empty()
         || lower.contains("step translator")
         || lower.contains("step processor")
         || ["none", "unknown", "any"].iter().any(|v| n.eq_ignore_ascii_case(v))
 }
 
 fn usable_identifier(text: &str) -> bool {
-    !placeholder_identifier(text)
+    !generic_name(text) && !placeholder_identifier(text)
 }
 
 /// A metadata text: at most [`METADATA_MAX_TEXT_BYTES`], with line breaks and tabs but no other

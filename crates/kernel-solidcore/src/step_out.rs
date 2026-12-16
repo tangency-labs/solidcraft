@@ -1259,3 +1259,43 @@ fn step_single_part_metadata_roundtrip() {
     assert_eq!(imported.tree[0].metadata.part_number, "PN-P-001");
     assert_eq!(imported.tree[0].metadata.revision, "B");
 }
+
+#[cfg(test)]
+#[test]
+fn step_metadata_identifiers_survive_generated_names_and_whitespace() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    // Metadata is text: the expected values are the supplied identifiers, character for character.
+    for (part_number, revision, expected) in
+        [("BODY-1", "B", "BODY-1"), ("Solid-42", "2", "Solid-42"), ("AB\t12", "B\n2\r3", "AB\t12"), ("", "", ""), ("UNKNOWN", "ANY", "")]
+    {
+        let header = StepHeader { part_number: part_number.into(), revision: revision.into(), ..Default::default() };
+        let text = step_export_bodies(&[ExportBody { name: "Body 1".into(), body: &body, color: None }], &header).unwrap();
+        let imported = crate::step_import(&text).unwrap();
+        assert_eq!(imported.tree[0].metadata.part_number, expected);
+        assert_eq!(imported.tree[0].metadata.revision, if revision == "ANY" { "" } else { revision });
+
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let products = [
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Body 1".into(),
+                bodies: vec![],
+                children: vec![(1, identity, "child".into())],
+            },
+            ExportProduct {
+                part_number: part_number.into(),
+                revision: revision.into(),
+                name: "Body 1".into(),
+                bodies: vec![ExportBody { name: "Body 1".into(), body: &body, color: None }],
+                children: vec![],
+            },
+        ];
+        let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+        let imported = crate::step_import(&text).unwrap();
+        assert_eq!(imported.tree[0].metadata.part_number, "");
+        let child = &imported.tree[0].children[0];
+        assert_eq!(child.metadata.part_number, expected);
+        assert_eq!(child.metadata.revision, if revision == "ANY" { "" } else { revision });
+    }
+}
