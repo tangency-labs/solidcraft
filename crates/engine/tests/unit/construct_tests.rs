@@ -3000,7 +3000,6 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
 }
 
-
 /// A pick 0.01 mm below the rim is on the seam, whose endpoints are z=0 and z=20.
 #[test]
 fn seam_near_rim_keeps_its_path_and_straight_axis() {
@@ -3030,7 +3029,6 @@ fn seam_near_rim_keeps_its_path_and_straight_axis() {
     cold.refresh();
     check(&cold);
 }
-
 
 #[test]
 fn recovered_half_rim_centre_follows_its_moved_body() {
