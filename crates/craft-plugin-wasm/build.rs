@@ -134,6 +134,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .replace("panel_ui as wit", "panel_v2_ui as wit")
         .replace("panel_bindings::PanelPlugin", "panel_v2_bindings::PanelPluginV2")
         .replace("panel_provider!", "panel_v2_provider!")
+        // `State` is one type for both ABIs, so its own helper method needs a name per ABI.
+        .replace("fn panel(&mut self", "fn panel_v2(&mut self")
+        .replace("self.panel(", "self.panel_v2(")
         .replace("enabled: None", "enabled: value.enabled.map(|enabled| match enabled { wit::BindableBool::Literal(flag) => model::BindableBool::Literal(flag), wit::BindableBool::Bind(bind) => model::BindableBool::Binding { bind } })");
     let start = adapter.find("pub(super) fn enabled").ok_or("missing UI helpers")?;
     let end = adapter.find("fn value(").ok_or("missing UI conversion")?;
