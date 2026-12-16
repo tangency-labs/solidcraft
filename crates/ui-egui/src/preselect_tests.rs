@@ -1925,7 +1925,7 @@ fn press_pull_on_a_blend_face_puts_the_arrow_on_the_clicked_edge() {
         };
         let mut h = crate::scenario::Harness::new();
         let face = setup(&mut h);
-        h.app.session.selection = vec![face];
+        h.app.session.selection = vec![face.clone()];
         h.step(&json!({"start": "solid.press_pull"})).unwrap();
         arrow_near(&mut h, clicked, first, "picked first");
         // No click to go by: the feature's first edge, as before.
@@ -1933,6 +1933,16 @@ fn press_pull_on_a_blend_face_puts_the_arrow_on_the_clicked_edge() {
         crate::dialogs::cancel(&mut h.app);
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
         arrow_near(&mut h, first, clicked, "from the history");
+        // The face right-clicked in the view, then Edit Feature: the edge of that face, as Press
+        // Pull puts it, since the first edge can be out of view (#32697).
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        h.app.session.selection = vec![face];
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        let edit = items.iter().find(|i| i.id == "ui.editFeature").unwrap_or_else(|| panic!("{body}: no Edit Feature on the face's menu"));
+        assert!(edit.enabled, "{body}: Edit Feature is off on the face's menu");
+        crate::context_menu::run_item(&mut h.app, edit, egui::pos2(0.0, 0.0));
+        arrow_near(&mut h, clicked, first, "right-clicked, Edit Feature");
 
         let mut h = crate::scenario::Harness::new();
         let face = setup(&mut h);
