@@ -643,8 +643,17 @@ mod tests {
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
+            fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+                Some(Ok(true))
+            }
         }
         let held = Body::held(Arc::new(Refuses));
+        // Deriving the contact reach needs a size. An unavailable record must
+        // be reported on the first attempt as well as on later calls.
+        for _ in 0..2 {
+            let contact = held.meets(&held);
+            assert!(contact.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{contact:?}");
+        }
         assert!(held.record().faces.is_empty());
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);

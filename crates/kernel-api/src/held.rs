@@ -871,6 +871,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Certified contact between two bodies held by this kernel. They meet if they share
+    /// material or their boundaries come within `tol`, a finite positive length.
+    /// [`BackendError::ContactUndecided`] reports an undecided contact. `None` lets the router
+    /// ask on the exchanged records.
+    fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Whether this body and `other` (both this kernel's) share no interior volume, certified:
     /// `Some(true)` apart or touching flush with no overlap, `Some(false)` an overlap proved,
     /// `None` undecided. What an interference or clearance check asks of each pair of parts.
