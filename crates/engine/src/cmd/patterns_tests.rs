@@ -11456,6 +11456,35 @@ fn delete_face_copies_on_split_sides_saved_by_0_63_0_say_they_came_out_different
     assert!(rel(rebuilt, 4000.0) < 1e-9 && faces == 6, "{rebuilt} in {faces} faces");
 }
 
+/// `chamfer-copies-nearest-edges-0.65.0.sc` was saved by SolidCraft 0.65.0: a 120 x 40 x 4 plate with
+/// six 10 x 20 slots at a 16 mm pitch, a 1 mm chamfer around the first slot, and three copies of that
+/// chamfer at a 20 mm pitch, which 0.65.0 cut on whichever edges were nearest (42 faces). Opened now,
+/// the rebuild says the plate came out differently and keeps it as saved, and Undo shows it rebuilt
+/// with both copies skipped: 6 + 6 x 4 + 4 = 34 faces. The area is the slotted plate's 9920 mm^2, less
+/// the 64 mm^2 the chamfer takes off the top and the 60 mm^2 off the slot's walls, plus the bevel's
+/// sqrt(2) x 64 mm^2 (the slot's perimeter 60 + 8 t over t from 0 to 1).
+#[test]
+fn chamfer_pattern_copies_saved_by_0_65_0_on_the_nearest_edges_say_they_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-copies-nearest-edges-0.65.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(saved, 9820.700576850886) < 1e-9 && faces == 42, "shown as 0.65.0 saved it at first: {saved} in {faces} faces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    let (kept, faces) = area_and_faces(&opened, "Plate");
+    assert!(rel(kept, 9820.700576850886) < 1e-9 && faces == 42, "kept as saved: {kept} in {faces} faces");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, faces) = area_and_faces(&opened, "Plate");
+    let expected = 9920.0 - 64.0 - 60.0 + 64.0 * 2.0_f64.sqrt();
+    assert!(rel(rebuilt, expected) < 1e-9 && faces == 34, "{rebuilt} in {faces} faces, expected {expected}");
+    let copies = opened.doc.features.last().unwrap().id;
+    let warning = opened.model.result(copies).unwrap().warning.clone().unwrap_or_default();
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+}
+
 /// A grounded `Frame`, a `Plate` on a slider joint `Rail` along X, and a `Shaft` part whose first
 /// placement stands free while its second, 200 mm higher, is joined rigidly to the plate. Returns
 /// the plate's placement, the shaft's component and its two placements.
