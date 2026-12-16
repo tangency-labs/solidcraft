@@ -16,18 +16,6 @@ pub fn area_and_signed_volume6([a, b, c]: [Vec3; 3], origin: Vec3) -> (f64, f64)
     )
 }
 
-/// Centroid of the largest triangle, choosing the last on equal areas as
-/// `Iterator::max_by` does. Used for an interior pick on a planar mesh facet.
-#[must_use]
-pub fn largest_triangle_centroid(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Option<Vec3> {
-    triangles
-        .into_iter()
-        .max_by(|[a, b, c], [x, y, z]| {
-            ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len()))
-        })
-        .map(|[a, b, c]| (a + b + c) / 3.0)
-}
-
 type Packed = [f32; 3];
 
 fn sub(a: Packed, b: Packed) -> Packed {
@@ -147,19 +135,6 @@ mod tests {
 
     fn widen(p: Packed) -> Vec3 {
         Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
-    }
-
-    #[test]
-    fn largest_triangle_centroid_uses_area_and_handles_empty_input() {
-        // Right triangles with areas 1/2 and 9/2; the latter's centroid
-        // is the arithmetic mean of (0,0,0), (3,0,0), and (0,3,0).
-        let small = [Vec3::ZERO, Vec3::X, Vec3::Y];
-        let large = [Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 3.0];
-        assert_eq!(
-            largest_triangle_centroid([small, large]),
-            Some(Vec3::new(1.0, 1.0, 0.0))
-        );
-        assert_eq!(largest_triangle_centroid([]), None);
     }
 
     #[test]
