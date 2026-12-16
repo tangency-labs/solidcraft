@@ -25,14 +25,14 @@ use crate::geom::certified::unit;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
-use crate::sweep::api_brep::create_linear_sweep;
+use crate::sweep::api_brep::{create_linear_sweep, create_linear_sweep_to_cap};
 use crate::topology::Brep;
 
 const OP: &str = "prism::extrude::extrude_region";
 
 /// The solid of `region` (in `frame`'s coordinates) from level `lo` to level `hi` above the
-/// frame: its loops' curves placed at the level nearer the frame ([`curve_on_frame`])
-/// and swept to the other level, capped at both ends.
+/// frame: its loops' curves placed at `lo` ([`curve_on_frame`]) and swept along
+/// the normal to `hi`, capped at both ends.
 ///
 /// # Errors
 ///
@@ -50,21 +50,26 @@ pub fn extrude_region(
             "levels not finite and increasing",
         ));
     }
-    // Anchor the nearer endpoint: starting at lo for [-reach, 0] would
-    // reconstruct the frame cap as (origin - reach * n) + reach * n,
-    // losing a thin cut's offset to rounding at the artificial reach.
-    // Both choices sweep the same interval; the nearer cap now incurs only
-    // origin + level * n rounding, independent of the other cap's distance.
-    let reverse = hi.abs() < lo.abs();
-    let base = if reverse { hi } else { lo };
     let curves = region
         .loops()
         .flat_map(|lp| &lp.segs)
-        .map(|s| curve_on_frame(k, frame, base, s))
+        .map(|s| curve_on_frame(k, frame, lo, s))
         .collect::<Result<Vec<_>>>()?;
-    let refs: Vec<_> = curves.iter().map(Some).collect();
     let (_, _, _, n) = axes(frame);
-    create_linear_sweep(k, &refs, if reverse { -n } else { n }, hi - lo, true)
+    if hi.abs() < lo.abs() {
+        // Place the near cap directly, rather than recovering it by subtracting
+        // and adding the distant start level. Keep the sweep direction and face
+        // order: saved face references and section-segment names depend on them.
+        let end_curves = region
+            .loops()
+            .flat_map(|lp| &lp.segs)
+            .map(|s| curve_on_frame(k, frame, hi, s))
+            .collect::<Result<Vec<_>>>()?;
+        create_linear_sweep_to_cap(k, (curves, end_curves), n, hi - lo)
+    } else {
+        let refs: Vec<_> = curves.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, n, hi - lo, true)
+    }
 }
 
 /// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude with

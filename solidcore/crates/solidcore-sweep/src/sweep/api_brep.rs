@@ -227,6 +227,27 @@ pub fn create_linear_sweep(
     })
 }
 
+/// A linear sweep with its far cap placed independently of the start cap.
+/// Both profiles describe the same loops, translated by `sweep_dir * sweep_dist`.
+/// This retains the ordinary sweep's topology order without subtracting and adding
+/// a distant start level to recover a nearby end level.
+pub(crate) fn create_linear_sweep_to_cap(
+    k: &mut Kernel,
+    profiles: (Vec<Curve>, Vec<Curve>),
+    sweep_dir: Vec3,
+    sweep_dist: f64,
+) -> Result<Brep> {
+    build(k, |pc, model| {
+        pc.create_linear_sweep_between_profiles(
+            model,
+            PrimitiveModel::MAIN,
+            profiles,
+            sweep_dir,
+            sweep_dist,
+        )
+    })
+}
+
 /// The solid swept by revolving `curves_to_sweep` about the axis through `base_pt`
 /// along `axis` by `angle_deg` degrees (`SmApiCreateRotationalSweep`): one
 /// repetition, capped at both ends with `cap_ends`. The caller's curves are copied,
