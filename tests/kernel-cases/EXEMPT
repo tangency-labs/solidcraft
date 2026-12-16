@@ -477,6 +477,7 @@ parameters.move                   parameter bookkeeping; a value change that reb
 parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parts.hole_size                   a read-only size for a hole in a family, tested in crates/engine/src/cmd/parts.rs
 parts.library                     a listing of the parts library
 parts.seats                       read-only bore seat frames from the current model
 plugin.check                      plugins: checks a package's manifest and component without running it, no geometry; crates/engine/src/plugin/tests.rs
