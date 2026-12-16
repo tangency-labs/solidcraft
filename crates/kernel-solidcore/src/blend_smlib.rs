@@ -577,9 +577,10 @@ mod imp {
     }
 
     /// The body's vertex nearest each point, within the pick tolerance: of the vertices that end
-    /// its edges (a cone's apex or a sphere's pole names no corner), at its own position in the
-    /// B-rep ([`Body::vertex_point`], which asks the kernel holding a held body). These are the
-    /// points solidcore's mesh puts at its edges' ends; no mesh is made to find them.
+    /// its edges (one held alone in a face's one-vertex loop names no corner), at its own
+    /// position in the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body).
+    /// These are the points solidcore's mesh puts at its edges' ends; no mesh is made to find
+    /// them.
     pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
         let topology = body.topology();
         let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
