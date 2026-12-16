@@ -4452,12 +4452,7 @@ fn holds_unsettled_expressions(d: &Document, top: u64, link: &DesignLink) -> boo
         })
 }
 
-/// A design saved with such links shows the values the linked designs give them when it opens,
-/// not only after Update Links: the links that hold expressions and whose source file is still the
-/// one the link last read are read again here, as Update Links reads them. A link whose file
-/// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
-/// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
+/// Why a link is left for Update Links while [`settle_old_links`] reads it: a design it links to changed.
 const SETTLE_NESTED_CHANGED: &str = "nested linked design changed while settling";
 
 #[cfg(test)]
@@ -4478,6 +4473,12 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
     run()
 }
 
+/// A design saved with such links shows the values the linked designs give them when it opens,
+/// not only after Update Links: the links that hold expressions and whose source file is still the
+/// one the link last read are read again here, as Update Links reads them. A link whose file
+/// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
+/// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
+/// as the linked designs say.
 pub(super) fn settle_old_links(s: &mut Session) {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
