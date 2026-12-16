@@ -738,6 +738,14 @@ pub fn delete_faces(_body: &Body, _faces: &[usize]) -> Result<Body> {
     refused("delete faces")
 }
 
+/// Run `run` (a [`delete_faces`] or a grown Delete Face) knowing the bodies before earlier
+/// features: the stub build has no kernel to undo a later round with them, so it runs `run` as it
+/// is, and the deletes in it refuse.
+pub fn knowing_earlier_bodies<R>(before: Vec<Option<(usize, Body)>>, run: impl FnOnce() -> R) -> R {
+    let _ = before;
+    run()
+}
+
 /// The dome of `height` on face `face` of `b` (a face index of the body's record): `shape` is
 /// the cap's shape, and `reverse` would cut it into the body (refused until it is built).
 ///
