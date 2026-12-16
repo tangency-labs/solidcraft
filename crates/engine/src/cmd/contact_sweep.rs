@@ -2,9 +2,10 @@
 //! continuous collision detection. A joint drive decides on the exact bodies whether they pass
 //! into each other at a sample ([`ContactGeometry::overlaps`]) and closes in on where they first
 //! touch through placements known to be clear ([`ContactGeometry::gap`]), flat parts such as plates
-//! and pins on their outlines ([`solidcraft_feature_contact`]); gaps and interference
-//! depths are measured on the bodies' contact meshes.
+//! and pins on their outlines ([`solidcraft_feature_contact`]). Interference depth reads the
+//! exact bodies. The gap report still measures the bodies' contact meshes.
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::body_values::Penetration;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -261,8 +262,8 @@ pub(super) struct ContactGeometry {
 
 /// How deep two bodies (by index) were last measured passing into each other, with the frames
 /// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
-/// the same meshes, and the measure would give the same answer again.
-type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, Option<f64>)>>;
+/// the same solids and give the same answer again.
+type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, Option<f64>, usize)>>;
 
 /// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
 /// a pair asks for it: most pairs are apart by their boxes alone, and their meshes are not placed.
@@ -1003,55 +1004,43 @@ impl ContactGeometry {
     /// as it was then (a part held still while another moves): its work is counted all the same.
     fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize) -> Result<Option<f64>> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
-        let (Some(ba), Some(bb), Some(fa), Some(fb), Some(ra), Some(rb)) =
-            (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b), placed.reach.get(*a), placed.reach.get(*b))
+        let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b))
         else {
             return Err(limit("invalid contact geometry pair"));
         };
         let tol = 1e-4 * ba.size.max(bb.size).max(1.0);
-        // Apart whatever the meshes' own boxes are: no mesh is placed for it.
-        if super::boxes_apart(ra, rb, tol) {
-            return Ok(None);
-        }
-        // The same answer, not a nearby one: the boxes' test below and `mesh_overlap` read only the
-        // two placed meshes and `tol`. The meshes are this geometry's own (which never change) placed
-        // by the frames, so frames the same to the bit place them the same to the bit, and `tol` is
-        // the bodies'. Only a pair past the boxes' test is remembered.
-        let known =
-            self.measured.try_borrow().ok().and_then(|m| m.get(&(*a, *b)).filter(|(xa, xb, _)| same_bits(xa, fa) && same_bits(xb, fb)).map(|k| k.2));
-        if known.is_none() {
-            let (Some((_, aabb)), Some((_, bbb))) = (placed.mesh(*a), placed.mesh(*b)) else {
-                return Err(limit("invalid contact geometry pair"));
-            };
-            // Boxes apart, or only touching (parts end to end): `mesh_overlap` finds nothing there,
-            // so it costs nothing (#5968).
-            if super::boxes_apart(aabb, bbb, tol) {
-                return Ok(None);
+        if let Some((depth, cost)) = self
+            .measured
+            .try_borrow()
+            .ok()
+            .and_then(|m| m.get(&(*a, *b)).filter(|(xa, xb, _, _)| same_bits(xa, fa) && same_bits(xb, fb)).map(|k| (k.2, k.3)))
+        {
+            if cost > budget.saturating_sub(*work) {
+                *work = budget.saturating_add(1);
+                return Err(limit(OUT_OF_COLLISION_WORK));
             }
-        }
-        let (ma, mb) = (&ba.mesh, &bb.mesh);
-        let cost = ma
-            .positions
-            .len()
-            // 4 sample points and 3 edges to probe per triangle of `a` against each triangle of `b` (#3323), and the other way round.
-            .saturating_add(ma.triangles.len().saturating_mul(7))
-            .saturating_mul(mb.triangles.len())
-            .saturating_add(mb.positions.len().saturating_add(mb.triangles.len().saturating_mul(7)).saturating_mul(ma.triangles.len()));
-        *work = work.saturating_add(cost);
-        if *work > budget {
-            return Err(limit(OUT_OF_COLLISION_WORK));
-        }
-        if let Some(depth) = known {
+            *work += cost;
             return Ok(depth);
         }
-        let (Some((ma, _)), Some((mb, _))) = (placed.mesh(*a), placed.mesh(*b)) else {
-            return Err(limit("invalid contact geometry pair"));
-        };
+        let Some((pa, pb)) = solidcraft_kernel::penetration_pair(&ba.body, fa, &bb.body, fb, tol)? else { return Ok(None) };
+        let allowed = budget.saturating_sub(*work);
+        let mut remaining = allowed;
         #[cfg(test)]
-        MEASURED.with(|c| c.set(c.get() + 1));
-        let depth = super::mesh_overlap(ma, mb, tol);
+        MEASURED.with(|c| c.set(c.get() + usize::from(allowed > 0)));
+        let depth = solidcraft_kernel::penetration(&pa, &pb, tol, &mut remaining);
+        let cost = allowed.saturating_sub(remaining);
+        *work += cost;
+        let depth = match depth? {
+            Penetration::Clear => None,
+            Penetration::Depth(depth) => Some(depth),
+            Penetration::WorkLimit => {
+                *work = budget.saturating_add(1);
+                return Err(limit(OUT_OF_COLLISION_WORK));
+            }
+            _ => return Err(limit("unsupported contact depth result")),
+        };
         if let Ok(mut m) = self.measured.try_borrow_mut() {
-            m.insert((*a, *b), (*fa, *fb, depth));
+            m.insert((*a, *b), (*fa, *fb, depth, cost));
         }
         Ok(depth)
     }
@@ -1474,7 +1463,7 @@ fn segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
 
 #[cfg(test)]
 thread_local! {
-    /// Pairs [`ContactGeometry::depth`] measured with [`super::mesh_overlap`] (tests).
+    /// Pairs [`ContactGeometry::depth`] measured on the exact bodies (tests).
     static MEASURED: Cell<usize> = const { Cell::new(0) };
     /// Meshes [`Placed::mesh`] placed (tests).
     static PLACED: Cell<usize> = const { Cell::new(0) };

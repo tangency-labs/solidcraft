@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
@@ -8,9 +8,7 @@ use solidcraft_doc::{Mat, apply_point};
 use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{
-    CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, Outlines, PLACED, Placed, limit, member_pair, reach_box,
-};
+use super::{CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -718,15 +716,12 @@ fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
 }
 
 // ---- Pairs of bodies held still between two checks (#28207) ----
-// They are answered as they were last measured: the same answers, errors and work as measuring
-// every pair at every check, the old way, kept below as the reference.
+// A cached answer must match a fresh measurement, including the work budget.
 
 thread_local! {
-    /// Pairs the reference measured with `mesh_overlap`.
+    /// Pairs the reference measured with an empty cache.
     static REF_MEASURED: Cell<usize> = const { Cell::new(0) };
 }
-
-// ---- The old check, as it was before #28207 ----
 
 fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
     g.bodies
@@ -739,63 +734,13 @@ fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
         .collect()
 }
 
-fn old_hits(g: &ContactGeometry, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<Vec<(Member, Member, f64)>> {
-    let mut out: Vec<(Member, Member, f64)> = Vec::new();
-    let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
-    let meshes = old_placed(g, s)?;
-    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
-    for (i, (_, _, oa, ob)) in g.pairs.iter().enumerate() {
-        let key = member_pair(&oa.0, &ob.0);
-        if found.contains(&key) {
-            continue;
-        }
-        if let Some(depth) = old_depth(g, i, &meshes, &boxes, work, budget)? {
-            found.insert(key);
-            out.push((oa.clone(), ob.clone(), depth));
-            if !all {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn old_depths(g: &ContactGeometry, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<f64>> {
-    let meshes = old_placed(g, s)?;
-    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
-    (0..g.pairs.len()).map(|i| Ok(old_depth(g, i, &meshes, &boxes, work, budget)?.unwrap_or(0.0))).collect()
-}
-
-fn old_depth(g: &ContactGeometry, i: usize, meshes: &[Mesh], boxes: &[Aabb3], work: &mut usize, budget: usize) -> Result<Option<f64>> {
-    let Some((a, b, _, _)) = g.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
-    let (Some(ma), Some(mb), Some(ba), Some(bb)) = (meshes.get(*a), meshes.get(*b), g.bodies.get(*a), g.bodies.get(*b)) else {
-        return Err(limit("invalid contact geometry pair"));
-    };
-    let (Some(aabb), Some(bbb)) = (boxes.get(*a), boxes.get(*b)) else {
-        return Err(limit("invalid contact geometry pair"));
-    };
-    let tol = 1e-4 * ba.size.max(bb.size).max(1.0);
-    if aabb.max.x < bbb.min.x + tol
-        || bbb.max.x < aabb.min.x + tol
-        || aabb.max.y < bbb.min.y + tol
-        || bbb.max.y < aabb.min.y + tol
-        || aabb.max.z < bbb.min.z + tol
-        || bbb.max.z < aabb.min.z + tol
-    {
-        return Ok(None);
-    }
-    let cost = ma
-        .positions
-        .len()
-        .saturating_add(ma.triangles.len().saturating_mul(7))
-        .saturating_mul(mb.triangles.len())
-        .saturating_add(mb.positions.len().saturating_add(mb.triangles.len().saturating_mul(7)).saturating_mul(ma.triangles.len()));
-    *work = work.saturating_add(cost);
-    if *work > budget {
-        return Err(limit(OUT_OF_COLLISION_WORK));
-    }
-    REF_MEASURED.with(|c| c.set(c.get() + 1));
-    Ok(super::super::mesh_overlap(ma, mb, tol))
+fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
+    let before = measured();
+    let fresh = ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default() };
+    let answer = check(&fresh);
+    REF_MEASURED.with(|c| c.set(c.get() + measured() - before));
+    MEASURED.with(|c| c.set(before));
+    answer
 }
 
 // ---- Helpers ----
@@ -828,22 +773,6 @@ fn measured() -> usize {
 
 fn ref_measured() -> usize {
     REF_MEASURED.with(Cell::get)
-}
-
-/// Each body's mesh placed by `frames`, and its box, as the check places them.
-fn place(g: &ContactGeometry, frames: &[Mat]) -> (Vec<Mesh>, Vec<Aabb3>) {
-    let meshes: Vec<Mesh> = g
-        .bodies
-        .iter()
-        .zip(frames)
-        .map(|(b, f)| Mesh {
-            positions: b.mesh.positions.iter().map(|p| apply_point(f, *p)).collect(),
-            triangles: b.mesh.triangles.clone(),
-            ..Mesh::default()
-        })
-        .collect();
-    let boxes = meshes.iter().map(Mesh::bounds).collect();
-    (meshes, boxes)
 }
 
 /// The same answer to the bit, or the same error.
@@ -880,9 +809,9 @@ impl Lcg {
 
 /// Random drives (a third of them leaving the slider where it was), random budgets that run out
 /// part way through a check, and both ways of stopping: every check answers, fails and counts its
-/// work as the old one did, while the pairs held still are measured once.
+/// work as a fresh query does, while the pairs held still are measured once.
 #[test]
-fn checks_on_random_drives_answer_as_the_old_check_did() {
+fn checks_on_random_drives_match_fresh_measurements() {
     let (mut s, g) = rig();
     let mut rng = Lcg(28_207);
     let mut value = 0.0;
@@ -912,14 +841,14 @@ fn checks_on_random_drives_answer_as_the_old_check_did() {
         let all = rng.draw().is_multiple_of(2);
         let (mut new_work, mut old_work) = (start, start);
         let new = hit_bits(g.hits(&s, &mut new_work, budget, all));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, budget, all));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, all)));
         same(&new, &old, &format!("hits at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
         hits_found += new.as_ref().map_or(0, Vec::len);
         let (mut new_work, mut old_work) = (start, start);
         let new = depth_bits(g.depths(&s, &mut new_work, budget));
-        let old = depth_bits(old_depths(&g, &s, &mut old_work, budget));
+        let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget)));
         same(&new, &old, &format!("depths at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "depths work at step {step}");
     }
@@ -928,9 +857,8 @@ fn checks_on_random_drives_answer_as_the_old_check_did() {
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 
-/// Frames the same to the bit are answered from the last measure; any other frame, a NaN where
-/// placing does not read it, a -0 for a 0, a move to 1e300, to ±inf or to NaN, is measured anew,
-/// and every answer and its work is the old one's.
+/// Frames the same to the bit are answered from the last measure. Changed frames give the
+/// same answer or refusal as a fresh query, including on malformed transforms.
 #[test]
 fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     let (s, g) = rig();
@@ -943,8 +871,8 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         }
         frames
     };
-    // Placing reads no fourth column: the same meshes from other frames.
-    let unread_nan = clean
+    // A non-finite homogeneous coordinate is refused by the exact transform.
+    let bad_frame = clean
         .iter()
         .map(|m| {
             let mut m = *m;
@@ -956,9 +884,9 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     let cases: Vec<(&str, Vec<Mat>, bool)> = vec![
         ("clean", clean.clone(), false),
         ("clean again", clean.clone(), true),
-        ("NaN unread", unread_nan.clone(), false),
-        ("NaN unread again", unread_nan, true),
-        ("clean once more", clean.clone(), false),
+        ("bad frame", bad_frame.clone(), false),
+        ("bad frame again", bad_frame, false),
+        ("clean once more", clean.clone(), true),
         ("-0", with(post, &|m: &mut Mat| m[0][1] = if m[0][1].to_bits() == 0 { -0.0 } else { m[0][1] }), false),
         ("1e300", with(post, &|m: &mut Mat| m[3][0] += 1e300), false),
         ("+inf", with(post, &|m: &mut Mat| m[3][2] = f64::INFINITY), false),
@@ -967,20 +895,19 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         ("NaN again", with(post, &|m: &mut Mat| m[3][0] = f64::NAN), false),
     ];
     for (what, frames, reused) in cases {
-        let (meshes, boxes) = place(&g, &frames);
         let placed = Placed::new(&g.bodies, frames);
         let (before, ref_before) = (measured(), ref_measured());
         for i in 0..g.pairs.len() {
             let (mut new_work, mut old_work) = (0, 0);
             let new = g.depth(i, &placed, &mut new_work, usize::MAX).map(|d| d.map(f64::to_bits));
-            let old = old_depth(&g, i, &meshes, &boxes, &mut old_work, usize::MAX).map(|d| d.map(f64::to_bits));
+            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX)).map(|d| d.map(f64::to_bits));
             same(&new, &old, &format!("{what}: pair {i}"));
             assert_eq!(new_work, old_work, "{what}: pair {i}");
         }
         let (new, old) = (measured() - before, ref_measured() - ref_before);
         if reused {
             assert_eq!(new, 0, "{what}: measured again");
-        } else if what.starts_with("clean") || what.starts_with("NaN unread") {
+        } else if what.starts_with("clean") || what.starts_with("bad frame") {
             assert_eq!(new, old, "{what}");
         } else {
             assert!(new <= old, "{what}: {new} against {old}");
@@ -999,13 +926,13 @@ fn a_still_pair_counts_its_work_against_the_budget() {
     let (s, g) = rig();
     let (mut work, mut old_work) = (0, 0);
     g.hits(&s, &mut work, usize::MAX, true).unwrap();
-    old_hits(&g, &s, &mut old_work, usize::MAX, true).unwrap();
+    uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)).unwrap();
     assert!(work > 0 && work == old_work);
     let before = measured();
     for budget in [work - 1, work, work / 2] {
         let (mut new_work, mut old_work) = (0, 0);
         let new = hit_bits(g.hits(&s, &mut new_work, budget, true));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, budget, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, true)));
         same(&new, &old, &format!("budget {budget}"));
         assert_eq!(new_work, old_work);
         assert_eq!(new.is_err(), budget < work, "budget {budget}");
@@ -1026,7 +953,11 @@ fn another_geometry_measures_anew() {
     other.hits(&s, &mut 0, usize::MAX, true).unwrap();
     assert_eq!(measured(), before + 2);
     let (mut new_work, mut old_work) = (0, 0);
-    same(&depth_bits(taken.depths(&s, &mut new_work, usize::MAX)), &depth_bits(old_depths(&taken, &s, &mut old_work, usize::MAX)), "one pair");
+    same(
+        &depth_bits(taken.depths(&s, &mut new_work, usize::MAX)),
+        &depth_bits(uncached(&taken, |fresh| fresh.depths(&s, &mut old_work, usize::MAX))),
+        "one pair",
+    );
     assert_eq!(new_work, old_work);
 }
 
@@ -1040,7 +971,7 @@ fn still_pairs_are_measured_once_over_a_drive() {
         drive(&mut s, json!(f64::from(k) * 0.25));
         let (mut new_work, mut old_work) = (0, 0);
         let new = hit_bits(g.hits(&s, &mut new_work, usize::MAX, true));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, usize::MAX, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)));
         same(&new, &old, &format!("step {k}"));
         assert_eq!(new_work, old_work);
         assert_eq!(new.map(|h| h.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
@@ -1134,7 +1065,9 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");
 
     let (mut s, g) = rig();
+    let before_hits = meshes_placed();
     g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert_eq!(meshes_placed(), before_hits, "overlap depth reads the solids");
     // The plate, the post and the stop in it; the slider's box is clear of them.
     let first = meshes_placed();
     for k in 0..10_u32 {
@@ -1213,7 +1146,7 @@ fn bench_still_pairs() {
         for v in values {
             drive(&mut s, json!(v));
             let t = std::time::Instant::now();
-            let old = hit_bits(old_hits(&g, &s, &mut 0, usize::MAX, true));
+            let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut 0, usize::MAX, true)));
             old_time += t.elapsed();
             let t = std::time::Instant::now();
             let new = hit_bits(g.hits(&s, &mut 0, usize::MAX, true));
