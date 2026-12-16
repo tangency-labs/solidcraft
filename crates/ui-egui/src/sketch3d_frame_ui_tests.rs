@@ -641,6 +641,21 @@ fn undo_takes_back_the_last_point_of_a_3d_spline_before_a_curve() {
 }
 
 #[test]
+fn points_of_a_half_drawn_3d_spline_do_not_follow_a_switch_of_design() {
+    let (mut h, _sketch) = box_and_3d_sketch("Spline3dUndoOtherDesign");
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    h.step(&json!({"click": {"world": OFF_PLANE[0]}})).unwrap();
+    h.step(&json!({"click": {"world": OFF_PLANE[1]}})).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(2);
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    assert!(!crate::sketch3d::undo_spline_point(&h.app), "the other design's points are gone");
+}
+
+#[test]
 fn the_undo_button_takes_back_the_last_point_of_a_3d_spline_too() {
     let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoButton");
     h.app.start("sketch.spline3d");

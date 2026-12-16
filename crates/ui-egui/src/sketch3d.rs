@@ -232,6 +232,12 @@ fn chain() -> Vec<Vec3> {
     CHAIN.with(|c| c.borrow().1.clone())
 }
 
+/// Forget the points of a 3D curve being drawn. They belong to the design that was open, so
+/// switching designs drops them, and Undo in the next design cannot take one back.
+pub fn clear_chain() {
+    set_chain(None, Vec::new());
+}
+
 fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
     CHAIN.with(|c| *c.borrow_mut() = (cmd, pts));
 }
