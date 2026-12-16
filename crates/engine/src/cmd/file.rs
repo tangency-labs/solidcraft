@@ -12219,6 +12219,29 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A chosen copy is listed under the placement that was written, not where its component was made.
+    #[test]
+    fn a_selected_copy_is_listed_under_its_own_placement() {
+        let dir = manifest_dir("selected-copy");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Frame"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bolt", "parent": "Frame"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 20, "body_name": "BoltBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Sub"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Bolt", "parent": "Sub", "translate": [40, 0, 0]})).unwrap();
+        let world = s.world_state().unwrap();
+        let copy = world.bodies.iter().map(|b| b.name.clone()).find(|n| n != "BoltBody").unwrap();
+        s.execute("file.export", &json!({"path": dir.join("copy.step"), "bodies": [copy], "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("copy.manifest.json"));
+        let children = &manifest["hierarchy"]["children"];
+        assert_eq!(children[0]["component_name"], "Sub", "{manifest}");
+        assert_eq!(children[0]["children"][0]["bodies"][0]["name"], copy.as_str(), "{manifest}");
+        assert_eq!(children.as_array().map(Vec::len), Some(1), "only the written placement: {manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The CAD file is written before its manifest: a CAD write that fails leaves no new manifest
     /// beside the previous file.
     #[test]

@@ -191,6 +191,23 @@ fn component_entry(c: &Component, owned_bodies: &[ManifestBody]) -> ManifestComp
     }
 }
 
+/// The bodies of a file that writes them as placed, found by placement: a component placed many
+/// times has as many copies of its bodies, so each placement looks up its own by name.
+struct PlacedBodies<'a> {
+    names: WorldNames<'a>,
+    /// The names of each component's bodies in the model, before placing.
+    definitions: HashMap<u64, Vec<&'a str>>,
+    /// The written bodies by component and placed name.
+    written: HashMap<(u64, String), ManifestBody>,
+}
+
+impl PlacedBodies<'_> {
+    fn at(&self, component: u64, path: &[u64]) -> Vec<ManifestBody> {
+        let definitions = self.definitions.get(&component).map(Vec::as_slice).unwrap_or(&[]);
+        definitions.iter().filter_map(|d| self.written.get(&(component, self.names.name(d, component, path)))).cloned().collect()
+    }
+}
+
 struct HierarchyBuilder<'a> {
     doc: &'a Document,
     by_id: HashMap<u64, &'a Component>,
@@ -199,9 +216,9 @@ struct HierarchyBuilder<'a> {
     visits: usize,
     /// The occurrences from the root down to the node being built, for its pose and its bodies.
     path: Vec<u64>,
-    /// For a file of placed bodies: how a placement names its bodies, and each written body's
-    /// definition by its placed name. `None` when the file holds each component once.
-    placed: Option<(WorldNames<'a>, HashMap<String, String>)>,
+    /// For a file of placed bodies: how a placement names its bodies. `None` when the file holds
+    /// each component once.
+    placed: Option<PlacedBodies<'a>>,
     /// Only some bodies are written: a placement that holds none of them is left out.
     selected: bool,
     /// The components placed in the hierarchy.
@@ -216,10 +233,10 @@ impl<'a> HierarchyBuilder<'a> {
                 "the assembly is deeper than {MAX_PLACEMENT_DEPTH} levels or has more than {MAX_PLACEMENTS} placements"
             )));
         }
-        let mut bodies = self.bodies_by_comp.get(&component_id).cloned().unwrap_or_default();
-        if let Some((names, definitions)) = &self.placed {
-            bodies.retain(|b| definitions.get(&b.name).is_some_and(|d| names.name(d, component_id, &self.path) == b.name));
-        }
+        let bodies = match &self.placed {
+            Some(placed) => placed.at(component_id, &self.path),
+            None => self.bodies_by_comp.get(&component_id).cloned().unwrap_or_default(),
+        };
         let (component_name, meta, properties, is_part) = if component_id == 0 {
             (self.doc.name.clone(), &self.doc.metadata, BTreeMap::new(), false)
         } else if let Some(c) = self.by_id.get(&component_id) {
@@ -306,7 +323,14 @@ pub fn build_manifest(
     for o in doc.active_occurrences() {
         children_of.entry(o.parent).or_default().push(o);
     }
-    let placed = model.map(|m| (WorldNames::new(doc, m), state.bodies.iter().map(|b| (b.name.clone(), b.definition_name().to_string())).collect()));
+    let placed = model.map(|m| {
+        let mut definitions: HashMap<u64, Vec<&str>> = HashMap::new();
+        for (b, owner) in m.bodies.iter().zip(doc.model_body_components(m)) {
+            definitions.entry(owner).or_default().push(b.name.as_str());
+        }
+        let written = bodies.iter().map(|b| ((b.component_id, b.name.clone()), b.clone())).collect();
+        PlacedBodies { names: WorldNames::new(doc, m), definitions, written }
+    });
     let mut builder = HierarchyBuilder {
         doc,
         by_id,
