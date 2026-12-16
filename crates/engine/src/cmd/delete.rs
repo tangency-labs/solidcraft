@@ -68,9 +68,19 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         t.model.keep(s.model.kept());
         return apply(&mut t, p);
     }
-    let r = apply(s, p)?;
-    s.clear_selection();
-    Ok(r)
+    // A delete that is refused part-way puts the design back, and with it the selection: an item
+    // that went before the refusal (a joint origin, an occurrence) is there again, still selected.
+    let selection = s.selection.clone();
+    match apply(s, p) {
+        Ok(r) => {
+            s.clear_selection();
+            Ok(r)
+        }
+        Err(e) => {
+            s.selection = selection;
+            Err(e)
+        }
+    }
 }
 
 /// Leaves out of the sketch `entities` a Delete sends each point that ends one of its curves and
@@ -653,12 +663,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
+    // Every named origin that went, as `deleted_joints` has the joints: an occurrence takes the
+    // origins on it with it.
+    let origins_left: BTreeSet<&str> = s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect();
+    let deleted_joint_origins: Vec<String> =
+        before_doc.assembly.origins.iter().filter(|o| !origins_left.contains(o.name.as_str())).map(|o| o.name.clone()).collect();
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
         deleted_occurrences,
         deleted_joints: joints,
-        deleted_joint_origins: origins.into_iter().map(str::to_owned).collect(),
+        deleted_joint_origins,
         bodies,
         would_fail,
         skipped,
@@ -1730,6 +1745,42 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.assembly.origins.len(), 2);
         assert!(!s.joint_origin_visible("Seat") && !s.joint_origin_visible("Pin"));
+    }
+
+    /// #32824: an origin that goes with its occurrence, alone or with its component, is listed
+    /// with the one asked for, as `deleted_joints` lists the joints on it; in a dry run too.
+    #[test]
+    fn joint_origins_that_go_with_their_occurrence_are_listed_with_the_ones_asked_for() {
+        let mut s = joint_assembly();
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "B", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+        for (name, occurrence) in [("On the copy", json!(copy)), ("Asked", json!("A:1")), ("On C", json!("C:1")), ("Kept", json!("B:1"))] {
+            run(&mut s, "joint.origin", json!({"name": name, "occurrence": occurrence, "point": [0, 0, 0]}));
+        }
+        // The copy goes alone, C's only occurrence takes its component with it.
+        let p = json!({"items": [{"type": "joint_origin", "name": "Asked"}], "occurrences": [copy, "C:1"]});
+        let mut dry = p.clone();
+        dry["dry_run"] = json!(true);
+        let dry = run(&mut s, "selection.delete", dry);
+        assert_eq!(dry["deleted_joint_origins"], json!(["On the copy", "Asked", "On C"]));
+        assert_eq!(s.doc.assembly.origins.len(), 4);
+        assert_eq!(run(&mut s, "selection.delete", p), dry);
+        assert_eq!(s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+    }
+
+    /// #32824: a delete refused after the origin went puts the origin back still selected, with
+    /// whatever else was selected.
+    #[test]
+    fn a_refused_delete_leaves_its_joint_origin_and_occurrence_selected() {
+        let mut s = joint_assembly();
+        run(&mut s, "joint.origin", json!({"name": "Seat", "occurrence": "A:1", "point": [0, 0, 0]}));
+        let c = s.doc.occurrences.iter().find(|o| o.name == "C:1").unwrap().id;
+        let items = json!([{"type": "joint_origin", "name": "Seat"}, {"type": "occurrence", "path": [c]}]);
+        run(&mut s, "select.set", json!({"items": items}));
+        let (selection, steps) = (s.selection.clone(), s.undo.len());
+        assert_eq!(selection.len(), 2);
+        assert!(s.execute("selection.delete", &json!({"items": items, "point_clouds": ["nope"]})).is_err());
+        assert_eq!((s.doc.assembly.origins.len(), s.doc.occurrences.len(), s.undo.len()), (1, 3, steps));
+        assert_eq!(s.selection, selection);
     }
 
     #[test]

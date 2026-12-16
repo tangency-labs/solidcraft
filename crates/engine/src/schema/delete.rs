@@ -236,7 +236,8 @@ pub struct SelectionDeleteResult {
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
-    /// The names of the named joint origins that went (or would go). Left out when none went.
+    /// The names of the named joint origins that went (or would go): the ones asked for, and
+    /// those on an occurrence deleted. Left out when none went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_joint_origins: Vec<String>,
     /// The bodies still there that got a Remove feature, by name.
