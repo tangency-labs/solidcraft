@@ -20,8 +20,8 @@ use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::paired_riser";
 
-fn invalid(why: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, why)
+fn construction_failure(why: &'static str) -> SolidError {
+    SolidError::blend(OP, crate::error::blend::BlendFailure::Defect { why })
 }
 
 fn tangent(s: Seg2, at_end: bool) -> Option<Vec2> {
@@ -326,7 +326,7 @@ fn side_face(
     p: crate::math::Point3,
     tol: f64,
     caps: &[FaceId],
-) -> Result<FaceId> {
+) -> Result<Option<FaceId>> {
     let mut found = None;
     for f in p1::faces(b, None)? {
         if caps.contains(&f) {
@@ -345,15 +345,15 @@ fn side_face(
         )?;
         if on.point_class() != PointClassType::Unknown {
             if found.is_some() {
-                return Err(invalid("a section interior belongs to multiple side faces"));
+                return Ok(None);
             }
             found = Some(f);
         }
     }
-    found.ok_or_else(|| invalid("a section side has no face"))
+    Ok(found)
 }
 
-/// Couple two equal circular rounds of a certified uniform prism. `None` leaves
+/// Trace two equal circular rounds of a certified uniform prism. `None` leaves
 /// the ordinary executive, including every existing typed refusal, untouched.
 /// Curved runs, unequal radii, nonconcentric curved treads and non-square planar
 /// treads are not this section event.
@@ -361,12 +361,12 @@ fn side_face(
 /// # Errors
 /// Exact sweep, face-copy, deletion and stitching failures. Installation rolls
 /// back as a whole; a partially replaced body is never returned.
-pub fn apply(
-    k: &mut Kernel,
+pub(crate) fn trace(
+    k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
     radii: &[f64],
-) -> Result<Option<Vec<FaceId>>> {
+) -> Result<Option<ConsumedRiser>> {
     let ([e1, e2], [r1, r2]) = (edges, radii) else {
         return Ok(None);
     };
@@ -538,106 +538,383 @@ pub fn apply(
     let level = (section.lo + section.hi) / 2.0;
     let mut removed = original_caps.clone();
     for s in old {
-        removed.push(side_face(
+        let Some(face) = side_face(
             k,
             b,
             profile::to_world(&frame, s.point_at(0.5), level),
             section.tolerance,
             &original_caps,
-        )?);
+        )?
+        else {
+            return Ok(None);
+        };
+        removed.push(face);
+    }
+    let mut sources = Vec::new();
+    for s in [new[0], new[3]] {
+        let Some(face) = side_face(
+            k,
+            b,
+            profile::to_world(&frame, s.point_at(0.5), level),
+            section.tolerance,
+            &original_caps,
+        )?
+        else {
+            return Ok(None);
+        };
+        sources.push(face);
     }
     removed.sort();
     removed.dedup();
     if removed.len() != 5 {
         return Ok(None);
     }
-    let mut made = extrude_region(k, &frame, &section.region, section.lo, section.hi)?;
-    let new_caps = cap_faces(&made, axis, angular_error)?;
-    if new_caps.len() != 2 {
-        return Err(invalid("the paired section sweep has no two caps"));
-    }
-    let mut patch = new_caps.clone();
-    for s in new {
-        patch.push(side_face(
-            k,
-            &mut made,
-            profile::to_world(&frame, s.point_at(0.5), level),
-            section.tolerance,
-            &new_caps,
-        )?);
-    }
-    // Retained caps and treads inherit their source attributes. The riser is
-    // consumed; blend faces are new. Unaffected faces never leave the body.
-    let mut lineage = Vec::new();
-    for s in [new[0], new[3]] {
-        let point = profile::to_world(&frame, s.point_at(0.5), level);
-        lineage.push((
-            side_face(k, b, point, section.tolerance, &original_caps)?,
-            side_face(k, &mut made, point, section.tolerance, &new_caps)?,
-        ));
-    }
-    for (&old_cap, &new_cap) in original_caps.iter().zip(&new_caps) {
-        lineage.push((old_cap, new_cap));
-    }
-    for (source, dest) in lineage {
-        let attrs: Vec<_> = b
-            .entity_attributes(EntityRef::Face(source))
-            .into_iter()
-            .map(|(_, a)| a.clone())
-            .collect();
-        for attr in attrs {
-            made.add_attribute(EntityRef::Face(dest), attr)?;
-        }
-    }
-    b.with_rollback(
-        |b| {
-            let editing = b.editing_enabled();
-            b.set_editing_enabled(true);
-            let copies = p7::copy_faces_carrying_checked(k, &mut made, &patch, b, |_, e| e)?;
-            let mut state = p2::ArenaNotifyState::new(b);
-            state.attributes = b.take_attributes();
-            let result: Result<()> = (|| {
-                let mut marks = Marks::default();
-                for f in &removed {
-                    p3::delete_face(
-                        k,
-                        b,
-                        &mut state.env(None),
-                        &mut marks,
-                        *f,
-                        p3::DeleteFaceOptions {
-                            delete_edges_vertices: true,
-                            ..Default::default()
-                        },
-                    )?;
-                }
-                Ok(())
-            })();
-            state.attributes.retain_rekeyed(&|key| {
-                crate::topology::loopuse::entity_of_notify_key(key)
-                    .filter(|&e| b.is_live_entity(e))
-                    .map(|e| crate::topology::loopuse::notify_ref(e).key)
-            })?;
-            state.attributes.retain_listed();
-            b.set_attributes(state.attributes);
-            b.set_editing_enabled(editing);
-            result?;
-            p5::stitch_and_orient(k, b, &p5::StitchAndOrientOptions::default())?;
-            b.refresh_cached_topology();
-            if !p2::is_closed_manifold(b)? {
-                return Err(invalid(
-                    "the paired riser replacement is not a closed manifold",
-                ));
+    Ok(Some(ConsumedRiser {
+        frame,
+        section,
+        axis,
+        angular_error,
+        original_caps,
+        removed,
+        sources,
+        new,
+        level,
+        radius: *r1,
+    }))
+}
+
+/// A consumed-face trace event. Tracing does not modify the target; the session
+/// installs the event in its ordinary filleting stage.
+#[derive(Debug)]
+pub(crate) struct ConsumedRiser {
+    frame: Frame,
+    section: measure::PrismSection,
+    axis: Vec3,
+    angular_error: f64,
+    original_caps: Vec<FaceId>,
+    removed: Vec<FaceId>,
+    sources: Vec<FaceId>,
+    new: [Seg2; 4],
+    level: f64,
+    radius: f64,
+}
+
+impl ConsumedRiser {
+    pub(crate) fn install(self, k: &mut Kernel, b: &mut Brep) -> Result<Vec<FaceId>> {
+        self.install_constructed(k, b).map_err(|error| {
+            if error.is_unported_or_cancelled() {
+                error
+            } else {
+                crate::error::Failure::new(
+                    OP,
+                    crate::error::blend::BlendFailure::Defect {
+                        why: "the consumed-riser construction failed",
+                    },
+                )
+                .caused_by(error)
+                .into_error()
             }
-            Ok(Some(copies.into_iter().map(|(_, f)| f).collect()))
-        },
-        Result::is_ok,
-    )
+        })
+    }
+
+    fn install_constructed(self, k: &mut Kernel, b: &mut Brep) -> Result<Vec<FaceId>> {
+        let Self {
+            frame,
+            section,
+            axis,
+            angular_error,
+            original_caps,
+            removed,
+            sources,
+            new,
+            level,
+            radius,
+        } = self;
+        let mut made = extrude_region(k, &frame, &section.region, section.lo, section.hi)?;
+        let new_caps = cap_faces(&made, axis, angular_error)?;
+        if new_caps.len() != 2 {
+            return Err(construction_failure(
+                "the paired section sweep has no two caps",
+            ));
+        }
+        let mut patch = new_caps.clone();
+        for s in new {
+            patch.push(
+                side_face(
+                    k,
+                    &mut made,
+                    profile::to_world(&frame, s.point_at(0.5), level),
+                    section.tolerance,
+                    &new_caps,
+                )?
+                .ok_or_else(|| {
+                    construction_failure("a generated section side has no unique face")
+                })?,
+            );
+        }
+        // Retained caps and treads inherit their source attributes. The riser is
+        // consumed; blend faces are new. Unaffected faces never leave the body.
+        let mut lineage = Vec::new();
+        for (source, s) in sources.into_iter().zip([new[0], new[3]]) {
+            let point = profile::to_world(&frame, s.point_at(0.5), level);
+            lineage.push((
+                source,
+                side_face(k, &mut made, point, section.tolerance, &new_caps)?
+                    .ok_or_else(|| construction_failure("a generated tread has no unique face"))?,
+            ));
+        }
+        for (&old_cap, &new_cap) in original_caps.iter().zip(&new_caps) {
+            lineage.push((old_cap, new_cap));
+        }
+        for (source, dest) in lineage {
+            let attrs: Vec<_> = b
+                .entity_attributes(EntityRef::Face(source))
+                .into_iter()
+                .map(|(_, a)| a.clone())
+                .collect();
+            for attr in attrs {
+                made.add_attribute(EntityRef::Face(dest), attr)?;
+            }
+        }
+        // Each surviving round is defined by its tread and the other round. The
+        // common rail replaces the consumed riser's constraint: |C1-C2| = 2r.
+        // Copy both analytic supports before attaching definitions, avoiding nesting.
+        let mut definitions = Vec::new();
+        for (round_index, tread_index, other_index, segment, toe) in [
+            (3, 2, 4, new[1], new[1].start()),
+            (4, 5, 3, new[2], new[2].end()),
+        ] {
+            let (Some(&round_face), Some(&tread_face), Some(&other_face)) = (
+                patch.get(round_index),
+                patch.get(tread_index),
+                patch.get(other_index),
+            ) else {
+                return Err(construction_failure(
+                    "the paired patch lost a round or support",
+                ));
+            };
+            let Seg2::Arc { center, .. } = segment else {
+                return Err(construction_failure("a paired round is not circular"));
+            };
+            let centre = profile::to_world(&frame, center, level);
+            let mut supports = Vec::new();
+            let mut uv = [Point2::default(); 2];
+            let mut offsets = [0.0; 2];
+            for ((face, contact), (uv, offset)) in [(tread_face, toe), (other_face, new[1].end())]
+                .into_iter()
+                .zip(uv.iter_mut().zip(&mut offsets))
+            {
+                let face = made.face(face)?;
+                let surface = face.surface.as_ref().ok_or_else(|| {
+                    construction_failure("a generated round support has no surface")
+                })?;
+                let point = profile::to_world(&frame, contact, level);
+                let dropped = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    point,
+                    &face.uv_domain,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?;
+                if !dropped.success {
+                    return Err(construction_failure(
+                        "a paired rail cannot be placed on its support",
+                    ));
+                }
+                *uv = dropped.result_uv;
+                let normal = surface.evaluate_normal(
+                    k,
+                    *uv,
+                    crate::nurbs::knots::Side::Left,
+                    crate::nurbs::knots::Side::Left,
+                )?;
+                *offset = (centre - point).dot(normal);
+                supports.push(surface.copy(k)?);
+            }
+            let [a, b] = supports.as_slice() else {
+                return Err(construction_failure("a paired round lost its supports"));
+            };
+            let definition = crate::surface::procedural_blend::exact::ExactRound::create(
+                k,
+                crate::surface::procedural_blend::exact::ExactClass::Line,
+                [a, b],
+                radius,
+                None,
+                crate::blend::fillet_exact::ClassInputs {
+                    uv,
+                    offsets,
+                    centre,
+                    tol: made.tolerance(),
+                    ball_on_collapsed: false,
+                    radii_can_change: false,
+                },
+            )?;
+            let surface = made
+                .face(round_face)?
+                .surface
+                .as_ref()
+                .ok_or_else(|| construction_failure("a generated round has no surface"))?;
+            definition.recertify(k, surface)?;
+            definitions.push((round_face, definition));
+        }
+        for (face, definition) in definitions {
+            made.face_mut(face)?
+                .surface
+                .as_mut()
+                .ok_or_else(|| construction_failure("a generated round has no surface"))?
+                .set_exact_round(Some(definition));
+        }
+        b.with_rollback(
+            |b| {
+                let editing = b.editing_enabled();
+                b.set_editing_enabled(true);
+                let copies = p7::copy_faces_carrying_checked(k, &mut made, &patch, b, |_, e| e)?;
+                let mut state = p2::ArenaNotifyState::new(b);
+                state.attributes = b.take_attributes();
+                let result: Result<()> = (|| {
+                    let mut marks = Marks::default();
+                    for f in &removed {
+                        p3::delete_face(
+                            k,
+                            b,
+                            &mut state.env(None),
+                            &mut marks,
+                            *f,
+                            p3::DeleteFaceOptions {
+                                delete_edges_vertices: true,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })();
+                state.attributes.retain_rekeyed(&|key| {
+                    crate::topology::loopuse::entity_of_notify_key(key)
+                        .filter(|&e| b.is_live_entity(e))
+                        .map(|e| crate::topology::loopuse::notify_ref(e).key)
+                })?;
+                state.attributes.retain_listed();
+                b.set_attributes(state.attributes);
+                b.set_editing_enabled(editing);
+                result?;
+                p5::stitch_and_orient(k, b, &p5::StitchAndOrientOptions::default())?;
+                b.refresh_cached_topology();
+                if !p2::is_closed_manifold(b)? {
+                    return Err(construction_failure(
+                        "the paired riser replacement is not a closed manifold",
+                    ));
+                }
+                Ok(copies
+                    .into_iter()
+                    .filter_map(|(source, face)| {
+                        patch
+                            .iter()
+                            .position(|f| *f == source)
+                            .is_some_and(|i| i == 3 || i == 4)
+                            .then_some(face)
+                    })
+                    .collect())
+            },
+            Result::is_ok,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 1.5 mm riser is consumed by two unit rounds (2r > h).
+    /// Exactly two definitions and two ledger faces follow from the two arcs,
+    /// while the two caps and retained treads are ordinary prism faces.
+    #[test]
+    fn fillet_session_records_consumed_riser_definitions() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::prism::profile::{Loop2, Region2};
+        let mut k = Kernel::default();
+        k.blend_face_log = Some(Default::default());
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let points = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 3.0),
+            (12.0, 3.0),
+            (12.0, 4.5),
+            (0.0, 4.5),
+        ];
+        let vertices: Vec<_> = points.into_iter().map(|(x, y)| Point2::new(x, y)).collect();
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vertices
+                    .iter()
+                    .zip(vertices.iter().cycle().skip(1))
+                    .map(|(&a, &b)| Seg2::Line { a, b })
+                    .collect(),
+            },
+            holes: Vec::new(),
+        };
+        let mut body = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let edges: Vec<_> = p1::edges(&body, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let (Some(a), Some(z)) = edge::start_end_vertices(&body, e).unwrap() else {
+                    return false;
+                };
+                let a = body.vertex(a).unwrap().point;
+                let z = body.vertex(z).unwrap().point;
+                (a.x - 12.0).abs() < 1e-10
+                    && (a.z - z.z).abs() > 9.0
+                    && ((a.y - 3.0).abs() < 1e-10 || (a.y - 4.5).abs() < 1e-10)
+            })
+            .collect();
+        assert_eq!(edges.len(), 2);
+        // Unequal rounds are not this shared-rail event and leave the ordinary
+        // executive available; probing applicability must not consume topology.
+        let count = p1::faces(&body, None).unwrap().len();
+        assert!(trace(&k, &mut body, &edges, &[1.0, 0.5]).unwrap().is_none());
+        assert_eq!(p1::faces(&body, None).unwrap().len(), count);
+        // Simulate a generated sweep losing its axial interval. This is a
+        // construction defect, even though the sweep's argument check is invalid input.
+        let mut broken = trace(&k, &mut body, &edges, &[1.0, 1.0]).unwrap().unwrap();
+        broken.section.hi = broken.section.lo;
+        let failure = broken.install(&mut k, &mut body).unwrap_err();
+        assert!(matches!(
+            failure.blend_failure(),
+            Some(crate::error::blend::BlendFailure::Defect { .. })
+        ));
+        assert_eq!(p1::faces(&body, None).unwrap().len(), count);
+        {
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &edges, 1.0, 1, 1, 0.5)
+                .unwrap();
+            // Exercise the generic trace and finish directly, without an API shortcut.
+            session.create_corners(&k, None).unwrap();
+            session.do_filleting(&mut k, None).unwrap();
+        }
+        assert!(p2::is_closed_manifold(&body).unwrap());
+        let log = k.blend_face_log.as_ref().unwrap();
+        assert_eq!(log.sessions.len(), 1);
+        assert_eq!(log.sessions[0].len(), 2);
+        for made in &log.sessions[0] {
+            assert_eq!(
+                made.kind,
+                crate::blend::definition_check::BlendFaceKind::ExactRound
+            );
+            let surface = body.face(made.face).unwrap().surface.as_ref().unwrap();
+            let crate::surface::procedural_blend::BlendRef::Exact {
+                round: definition, ..
+            } = surface.procedural_blend().unwrap()
+            else {
+                panic!("a paired round must retain its procedural definition");
+            };
+            definition.recertify(&k, surface).unwrap();
+        }
+    }
 
     #[test]
     fn consumed_riser_placement_is_independent_of_section_walk_direction() {

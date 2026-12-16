@@ -267,13 +267,6 @@ fn fillet_edges_with(
     }
     supported_size(radius, brep)?;
     keeping_a_solid_closed(k, brep, |k, brep| {
-        if xsect_type != 0
-            && xsect_type != 2
-            && crate::blend::paired_riser::apply(k, brep, edges, &vec![radius; edges.len()])?
-                .is_some()
-        {
-            return Ok(());
-        }
         let status = {
             let mut session = FilletSession::new(k, brep)?;
             session.set_keep_edges(keep_edges);
@@ -320,14 +313,6 @@ pub fn fillet_edges_per_edge(
         supported_size(radius, brep)?;
     }
     keeping_a_solid_closed(k, brep, |k, brep| {
-        if xsect_types
-            .iter()
-            .all(|t| *t == FilletSurfaceGeneratorType::Circular)
-            && crate::blend::paired_riser::apply(k, brep, edges, radii)?.is_some()
-        {
-            return Ok(());
-        }
-
         let status = {
             let mut session = FilletSession::new(k, brep)?;
             session

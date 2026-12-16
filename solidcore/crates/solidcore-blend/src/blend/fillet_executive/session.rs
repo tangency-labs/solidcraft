@@ -2041,6 +2041,7 @@ fn replay_corner_error(
 /// One actual executive and its live target, pseudo-B-rep, solvers and corners.
 #[derive(Debug)]
 pub struct FilletSession<'target> {
+    consumed_riser: Option<crate::blend::paired_riser::ConsumedRiser>,
     executive: FilletExecutive<FilletObject>,
     objects: SessionObjects<'target>,
     /// The fork's `SmFilletExecutive::m_sGnScope` (b8ec238, smlib#109): the blend
@@ -2172,6 +2173,7 @@ impl<'target> FilletSession<'target> {
             },
         );
         Ok(Self {
+            consumed_riser: None,
             executive,
             objects: SessionObjects {
                 target,
@@ -2429,6 +2431,40 @@ impl<'target> FilletSession<'target> {
             },
         );
         self.typed_unblendable(k, prepared)
+    }
+
+    /// Trace the shared rail when two circular solvers consume a prism riser.
+    /// The live solver parameters are authoritative, including programmatic sessions.
+    fn trace_consumed_riser(
+        &mut self,
+        k: &Kernel,
+    ) -> Result<Option<crate::blend::paired_riser::ConsumedRiser>> {
+        if self.objects.second_base.is_some() {
+            return Ok(None);
+        }
+        let mut edges = Vec::new();
+        let mut radii = Vec::new();
+        for solver in self.objects.solvers.iter().flatten() {
+            let SolverObject::ConstantRadius(round) = solver else {
+                return Ok(None);
+            };
+            if round.solver.fsg.as_ref().map(
+                crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type
+            ) != Some(FilletSurfaceGeneratorType::Circular) { return Ok(None); }
+            let r = round.fillet_radius(0)?;
+            if r != round.fillet_radius(1)? {
+                return Ok(None);
+            }
+            let Some(eu) = round.solver.edgeuses.first().copied().flatten() else {
+                return Ok(None);
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(self.objects.target, eu)? else {
+                return Ok(None);
+            };
+            edges.push(edge);
+            radii.push(r);
+        }
+        crate::blend::paired_riser::trace(k, self.objects.target, &edges, &radii)
     }
 
     /// `SetDoGlobalMerge(TRUE)` then the per-edge `SetFilletParameters` overload
@@ -2771,6 +2807,10 @@ impl<'target> FilletSession<'target> {
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::create_corners");
+        self.consumed_riser = self.trace_consumed_riser(k)?;
+        if self.consumed_riser.is_some() {
+            return Ok(());
+        }
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
