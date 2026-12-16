@@ -2156,7 +2156,7 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
         let cases = [
             (rim.clone(), 90.0 - alpha, "its rim"),
             (slant_edge.clone(), between_lines(from_horizontal, slope_deg(p, q)), "the turned bar's edge"),
-            (json!([0, 45, -30]), alpha, "the rod's outline"),
+            (json!([50, 45, -30]), alpha, "the rod's outline"),
         ];
         for (other, value, what) in cases {
             let other = if what == "the rod's outline" { outline_line(other, "left") } else { other };
@@ -2213,6 +2213,7 @@ fn an_outline_follows_a_part_that_is_moved_and_turned() {
     assert_eq!(added["record"]["kind"]["linear"]["a"]["outline"]["face"]["path"], json!([part]), "{added}");
     for (turn, shown) in [("0 deg", 14.0), ("100 deg", 14.0), ("80 deg", 14.0)] {
         run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": part, "grounded": false}));
         let by = json!({"occurrence": part, "translate": [30, 0, 10], "axis": [0, 1, 0], "angle": turn, "origin": [0, 0, 0], "capture": true});
         run(&mut s, "occurrence.move", by);
         run(&mut s, "drawing.open", json!({"drawing": drawing}));
