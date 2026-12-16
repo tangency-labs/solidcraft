@@ -29338,7 +29338,10 @@ fn replay_planned(
                                 std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
                             };
                             let tolerance = cad_geom::vector::copied_edge_tolerance(
-                                source.tolerance(), target.tolerance(), source.size().max(target.size()), copy_pick.into(),
+                                source.tolerance(),
+                                target.tolerance(),
+                                source.size().max(target.size()),
+                                copy_pick.into(),
                             );
                             let mut nearest: Option<(usize, f64)> = None;
                             for edge in boxes.candidates(copy_pick.into(), sd + tolerance) {

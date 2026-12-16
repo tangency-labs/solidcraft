@@ -8,7 +8,6 @@ pub fn copied_edge_tolerance(source: f64, target: f64, size: f64, point: [f64; 3
     (source + target + 64.0 * f64::EPSILON * size.max(max_dimension(point))).max(1e-6)
 }
 
-
 /// `a - b`, component by component.
 #[must_use]
 #[inline]
