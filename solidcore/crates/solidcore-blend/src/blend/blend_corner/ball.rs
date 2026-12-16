@@ -555,9 +555,13 @@ fn spherical_offsets_meet(
         return Ok(false);
     }
     let bounds = ball_root_box(root, half);
-    Ok(rest
-        .iter()
-        .all(|offset| sphere_offset_contains_root(offset, vertex, bounds, tol)))
+    for offset in rest {
+        k.check_cancelled(OP_CLASSIFY)?;
+        if !sphere_offset_contains_root(offset, vertex, bounds, tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn ball_root_box(root: [f64; 3], half: f64) -> [Ivl; 3] {
@@ -716,6 +720,7 @@ pub fn classify_ball(
             };
             let uv = off.surface.natural_uv_domain().evaluate(0.5, 0.5);
             if let Some(sphere) = spheres.get_mut(i) {
+                k.check_cancelled(OP_CLASSIFY)?;
                 let foot = off.surface.base_surface().evaluate_point(k, uv)?;
                 let dist = off
                     .surface
@@ -1021,6 +1026,7 @@ fn ball_centre(
     // Four or more supports: the other offsets also pass through this centre.
     for o in offsets.iter().skip(3) {
         if o.kind == QuadricKind::Sphere {
+            k.check_cancelled(OP_CENTRE)?;
             let Some([x, y, z]) = certified else {
                 return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreNotProved));
             };
