@@ -16,8 +16,6 @@
 //! (`SmOwningTopology` test 2) are checked against an index built once per run instead
 //! of walking each owner's list for every member (upstream is quadratic).
 
-use std::collections::BTreeSet;
-
 use super::{class, Cx};
 use crate::error::{EntityRef, Result};
 use crate::geom::a_object;
@@ -37,71 +35,112 @@ enum Owner {
     VertexList,
 }
 
-/// Every (owner, member) pair of the B-rep's lists.
+/// Every (owner, member) pair of the B-rep's lists, each packed into one number ([`pair`]),
+/// sorted: a set read by binary search, made in one pass and one sort.
 pub(super) struct Index {
-    members: BTreeSet<(Owner, EntityRef)>,
+    members: Vec<u128>,
+}
+
+/// An entity as one number: its kind above its index (one to one).
+fn entity_code(e: EntityRef) -> u64 {
+    let (kind, at) = match e {
+        EntityRef::Brep(x) => (1u64, x.index()),
+        EntityRef::Shell(x) => (2, x.index()),
+        EntityRef::Face(x) => (3, x.index()),
+        EntityRef::Loop(x) => (4, x.index()),
+        EntityRef::Edge(x) => (5, x.index()),
+        EntityRef::Vertex(x) => (6, x.index()),
+        EntityRef::Region(x) => (7, x.index()),
+        EntityRef::Faceuse(x) => (8, x.index()),
+        EntityRef::Loopuse(x) => (9, x.index()),
+        EntityRef::Edgeuse(x) => (10, x.index()),
+        EntityRef::Vertexuse(x) => (11, x.index()),
+    };
+    (kind << 32) | u64::from(at)
+}
+
+/// An (owner, member) pair as one number (one to one).
+fn pair(owner: Owner, member: EntityRef) -> u128 {
+    let owner = match owner {
+        Owner::Entity(e) => entity_code(e),
+        Owner::FaceList => 12 << 32,
+        Owner::EdgeList => 13 << 32,
+        Owner::VertexList => 14 << 32,
+    };
+    (u128::from(owner) << 64) | u128::from(entity_code(member))
 }
 
 impl Index {
     /// Indexes the lists of `b`.
     pub(super) fn new(b: &Brep) -> Self {
-        let mut members = BTreeSet::new();
+        let mut members = Vec::new();
         let brep = Owner::Entity(EntityRef::Brep(BrepId::from_index(0)));
         for r in b.region_links() {
-            members.insert((brep, EntityRef::Region(r)));
+            members.push(pair(brep, EntityRef::Region(r)));
         }
         for (r, region) in b.regions().iter() {
             for &s in &region.shells {
-                members.insert((Owner::Entity(EntityRef::Region(r)), EntityRef::Shell(s)));
+                members.push(pair(
+                    Owner::Entity(EntityRef::Region(r)),
+                    EntityRef::Shell(s),
+                ));
             }
         }
         for (s, shell) in b.shells().iter() {
             if let ShellMembers::Faceuses(fus) = &shell.members {
                 for &fu in fus {
-                    members.insert((Owner::Entity(EntityRef::Shell(s)), EntityRef::Faceuse(fu)));
+                    members.push(pair(
+                        Owner::Entity(EntityRef::Shell(s)),
+                        EntityRef::Faceuse(fu),
+                    ));
                 }
             }
         }
         for (fu, faceuse) in b.faceuses().iter() {
             for &lu in &faceuse.loopuses {
-                members.insert((
+                members.push(pair(
                     Owner::Entity(EntityRef::Faceuse(fu)),
                     EntityRef::Loopuse(lu),
                 ));
             }
         }
         for &f in b.face_list() {
-            members.insert((Owner::FaceList, EntityRef::Face(f)));
+            members.push(pair(Owner::FaceList, EntityRef::Face(f)));
         }
         for (f, face) in b.faces().iter() {
             for &l in &face.loops {
-                members.insert((Owner::Entity(EntityRef::Face(f)), EntityRef::Loop(l)));
+                members.push(pair(Owner::Entity(EntityRef::Face(f)), EntityRef::Loop(l)));
             }
         }
         for &e in b.edge_list() {
-            members.insert((Owner::EdgeList, EntityRef::Edge(e)));
+            members.push(pair(Owner::EdgeList, EntityRef::Edge(e)));
         }
         for (e, edge) in b.edges().iter() {
             for &eu in &edge.edgeuses {
-                members.insert((Owner::Entity(EntityRef::Edge(e)), EntityRef::Edgeuse(eu)));
+                members.push(pair(
+                    Owner::Entity(EntityRef::Edge(e)),
+                    EntityRef::Edgeuse(eu),
+                ));
             }
         }
         for &v in b.vertex_list() {
-            members.insert((Owner::VertexList, EntityRef::Vertex(v)));
+            members.push(pair(Owner::VertexList, EntityRef::Vertex(v)));
         }
         for (v, vertex) in b.vertices().iter() {
             for &vu in &vertex.vertexuses {
-                members.insert((
+                members.push(pair(
                     Owner::Entity(EntityRef::Vertex(v)),
                     EntityRef::Vertexuse(vu),
                 ));
             }
         }
+        members.sort_unstable();
+        members.dedup();
         Self { members }
     }
 
     fn contains(&self, owner: Owner, member: EntityRef) -> bool {
-        self.members.contains(&(owner, member))
+        self.members.binary_search(&pair(owner, member)).is_ok()
     }
 }
 
