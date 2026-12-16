@@ -6191,6 +6191,101 @@ mod tests {
         (k, b)
     }
 
+    /// A block `lx` x `ly` x `h` centred on the z axis, standing on z = 0, its vertical edges
+    /// rounded `vertical`, then its top and bottom rims `rim` all round (torus corners where
+    /// `rim` is below `vertical`).
+    fn block_rounded_top_and_bottom(
+        lx: f64,
+        ly: f64,
+        h: f64,
+        vertical: f64,
+        rim: f64,
+    ) -> (Kernel, Brep) {
+        let mut k = Kernel::default();
+        for name in crate::kernel::UpstreamFixes::NAMES {
+            *k.fixes.flag_mut(name).unwrap() = true;
+        }
+        let (x, y) = (lx / 2.0, ly / 2.0);
+        let mut b = create_box(&mut k, Point3::new(-x, -y, 0.0), lx, ly, h).unwrap();
+        let vertical_edges: Vec<EdgeId> = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            .into_iter()
+            .map(|(x, y)| edge_where(&b, |p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6))
+            .collect();
+        fillet_edges(&mut k, &mut b, &vertical_edges, vertical, 1, 1, 1.0).unwrap();
+        let rim_edges: Vec<EdgeId> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                let zs: Vec<f64> = [s, t]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| vertex::point(&b, v).unwrap().z)
+                    .collect();
+                zs.iter().all(|z| (z - h).abs() < 1e-6) || zs.iter().all(|z| z.abs() < 1e-6)
+            })
+            .collect();
+        fillet_edges(&mut k, &mut b, &rim_edges, rim, 1, 1, 1.0).unwrap();
+        (k, b)
+    }
+
+    /// Not in the fork: a 20 x 20 x 30 block, its vertical edges rounded R6 and its top and
+    /// bottom rims R4 (torus corners), its top turned 20 degrees about the x axis through
+    /// its middle, then moved out 2 by Offset Face. The bottom, rounded all round, meets its
+    /// rounds tangentially as a round does; the stretch took it, then the walls, for part of
+    /// the cap, and moved the whole block by 2 along the turned normal: a valid solid of the
+    /// same volume, reported as the move. The bottom stays where it is, whether the move
+    /// builds or is refused; where it builds, the top moving 2 along its normal lifts each
+    /// vertical column under it by 2 / cos 20, so V = V0 + 2 A / cos 20, A = 400 - (4 - pi)
+    /// 36 the block's rounded-square section.
+    #[test]
+    fn a_turned_top_moving_never_carries_off_a_bottom_rounded_all_round() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+        let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
+        let th = f64::to_radians(20.0);
+        let turn = FaceMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::X, th).unwrap();
+        let surface = transformed_face_surface(&k, &b, top, &turn)
+            .unwrap()
+            .unwrap();
+        OffsetFacesExecutive::new()
+            .transform_following(&mut k, &mut b, top, &turn, surface)
+            .unwrap();
+        let v0 = volume(&k, &mut b);
+        let top = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
+                    Some(SurfaceKind::Plane(p)) if {
+                        let n = p.evaluate_normal();
+                        (n.z.abs() - det::cos(th)).abs() < 1e-9
+                    }
+                )
+            })
+            .unwrap();
+        let moved = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[top], 2.0);
+        let lowest = b
+            .vertices()
+            .ids()
+            .map(|v| vertex::point(&b, v).unwrap().z)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            lowest.abs() < 1e-9,
+            "the bottom moved to {lowest}: {moved:?}"
+        );
+        if moved.is_ok() {
+            let area = 400.0 - (4.0 - crate::math::PI) * 36.0;
+            let expected = v0 + 2.0 * area / det::cos(th);
+            let v = volume(&k, &mut b);
+            assert!(
+                ((v - expected) / expected).abs() < 1e-9,
+                "{v} against {expected}"
+            );
+        }
+    }
+
     /// Not in the fork: a 20 x 20 x 40 block, its vertical edges and its top rim rounded R6
     /// (ball corners, a side only 8 wide between its rounds), its top first turned `deg`
     /// about the x axis through its middle with the rim following (none for 0), then its side

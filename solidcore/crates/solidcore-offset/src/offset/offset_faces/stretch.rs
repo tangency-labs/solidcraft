@@ -265,8 +265,9 @@ pub(super) fn plan(
 /// round or a corner patch does: at least three edges, at least two of them tangent, and
 /// each edge that is not tangent on a face the translation keeps (a round put back by an
 /// earlier edit, whose surface runs past its rails so that [`identify_fillet`] does not
-/// find them, cut off square by the floor). A ball's sphere beside its rounded flat, with
-/// one edge, does not hang on the flat (#22811).
+/// find them, cut off square by the floor), but never a plane (a flat face rounded all
+/// round meets its rounds tangentially as well). A ball's sphere beside its rounded flat,
+/// with one edge, does not hang on the flat (#22811).
 ///
 /// # Errors
 ///
@@ -287,6 +288,15 @@ fn hangs_on(
     };
     if identify_fillet(k, b, g, &options)?.is_fillet {
         return Ok(true);
+    }
+    // a round or a corner patch is curved: a flat face rounded all round (a block's bottom
+    // under its rim's rounds) meets its rounds tangentially too, but it is a wall the
+    // translation would carry off, not a round on the moved face
+    if matches!(
+        crate::topology::face::p2::surface(b, g)?.map(crate::surface::surface::Surface::kind),
+        None | Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
     }
     let edges = face_edges(b, g)?;
     if edges.len() < 3 {
