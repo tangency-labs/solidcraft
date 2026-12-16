@@ -98,6 +98,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
@@ -1140,12 +1141,10 @@ impl SurfaceIntersector<'_> {
                         for srf in [SrfIndex::First, SrfIndex::Second] {
                             *from.uv_pos_mut(srf) = prev.uv_pos(srf);
                         }
-                        // five samples do not bound the error between them, so the dropped span
-                        // must itself be short: the replacement can differ from the original
-                        // only over the distance the dropped span covers
-                        let dropped = prev.crv_pos().distance(curr.crv_pos());
-                        if dropped <= self.this_approx_tol_3d / 4.0
-                            && self.span_keeps_accuracy(k, &from, after)?
+                        // five samples do not bound the error between them: the replacement
+                        // span must be proved within the tolerance over its whole length
+                        if self.span_keeps_accuracy(k, &from, after)?
+                            && self.span_proved_within_tolerance(k, &from, after)?
                         {
                             prev = replaced_start.get_or_init(|| from);
                             curr = after;
@@ -1253,6 +1252,56 @@ impl SurfaceIntersector<'_> {
         }
         out.curve_types.push(curve_type);
         Ok(())
+    }
+
+    /// Not upstream (#31571): whether the cubic span from `a` to `b` (as `flush_curve` makes it)
+    /// is proved, over its whole length and not at sample points, to keep each trim within the
+    /// trace's 3D tolerance of the curve at equal parameters: the two proved bounds, rounded
+    /// outward, sum to at most `this_approx_tol_3d`. A bound that is not proved is a refusal.
+    fn span_proved_within_tolerance(&self, k: &Kernel, a: &TsectPnt, b: &TsectPnt) -> Result<bool> {
+        let (t0, t1) = (a.curve_parameter, b.curve_parameter);
+        let scale = t1 - t0;
+        let span = |p1: Vec3, d1: Vec3, p4: Vec3, d2: Vec3| {
+            [p1, p1 + d1 * scale / 3.0, p4 - d2 * scale / 3.0, p4]
+        };
+        let mut curve = Vec::new();
+        flush_crv(
+            3,
+            &span(a.crv_pos(), a.crv_deriv(), b.crv_pos(), b.crv_deriv()),
+            &[t0, t1],
+            &mut curve,
+        )?;
+        let tol = self.this_approx_tol_3d;
+        let mut sum = 0.0;
+        for srf in [SrfIndex::First, SrfIndex::Second] {
+            let lift = |p: Point2| Vec3::new(p.x, p.y, 0.0);
+            let drv = |p: &TsectPnt| Vec3::new(p.uv_deriv(srf).x, p.uv_deriv(srf).y, 0.0);
+            let mut trim = Vec::new();
+            flush_crv(
+                2,
+                &span(lift(a.uv_pos(srf)), drv(a), lift(b.uv_pos(srf)), drv(b)),
+                &[t0, t1],
+                &mut trim,
+            )?;
+            let (Some(curve), Some(trim)) = (curve.first(), trim.first()) else {
+                return Ok(false);
+            };
+            let bound = trim_same_parameter_gap_bound_within(
+                k,
+                self.surface(srf),
+                curve,
+                trim,
+                [t0, t1],
+                1e-12,
+                [tol, tol],
+                None,
+            )?;
+            match bound {
+                Some(g) if g.is_finite() => sum += g,
+                _ => return Ok(false),
+            }
+        }
+        Ok(sum + sum * 4.0 * f64::EPSILON <= tol)
     }
 
     /// Not upstream: the points of `pnts` with each run of two or more points that lie within

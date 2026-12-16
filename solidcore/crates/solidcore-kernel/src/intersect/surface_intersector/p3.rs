@@ -4212,7 +4212,7 @@ mod tests {
     /// would put the replacement span, from the start with the tangents of the departing side, a
     /// quarter-thousandth off both trims at its middle, 25 times what the trace allows: it must
     /// stay, and every point of the curve must agree with both trims.
-    fn trace_from_a_start_beside_a_smooth_surface_knot(from_x: f64) {
+    fn trace_from_a_start_beside_a_smooth_surface_knot(from_x: f64, knot_v: f64) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
         let k = Kernel::default();
@@ -4231,7 +4231,7 @@ mod tests {
                 4,
                 &net,
                 &[0.0, 0.0, 1.0, 1.0],
-                &[0.0, 0.0, 0.5, 1.0, 1.0],
+                &[0.0, 0.0, knot_v, 1.0, 1.0],
             )
             .expect("surface"),
         );
@@ -4242,9 +4242,9 @@ mod tests {
         // the line x = y: v is twice y up to the knot at y = 1/4, then 1/2 + (y - 1/4) / 1.5
         let uvs = |x: f64| {
             let v = if x <= 0.25 {
-                2.0 * x
+                knot_v * x / 0.25
             } else {
-                0.5 + (x - 0.25) / 1.5
+                knot_v + (x - 0.25) * (1.0 - knot_v) / 0.75
             };
             [Point2::new(x, v), Point2::new(x / diagonal, 0.5)]
         };
@@ -4294,14 +4294,22 @@ mod tests {
 
     #[test]
     fn a_start_a_thousandth_from_a_smooth_surface_knot_keeps_its_span() {
-        trace_from_a_start_beside_a_smooth_surface_knot(0.249);
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249, 0.5);
     }
 
     /// A start five millionths from the line: its short span is within tolerance at five
     /// sample points, but the replacement is not within tolerance between them.
     #[test]
     fn a_start_a_hair_from_a_smooth_surface_knot_keeps_its_span() {
-        trace_from_a_start_beside_a_smooth_surface_knot(0.249_994_75);
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249_994_75, 0.5);
+    }
+
+    /// The same start where the surface's parameter runs three times as fast up to the line: the
+    /// dropped span is a chord of under two millionths, yet the replacement misses the trims by
+    /// more than the tolerance, so a limit on the chord is no bound.
+    #[test]
+    fn a_start_with_a_short_chord_beside_a_fast_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249_998_687_5, 0.75);
     }
 
     #[test]
