@@ -14,6 +14,17 @@ use crate::protocol::{self, Event, Request};
 /// The argument that starts the executable as the browser window.
 pub const ARG: &str = "--mcmaster-browser";
 
+/// A window that ends this soon after it started, having said nothing, never opened.
+const EARLY: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The program that shows the window: on Linux the `solidcraft-mcmaster` helper beside `exe`
+/// (so the app never links WebKitGTK), when it is there; elsewhere, or without it, `exe` itself,
+/// which then needs the window built in.
+pub fn window_program(exe: &Path) -> Option<PathBuf> {
+    let helper = exe.with_file_name(if cfg!(windows) { "solidcraft-mcmaster.exe" } else { "solidcraft-mcmaster" });
+    if cfg!(target_os = "linux") && helper.is_file() { Some(helper) } else { None }
+}
+
 /// Where the browser keeps its files.
 #[derive(Clone, Debug)]
 pub struct Folders {
@@ -50,14 +61,21 @@ impl Browser {
             .spawn()?;
         let stdin = child.stdin.take();
         if let Some(stdout) = child.stdout.take() {
+            let started = std::time::Instant::now();
             std::thread::Builder::new().name("mcmaster-events".into()).spawn(move || {
+                let mut heard = false;
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
-                    if let Some(event) = protocol::parse::<Event>(&line)
-                        && events.send(event).is_err()
-                    {
-                        break;
+                    if let Some(event) = protocol::parse::<Event>(&line) {
+                        heard = true;
+                        if events.send(event).is_err() {
+                            return;
+                        }
                     }
+                }
+                // Its output closed: the window ended. At once and silent, it never opened.
+                if !heard && started.elapsed() < EARLY {
+                    let _ = events.send(Event::NoWindow);
                 }
             })?;
         }

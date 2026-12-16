@@ -1418,10 +1418,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         restore_file: None,
         download_design: None,
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
-        #[cfg(any(feature = "mcmaster", target_os = "windows", target_os = "macos"))]
         mcmaster: Some(std::sync::Arc::new(mcmaster_open)),
-        #[cfg(not(any(feature = "mcmaster", target_os = "windows", target_os = "macos")))]
-        mcmaster: None,
         mcmaster_parts: mcmaster_folders().map(|f| f.parts),
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
@@ -1591,10 +1588,11 @@ fn mcmaster_folders() -> Option<solidcraft_mcmaster::launcher::Folders> {
     solidcraft_engine::recovery::data_dir().map(|d| solidcraft_mcmaster::launcher::Folders::under(&d))
 }
 
-/// Insert > McMaster-Carr: start the McMaster-Carr window (this executable with
-/// `--mcmaster-browser`, `solidcraft_mcmaster::browser`), or bring the one already open to the
-/// front. Its events go to `events` until it is closed.
-#[cfg(any(feature = "mcmaster", target_os = "windows", target_os = "macos"))]
+/// Insert > McMaster-Carr: start the McMaster-Carr window, or bring the one already open to the
+/// front. Its events go to `events` until it is closed. The window is the `solidcraft-mcmaster`
+/// helper beside this executable on Linux (`launcher::window_program`), else this executable with
+/// `--mcmaster-browser` (`solidcraft_mcmaster::browser`); a build with neither refuses, and the
+/// button opens the site in the system's browser.
 fn mcmaster_open(events: std::sync::mpsc::Sender<solidcraft_mcmaster::protocol::Event>) -> Result<(), String> {
     static WINDOW: std::sync::Mutex<Option<solidcraft_mcmaster::launcher::Browser>> = std::sync::Mutex::new(None);
     let mut window = WINDOW.lock().map_err(|_| "the McMaster-Carr window could not be reached".to_string())?;
@@ -1605,7 +1603,12 @@ fn mcmaster_open(events: std::sync::mpsc::Sender<solidcraft_mcmaster::protocol::
     }
     let folders = mcmaster_folders().ok_or("no per-user data folder for McMaster-Carr parts")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    *window = Some(solidcraft_mcmaster::launcher::Browser::spawn(&exe, &folders, events).map_err(|e| e.to_string())?);
+    let program = match solidcraft_mcmaster::launcher::window_program(&exe) {
+        Some(helper) => helper,
+        None if cfg!(any(feature = "mcmaster", target_os = "windows", target_os = "macos")) => exe,
+        None => return Err("this build has no McMaster-Carr window".into()),
+    };
+    *window = Some(solidcraft_mcmaster::launcher::Browser::spawn(&program, &folders, events).map_err(|e| e.to_string())?);
     Ok(())
 }
 

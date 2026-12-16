@@ -24,6 +24,9 @@ pub enum Event {
     Failed { file: String },
     /// A link that leaves mcmaster.com: the app opens it in the system's browser.
     External { url: String },
+    /// Sent by the launcher, not the window: the window ended at once without a word (on Linux,
+    /// most often WebKitGTK is not installed). The app opens the site in the system's browser.
+    NoWindow,
 }
 
 /// What the app tells the browser.

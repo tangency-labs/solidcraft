@@ -32,7 +32,10 @@ gtk = { version = "0.19", optional = true }
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
 
-[[example]]
-name = "mcmaster-browser"
-path = "examples/browser.rs"
+# The window as a program of its own. Linux packages ship it beside `solidcraft`, so the app itself
+# never links WebKitGTK and starts where it is missing; there the button opens the site in the
+# system's browser. Windows and macOS start the app's own executable instead (`launcher::ARG`).
+[[bin]]
+name = "solidcraft-mcmaster"
+path = "src/bin/solidcraft-mcmaster.rs"
 required-features = ["webview"]

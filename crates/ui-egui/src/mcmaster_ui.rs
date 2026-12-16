@@ -66,6 +66,10 @@ pub fn start(app: &mut SolveApp) {
             app.mcmaster.recent = library.recent();
         }
         app.mcmaster.recent_open = !app.mcmaster.recent.is_empty();
+    } else {
+        // No window here (a Linux system without WebKitGTK): the site in the system's browser.
+        app.mcmaster.open_site = true;
+        app.set_status(tr!("ui.mcmaster_web"), false);
     }
 }
 
@@ -109,6 +113,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Event::Downloaded { path } => app.set_status(tr!("ui.mcmaster_downloaded", path = &path), false),
             Event::Failed { file } => app.set_status(tr!("ui.mcmaster_download_failed", file = &file), true),
             Event::External { url } => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Event::NoWindow => {
+                ctx.open_url(egui::OpenUrl::new_tab(solidcraft_mcmaster::SITE));
+                app.set_status(tr!("ui.mcmaster_web"), false);
+            }
         }
     }
 }
@@ -208,6 +216,28 @@ mod tests {
         assert_eq!(components(&h).iter().filter(|c| c.as_str() == name).count(), 2, "{:?}", components(&h));
         assert_eq!(*opens.lock().unwrap(), 1);
         let _ = std::fs::remove_dir_all(&parts);
+    }
+
+    /// A window that could not open (a Linux system without WebKitGTK) leaves the user on the
+    /// site in the system's browser, with the status bar saying how to insert.
+    #[test]
+    fn a_window_that_cannot_open_falls_back_to_the_browser() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.services.mcmaster = Some(Arc::new(|events: Sender<Event>| {
+            events.send(Event::NoWindow).unwrap();
+            Ok(())
+        }));
+        install(&mut h.app);
+        h.app.start(COMMAND);
+        h.frames(3);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("new tab"), "{status}");
+        // A host that refuses at once does the same.
+        h.app.services.mcmaster = Some(Arc::new(|_: Sender<Event>| Err("no window".into())));
+        install(&mut h.app);
+        h.app.start(COMMAND);
+        assert!(h.app.mcmaster.open_site);
     }
 
     /// The browser build has no window: the site opens in a new tab, the status bar says how to
