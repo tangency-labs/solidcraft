@@ -488,3 +488,31 @@ fn the_links_followed_in_one_scan_are_capped() {
     // The real cap is the documented one.
     assert_eq!(super::MAX_TOTAL_LINKS, 100_000);
 }
+
+#[test]
+fn read_links_without_clock_or_version_skips_clock_and_cache() {
+    let key = format!("browser-virtual-{}.sc", std::process::id());
+    let before = super::design_link_reads();
+    let first = super::read_links_with(
+        &key,
+        false,
+        || panic!("SystemTime::now must not be called when the clock is disabled (wasm32)"),
+        |_| None,
+        |_| Ok(vec!["part.sc".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(first, vec!["part.sc".to_string()]);
+    assert_eq!(super::design_link_reads(), before + 1);
+
+    // Nothing was cached when version is None, so a second read calls read_disk again.
+    let second = super::read_links_with(
+        &key,
+        false,
+        || panic!("SystemTime::now must not be called when the clock is disabled (wasm32)"),
+        |_| None,
+        |_| Ok(vec!["other.sc".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(second, vec!["other.sc".to_string()]);
+    assert_eq!(super::design_link_reads(), before + 2);
+}

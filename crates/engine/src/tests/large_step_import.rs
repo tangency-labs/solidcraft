@@ -8,6 +8,9 @@ use solidcraft_doc::{FeatureKind, progress::Progress};
 
 use crate::*;
 
+/// The file limits are shared by the whole process: the tests that change them take turns.
+static FILE_LIMITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "solidcore")]
 fn step_file(name: &str, count: usize) -> String {
     let bodies: Vec<_> = (0..count)
@@ -174,6 +177,7 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
             let _ = limits::set_preferred(FileLimits::DEFAULT);
         }
     }
+    let _turn = FILE_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
     let _defaults = Defaults;
     let dir = std::env::temp_dir().join(format!("solidcraft-4086-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -297,4 +301,34 @@ fn a_step_file_too_large_for_the_memory_opens_with_a_warning() {
         "{reply}"
     );
     let _ = std::fs::remove_file(path);
+}
+
+/// The Where Used link-cache version key includes the STEP/import size limit as well as the design
+/// limit, because opening a container checks every part against it.
+#[test]
+fn design_link_paths_version_changes_with_step_limit() {
+    use solidcraft_io::limits::{self, FileLimits, GB};
+    struct Defaults;
+    impl Drop for Defaults {
+        fn drop(&mut self) {
+            let _ = limits::set_override(None);
+            let _ = limits::set_preferred(FileLimits::DEFAULT);
+        }
+    }
+    let _turn = FILE_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    let _defaults = Defaults;
+    let dir = std::env::temp_dir().join(format!("solidcraft-whereused-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("small.sc");
+    let mut s = Session::default();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    let path_str = path.to_string_lossy().to_string();
+
+    let v_default = solidcraft_io::design_link_paths_version(&path_str).expect("native file version with default limits");
+    limits::set_preferred(FileLimits { step: GB, ..FileLimits::DEFAULT }).unwrap();
+    let v_raised = solidcraft_io::design_link_paths_version(&path_str).expect("native file version with raised STEP limit");
+    assert_ne!(v_default, v_raised, "raising the STEP/import limit must change the link-cache version key");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -144,9 +144,9 @@ const MAX_REMEMBERED_LINKS: usize = 2 * MAX_TOTAL_LINKS;
 /// could keep its time and its size.
 const SETTLED: Duration = Duration::from_secs(5);
 
-/// What the links read from a design depend on: its file's version and the design size limit
-/// ([`solidcraft_io::design_link_paths_version`]).
-type Version = (solidcraft_io::vfs::FileVersion, usize);
+/// What the links read from a design depend on: its file's version and the design and STEP/import
+/// size limits ([`solidcraft_io::design_link_paths_version`]).
+type Version = (solidcraft_io::vfs::FileVersion, usize, usize);
 
 /// The links read from one design file.
 struct Remembered {
@@ -226,8 +226,19 @@ fn design_link_reads() -> usize {
 /// since, else read from disk. The scope and limit checks run inside
 /// [`solidcraft_io::design_link_paths_version`] before anything kept is consulted.
 fn read_links(text: &str) -> std::result::Result<Vec<String>, String> {
-    let started = SystemTime::now();
-    let version = solidcraft_io::design_link_paths_version(text);
+    read_links_with(text, !cfg!(target_arch = "wasm32"), SystemTime::now, solidcraft_io::design_link_paths_version, |p| {
+        solidcraft_io::read_design_link_paths(p).map_err(|e| e.to_string())
+    })
+}
+
+fn read_links_with<C, V, R>(text: &str, use_clock: bool, now: C, version_of: V, read_disk: R) -> std::result::Result<Vec<String>, String>
+where
+    C: FnOnce() -> SystemTime,
+    V: FnOnce(&str) -> Option<Version>,
+    R: FnOnce(&str) -> std::result::Result<Vec<String>, String>,
+{
+    let started = use_clock.then(now);
+    let version = version_of(text);
     if let Some(ref version) = version
         && let Some(names) = remembered().recall(text, version)
     {
@@ -235,9 +246,9 @@ fn read_links(text: &str) -> std::result::Result<Vec<String>, String> {
     }
     #[cfg(test)]
     LINK_READS.with(|n| n.set(n.get().saturating_add(1)));
-    let links = solidcraft_io::read_design_link_paths(text).map_err(|e| e.to_string())?;
+    let links = read_disk(text)?;
     if let Some(version) = version
-        && settled(version.0.modified(), started)
+        && started.is_some_and(|at| settled(version.0.modified(), at))
     {
         remembered().keep(text.to_string(), version, links.clone());
     }
