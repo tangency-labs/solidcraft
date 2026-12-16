@@ -23,9 +23,19 @@ pub fn slider_bounds(property: &Value) -> Option<(f64, f64)> {
     let mut lo = property.get("minimum")?.as_f64()?;
     let mut hi = property.get("maximum")?.as_f64()?;
     if let Some(step) = property.get("multipleOf").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0) {
-        // JSON Schema measures multiples from zero, rather than from the lower bound.
-        lo = (lo / step).ceil() * step;
-        hi = (hi / step).floor() * step;
+        // JSON Schema measures multiples from zero, rather than from the lower bound. A bound
+        // that is already a multiple (to rounding: 0.3 / 0.1 is just under 3) stays as written,
+        // so the slider still reaches it and never passes it by a rounding step.
+        let on_grid = |v: f64| {
+            let k = v / step;
+            (k - k.round()).abs() <= 1e-9 * k.abs().max(1.0)
+        };
+        if !on_grid(lo) {
+            lo = (lo / step).ceil() * step;
+        }
+        if !on_grid(hi) {
+            hi = (hi / step).floor() * step;
+        }
     }
     (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
 }
