@@ -9,6 +9,7 @@
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
       <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_67">SolidCraft 0.67 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -68,6 +69,16 @@ Enabled: SolidCraft shows its interface in this language, and people cannot chan
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="NavigatorStyle">View navigator</string>
+      <string id="NavigatorStyle_Explain">The navigator in the corner of the view (Preferences, Navigation, View navigator).
+
+Enabled: everyone sees the navigator chosen here, and people cannot change it. With Custom, the managed configuration can supply the body to show.
+
+Disabled or Not configured: each person chooses in Preferences. A navigator the managed configuration supplies shows until they do.
+
+Value: NavigatorStyle (REG_SZ).</string>
+      <string id="NavigatorStyle_axes">Signed axes</string>
+      <string id="NavigatorStyle_custom">Custom</string>
       <string id="ReopenDesigns">Reopen designs at start</string>
       <string id="ReopenDesigns_Explain">Whether SolidCraft reopens the designs that were open when it was last closed (Preferences, General, Saving).
 
@@ -439,6 +450,9 @@ The change applies the next time SolidCraft starts.</string>
       </presentation>
       <presentation id="MeshExportQuality">
         <dropdownList refId="MeshExportQuality" noSort="true" defaultItem="0">Quality:</dropdownList>
+      </presentation>
+      <presentation id="NavigatorStyle">
+        <dropdownList refId="NavigatorStyle" noSort="true" defaultItem="1">Navigator:</dropdownList>
       </presentation>
       <presentation id="SavedModelCompression">
         <dropdownList refId="SavedModelCompression" noSort="true" defaultItem="1">Compression:</dropdownList>

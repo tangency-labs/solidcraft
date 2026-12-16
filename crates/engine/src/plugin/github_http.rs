@@ -160,10 +160,11 @@ pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
     response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
 }
 
-/// Bounded HTTPS bytes for pinned managed assets; callers run this off the window thread.
+/// Bounded HTTPS bytes for pinned managed assets, one past `max` at most so that a file of exactly
+/// `max` bytes reads whole; the caller checks the size. Run this off the window thread.
 pub fn get_bounded(url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
     let mut response = call(url, std::time::Duration::from_secs(60))?;
-    response.body_mut().with_config().limit(max as u64).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
+    response.body_mut().with_config().limit((max as u64).saturating_add(1)).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
 }
 
 /// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when

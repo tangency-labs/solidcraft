@@ -401,7 +401,6 @@ fn set_body(app: &mut SolveApp, name: Option<&str>) -> Result<(), String> {
         None => None,
         Some(name) => Some(snapshot_of(&app.session, name).map_err(|reason| solidcraft_ui_text::tr_by_id(reason).to_string())?),
     };
-    crate::managed_navigator::clear(app);
     app.view_gizmo.set(shape);
     Ok(())
 }
@@ -430,9 +429,6 @@ pub(crate) fn command(app: &mut SolveApp, v: &Value) -> Result<Value, String> {
         Some(Value::Null) => set_body(app, None)?,
         Some(Value::String(name)) => set_body(app, Some(name))?,
         Some(_) => return Err("`body` must be a body name or null".into()),
-    }
-    if style.is_some() || texture.is_some() {
-        crate::managed_navigator::clear(app);
     }
     let p = &mut app.preferences;
     if let Some(style) = style {
@@ -999,7 +995,8 @@ mod managed_asset_tests {
         crate::managed_fetch::verify(&bytes, &hash, crate::policy::document::MAX_DOCUMENT_BYTES).unwrap();
         let snapshot = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
         let mut h = crate::scenario::Harness::new();
-        h.app.managed_navigator.lock_for_test();
+        h.app.policy = crate::policy::Policy::from_json(r#"{"NavigatorStyle":"custom"}"#);
+        crate::policy::enforce(&mut h.app);
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.managed_navigator.pending_for_test(rx);
         tx.send(Ok((snapshot.clone(), NavigatorTexture::Modeled, None))).unwrap();
@@ -1016,28 +1013,80 @@ mod managed_asset_tests {
         assert!(h.app.status.is_some());
     }
 
+    /// The organization's navigator arrives, and a frame passes.
+    fn offer(h: &mut crate::scenario::Harness, snapshot: &Value) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.managed_navigator.pending_for_test(rx);
+        tx.send(Ok((snapshot.clone(), NavigatorTexture::Modeled, None))).unwrap();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+    }
+
+    fn restarted(h: &crate::scenario::Harness) -> crate::scenario::Harness {
+        let mut next = crate::scenario::Harness::new();
+        next.app.load_prefs(&h.app.prefs());
+        next
+    }
+
     #[test]
-    fn managed_defaults_allow_changes_and_preserve_own_snapshot_on_disk() {
+    fn a_managed_navigator_is_a_default_until_the_person_changes_it() {
         let (bytes, name) = design();
-        let mut own = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
-        own["name"] = json!("Own navigator");
         let managed = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        offer(&mut h, &managed);
+        assert_eq!(h.app.view_gizmo.stored(), managed);
+        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert!(!crate::managed_navigator::locked(&h.app));
+
+        // Not a choice: the file keeps the person's axes, and the next start shows it again.
+        let mut h = restarted(&h);
+        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.view_gizmo.stored(), Value::Null);
+        offer(&mut h, &managed);
+        assert_eq!(h.app.view_gizmo.stored(), managed);
+
+        // The person goes back to the axes: no refresh and no restart brings it back.
+        command(&mut h.app, &json!({"style": "axes"})).unwrap();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+        offer(&mut h, &managed);
+        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.view_gizmo.stored(), Value::Null);
+        let mut h = restarted(&h);
+        offer(&mut h, &managed);
+        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+
+        // Restore defaults is not a choice either.
+        crate::policy::enforce_after_reset(&mut h.app);
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+        assert_eq!(h.app.view_gizmo.stored(), managed);
+    }
+
+    #[test]
+    fn a_navigator_of_ones_own_gives_way_only_to_a_policy_and_returns_after_it() {
+        let (bytes, name) = design();
+        let managed = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
+        let mut own = managed.clone();
+        own["name"] = json!("Own navigator");
         let mut h = crate::scenario::Harness::new();
         h.app.view_gizmo.load(Some(&own));
         h.app.preferences.navigator_style = NavigatorStyle::Custom;
-        let (tx, rx) = std::sync::mpsc::channel();
-        h.app.managed_navigator.pending_for_test(rx);
-        tx.send(Ok((managed.clone(), NavigatorTexture::Modeled, None))).unwrap();
+        h.app.preferences.navigator_texture = NavigatorTexture::Themed;
+        offer(&mut h, &managed);
+        assert_eq!(h.app.view_gizmo.stored(), own, "a default leaves a choice alone");
+
+        h.app.policy = crate::policy::Policy::from_json(r#"{"NavigatorStyle":"custom"}"#);
+        crate::policy::enforce(&mut h.app);
         crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
-        assert!(!crate::managed_navigator::locked(&h.app));
-        assert!(!h.app.policy.locks("navigator_style"));
         assert_eq!(h.app.view_gizmo.stored(), managed);
-        let mut restarted = crate::scenario::Harness::new();
-        restarted.app.load_prefs(&h.app.prefs());
-        assert_eq!(restarted.app.view_gizmo.stored(), own);
-        crate::managed_navigator::clear(&mut h.app);
+        assert_eq!(h.app.preferences.navigator_texture, NavigatorTexture::Modeled);
+        assert!(command(&mut h.app, &json!({"style": "axes"})).is_err());
+        let next = restarted(&h);
+        assert_eq!(next.app.view_gizmo.stored(), own, "the file keeps the person's own");
+        assert_eq!(next.app.preferences.navigator_texture, NavigatorTexture::Themed);
+
+        h.app.policy = crate::policy::Policy::default();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
         assert_eq!(h.app.view_gizmo.stored(), own);
-        assert!(command(&mut h.app, &json!({"body":null})).is_ok());
+        assert_eq!(h.app.preferences.navigator_texture, NavigatorTexture::Themed);
     }
 
     #[test]
@@ -1065,7 +1114,11 @@ mod managed_asset_tests {
         let hash = format!("{:x}", Sha256::digest(&bytes));
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.lane"));
         std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("navigator-cache-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path = dir.join(format!(
+            "navigator-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         std::fs::write(&path, &bytes).unwrap();
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);

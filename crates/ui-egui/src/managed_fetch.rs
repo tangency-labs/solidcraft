@@ -26,8 +26,11 @@ pub fn fetch_pinned(url: &str, sha256: &str, max_bytes: usize) -> Result<Vec<u8>
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        finish(solidcraft_engine::plugin::github_http::get_bounded(url, max_bytes)
-            .map_err(|e| format!("managed download failed: {e}")), sha256, max_bytes)
+        finish(
+            solidcraft_engine::plugin::github_http::get_bounded(url, max_bytes).map_err(|e| format!("managed download failed: {e}")),
+            sha256,
+            max_bytes,
+        )
     }
 }
 

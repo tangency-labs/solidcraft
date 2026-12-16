@@ -434,7 +434,6 @@ fn view(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 true,
                 ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 - t.space_2, aspect: 178.0 / 115.0, caption: true },
             ) {
-                crate::managed_navigator::clear(app);
                 app.preferences.navigator_style = NavigatorStyle::ALL.get(index).copied().unwrap_or_default();
             }
         });

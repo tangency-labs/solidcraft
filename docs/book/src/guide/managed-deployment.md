@@ -49,6 +49,7 @@ can run it. People without administrator rights can install it just for themselv
 | Curve tolerance of DXF view exports | `DxfTolerance` | `REG_SZ` | a number of millimetres from `0.001` to `1`, such as `0.01`: how far the segments File, Export Current View as DXF writes for a curve may stray from it, which people cannot change. A macOS profile or the JSON file may give it as a number. SolidCraft 0.51 or later. |
 | Mesh export format | `MeshExportFormat` | `REG_SZ` | `stl`, `3mf` or `3mf-tagged` (3MF with face tags): the format File, Save As Mesh and Send to Slicer write; Export STL and Export 3MF open the dialog with it too. SolidCraft 0.51 or later. |
 | Mesh export quality | `MeshExportQuality` | `REG_SZ` | `standard`, `fine` or `finest`: how closely a saved mesh follows curved faces. SolidCraft 0.51 or later. |
+| View navigator | `NavigatorStyle` | `REG_SZ` | `axes` or `custom`: the navigator in the corner of the view, which people cannot change (Preferences, Navigation, View navigator). See [Managed custom view navigator](#managed-custom-view-navigator). SolidCraft 0.67 or later. |
 | Saved model compression | `SavedModelCompression` | `REG_SZ` | `fastest`, `balanced` or `smallest`: how hard a save from the window compresses the saved model, which people cannot change in Preferences (General, Files). A design that has a level of its own, and a save that names a `cache_level`, keep theirs. SolidCraft 0.54 or later. |
 | Slicer | `Slicer` | `REG_SZ` | `prusa`, `bambu`, `orca`, `cura`, `superslicer`, `creality`, `elegoo`, `anycubic`, `ideamaker`, `lychee`, `qidi`, `chitubox`, `creatware`, `slic3r` or `easyprint` (EasyPrint, in the browser): the slicer File, Send to Slicer uses, which people cannot change; when it is not installed, Send to Slicer says no slicer was found. Open in EasyPrint uses it too. SolidCraft 0.51 or later. |
 | Theme | `Theme` | `REG_SZ` | `dark`, `light` or the id of a built-in theme, such as `nord`, `high-contrast` or `solarized-light` (the file names in [`crates/look/themes`](https://github.com/tangency-labs/solidcraft/tree/main/crates/look/themes)): the interface theme, which people cannot change, import over or follow from a file; it does not switch between day and night. SolidCraft 0.51 or later. |
@@ -287,8 +288,13 @@ validated design under `managed/view-navigator/<sha256>` in the app's
 configuration directory. Downloads are limited to 256 KiB. The named body must
 meet the same size and shape limits as a navigator chosen in Preferences.
 
-The result uses Navigation > View navigator > Custom and the existing stored
-navigator snapshot. While managed, its choices are locked with the organization
-notice. A failed update reports the reason and retains the last good navigator;
-a verified cached copy of the requested hash can also be used offline. The open
-design is never replaced by the navigator design.
+The navigator shows as Preferences, Navigation, View navigator, Custom. It is a
+default: a person who already has a navigator of their own keeps it, and one who
+changes the organization's keeps their choice from then on. To show it to
+everyone, also set the `NavigatorStyle` policy to `custom`, which locks the choice
+with the organization notice. Each person's own navigator is saved separately and
+returns when the policy is removed.
+
+A failed update reports the reason and keeps the last good navigator. A verified
+cached copy of the requested hash is used offline. The open design is never
+replaced by the navigator design.

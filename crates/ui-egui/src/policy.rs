@@ -80,6 +80,8 @@ enum Kind {
 const MESH_FORMATS: &[&str] = &["stl", "3mf", "3mf-tagged"];
 /// `MeshExportQuality`: how closely an exported mesh follows curved faces.
 const MESH_QUALITIES: &[&str] = &["standard", "fine", "finest"];
+/// `NavigatorStyle`: the view navigators Preferences offers.
+const NAVIGATOR_STYLES: &[&str] = &["axes", "custom"];
 /// `SavedModelCompression`: how hard a save compresses the saved model (the ids of
 /// [`crate::prefs::SavedModelCompression`]).
 const SAVED_MODEL_COMPRESSIONS: &[&str] = &["fastest", "balanced", "smallest"];
@@ -132,6 +134,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "Layout", pref: "layout", kind: Kind::Choice(LAYOUTS) },
     Lock { policy: "MeshExportFormat", pref: "save_mesh_format", kind: Kind::Choice(MESH_FORMATS) },
     Lock { policy: "MeshExportQuality", pref: "save_mesh_quality", kind: Kind::Choice(MESH_QUALITIES) },
+    Lock { policy: "NavigatorStyle", pref: "navigator_style", kind: Kind::Choice(NAVIGATOR_STYLES) },
     Lock { policy: "ReopenDesigns", pref: "reopen_designs", kind: Kind::Switch },
     Lock { policy: "RibbonLabels", pref: "ribbon_labels", kind: Kind::Switch },
     Lock { policy: "SavedModelCompression", pref: "saved_model_compression", kind: Kind::Choice(SAVED_MODEL_COMPRESSIONS) },
@@ -499,9 +502,6 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "language" => Setting::Text(p.language.clone()),
         "layout" => Setting::Text(layout_id(p.layout).into()),
         "navigator_style" => Setting::Text(if p.navigator_style == crate::prefs::NavigatorStyle::Custom { "custom" } else { "axes" }.into()),
-        "navigator_texture" => {
-            Setting::Text(if p.navigator_texture == crate::prefs::NavigatorTexture::Modeled { "modeled" } else { "themed" }.into())
-        }
         "reopen_designs" => Setting::Switch(p.reopen_designs),
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
@@ -526,9 +526,6 @@ fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
     match (pref, setting) {
         ("navigator_style", Setting::Text(v)) => {
             p.navigator_style = if v == "custom" { crate::prefs::NavigatorStyle::Custom } else { crate::prefs::NavigatorStyle::Axes }
-        }
-        ("navigator_texture", Setting::Text(v)) => {
-            p.navigator_texture = if v == "modeled" { crate::prefs::NavigatorTexture::Modeled } else { crate::prefs::NavigatorTexture::Themed }
         }
         ("agent_chat_turn_limit", Setting::Number(n)) => p.agent_chat_turn_limit = *n,
         ("agent_control", Setting::Switch(on)) => p.agent_control = *on,
@@ -749,8 +746,18 @@ pub fn enforce_loaded(app: &mut SolveApp) {
     enforce_keeping(app, true);
 }
 
+/// The current value of `pref` is the person's own: kept for when the policy that sets it goes.
+pub(crate) fn keep_choice(app: &mut SolveApp, pref: &'static str) {
+    if app.policy.locks(pref)
+        && let Some(value) = get(&app.preferences, pref)
+    {
+        app.policy.own.insert(pref, value);
+    }
+}
+
 /// [`enforce`] after Restore defaults: the person's kept value stays, the default is not a choice.
 pub fn enforce_after_reset(app: &mut SolveApp) {
+    crate::managed_navigator::after_reset(app);
     enforce_keeping(app, true);
 }
 
