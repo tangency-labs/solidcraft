@@ -34,6 +34,7 @@ mod detail_region;
 mod grips;
 mod symbol_grips;
 mod view_tools;
+pub(crate) use view_tools::table_snap_lines;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -808,15 +809,25 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
-    // Read before the tool runs, as the note's: the click that places a list opens its panel, and
-    // isn't the sheet's own click too.
-    let placing_parts_list = owns_tools && crate::drawing_workspace::placing_parts_list(app);
-    if placing_parts_list
+    // Read before the tool runs, as the note's: the click that places a table (and opens a list's
+    // panel) isn't the sheet's own click too.
+    let placing_table = if owns_tools { crate::drawing_workspace::placing_table(app) } else { None };
+    if let Some(parts_list) = placing_table
         && let Some(point) = on_paper
-        && let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet)
     {
         let band = TABLE_SNAP_BAND / at.scale;
-        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, record, point, band, response.clicked());
+        crate::drawing_workspace::table_place::on_sheet(
+            app,
+            &placement_painter,
+            at,
+            &drawing,
+            &view.objects,
+            sheet,
+            point,
+            band,
+            response.clicked(),
+            parts_list,
+        );
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
@@ -888,7 +899,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_section
         || placing_break
         || placing_note
-        || placing_parts_list
+        || placing_table.is_some()
         || placing_dimension
         || placing_balloon
         || placing_image

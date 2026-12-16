@@ -6008,6 +6008,97 @@ fn a_dragged_table_snaps_onto_the_title_blocks_top() {
     assert!((dropped[0] - (before[0] + by.x)).abs() < per_point, "its left follows the pointer: {dropped:?}");
 }
 
+/// A parts list placed a little above the title block lies on the block's top edge, as a dragged one
+/// does: placing snaps the outline of the list to come by the drag's own lines (#32740).
+#[test]
+fn placing_a_parts_list_snaps_onto_the_title_blocks_top() {
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let size = sheet_size(&mut h);
+    let block = title_block_of(&h).expect("the sheet has a title block");
+    let middle = (block.min.x + block.max.x) * 0.5;
+    let (_, per_point) = paper_point(&mut h, Vec2::new(middle, block.max.y));
+    // In the sheet's lower right the list hangs from the pointer by its lower right; its bottom 4 points
+    // above the block's top is a third of the snap band.
+    let point = on_sheet(size, middle, block.max.y + 4.0 * per_point);
+    assert!(!crate::shell::covered(&h.app, pos2(point[0], point[1])), "the point is on the open sheet");
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    let id = h.app.session.drawing("drawing.inspect").unwrap().tables[0].id;
+    let placed = outline_of(&mut h, &solidcraft_engine::doc::ids::encode(id));
+    assert!((placed[1] - block.max.y).abs() < 1e-9, "on the block's top: {placed:?} against {block:?}");
+    assert!((placed[2] - middle).abs() < per_point, "its right at the pointer: {placed:?}");
+}
+
+/// Placing a table works out its size and the lines it snaps to once, when the tool starts on the
+/// sheet, never on a pointer move; starting the tool again works them out again (#32740).
+#[test]
+fn placing_a_table_works_out_its_snap_lines_once() {
+    use crate::drawing_workspace::table_place::MADE;
+
+    let mut h = assembly_sheet();
+    MADE.with(|made| made.set(0));
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    let size = sheet_size(&mut h);
+    for step in 0..12 {
+        h.step(&json!({"move": on_sheet(size, size.x * (0.3 + 0.01 * f64::from(step)), size.y * 0.6)})).unwrap();
+    }
+    assert_eq!(MADE.with(std::cell::Cell::get), 1, "once for the sheet, whatever the pointer does");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.step(&json!({"move": on_sheet(size, size.x * 0.3, size.y * 0.6)})).unwrap();
+    assert_eq!(MADE.with(std::cell::Cell::get), 2, "and again when the tool starts again");
+}
+
+/// Revision Table places its table as Parts List does (#32740): the ribbon click adds nothing yet, Esc
+/// puts the tool down with nothing added, and a click two points inside a corner of the drawing
+/// border anchors the table flush in that corner, as one undo step.
+#[test]
+fn placing_a_revision_table_snaps_into_the_borders_corner() {
+    use solidcraft_engine::doc::drawing::table::{Corner, Kind, Place};
+
+    let mut h = assembly_sheet();
+    let tables = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().tables.len();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision_table"));
+    h.frames(2);
+    assert_eq!(tables(&h), 0, "the ribbon click starts placing");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::drawing_workspace::placing_table(&h.app), None, "Esc puts the tool down");
+    assert_eq!(tables(&h), 0, "with nothing added");
+
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision_table"));
+    h.frames(2);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let sheet = drawing.sheets.iter().find(|sheet| Some(sheet.id) == active_sheet(&h.app)).unwrap().clone();
+    let border = sheet.border.as_ref().unwrap().layout(&sheet.sheet).unwrap().drawing_border;
+    let corners = [
+        (Corner::BottomLeft, border.min, Vec2::new(1.0, 1.0)),
+        (Corner::TopLeft, Vec2::new(border.min.x, border.max.y), Vec2::new(1.0, -1.0)),
+        (Corner::TopRight, border.max, Vec2::new(-1.0, -1.0)),
+    ];
+    let (corner, point) = corners
+        .into_iter()
+        .find_map(|(corner, at, inward)| {
+            let (_, per_point) = paper_point(&mut h, at);
+            let (point, _) = paper_point(&mut h, at + inward * (2.0 * per_point));
+            (!crate::shell::covered(&h.app, pos2(point[0], point[1]))).then_some((corner, point))
+        })
+        .expect("a corner of the border the panels leave free");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(3);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    assert_eq!(drawing.tables.len(), 1, "one table placed");
+    let table = &drawing.tables[0];
+    assert_eq!(table.kind, Kind::Revision);
+    assert_eq!(table.place, Place::Anchor { corner, offset_mm: [0.0, 0.0] });
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(crate::drawing_workspace::placing_table(&h.app), None, "the tool is put down once it is placed");
+}
+
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
 /// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
 /// while the panel is open is what the panel then shows.

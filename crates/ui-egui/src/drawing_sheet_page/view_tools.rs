@@ -35,6 +35,18 @@ struct Drag {
     revision: u64,
 }
 
+/// The lines a table snaps to on `sheet` of `drawing`, placed or dragged (#32740): the drawing border's
+/// inside, the title block and every other table on it (all but `except`, the one moving), from the boxes
+/// the sheet drew. Placing and dragging both snap by these, so a table lands where a drag would put it.
+pub(crate) fn table_snap_lines(drawing: &Drawing, sheet: u64, objects: &[SheetObject], except: Option<u64>) -> cad_geom::EdgeSnap {
+    let record = drawing.sheets.iter().find(|record| record.id == sheet);
+    let space = record.and_then(|record| record.drawing_space().ok());
+    // The title block is drawn with the border, not as an object of its own, so its box comes from the sheet.
+    let block = record.and_then(|record| record.title_block_outline().ok().flatten());
+    let tables = objects.iter().filter(|o| Some(o.object) != except && o.kind.is_table()).map(|o| o.bounds_mm);
+    cad_geom::EdgeSnap::new(space.into_iter().chain(block).chain(tables))
+}
+
 fn view_at(objects: &[SheetObject], point: Vec2, at: OnScreen) -> Option<u64> {
     drawing_scene::hit(objects, point, HOVER_BAND / at.scale).filter(|hit| hit.kind == ObjectKind::View).map(|hit| hit.object)
 }
@@ -293,12 +305,7 @@ impl Canvas<'_> {
     /// worked out once, here, from the boxes the sheet already drew ([`crate::dim_view::snap_drag`]).
     fn snap_table(&self, object: u64) {
         let Some(moving) = self.objects.iter().find(|o| o.object == object && o.kind.is_table()).map(|o| o.bounds_mm) else { return };
-        let record = self.drawing.sheets.iter().find(|record| record.id == self.sheet);
-        let space = record.and_then(|record| record.drawing_space().ok());
-        // The title block is drawn with the border, not as an object of its own, so its box comes from the sheet.
-        let block = record.and_then(|record| record.title_block_outline().ok().flatten());
-        let tables = self.objects.iter().filter(|o| o.object != object && o.kind.is_table()).map(|o| o.bounds_mm);
-        let lines = cad_geom::EdgeSnap::new(space.into_iter().chain(block).chain(tables));
+        let lines = table_snap_lines(self.drawing, self.sheet, self.objects, Some(object));
         crate::dim_view::snap_drag(lines, moving, super::TABLE_SNAP_BAND / self.at.scale);
     }
 

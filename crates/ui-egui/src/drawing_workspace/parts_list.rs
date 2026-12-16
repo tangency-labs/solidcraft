@@ -1,30 +1,17 @@
-//! Parts List: placing a parts list on a sheet (`drawing.table.add`) and the tool card that edits
-//! a placed one (`drawing.table.edit`). The card keeps what is typed in a draft, which the table's
-//! own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what differs in one
-//! edit, so each is one undo step.
-use cad_geom::EdgeSnap;
+//! Parts List: the tool card that edits a placed parts list (`drawing.table.edit`); placing one is
+//! [`super::table_place`]'s, shared with the revision table. The card keeps what is typed in a draft,
+//! which the table's own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what
+//! differs in one edit, so each is one undo step.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
-    doc::{
-        drawing::{
-            Sheet,
-            table::{Corner, Kind, Place},
-        },
-        ids,
-    },
-    geom::{
-        Aabb2,
-        table::{BALLOONED, Heading, Table},
-    },
+    doc::{drawing::table::Kind, ids},
+    geom::table::{BALLOONED, Heading, Table},
 };
-use solidcraft_kernel::api::record::Vec2;
-use solidcraft_theme::Tokens;
 
 use super::{Tool, close_panel};
 use crate::{
     SolveApp,
     drawing_parts_list_tool_panel::{self, ColumnFields, ListFields},
-    drawing_sheet_page::OnScreen,
     ui_kit,
 };
 
@@ -174,65 +161,5 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
             }
         }
         _ => app.drawing_workspace.parts_list = Some(draft),
-    }
-}
-
-/// The placing tool at paper point `point` of `sheet`: a mark where the list's corner goes, on a
-/// corner of the sheet's drawing space when the point is within `band` millimetres of one. A click
-/// places the list there, anchored to that corner or free, and opens its panel.
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: &Sheet, point: Vec2, band: f64, clicked: bool) {
-    // The space anchored lists sit in: the drawing border's inside, or the paper without one.
-    let snapped = sheet.drawing_space().ok().and_then(|space| snap(space, point, band));
-    let (corner, mark) = snapped.unwrap_or((Corner::TopLeft, point));
-    paint_mark(painter, at.screen(mark), corner, snapped.is_some());
-    if !clicked {
-        return;
-    }
-    let place = match snapped {
-        Some((corner, _)) => Place::Anchor { corner, offset_mm: [0.0, 0.0] },
-        None => Place::At([point.x, point.y]),
-    };
-    match app.run("drawing.table.add", json!({"sheet": ids::encode(sheet.id), "kind": "parts_list", "set": {"place": place}})) {
-        Ok(reply) => match reply["table"].as_str().and_then(ids::decode) {
-            Some(id) => super::edit_object(app, "parts_list", id),
-            None => {
-                close_panel(app);
-            }
-        },
-        Err(error) => app.set_status(error, true),
-    }
-}
-
-/// The corner of `space` that `point` snaps to, within `band` of both its lines: the sheet's one
-/// snap rule ([`EdgeSnap`]), which a dragged table snaps by too.
-fn snap(space: Aabb2, point: Vec2, band: f64) -> Option<(Corner, Vec2)> {
-    let at = Aabb2 { min: point, max: point };
-    let [Some(x), Some(y)] = EdgeSnap::new([space]).snap(at, Vec2::ZERO, band).lines else { return None };
-    // Each line is one of the space's own sides: its least x is the left, its greatest y the top.
-    let corner = match (x <= space.min.x, y >= space.max.y) {
-        (true, true) => Corner::TopLeft,
-        (false, true) => Corner::TopRight,
-        (true, false) => Corner::BottomLeft,
-        (false, false) => Corner::BottomRight,
-    };
-    Some((corner, Vec2::new(x, y)))
-}
-
-/// Two short lines from `at` along the edges a list grows along from its `corner`; thicker, with a
-/// dot, when the corner snapped.
-fn paint_mark(painter: &egui::Painter, at: egui::Pos2, corner: Corner, snapped: bool) {
-    let t = Tokens::get();
-    // Screen y grows down: a list anchored at a top corner grows down the screen.
-    let (right, down) = match corner {
-        Corner::TopLeft => (1.0, 1.0),
-        Corner::TopRight => (-1.0, 1.0),
-        Corner::BottomLeft => (1.0, -1.0),
-        Corner::BottomRight => (-1.0, -1.0),
-    };
-    let stroke = egui::Stroke::new(if snapped { t.space_2 } else { 1.0 }, t.accent);
-    painter.line_segment([at, at + egui::vec2(right * t.space_16, 0.0)], stroke);
-    painter.line_segment([at, at + egui::vec2(0.0, down * t.space_16)], stroke);
-    if snapped {
-        painter.circle_filled(at, t.space_4, t.accent);
     }
 }

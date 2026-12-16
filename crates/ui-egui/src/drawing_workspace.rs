@@ -34,6 +34,7 @@ pub(crate) mod print;
 mod revision_table;
 pub(crate) mod revision_tag;
 pub(crate) mod section;
+pub(crate) mod table_place;
 pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
@@ -74,6 +75,8 @@ pub struct State {
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
     centre_line: Option<centre_line::Draft>,
     parts_list: Option<parts_list::Draft>,
+    /// What placing a table works from: its size and the lines it snaps to, made when the tool starts on a sheet.
+    table_placing: Option<table_place::Placing>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -417,6 +420,15 @@ pub(crate) fn placing_parts_list(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::PartsList(None))
 }
 
+/// The table being placed, if one is ([`table_place`]): a parts list (true) or a revision table.
+pub(crate) fn placing_table(app: &SolveApp) -> Option<bool> {
+    match app.drawing_workspace.options {
+        Some(Tool::PartsList(None)) => Some(true),
+        Some(Tool::RevisionTable) => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::RevisionTag(None))
 }
@@ -462,18 +474,11 @@ pub fn can_open_options(id: &str) -> bool {
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
 /// ids stay planned, so a script calls the real commands; the click passes what the page knows.
 fn runs_for_the_sheet(id: &str) -> bool {
-    matches!(
-        id,
-        "drawing.update.planned"
-            | "drawing.check.planned"
-            | "drawing.revision_table"
-            | "drawing.view.flat_pattern"
-            | "drawing.dimension.from_model.planned"
-    )
+    matches!(id, "drawing.update.planned" | "drawing.check.planned" | "drawing.view.flat_pattern" | "drawing.dimension.from_model.planned")
 }
 
 /// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view selected
-/// on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's
+/// on it, Update and Check Drawing on the open drawing. A refusal, Check Drawing's
 /// answer or what Model Dimensions added goes on the status line.
 fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
@@ -498,14 +503,13 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         }
         return;
     }
-    let Some(sheet) = active_sheet(app) else {
+    if active_sheet(app).is_none() {
         app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
         return;
-    };
+    }
     let reply = match id {
         "drawing.update.planned" => app.run("drawing.update", serde_json::json!({})),
-        "drawing.check.planned" => app.run("drawing.check", serde_json::json!({})),
-        _ => app.run("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
+        _ => app.run("drawing.check", serde_json::json!({})),
     };
     match reply {
         Err(why) => app.set_status(why, true),
@@ -559,6 +563,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.rename_view = None;
     app.drawing_workspace.options = None;
     app.drawing_workspace.placement = None;
+    app.drawing_workspace.table_placing = None;
     app.drawing_workspace.note = None;
     app.drawing_workspace.revision_tag = None;
     app.drawing_workspace.placed_symbol = None;
@@ -677,6 +682,11 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     if !active(app) || !can_open_options(id) {
         return false;
     }
+    // Revision Table places its table on the sheet shown, so it needs one (#32740).
+    if id == "drawing.revision_table" && active_sheet(app).is_none() {
+        app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+        return true;
+    }
     if id == templates::SAVE {
         // Only the save picker opens, so the panels open stay open.
         templates::save(app);
@@ -697,7 +707,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.note" => "drawing.note.add",
         "drawing.gdt" => "drawing.gdt.frame.add",
         "drawing.datum" => "drawing.gdt.datum.add",
-        "drawing.parts_list" => "drawing.table.add",
+        "drawing.parts_list" | "drawing.revision_table" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
         "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.centre_line" => "drawing.center_line.add",
@@ -3914,7 +3924,7 @@ mod tests {
     }
 
     /// Update Drawing, Check Drawing and Revision Table run their commands on the open drawing
-    /// (#18985). Revision Table adds a revision table to the open sheet in one undo step; Check
+    /// (#18985). Revision Table places a revision table on the open sheet with a click, in one undo step; Check
     /// Drawing changes nothing and says what it found on the status line.
     #[test]
     fn the_review_and_table_buttons_run_their_commands() {
@@ -3939,6 +3949,10 @@ mod tests {
         h.app.ui.tab = "DRAWING PARTS".into();
         h.frames(2);
         crate::test_support::click(&mut h, "button:drawing.revision_table");
+        // The button starts placing; a click on the sheet places the table (#32740).
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap().center();
+        h.step(&json!({"move": [paper.x, paper.y]})).unwrap();
+        h.step(&json!({"click": [paper.x, paper.y]})).unwrap();
         assert_eq!(tables(&h), 1, "a revision table on the open sheet");
         let sheet = drawing(&h).sheets[0].id;
         assert!(drawing(&h).tables.iter().all(|t| t.sheet == sheet));
