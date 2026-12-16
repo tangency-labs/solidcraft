@@ -272,6 +272,49 @@ impl Default for Move {
     }
 }
 
+/// The name of the window or frame a host opens for the page a session moves to: the page, before
+/// it loads its app, asks the host for the app compiled already ([`Compiled`]).
+pub const MOVE_TARGET: &str = "craft-dock-move";
+
+/// The compiled app handed from the page a session leaves to the page it moves to, so the new page
+/// neither downloads nor compiles it again: `{ craftDock: 2, compiled: step }`.
+///
+/// - The new page, named [`MOVE_TARGET`], asks its host before it loads its app (`ask`).
+/// - The host answers with one end of a fresh channel (`port`), and posts the other end to the page
+///   the session leaves (`give`); with no page leaving, it answers `none`.
+/// - The page leaving posts `{ module, wasm }` over its end: its `WebAssembly.Module` and the
+///   address of the app's file it was compiled from; or `{ wasm: null }` when it cannot.
+/// - The new page takes the module when that address is its own app's, and loads its own otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compiled {
+    #[serde(rename = "craftDock")]
+    pub craft_dock: u32,
+    pub compiled: Step,
+}
+
+/// A step of handing the compiled app ([`Compiled`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Step {
+    Ask,
+    Port,
+    Give,
+    None,
+}
+
+impl Compiled {
+    pub fn new(compiled: Step) -> Compiled {
+        Compiled { craft_dock: PROTOCOL, compiled }
+    }
+}
+
+/// The host's reading of a message posted to its page: whether `data` from the guest's window
+/// (`from_guest`) at `origin` asks for the compiled app, when it is the guest's at `guest`.
+pub fn accept_compiled_ask(from_guest: bool, origin: &str, guest: &Origin, data: &Value) -> bool {
+    from_guest && origin == guest.as_str() && serde_json::from_value::<Compiled>(data.clone()).is_ok_and(|c| c == Compiled::new(Step::Ask))
+}
+
 /// The page that takes a moved state answers over the move's port: `{ craftDock: 2 }` once it holds
 /// the state, with `error` when it could not take it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

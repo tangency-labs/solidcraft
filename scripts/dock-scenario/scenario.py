@@ -25,6 +25,11 @@ A step is a list, its kind first:
   ["drawn", path]                       the guest's drawing shows in the host's window, as the user sees
                                         it, across the rect at `path` of the host's ui.inspect
                                         (`dock.panel`, `dock.ribbon`): ink in most of its columns
+  ["orbit", path]                       a middle drag across the middle of the rect at `path` of the host's
+                                        ui.inspect turns the view: its pixels change, and once the drag
+                                        has ended they stay as the drag left them
+  ["close_guest_window"]                the user closes the guest's window of its own
+  ["restart"]                           the host app closes as its user closes it and starts again
   ["log_clean", text]                   no line either app logged holds `text` (`graphics device error`)
   ["sleep", seconds]
 
@@ -46,6 +51,15 @@ INK_LEVELS = 24
 # The guest's ribbon or view, drawn, puts ink across most of its rect's width (its tabs and buttons
 # run along it); the host's card left empty shows ink only under its own few controls.
 DRAWN_SPAN = 0.5
+# A drag across a third of the view turns the design by about a third of a turn: the design and the
+# grid under it move in well over a tenth of the view's pixels.
+ORBIT_MOVED = 0.1
+# Once the drag has ended the view holds still: between two looks after it, what changes is at most a
+# tenth of what the drag changed (the view snapping back, or still moving, changes as much again).
+ORBIT_SETTLED = 0.1
+# How long after the drag each look waits: the guest's last frames of the drag and a view sent back
+# by the other app arrive within a few frames.
+ORBIT_SETTLE_SECONDS = 2
 
 
 def png_pixels(data):
@@ -99,6 +113,22 @@ def ink_span(png, rect, scale):
     ink = lambda p: max(abs(a - b) for a, b in zip(p, ground)) >= INK_LEVELS
     inked = sum(any(ink(pixel(x, y)) for y in range(y0, y1)) for x in range(x0, x1))
     return inked / (x1 - x0)
+
+
+def changed_share(before, after, rect, scale):
+    """The share of the pixels inside `rect` ([x, y, w, h] in points, `scale` pixels each) that
+    differ between two PNGs of one screen by INK_LEVELS on some channel."""
+    (width, height, channels, a), (_, _, _, b) = png_pixels(before), png_pixels(after)
+    x0, y0 = max(0, int(rect[0] * scale)), max(0, int(rect[1] * scale))
+    x1, y1 = min(width, int((rect[0] + rect[2]) * scale)), min(height, int((rect[1] + rect[3]) * scale))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    changed = sum(
+        max(abs(p - q) for p, q in zip(a[y][x * channels:x * channels + 3], b[y][x * channels:x * channels + 3])) >= INK_LEVELS
+        for y in range(y0, y1)
+        for x in range(x0, x1)
+    )
+    return changed / ((x1 - x0) * (y1 - y0))
 
 
 def at(value, path):
@@ -222,6 +252,27 @@ class Run:
         elif kind == "log_clean":
             found = [line for line in self.driver.logged() if args[0] in line]
             self.check(not found, f"the apps logged no {args[0]!r} ({len(found)} lines){': ' + found[0][:300] if found else ''}")
+        elif kind == "orbit":
+            path = args[0]
+            inspect = self.request("host", "ui.inspect", {})
+            rect = at(inspect.get("result"), path)
+            scale = at(inspect.get("result"), "dock.pixels_per_point") or 1.0
+            if not isinstance(rect, list):
+                self.check(False, f"the host shows no {path}: {json.dumps(at(inspect.get('result'), 'dock'))}")
+                return
+            name = path.replace(".", "-")
+            before = self.driver.screenshot(f"{name}-before-orbit.png")
+            x, y, w, h = rect
+            self.driver.drag(x + w / 3, y + h / 2, x + 2 * w / 3, y + h / 2)
+            time.sleep(ORBIT_SETTLE_SECONDS)
+            after = self.driver.screenshot(f"{name}-after-orbit.png")
+            time.sleep(ORBIT_SETTLE_SECONDS)
+            later = self.driver.screenshot(f"{name}-later-orbit.png")
+            moved, settled = changed_share(before, after, rect, scale), changed_share(after, later, rect, scale)
+            self.check(moved > ORBIT_MOVED, f"the drag turned the view: {moved:.0%} of {path} changed (more than {ORBIT_MOVED:.0%})")
+            self.check(settled <= ORBIT_SETTLED * moved, f"the view stays as the drag left it: {settled:.1%} changed later, {moved:.0%} by the drag")
+        elif kind == "close_guest_window":
+            self.driver.close_guest_window()
         elif kind == "restart":
             # The host app closed as its user closes it, and started again on what it kept.
             self.check(self.driver.restart(), "the host started again")

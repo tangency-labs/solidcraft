@@ -137,6 +137,11 @@ pub(crate) fn inspect(app: &SolveApp) -> Value {
         "ribbon": state.ribbon_at.filter(|_| shown).map(rect),
         "pixels_per_point": state.pixels_per_point,
         "icon": icon(app),
+        "hosting": state.hosted.is_some(),
+        // How many times SolidCraft gave the app its view (`view.set`).
+        "view_serial": state.hosted.as_ref().and_then(|hosted| hosted.host.with_session_ref(|session| session.view_serial())),
+        // SolidCraft's own ribbon card, where the app's ribbon shows while its workspace does.
+        "ribbon_card": crate::scenario::rect_of("ribbon:card").map(rect),
     })
 }
 
@@ -181,8 +186,12 @@ struct Hosted {
     offered_enabled: Option<(Vec<craft_dock::commands::Enabled>, u64)>,
     /// Where the app's panel was last shown, in screen points: its own window opens there.
     panel_at: Option<egui::Rect>,
-    /// Whether the app was in a window of its own last frame: back from it, its workspace shows.
-    was_undocked: bool,
+    /// Whether the app was in a window of its own as this frame began: one that ends there was
+    /// closed by its user.
+    in_window: bool,
+    /// How the app last left a window of its own, for this frame to act on: docked back (its
+    /// workspace shows again), or closed there (it is closed here too).
+    left_window: Option<LeftWindow>,
     /// The app's MCP tools, for SolidCraft's agents (feature `mcp`).
     agents: agents::Agents,
     /// The icon the app's session gave, not yet kept ([`keep_icon`]).
@@ -459,7 +468,8 @@ fn open(app: &mut SolveApp, which: DockApp, tool_sets: Vec<String>) -> Result<St
         asking: Vec::new(),
         offered_enabled: None,
         panel_at: None,
-        was_undocked: false,
+        in_window: false,
+        left_window: None,
         agents: agents::Agents::default(),
         given_icon: None,
     });
@@ -579,12 +589,20 @@ pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
     if state.ctx.is_none() {
         state.ctx = Some(ctx.clone());
     }
-    // Docked back from a window of its own: its workspace shows again, with it inside.
-    if let Some(hosted) = &mut state.hosted {
-        let undocked = hosted.host.is_undocked();
-        if std::mem::replace(&mut hosted.was_undocked, undocked) && !undocked {
-            state.shown = true;
+    // Back from a window of its own: docked, its workspace shows again with it inside; its window
+    // closed, it is closed, and the window stays in its own workspace (never an empty panel).
+    match state.hosted.as_mut().and_then(|hosted| hosted.left_window.take()) {
+        Some(LeftWindow::Docked) => state.shown = true,
+        Some(LeftWindow::Closed) => {
+            close(app);
+            let text = tr!(app, "ui.dock_window_closed", app = LABEL).to_string();
+            app.set_localized_status(text, false);
         }
+        None => {}
+    }
+    let state = &mut app.dock_workspace;
+    if let Some(hosted) = &mut state.hosted {
+        hosted.in_window = hosted.host.is_undocked();
     }
     // Chosen while it started: its workspace shows once it is ready, or the user hears why not.
     if state.entering
@@ -789,6 +807,34 @@ fn take_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hos
     said
 }
 
+/// How the app left a window of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftWindow {
+    /// Docked back into SolidCraft.
+    Docked,
+    /// Its window was closed: it is gone.
+    Closed,
+}
+
+/// A move of the app's into a window of its own or back is done (`result`): the control request
+/// that asked for it hears, or the user hears why it failed.
+fn moved(
+    delegated: &mut solidcraft_control::Delegations,
+    hosted: &mut Hosted,
+    said: &mut Said,
+    req: u64,
+    result: Result<(), craft_dock::envelope::Failure>,
+) {
+    let label = hosted.known.label;
+    if delegate::waits(&hosted.asking, req) {
+        let undocked = hosted.host.is_undocked();
+        answer_asking(delegated, hosted, req, result.map(|()| ("undocked", json!(undocked))));
+    } else if let Err(failure) = result {
+        log::warn!("dock: {label} did not move: {failure}");
+        said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+    }
+}
+
 /// Handle what the app sent ([`Host::poll`]'s events), adding what it says for the status line to
 /// `said`, and answering the control requests its answers complete.
 fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>) {
@@ -813,6 +859,9 @@ fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut H
                 // Its runs of SolidCraft's commands are not run for nobody.
                 hosted.guest_runs.clear();
                 unanswered(delegated, hosted, "stopped");
+                if hosted.in_window {
+                    hosted.left_window = Some(LeftWindow::Closed);
+                }
                 hosted.stopped = Some(reason);
             }
             HostEvent::Warning(message) => log::warn!("dock: {message}"),
@@ -845,22 +894,18 @@ fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut H
                     said.push((tr!("ui.dock_move_failed", app = label, reason = &e.to_string()).to_string(), true));
                 }
             }
-            HostEvent::UndockClosed => {
-                if let Err(e) = hosted.place(true) {
-                    said.push((tr!("ui.dock_move_failed", app = label, reason = &e.to_string()).to_string(), true));
-                }
-            }
+            // The user closed the app's window of its own: the app closes, as a window's app does,
+            // and the window stays in its own workspace (on the web the page is gone already).
+            HostEvent::UndockClosed => hosted.left_window = Some(LeftWindow::Closed),
             // The answer to a control request's move completes its reply; one the window made itself
             // says only a refusal.
-            HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } => {
-                if delegate::waits(&hosted.asking, req) {
-                    let undocked = hosted.host.is_undocked();
-                    answer_asking(delegated, hosted, req, result.map(|()| ("undocked", json!(undocked))));
-                } else if let Err(failure) = result {
-                    log::warn!("dock: {label} did not move: {failure}");
-                    said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+            HostEvent::Docked { req, result } => {
+                if result.is_ok() {
+                    hosted.left_window = Some(LeftWindow::Docked);
                 }
+                moved(delegated, hosted, said, req, result);
             }
+            HostEvent::Undocked { req, result } => moved(delegated, hosted, said, req, result),
             HostEvent::Catalogue { req, result } => {
                 if !answer_asking(delegated, hosted, req, result.map(|catalogue| ("commands", json!(catalogue.commands)))) {
                     log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");

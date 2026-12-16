@@ -125,7 +125,7 @@ pub enum HostEvent {
     UndockWanted {
         docked: bool,
     },
-    /// The user closed the guest's own window: it goes back into the host.
+    /// The user closed the guest's own window: the host closes the guest.
     UndockClosed,
     /// The guest's answer to a move out of the host's surfaces, request `req`: `Ok` once its window
     /// shows. On a failure the guest stays docked.
@@ -248,6 +248,8 @@ pub struct HostSession<S: MessageSender> {
     clear: Option<[f32; 4]>,
     /// Where the panel lies in the guest's page (`surface.resize`'s `at`).
     panel_at: Option<[f32; 2]>,
+    /// The guest changed the view and the host app has not taken its events since.
+    view_untaken: bool,
     /// The serial of the last `surface.resize`.
     resize_serial: u32,
     /// Whether the host shows the panel, as last told to the guest.
@@ -307,6 +309,7 @@ impl<S: MessageSender> HostSession<S> {
             id: None,
             clear: None,
             panel_at: None,
+            view_untaken: false,
             resize_serial: 0,
             shown: true,
             parts: Vec::new(),
@@ -364,6 +367,8 @@ impl<S: MessageSender> HostSession<S> {
 
     /// What the guest said since the last call.
     pub fn take_events(&mut self) -> Vec<HostEvent> {
+        // The host app has the guest's latest view now ([`HostSession::set_view`]).
+        self.view_untaken = false;
         std::mem::take(&mut self.events)
     }
 
@@ -493,6 +498,7 @@ impl<S: MessageSender> HostSession<S> {
             GuestNote::ViewChanged(ViewSet { serial, view }) => {
                 if serial == self.view_serial {
                     self.view = Some(view);
+                    self.view_untaken = true;
                     self.events.push(HostEvent::View(view));
                 }
             }
@@ -867,13 +873,20 @@ impl<S: MessageSender> HostSession<S> {
     /// taken from the guest. Returns the `view.set`'s serial; `None` when nothing was sent (the same
     /// view, or a session that did not agree [`VIEW`]).
     pub fn set_view(&mut self, view: ViewState) -> Option<u32> {
-        if self.view == Some(view) || !self.speaks(VIEW) {
+        // Until the host app takes the guest's latest view ([`HostSession::take_events`]), its own
+        // is older than the guest's: sent, it would put the guest's view back where it was.
+        if self.view == Some(view) || self.view_untaken || !self.speaks(VIEW) {
             return None;
         }
         self.view_serial = self.view_serial.wrapping_add(1);
         self.view = Some(view);
         self.send(HostNote::ViewSet(ViewSet { serial: self.view_serial, view }));
         Some(self.view_serial)
+    }
+
+    /// The serial of the last `view.set` sent: how many times the host gave the guest its view.
+    pub fn view_serial(&self) -> u32 {
+        self.view_serial
     }
 
     /// Move the guest into a top-level window of its own (feature `undock`), at `rect` in screen

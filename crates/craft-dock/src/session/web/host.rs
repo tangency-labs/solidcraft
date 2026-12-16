@@ -21,7 +21,7 @@ use crate::iframe::{GuestFrame, PageRect, Shown};
 use crate::protocol::{GuestNote, PopupsShown, Role, WEB, WEB_PRESENTATION, codes};
 use crate::session::web::bootstrap::{Halves, HostBootstrap, offer_move, random_token};
 use crate::session::web::page::{Driven, Driver};
-use crate::session::web::{Loaded, Origin, Token, moving};
+use crate::session::web::{Loaded, MOVE_TARGET, Origin, Token, moving};
 use crate::session::{self, CLOSE_GRACE, Peer};
 use crate::transport::Received;
 use crate::transport::web::{Handle, Sender};
@@ -216,7 +216,7 @@ impl Host {
             loaded: Rc::new(Cell::new(None)),
             popups: Popups::default(),
         };
-        let page = host.frame()?;
+        let page = host.frame(None)?;
         let hosted = host.host(page, None)?;
         host.docked = Some(Docked { hosted, moving: None });
         Ok(host)
@@ -239,9 +239,10 @@ impl Host {
     }
 
     /// A new `iframe` for the guest's page, placed as the panel is.
-    fn frame(&self) -> Result<Page> {
+    /// `name`: [`MOVE_TARGET`] for a page a session moves to, which takes its app compiled.
+    fn frame(&self, name: Option<&str>) -> Result<Page> {
         let body = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()).ok_or_else(|| Error("the page has no body".to_owned()))?;
-        let mut frame = GuestFrame::open(&body, &self.url, &self.title)?;
+        let mut frame = GuestFrame::open(&body, &self.url, &self.title, name)?;
         if let Some(rect) = self.panel.frame() {
             frame.place(rect)?;
         }
@@ -252,7 +253,7 @@ impl Host {
 
     /// Host `page`: answer its asks for the docking's port with a session, which resumes `resume`
     /// (its id, and the move's end the page takes) when the session moves there.
-    fn host(&self, page: Page, resume: Option<(String, MessagePort)>) -> Result<Hosted> {
+    fn host(&self, page: Page, resume: Option<(String, MessagePort, Window)>) -> Result<Hosted> {
         let live: Rc<RefCell<Option<Driver<Live>>>> = Rc::new(RefCell::new(None));
         let sessions = Rc::new(Cell::new(0));
         let (held, counted, config, wake, popups) =
@@ -287,12 +288,17 @@ impl Host {
                 move |halves, token| start(halves, token, None),
                 move |now| loaded.set(Some(now)),
             )?,
-            Some((id, take)) => {
+            Some((id, take, leaving)) => {
                 let resumed = id.clone();
-                HostBootstrap::resuming(window, self.origin.clone(), id, take, move |halves, token| start(halves, token, Some(resumed)))?
+                HostBootstrap::resuming(window, self.origin.clone(), id, take, leaving, move |halves, token| start(halves, token, Some(resumed)))?
             }
         };
         Ok(Hosted { page, _bootstrap: bootstrap, live, sessions })
+    }
+
+    /// Read the session, as [`Host::with_session`] gives it.
+    pub fn with_session_ref<T>(&self, act: impl FnOnce(&HostSession<Sender>) -> T) -> Option<T> {
+        self.docked.as_ref()?.hosted.with(|session| act(session))
     }
 
     /// The session running now, if the guest's page has asked for one: every feature, the same as
@@ -472,7 +478,8 @@ impl Host {
             .flatten()
             .ok_or_else(|| Error("the guest has not said hello".to_owned()))?;
         let (offer, take) = moving::channel()?;
-        let to = self.host(to, Some((id, take)))?;
+        let leaving = docked.hosted.page.window()?;
+        let to = self.host(to, Some((id, take, leaving)))?;
         let req = docked.hosted.with(ask).ok_or_else(|| Error("the guest is not docked".to_owned()))??;
         if let Some(docked) = &mut self.docked {
             docked.moving = Some(Moving { to, offer: Some(offer), req });
@@ -495,7 +502,7 @@ impl Host {
         // The size of the panel it leaves, in CSS pixels; the browser places the window.
         let css = |pixels: u32| (f64::from(pixels) / f64::from(scale.max(f32::EPSILON))).round();
         let features = format!("popup,width={},height={}", css(width), css(height));
-        let opened = match window.open_with_url_and_target_and_features(&self.url, "", &features) {
+        let opened = match window.open_with_url_and_target_and_features(&self.url, MOVE_TARGET, &features) {
             Ok(Some(opened)) => OwnWindow(opened),
             Ok(None) => return Err(Error("the browser blocked its window: allow pop-up windows for this site".to_owned())),
             Err(e) => return Err(Error(crate::js_failure("window.open", &e))),
@@ -518,7 +525,7 @@ impl Host {
         if !self.docked.as_ref().is_some_and(|docked| docked.hosted.page.is_window()) {
             return Err(Error("the guest is docked already".to_owned()));
         }
-        let page = self.frame()?;
+        let page = self.frame(Some(MOVE_TARGET))?;
         self.start_move(page, |session| session.dock())
     }
 

@@ -15,7 +15,8 @@ use wasm_bindgen::closure::Closure;
 use web_sys::{MessageEvent, MessagePort, Window};
 
 use super::{
-    Accepted, Bootstrap, Loaded, Move, Origin, Posted, Ready, TOKEN_BYTES, Token, accept_bootstrap, accept_loading, accept_move, accept_ready,
+    Accepted, Bootstrap, Compiled, Loaded, Move, Origin, Posted, Ready, Step, TOKEN_BYTES, Token, accept_bootstrap, accept_compiled_ask,
+    accept_loading, accept_move, accept_ready,
 };
 use crate::transport::web::{Receiver, Sender, channel, halves};
 use crate::{Error, Result};
@@ -88,7 +89,8 @@ impl HostBootstrap {
         loading: impl FnMut(Loaded) + 'static,
     ) -> Result<HostBootstrap> {
         let mut left = asks;
-        Self::answer(guest_window.clone(), guest.clone(), loading, move || {
+        // A page that is no session's new page has no page leaving to hand it the compiled app.
+        Self::answer(guest_window.clone(), guest.clone(), loading, None, move || {
             if left == 0 {
                 return None;
             }
@@ -112,14 +114,17 @@ impl HostBootstrap {
         guest: Origin,
         session: String,
         moving: MessagePort,
+        leaving: Window,
         docked: impl FnOnce(Halves, Token) + 'static,
     ) -> Result<HostBootstrap> {
         let mut once = Some((session, moving, docked));
-        // A page the session moves to loads in a window of its own, which shows its own progress.
+        // A page the session moves to loads in a window of its own, which shows its own progress;
+        // the page the session leaves, `leaving`, hands it the app it compiled.
         Self::answer(
             guest_window.clone(),
             guest.clone(),
             |_| {},
+            Some(leaving),
             move || {
                 let (session, moving, docked) = once.take()?;
                 match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
@@ -132,21 +137,31 @@ impl HostBootstrap {
     }
 
     /// Call `answer` at each [`Ready`] from `guest_window` at `guest`, until it says it is done
-    /// (`None`), and `loading` at each of its page's [`Loading`]s before.
+    /// (`None`), and `loading` at each of its page's [`Loading`]s before. Its first ask for the
+    /// compiled app ([`Compiled`]) is connected to `leaving`, the page a session leaves for it;
+    /// every other ask is answered that there is none.
     fn answer(
         guest_window: Window,
         guest: Origin,
         mut loading: impl FnMut(Loaded) + 'static,
+        mut leaving: Option<Window>,
         mut answer: impl FnMut() -> Option<()> + 'static,
     ) -> Result<HostBootstrap> {
         let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
         let mut done = false;
         let listener = Listener::add(&window, move |event: MessageEvent| {
+            let from_guest = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
+            let Some(data) = data_json(&event) else { return };
+            // Asked before its app loads, and answered always: the page waits for the answer.
+            if accept_compiled_ask(from_guest, &event.origin(), &guest, &data) {
+                if let Err(e) = hand_compiled(&guest_window, &guest, leaving.take().as_ref()) {
+                    log::warn!("dock: the compiled app was not handed over: {e}");
+                }
+                return;
+            }
             if done {
                 return;
             }
-            let from_guest = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
-            let Some(data) = data_json(&event) else { return };
             if let Some(loaded) = accept_loading(from_guest, &event.origin(), &guest, &data) {
                 loading(loaded);
             } else if accept_ready(from_guest, &event.origin(), &guest, &data) {
@@ -169,6 +184,45 @@ fn offer(guest_window: &Window, guest: &Origin, bootstrap: impl FnOnce(Token) ->
     }
     guest_window.post_message_with_transfer(&message, guest.as_str(), &ports).map_err(|e| js_error("postMessage", e))?;
     Ok(((tx, rx), token))
+}
+
+/// The element of a page that names the file of its app (Trunk's preload of it), whose address the
+/// page a session moves to compares with its own ([`Compiled`]).
+pub const APP_FILE: &str = r#"link[rel="preload"][as="fetch"][type="application/wasm"]"#;
+
+/// Hand this page's compiled app over `port` to a session's new page: `{ module, wasm }`, its
+/// `WebAssembly.Module` and the address of the file it was compiled from (`{ wasm: null }` when
+/// the page names none). A page in another browser's agent cluster cannot take a module: it
+/// hears a `messageerror`, and loads its own.
+fn give_compiled(port: &MessagePort) {
+    let wasm = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(APP_FILE).ok().flatten())
+        .and_then(|link| link.get_attribute("href"));
+    let message = js_sys::Object::new();
+    let set = |key: &str, value: &JsValue| js_sys::Reflect::set(&message, &JsValue::from_str(key), value);
+    let given = match wasm {
+        Some(wasm) => set("module", &wasm_bindgen::module()).and_then(|_| set("wasm", &JsValue::from_str(&wasm))),
+        None => set("wasm", &JsValue::NULL),
+    };
+    if let Err(e) = given.and_then(|_| port.post_message(&message)) {
+        log::warn!("dock: the compiled app was not handed over: {}", crate::js_failure("postMessage", &e));
+    }
+}
+
+/// Answer the page in `asker` at `guest` that asked for the compiled app: connect it to `leaving`,
+/// the page its session leaves, over a fresh channel; with none, say there is none.
+fn hand_compiled(asker: &Window, guest: &Origin, leaving: Option<&Window>) -> Result<()> {
+    let Some(leaving) = leaving else {
+        return asker.post_message(&to_js(&Compiled::new(Step::None))?, guest.as_str()).map_err(|e| js_error("postMessage", e));
+    };
+    let (give, take) = super::moving::channel()?;
+    leaving
+        .post_message_with_transfer(&to_js(&Compiled::new(Step::Give))?, guest.as_str(), &js_sys::Array::of1(&give))
+        .map_err(|e| js_error("postMessage", e))?;
+    asker
+        .post_message_with_transfer(&to_js(&Compiled::new(Step::Port))?, guest.as_str(), &js_sys::Array::of1(&take))
+        .map_err(|e| js_error("postMessage", e))
 }
 
 /// Offer `port`, one end of a move's channel, to the page in `guest_window` at `guest` that a
@@ -229,6 +283,13 @@ impl GuestBootstrap {
             let ports = event.ports();
             let posted = Posted { from_host, origin: &event.origin(), data: &data, ports: ports.length() as usize };
             let port = |at: u32| ports.get(at).dyn_into::<MessagePort>().ok();
+            // The host connects this page to a session's new page, which takes the app compiled.
+            if from_host && serde_json::from_value::<Compiled>(data.clone()).is_ok_and(|c| c == Compiled::new(Step::Give)) {
+                if let Some(give) = port(0) {
+                    give_compiled(&give);
+                }
+                return;
+            }
             if docked.is_none() {
                 match (accept_move(&posted, &accepted), port(0)) {
                     (Ok(()), Some(moving)) => moves(moving),
@@ -254,6 +315,13 @@ impl GuestBootstrap {
             };
             if let Some(docked) = docked.take() {
                 log::info!("dock: docked by {}", event.origin());
+                // The move is taken: loaded again, this page loads its own app.
+                if resume.is_some()
+                    && let Some(window) = web_sys::window()
+                    && let Err(e) = window.set_name("")
+                {
+                    log::warn!("dock: the page keeps the move's name: {}", crate::js_failure("window.name", &e));
+                }
                 docked(Docked { halves: halves(session_port), token, resume });
             }
         })?;

@@ -31,6 +31,12 @@
   ["drawn", "dock.ribbon"],
   ["log_clean", "graphics device error"],
 
+  ["test", "orbit: a drag in FieldCraft's view turns it, and it stays where the drag left it"],
+  ["host", "ui.inspect", {}],
+  ["keep", "dock.view_serial", "views"],
+  ["orbit", "dock.panel"],
+  ["until_equal", "host", "ui.inspect", {}, "dock.view_serial", "views", 1],
+
   ["test", "features: the session agreed every feature, the presentation's own and the spec's exceptions aside"],
   ["guest", "ui.inspect", {}],
   ["expect", "\"commands\": 2"],
@@ -114,6 +120,17 @@
   ["until", "guest", "ui.inspect", {}, "\"own_window\": false", 120],
   ["expect", "\"docked\": true"],
   ["until", "host", "engine.execute", {"command": "app.dock.run", "params": {"command": "geometry.bodies", "params": {}}}, "Lug", 60],
+
+  ["test", "closed window: closing FieldCraft's own window leaves SolidCraft in its own workspace, clean"],
+  ["host", "engine.execute", {"command": "app.dock.undock", "params": {}}],
+  ["until", "guest", "ui.inspect", {}, "\"own_window\": true", 120],
+  ["close_guest_window"],
+  ["until", "host", "ui.inspect", {}, "\"hosting\": false", 60],
+  ["expect", "\"active\": false"],
+  ["expect", "\"panel\": null"],
+  ["host", "ui.workspace", {}],
+  ["expect", "\"workspace\": \"design\""],
+  ["drawn", "dock.ribbon_card"],
 
   ["test", "icon kept: after a restart the card shows FieldCraft's icon before FieldCraft runs"],
   ["restart"],

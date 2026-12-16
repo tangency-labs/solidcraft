@@ -142,7 +142,9 @@ mod page {
         /// Load the guest page at `url` in a new `iframe` in `parent`, an element that fills the
         /// host page from its top left (its `body`). `title` names the frame to assistive
         /// technology.
-        pub fn open(parent: &Element, url: &str, title: &str) -> Result<GuestFrame> {
+        /// `name` names the frame's window (a page a session moves to:
+        /// [`crate::session::web::MOVE_TARGET`]).
+        pub fn open(parent: &Element, url: &str, title: &str, name: Option<&str>) -> Result<GuestFrame> {
             let origin = Origin::of_url(url).map_err(|e| Error(e.to_string()))?;
             let document = parent.owner_document().ok_or_else(|| Error("the page has no document".to_owned()))?;
             let iframe: HtmlIFrameElement = document
@@ -151,6 +153,9 @@ mod page {
                 .dyn_into()
                 .map_err(|_| Error("an iframe element that is not one".to_owned()))?;
             iframe.set_title(title);
+            if let Some(name) = name {
+                iframe.set_name(name);
+            }
             iframe.set_attribute("sandbox", SANDBOX).map_err(|e| js_error("setAttribute", e))?;
             iframe.set_attribute("allow", ALLOW).map_err(|e| js_error("setAttribute", e))?;
             let style = HtmlElement::style(&iframe);

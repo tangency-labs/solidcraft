@@ -368,7 +368,7 @@ pub(crate) fn pace(
             }
             handed = false;
             let pass = draw(guest, offscreen, Target::Nothing, Step { closing: false })?;
-            // Undocked, the app's own Close takes it back into the host, not away.
+            // Undocked, the app's own Close goes to the host, which decides (`undock.closed`).
             if pass.close && undocked {
                 window_closed = true;
             } else if pass.close {
@@ -421,7 +421,7 @@ pub(crate) fn pace(
             (still, _) => still,
         };
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
-        // Undocked, the app's own Close takes it back into the host, not away.
+        // Undocked, the app's own Close goes to the host, which decides (`undock.closed`).
         if pass.close && undocked {
             window_closed = true;
         } else if pass.close {
