@@ -11688,6 +11688,10 @@ fn a_flange_on_a_segment_stepping_out_less_than_its_bend_needs_spans_that_segmen
     run(&mut s, "sheet.flange", json!({"edges": [[-1, 68, 2], [55, 68, 2]], "height": 22.7, "name": "Back"}));
     let spans = bend_spans(&mut s);
     assert!(spans.len() == 2 && on_the_step(&spans), "{spans:?}");
+    // One on each side: the base is 54 wide, so one bend lies left of its middle and one right.
+    let mut xs: Vec<f64> = flat(&mut s)["bends"].as_array().unwrap().iter().map(|b| b["start"][0].as_f64().unwrap()).collect();
+    xs.sort_by(f64::total_cmp);
+    assert!(xs.len() == 2 && xs[0] < 27.0 && xs[1] > 27.0, "{xs:?}");
 }
 
 /// The corner of a 130 x 90 base (T 1.2, R 1.2, K 0.4, gap 0.8) with 40 high walls on its front
