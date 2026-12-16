@@ -790,7 +790,18 @@ pub fn shell_brep(
     }
     let closed_inward = options.offset.distance < 0.0 && open.is_empty();
     let refused = match shell_brep_simple(k, b, options, open) {
-        Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
+        Err(e)
+            if closed_inward
+                && (refused_for_a_thin_feature(&e)
+                    || matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(Reason::Offset(
+                            OffsetFailure::ShellLeavesNoCavity { .. }
+                                | OffsetFailure::WallsTouch { .. }
+                                | OffsetFailure::FacesApart { .. }
+                        ))
+                    )) =>
+        {
             match shell_taking_off_thin_features(k, b, options)? {
                 Some(made) => return Ok(made),
                 None => e,

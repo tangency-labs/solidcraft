@@ -89,14 +89,11 @@ fn issue_1442_walls_touch_refused_with_its_own_status() {
         panic!("{err:?}");
     };
     assert_eq!(err.entity(), Some(EntityRef::Face(face)));
-    assert_eq!(
-        err.operation(),
-        "offset::offset_executive::crossing_loops::resolve_crossing_loops"
-    );
+    assert_eq!(err.operation(), "offset::construction::labels");
     assert_eq!(
         err.to_string(),
         format!(
-            "offset::offset_executive::crossing_loops::resolve_crossing_loops: the loops of the \
+            "offset::construction::labels: the loops of the \
              offset of face {} touch without crossing, so the offset walls would meet there",
             face.index()
         )
