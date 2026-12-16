@@ -393,7 +393,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             } else {
-                for f in 0..b.body.record().faces.len().min(100_000) {
+                for f in 0..b.body.face_count().min(100_000) {
                     let found = crate::kernel::face_min_radius(&b.body, f)?;
                     items.push((format!("{}:face{f}", b.name), found));
                 }

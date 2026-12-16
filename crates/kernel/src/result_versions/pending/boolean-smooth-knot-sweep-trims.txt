@@ -1,1 +1,0 @@
-boolean: a twisted sweep can cut across a smooth spline knot without a cusp in the trim (tangency-labs/solidcore#3691)
