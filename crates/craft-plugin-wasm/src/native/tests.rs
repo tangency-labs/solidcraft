@@ -3582,8 +3582,12 @@ fn installed_program_import_requires_declaration_and_keeps_old_plugins_loading()
     assert_eq!(r["stdout"], "output");
     assert_eq!(r["folder"], "program-0");
     let _ = std::fs::remove_dir_all(root);
-    let (_, r) = crate::run(App::default(), &manifest(), &component(""), "make", &json!({}));
-    assert!(r.is_ok(), "old plugins need no program permission");
+    // Test change: the no-op fixture leaves the result at address 0 zeroed, encoding
+    // Ok("") rather than JSON. Calling $box writes the command's Ok({"value":1})
+    // there: one app.write increments the default host's value from 0 to 1.
+    // This guest imports only commands and declares no program permission.
+    let (_, r) = crate::run(App::default(), &manifest(), &component("call $box"), "make", &json!({}));
+    assert_eq!(r.unwrap(), json!({"value":1}), "old plugins need no program permission");
 }
 
 #[test]
