@@ -2470,3 +2470,135 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
     }
 }
+
+/// A part whose early base sketch has width `w` capped at 50 mm by two 25 mm construction legs,
+/// followed by an extrude and four boolean holes downstream.
+fn part_with_conflicting_base_sketch() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 15]], "ids": ["leg_a"], "construction": true, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 15], [40, 0]], "ids": ["leg_b"], "construction": true, "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.start", "b": "l1.start"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.end", "b": "leg_b.start"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_b.end", "b": "l1.end"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["leg_a"], "value": 25}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["leg_b"], "value": 25}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    for x in [6.0, 14.0, 22.0, 30.0] {
+        run(&mut s, "solid.hole", json!({"position": [x, 10, 10], "diameter": 4, "depth": 10}));
+    }
+    s
+}
+
+/// Refusing a parameter change that makes an early self-contained sketch conflict must happen
+/// before rebuilding downstream 3D features (0 recomputed, 0 restored, 0 kernel booleans).
+#[test]
+fn conflicting_parameter_change_refuses_before_rebuilding_downstream_3d_features() {
+    let mut s = part_with_conflicting_base_sketch();
+    let doc_before = s.doc.clone();
+    let undo_before = s.undo.len();
+    let redo_before = s.redo.len();
+    let vol_before = volume(&mut s);
+
+    // Single parameter change.
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", json!({"name": "w", "expression": "60 mm"})));
+    let e = res.unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+    assert_eq!(s.doc.as_ref(), doc_before.as_ref());
+    assert_eq!(s.undo.len(), undo_before);
+    assert_eq!(s.redo.len(), redo_before);
+    assert_eq!(s.model.last_recomputed, 0, "refused edit should recompute 0 features");
+    assert_eq!(s.model.last_restored, 0, "refused edit should not disturb or restore downstream results");
+    assert_eq!(work.boolean_ms, 0.0, "refused edit must run 0 downstream booleans, got {} ms", work.boolean_ms);
+    assert!(rel(volume(&mut s), vol_before) < 1e-9);
+
+    // Batch parameter change.
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", json!({"changes": {"w": "60 mm"}})));
+    let e = res.unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+    assert_eq!(s.model.last_recomputed, 0);
+    assert_eq!(s.model.last_restored, 0);
+    assert_eq!(work.boolean_ms, 0.0);
+
+    // Direct settle_value_edit check without execute's rollback refresh: 0 features evaluated.
+    let mut direct = part_with_conflicting_base_sketch();
+    let solved = direct.solved_sketches();
+    direct.model.last_recomputed = 0;
+    direct.doc_mut().change_param("w", "60 mm", None, None).unwrap();
+    let e = direct.settle_value_edit(&solved).unwrap_err().to_string();
+    assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict"), "{e}");
+    assert_eq!(direct.model.last_recomputed, 0, "settle_value_edit rebuilt {} features before refusing", direct.model.last_recomputed);
+}
+
+/// The pre-check preserves valid edits, pre-existing sketch conflicts, and sketches placed on
+/// upstream faces or projecting upstream geometry.
+#[test]
+fn conflicting_parameter_precheck_preserves_valid_edits_preexisting_conflicts_and_projected_sketches() {
+    // 1. Valid edit of the same parameter still rebuilds downstream 3D geometry normally.
+    let mut s = part_with_conflicting_base_sketch();
+    let vol_before = volume(&mut s);
+    let r = run(&mut s, "parameters.change", json!({"name": "w", "expression": "45 mm"}));
+    assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!(s.model.last_recomputed > 0);
+    assert!(rel(volume(&mut s), vol_before + 1000.0) < 1e-4, "before={vol_before} after={}", volume(&mut s));
+
+    // 2. A sketch already in conflict before the edit does not block an unrelated parameter edit.
+    let mut pre = Session::default();
+    run(&mut pre, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut pre, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut pre, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run(&mut pre, "sketch.line", json!({"points": [[10, -30], [10, 30]], "ids": ["guide"], "connect": false}));
+    run(&mut pre, "sketch.constraint.horizontal_vertical", json!({"line": "guide", "mode": "vertical"}));
+    run(&mut pre, "sketch.dimension", json!({"entities": ["origin", "guide.start"], "type": "horizontal", "value": "w"}));
+    run(&mut pre, "sketch.finish", json!({}));
+    let reach_id = run(&mut pre, "sketch.create", json!({"plane": "XY", "name": "Reach"}))["sketch"].as_u64().unwrap();
+    let projected = run(&mut pre, "sketch.project", json!({"refs": [{"sketch": "Guide", "curve": "guide"}]}))["links"][0]["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let line = run(&mut pre, "sketch.line", json!({"points": [[0, 0], [10, -(44.0_f64).sqrt()]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut pre, "sketch.dimension", json!({"entities": [line], "value": 12}));
+    run(&mut pre, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": projected}));
+    run(&mut pre, "sketch.finish", json!({}));
+    run(&mut pre, "solid.box", json!({"length": 10, "width": 10, "height": "h"}));
+    // Put `Reach` into conflict via upstream `Guide` movement (applies with warning).
+    run(&mut pre, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    assert!(!pre.model.state().sketch(reach_id).unwrap().report.ok());
+    // Editing `h` succeeds even though `Reach` is already in conflict.
+    let vol_pre = volume(&mut pre);
+    run(&mut pre, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    assert!(rel(volume(&mut pre), vol_pre * 1.5) < 1e-6);
+
+    // 3. A sketch on an upstream face with a projected curve still refuses its own conflict.
+    let mut face = Session::default();
+    run(&mut face, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    run(&mut face, "parameters.add", json!({"name": "slot", "expression": "16 mm"}));
+    run(&mut face, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut face, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    run(&mut face, "sketch.finish", json!({}));
+    run(&mut face, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    run(&mut face, "sketch.create", json!({"plane": {"face": [20, 10, 10]}, "name": "Top"}));
+    run(&mut face, "sketch.project", json!({"refs": [{"sketch": "Base", "curve": "l1"}]}));
+    run(&mut face, "sketch.line", json!({"points": [[4, 4], [20, 4]], "ids": ["span"], "connect": false}));
+    run(&mut face, "sketch.line", json!({"points": [[4, 4], [12, 10]], "ids": ["a"], "construction": true, "connect": false}));
+    run(&mut face, "sketch.line", json!({"points": [[12, 10], [20, 4]], "ids": ["b"], "construction": true, "connect": false}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "a.start", "b": "span.start"}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "a.end", "b": "b.start"}));
+    run(&mut face, "sketch.constraint.coincident", json!({"a": "b.end", "b": "span.end"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["span"], "value": "slot"}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["a"], "value": 10}));
+    run(&mut face, "sketch.dimension", json!({"entities": ["b"], "value": 10}));
+    run(&mut face, "sketch.finish", json!({}));
+    run(&mut face, "parameters.change", json!({"name": "w", "expression": "46 mm"}));
+    let e = err(&mut face, "parameters.change", json!({"name": "slot", "expression": "30 mm"}));
+    assert!(e.contains("sketch `Top`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+}
