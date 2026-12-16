@@ -991,6 +991,9 @@ pub(crate) struct SwapMemory {
     doc: std::sync::Arc<solidcraft_doc::Document>,
     before: solidcraft_doc::Visibility,
     after: solidcraft_doc::Visibility,
+    /// The sketches open for editing then: a swap leaves an open sketch as it is, so opening or
+    /// closing one in between makes the next swap work the view out again.
+    open: [Option<u64>; 2],
 }
 
 /// Something a swap shows or hides, at the placement it is drawn at (empty for the design).
@@ -1014,6 +1017,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(memory) = s.swap_memory.take()
         && memory.after == s.visibility
+        && memory.open == [s.active_sketch, s.feature_edit_sketch]
         && (std::sync::Arc::ptr_eq(&memory.doc, &s.doc) || *memory.doc == *s.doc)
     {
         let SwapMemory { before, .. } = *memory;
@@ -1065,8 +1069,14 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     // The design's Origin folder: its own eye once the design keeps one, else the app's Origin
     // preference, as the caller gives it.
     let origin_folder = s.visibility.origin_hidden.map_or(origin_preference, |hidden| !hidden) && !s.folder_hidden("c0/origin");
-    let origin: Vec<(String, bool)> =
-        crate::origins::ITEMS.iter().map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n))).collect();
+    // A construction feature named like an Origin item shares its hidden entry and wins it, as
+    // `construction_visible` reads it, so that item is left to the feature.
+    let construction_named = |n: &str| s.doc.features.iter().any(|f| f.kind.is_construction() && f.name == n);
+    let origin: Vec<(String, bool)> = crate::origins::ITEMS
+        .iter()
+        .filter(|n| !construction_named(n))
+        .map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n)))
+        .collect();
     let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
 
     // Each placement: does it draw anything, and does everything drawn in it show now? One pass
@@ -1110,6 +1120,9 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A copy to hide whose sketch stays shown for another copy, at a placement not hidden whole:
     // that placement's own Sketches folder hides it, where every sketch copy there is to hide.
+    // Where a placement holds sketch copies to hide beside ones to show, no setting hides one
+    // sketch at one placement only (the view has no per-placement sketch eye), so those copies
+    // stay shown: the swap shows too much there rather than hiding what should show.
     let mut sketches_at: BTreeMap<&[u64], (bool, bool)> = BTreeMap::new();
     for (item, path, shown) in &drawn {
         if let Swapped::Sketch(id) = item
@@ -1148,7 +1161,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     set_items_visible(s, &to_show, true);
     s.refresh_display();
     let changed = OwnStates::of(&before).changed(&s.visibility);
-    s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone() }));
+    s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone(), open }));
     let visibility = VisibilityState::from(&s.visibility);
     reply(
         cmd,
@@ -8413,6 +8426,38 @@ mod tests {
         assert_eq!(s.visibility.origin_hidden, Some(false), "the folder opens");
         assert!(crate::origins::ITEMS.iter().all(|o| !s.visibility.hidden_origin.iter().any(|h| h == o)), "and its items show");
         assert!(s.execute("browser.swap_visibility", &json!({"origin_shown": 1})).is_err());
+    }
+
+    /// Opening a sketch between two swaps changes neither the design nor the view, but a swap
+    /// leaves an open sketch as it is: the second swap works the view out again instead of
+    /// putting back the first view's eye on the open sketch.
+    #[test]
+    fn swap_visibility_after_opening_a_sketch_leaves_it_alone() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(crate::view::sketch_shown(&s, sketch));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.hidden_sketches.contains(&sketch), "the shown sketch is hidden");
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.hidden_sketches.contains(&sketch), "the open sketch keeps its hidden eye");
+        assert_eq!(shown_bodies(&s), ["A", "B"], "the rest swaps back");
+    }
+
+    /// A construction plane may be named like an Origin item, with which it shares its hidden
+    /// entry; the plane wins it, so a swap hides the shown plane whatever the Origin does.
+    #[test]
+    fn swap_visibility_hides_a_plane_named_like_an_origin_item() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "O"}));
+        assert!(s.construction_visible("O"));
+        run(&mut s, "browser.swap_visibility", json!({"origin_shown": false}));
+        assert!(!s.construction_visible("O"), "the plane is hidden");
+        assert!(s.visibility.hidden_origin.iter().all(|h| h != "XY"), "the hidden Origin shows");
     }
 
     /// A part with a body and a sketch, placed twice: in the first the body is hidden and the

@@ -1666,8 +1666,13 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.home", "Home View", "home"));
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
-        let anything_hidden =
-            can_unisolate || !app.session.visibility.hidden_sketches.is_empty() || !app.session.visibility.hidden_folders.is_empty();
+        let vis = &app.session.visibility;
+        // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
+        let anything_hidden = can_unisolate
+            || !vis.hidden_sketches.is_empty()
+            || !vis.hidden_folders.is_empty()
+            || !vis.hidden_origin.is_empty()
+            || !vis.hidden_joints.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
