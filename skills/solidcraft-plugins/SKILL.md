@@ -68,8 +68,4 @@ Entry dialogs with supported fields offer **Restore defaults** to reset entry va
 without running the entry. If the entry declares a dialog hook, it refreshes hook suggestions
 once before updating live preview. Without a hook, live preview updates directly.
 
-Entry-dialog number sliders: opt in on a `number` property with
-`"x-solidcraft-widget": "slider"` and finite `minimum` and `maximum` in ascending
-order. The adjacent value can still be typed. Live preview updates while the
-slider is dragged. Missing or invalid bounds keep the number box and
-produce a manifest-check warning naming the field. Unannotated fields are unchanged.
+Number fields can be sliders: `reference/entry-dialog-sliders.md`.
