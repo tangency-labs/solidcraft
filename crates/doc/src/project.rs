@@ -6658,8 +6658,9 @@ mod projection_cache_tests {
             }
             assert_eq!(ends.len(), 8);
             for end in ends {
-                assert!(end.x == -8.0 || end.x == 8.0, "{end:?}");
-                assert!(end.y == 0.0 || end.y == 20.0, "{end:?}");
+                // Exact up to rounding; a chord of the finer mesh would be off by up to 0.01.
+                assert!((end.x.abs() - 8.0).abs() < 1e-12, "{end:?}");
+                assert!(((end.y - 10.0).abs() - 10.0).abs() < 1e-12, "{end:?}");
             }
             let mut state = crate::ModelState::default();
             state.bodies.push(model);
@@ -6670,7 +6671,9 @@ mod projection_cache_tests {
             let wire = &iso.wires[0];
             let mut ends = [*wire.first().unwrap(), *wire.last().unwrap()];
             ends.sort_by(|a, b| a.z.total_cmp(&b.z));
-            assert_eq!(ends, [Vec3::new(10., 0., 0.), Vec3::new(10., 0., 20.)]);
+            for (end, z) in ends.iter().zip([0.0, 20.0]) {
+                assert!((*end - Vec3::new(10., 0., z)).len() < 1e-12, "{ends:?}");
+            }
             if let Some(old) = previous {
                 assert_resolved_bit_identical(&old, &iso);
             }
