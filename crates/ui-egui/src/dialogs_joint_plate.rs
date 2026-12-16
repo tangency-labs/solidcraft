@@ -8,13 +8,10 @@
 //! edge chamfer up to 2 mm.
 use crate::{
     SolveApp,
-    dialogs::{Dialog, Kind, input_rows_range, shown_expr},
+    dialogs::{Dialog, Kind, shown_expr, tool_body::ToolBody},
     dialogs_fabrication_rules::Shown,
     selection::{BODIES, PLANAR_FACES, SelInput, items},
-    ui_kit::{
-        self, BackingTooltipExt as _, Button, Count, StatusTone, action_row, choice_row, count_row, expr_row, hint_row, row, section, status_line,
-        value_row,
-    },
+    tool_form::{Content, Control, Field},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -30,6 +27,7 @@ use solidcraft_engine::{
         thread_forms::ThreadItem,
     },
 };
+use solidcraft_ui_intent::form::{CardDelete, ResultSeverity};
 
 const COMMAND: &str = "frame.joint_plate";
 const EDGES: [&str; 2] = ["straight", "arc"];
@@ -109,6 +107,10 @@ pub struct JointPlate {
     /// The bolt the last set change moved into the set's list, and the spacings the last bolt or set
     /// change moved up under Enforce, one note each.
     pub moved: Vec<String>,
+    /// The rule set Manage… asked the Fabrication Rules window for.
+    pub(crate) manage: Option<Shown>,
+    /// Just opened: the last dialog's Fabrication Rules window is still to close.
+    pub(crate) fresh: bool,
     /// Editing: the step's id, which finding the joints leaves out as `timeline.redefine` does.
     pub step: Option<u64>,
 }
@@ -214,6 +216,8 @@ impl Default for JointPlate {
             weld_moved: Vec::new(),
             rules: Rules::default(),
             moved: Vec::new(),
+            manage: None,
+            fresh: true,
             step: None,
         }
     }
@@ -366,194 +370,212 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
     Some((Kind::JointPlate(Box::new(k)), inputs, Map::new()))
 }
 
-/// The form: its picks among the joints, the rule set, then the outline, holes and the preview's
-/// checks. True when Enter was pressed in a field.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    if d.reset_scroll {
-        // A dialog opened afresh doesn't bring back the last one's Fabrication Rules window.
-        crate::dialogs_fabrication_rules::close(ui.ctx());
-    }
-    if let Kind::JointPlate(k) = &mut d.kind {
-        sync(app, k, &d.inputs);
-    }
-    section(ui, "joint_plate_joints", "ui.joint_plate.joint_section", true, |ui| {
-        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..2);
-        if let Kind::JointPlate(k) = &mut d.kind {
-            joint_rows(app, ui, k, &mut d.inputs);
-        }
-    });
+/// The form: the joints found on the picked face, the rule set, then the outline, holes, weld and
+/// the preview's checks. True when Enter was pressed in a field.
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let Kind::JointPlate(k) = &mut d.kind else { return false };
-    let mut enter = false;
+    sync(app, k, &d.inputs);
+    let mut enter = joint_rows(app, host, k, &mut d.inputs);
     let was = k.rules.clone();
-    let editing = k.step.is_some();
-    let fixing = k.fixing;
-    section(ui, "joint_plate_rules", "ui.joint_plate.rules", true, |ui| rule_rows(app, ui, &mut k.rules, editing, fixing));
+    rule_rows(app, host, k);
     rules_changed(app, k, &was);
-    if !fitting(k) {
-        let shared = &k.reach;
-        let joints = &mut k.joints;
-        enter |= section(ui, "joint_plate_reach", "ui.joint_plate.reach_section", false, |ui| {
-            let mut enter = false;
-            let several = joints.iter().filter(|j| j.on).count() > 1;
-            for (i, j) in joints.iter_mut().enumerate().filter(|(_, j)| j.on) {
-                ui.push_id(("joint_plate_reach", i), |ui| {
-                    if several {
-                        status_line(ui, &j.members.join(", "), StatusTone::Dim);
-                    }
-                    j.reach.resize(j.members.len(), String::new());
-                    for (member, reach) in j.members.iter().zip(&mut j.reach) {
-                        enter |= hint_row(ui, member, reach, shared);
-                    }
-                });
-            }
-            enter
-        })
-        .unwrap_or(false);
-    }
-    enter |= section(ui, "joint_plate_outline", "ui.joint_plate.outline", true, |ui| {
-        choice_row(
-            ui,
-            tr!(app, "ui.joint_plate.edges"),
-            "joint_plate_edges",
-            &mut k.edges,
-            &[tr!(app, "ui.joint_plate.straight"), tr!(app, "ui.joint_plate.arc")],
-        );
-        // Reaches are fitted to holes only when there are hole lines; the choice is kept for them.
-        if k.lines != 0 {
-            let mut by = usize::from(k.fit);
-            choice_row(
-                ui,
-                tr!(app, "ui.joint_plate.reach_by"),
-                "joint_plate_reach_by",
-                &mut by,
-                &[tr!(app, "ui.joint_plate.typed"), tr!(app, "ui.joint_plate.fit")],
-            );
-            k.fit = by == 1;
-        }
-        let mut enter = if fitting(k) {
-            let count = |text: &str| text.trim().parse::<f64>().ok();
-            let limits = Count { min: 1, max: i64::from(solidcraft_engine::doc::joint_plate::MAX_HOLES_PER_RUN), eval: &count };
-            count_row(ui, tr!(app, "ui.joint_plate.fit_holes"), &mut k.fit_holes, &limits)
-        } else {
-            expr_row(ui, tr!(app, "ui.joint_plate.reach"), &mut k.reach)
-        };
-        enter |= expr_row(ui, tr!(app, "ui.thickness"), &mut k.thickness);
-        choice_row(
-            ui,
-            tr!(app, "ui.joint_plate.sides"),
-            "joint_plate_sides",
-            &mut k.sides,
-            &[tr!(app, "ui.joint_plate.one_side"), tr!(app, "ui.joint_plate.both_sides")],
-        );
-        enter |= expr_row(ui, tr!(app, "ui.joint_plate.cutback"), &mut k.cutback);
-        enter | expr_row(ui, tr!(app, "ui.joint_plate.setback"), &mut k.setback)
-    })
-    .unwrap_or(false);
-    let (typed, pattern, hole) = (spacings(k), k.pattern, hole_text(k));
-    enter |= section(ui, "joint_plate_holes", "ui.joint_plate.holes", true, |ui| {
-        let lines = [tr!(app, "ui.joint_plate.no_lines"), tr!(app, "ui.joint_plate.one_line"), tr!(app, "ui.joint_plate.two_lines")];
-        choice_row(ui, tr!(app, "ui.joint_plate.lines"), "joint_plate_lines", &mut k.lines, &lines);
-        let mut enter = false;
-        if k.lines != 0 {
-            let fixings = [
-                tr!(app, "ui.joint_plate.bolt"),
-                tr!(app, "ui.joint_plate.rivet"),
-                tr!(app, "ui.joint_plate.setscrew"),
-                tr!(app, "ui.joint_plate.plug_weld"),
-            ];
-            choice_row(ui, tr!(app, "ui.joint_plate.fixing"), "joint_plate_fixing", &mut k.fixing, &fixings);
-            // A rivet's hole and a plug's diameter are typed; under a rule set a bolt's or setscrew's
-            // hole is the bolt's, and without one a setscrew's thread is chosen.
-            match (k.fixing, &hole) {
-                (RIVET, _) => enter |= expr_row(ui, tr!(app, "ui.joint_plate.rivet_hole"), &mut k.hole_diameter),
-                (PLUG_WELD, _) => enter |= expr_row(ui, tr!(app, "ui.joint_plate.plug_diameter"), &mut k.hole_diameter),
-                (_, Some(text)) => {
-                    value_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), text);
-                }
-                (fixing, None) => {
-                    if fixing == SETSCREW {
-                        let threads = threads();
-                        let names: Vec<&str> = threads.iter().map(String::as_str).collect();
-                        choice_row(ui, tr!(app, "ui.joint_plate.thread"), "joint_plate_thread", &mut k.thread, &names);
-                    }
-                    enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), &mut k.hole_diameter);
-                }
-            }
-            enter |= expr_row(ui, tr!(app, "ui.joint_plate.edge_distance"), &mut k.edge_distance);
-            enter |= expr_row(ui, tr!(app, "ui.joint_plate.pitch"), &mut k.pitch);
-            enter |= expr_row(ui, tr!(app, "ui.joint_plate.end_clearance"), &mut k.end_clearance);
-            if k.fixing != PLUG_WELD {
-                enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_chamfer"), &mut k.hole_chamfer);
-            }
-        }
-        if k.lines == 2 {
-            let patterns = [tr!(app, "ui.joint_plate.opposite"), tr!(app, "ui.joint_plate.staggered")];
-            choice_row(ui, tr!(app, "ui.joint_plate.pattern"), "joint_plate_pattern", &mut k.pattern, &patterns);
-            enter |= expr_row(ui, tr!(app, "ui.joint_plate.gauge"), &mut k.gauge);
-        }
-        for note in &k.moved {
-            status_line(ui, note, StatusTone::Dim);
-        }
-        enter
-    })
-    .unwrap_or(false);
+    let fixing = k.fixing;
+    enter |= outline_rows(app, host, k);
+    let (typed, pattern) = (spacings(k), k.pattern);
+    enter |= hole_rows(app, host, k);
     spacings_changed(k, &typed, pattern);
     if k.fixing != fixing {
         fixing_changed(app, k);
     }
     let typed = [k.leg.clone(), k.top_chamfer.clone()];
-    enter |= section(ui, "joint_plate_weld", "ui.joint_plate.edges_weld", true, |ui| weld_rows(app, ui, k)).unwrap_or(false);
+    enter |= weld_rows(app, host, k);
     // A leg or chamfer typed clears the bump's notes.
     if typed != [k.leg.as_str(), k.top_chamfer.as_str()] {
         k.weld_moved.clear();
     }
-    section(ui, "joint_plate_checks", "ui.joint_plate.checks", true, |ui| {
-        for (text, tone) in check_lines(app) {
-            status_line(ui, &text, tone);
-        }
+    let checks = check_lines(app);
+    let ids: Vec<String> = (0..checks.len()).map(|i| format!("check:{i}")).collect();
+    let lines = ids.iter().zip(&checks).map(|(id, (text, tone))| status(id, text, *tone)).collect();
+    enter | host.show([Field::section("joint_plate_checks", "ui.joint_plate.checks", true, lines)])
+}
+
+/// The Fabrication Rules window over the dialog: opened by Manage…, not brought back by a dialog
+/// opened afresh; the dialog follows the set it saves, renames or deletes. Whether it was open.
+pub(crate) fn rules_window(ctx: &egui::Context, app: &mut SolveApp, k: &mut JointPlate) -> bool {
+    if std::mem::take(&mut k.fresh) {
+        crate::dialogs_fabrication_rules::close(ctx);
+    }
+    if let Some(shown) = k.manage.take() {
+        crate::dialogs_fabrication_rules::open(ctx, &app.preferences.joint_rule_sets, shown);
+    }
+    let (open, changed) = crate::dialogs_fabrication_rules::show(ctx, app);
+    if let Some((old, new)) = changed {
+        company_changed(app, k, &old, new.as_ref());
+    }
+    open
+}
+
+/// A line of text in `severity`'s colour.
+fn status<'a>(id: &'a str, text: &'a str, severity: ResultSeverity) -> Field<'a> {
+    match severity {
+        ResultSeverity::Normal => Field::status(id, text),
+        ResultSeverity::Warning => Field::warning(id, text),
+        ResultSeverity::Error => Field::error_status(id, text),
+    }
+}
+
+/// The plate's outline, reach, thickness and sides.
+fn outline_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) -> bool {
+    let edges = [tr!(app, "ui.joint_plate.straight"), tr!(app, "ui.joint_plate.arc")];
+    let reach_by = [tr!(app, "ui.joint_plate.typed"), tr!(app, "ui.joint_plate.fit")];
+    let sides = [tr!(app, "ui.joint_plate.one_side"), tr!(app, "ui.joint_plate.both_sides")];
+    let count = |text: &str| text.trim().parse::<f64>().ok();
+    let fit = fitting(k);
+    let mut by = usize::from(k.fit);
+    let mut fields = vec![Field::choice("joint_plate_edges", tr!(app, "ui.joint_plate.edges"), &mut k.edges, &edges)];
+    // Reaches are fitted to holes only when there are hole lines; the choice is kept for them.
+    if k.lines != 0 {
+        fields.push(Field::choice("joint_plate_reach_by", tr!(app, "ui.joint_plate.reach_by"), &mut by, &reach_by));
+    }
+    fields.push(if fit {
+        let range = 1..=i64::from(joint_plate::MAX_HOLES_PER_RUN);
+        let control = Control::Count { label: tr!(app, "ui.joint_plate.fit_holes"), value: &mut k.fit_holes, range, evaluate: &count };
+        Field::control("joint_plate_fit_holes", control)
+    } else {
+        Field::expr("joint_plate_reach", tr!(app, "ui.joint_plate.reach"), &mut k.reach, "")
     });
+    fields.extend([
+        Field::expr("joint_plate_thickness", tr!(app, "ui.thickness"), &mut k.thickness, ""),
+        Field::choice("joint_plate_sides", tr!(app, "ui.joint_plate.sides"), &mut k.sides, &sides),
+        Field::expr("joint_plate_cutback", tr!(app, "ui.joint_plate.cutback"), &mut k.cutback, ""),
+        Field::expr("joint_plate_setback", tr!(app, "ui.joint_plate.setback"), &mut k.setback, ""),
+    ]);
+    let enter = host.show([Field::section("joint_plate_outline", "ui.joint_plate.outline", true, fields)]);
+    k.fit = by == 1;
     enter
 }
 
-/// The Edges and Weld rows: the preparation, then a square edge's fillet leg or a bevel's angle and
-/// land, the top edge chamfer, the overhang's weld (its process only for a flare) and the finish.
-/// A setting that doesn't apply is kept while hidden, as the command keeps it.
-fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
+/// The hole lines and, with some, their sizes and spacings, then what a bolt or set change moved.
+fn hole_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) -> bool {
+    let lines = [tr!(app, "ui.joint_plate.no_lines"), tr!(app, "ui.joint_plate.one_line"), tr!(app, "ui.joint_plate.two_lines")];
+    let patterns = [tr!(app, "ui.joint_plate.opposite"), tr!(app, "ui.joint_plate.staggered")];
+    let fixings = [
+        tr!(app, "ui.joint_plate.bolt"),
+        tr!(app, "ui.joint_plate.rivet"),
+        tr!(app, "ui.joint_plate.setscrew"),
+        tr!(app, "ui.joint_plate.plug_weld"),
+    ];
+    let threads = threads();
+    let threads: Vec<&str> = threads.iter().map(String::as_str).collect();
+    let (shown, fixing, hole) = (k.lines, k.fixing, hole_text(k));
+    let mut fields = vec![Field::choice("joint_plate_lines", tr!(app, "ui.joint_plate.lines"), &mut k.lines, &lines)];
+    if shown != 0 {
+        fields.push(Field::choice("joint_plate_fixing", tr!(app, "ui.joint_plate.fixing"), &mut k.fixing, &fixings));
+        // Without a rule set a setscrew's thread is chosen.
+        if fixing == SETSCREW && hole.is_none() {
+            fields.push(Field::choice("joint_plate_thread", tr!(app, "ui.joint_plate.thread"), &mut k.thread, &threads));
+        }
+        // A rivet's hole and a plug's diameter are typed; under a rule set a bolt's or setscrew's
+        // hole is the bolt's.
+        let label = match fixing {
+            RIVET => tr!(app, "ui.joint_plate.rivet_hole"),
+            PLUG_WELD => tr!(app, "ui.joint_plate.plug_diameter"),
+            _ => tr!(app, "ui.joint_plate.hole_diameter"),
+        };
+        fields.extend([
+            match hole.as_deref().filter(|_| takes_bolt(fixing)) {
+                Some(text) => Field::value("joint_plate_hole_diameter", label, text),
+                None => Field::expr("joint_plate_hole_diameter", label, &mut k.hole_diameter, ""),
+            },
+            Field::expr("joint_plate_edge_distance", tr!(app, "ui.joint_plate.edge_distance"), &mut k.edge_distance, ""),
+            Field::expr("joint_plate_pitch", tr!(app, "ui.joint_plate.pitch"), &mut k.pitch, ""),
+            Field::expr("joint_plate_end_clearance", tr!(app, "ui.joint_plate.end_clearance"), &mut k.end_clearance, ""),
+        ]);
+        if fixing != PLUG_WELD {
+            fields.push(Field::expr("joint_plate_hole_chamfer", tr!(app, "ui.joint_plate.hole_chamfer"), &mut k.hole_chamfer, ""));
+        }
+    }
+    if shown == 2 {
+        fields.extend([
+            Field::choice("joint_plate_pattern", tr!(app, "ui.joint_plate.pattern"), &mut k.pattern, &patterns),
+            Field::expr("joint_plate_gauge", tr!(app, "ui.joint_plate.gauge"), &mut k.gauge, ""),
+        ]);
+    }
+    let ids: Vec<String> = (0..k.moved.len()).map(|i| format!("moved:{i}")).collect();
+    fields.extend(ids.iter().zip(&k.moved).map(|(id, note)| Field::status(id, note)));
+    host.show([Field::section("joint_plate_holes", "ui.joint_plate.holes", true, fields)])
+}
+
+/// The entries of a list a choice offers: those `listed`, and the one chosen even when it isn't
+/// (a stored value from another set), so the row never reads as another entry.
+struct Offered {
+    shown: Vec<usize>,
+    pick: usize,
+}
+
+impl Offered {
+    fn new(chosen: usize, count: usize, listed: impl Fn(usize) -> bool) -> Self {
+        let shown: Vec<usize> = (0..count).filter(|&i| i == chosen || listed(i)).collect();
+        let pick = shown.iter().position(|&i| i == chosen).unwrap_or_default();
+        Offered { shown, pick }
+    }
+
+    fn names<'a>(&self, all: &[&'a str]) -> Vec<&'a str> {
+        self.shown.iter().filter_map(|&i| all.get(i).copied()).collect()
+    }
+
+    /// The entry chosen now, `was` the one before.
+    fn chosen(&self, was: usize) -> usize {
+        self.shown.get(self.pick).copied().unwrap_or(was)
+    }
+}
+
+/// The Edges and Weld section: the preparation, then a square edge's fillet leg or a bevel's angle
+/// and land, the top edge chamfer, the overhang's weld (its process only for a flare) and the
+/// finish. A setting that doesn't apply is kept while hidden, as the command keeps it.
+fn weld_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) -> bool {
     let preps = [tr!(app, "ui.joint_plate.square"), tr!(app, "ui.joint_plate.bevel_top"), tr!(app, "ui.joint_plate.bevel_under")];
-    choice_row(ui, tr!(app, "ui.joint_plate.prep"), "joint_plate_prep", &mut k.prep, &preps);
-    // Ruling 6: named from each plate's outer face, not world up.
-    status_line(ui, tr!(app, "ui.joint_plate.prep_hint"), StatusTone::Dim);
-    let mut enter = if k.prep == SQUARE {
-        hint_row(ui, tr!(app, "ui.joint_plate.leg"), &mut k.leg, tr!(app, "ui.joint_plate.leg_hint"))
-    } else {
-        expr_row(ui, tr!(app, "ui.joint_plate.bevel_angle"), &mut k.angle) | expr_row(ui, tr!(app, "ui.joint_plate.land"), &mut k.land)
-    };
-    enter |= expr_row(ui, tr!(app, "ui.joint_plate.top_chamfer"), &mut k.top_chamfer);
     let overhangs = [tr!(app, "ui.joint_plate.flare"), tr!(app, "ui.joint_plate.not_welded")];
-    choice_row(ui, tr!(app, "ui.joint_plate.overhang"), "joint_plate_overhang", &mut k.overhang, &overhangs);
-    if k.overhang == FLARE {
-        let processes = [tr!(app, "ui.joint_plate.gmaw"), tr!(app, "ui.joint_plate.smaw")];
-        choice_row(ui, tr!(app, "ui.joint_plate.process"), "joint_plate_process", &mut k.process, &processes);
-    }
+    let processes = [tr!(app, "ui.joint_plate.gmaw"), tr!(app, "ui.joint_plate.smaw")];
     let finishes = [tr!(app, "ui.joint_plate.paint"), tr!(app, "ui.joint_plate.galvanized")];
-    choice_row(ui, tr!(app, "ui.joint_plate.finish"), "joint_plate_finish", &mut k.finish, &finishes);
-    for note in &k.weld_moved {
-        status_line(ui, note, StatusTone::Dim);
+    let (prep, overhang) = (k.prep, k.overhang);
+    let mut fields = vec![
+        Field::choice("joint_plate_prep", tr!(app, "ui.joint_plate.prep"), &mut k.prep, &preps),
+        // Ruling 6: named from each plate's outer face, not world up.
+        Field::status("joint_plate_prep_hint", tr!(app, "ui.joint_plate.prep_hint")),
+    ];
+    if prep == SQUARE {
+        fields.push(Field::expr("joint_plate_leg", tr!(app, "ui.joint_plate.leg"), &mut k.leg, tr!(app, "ui.joint_plate.leg_hint")));
+    } else {
+        fields.extend([
+            Field::expr("joint_plate_bevel_angle", tr!(app, "ui.joint_plate.bevel_angle"), &mut k.angle, ""),
+            Field::expr("joint_plate_land", tr!(app, "ui.joint_plate.land"), &mut k.land, ""),
+        ]);
     }
-    enter
+    fields.extend([
+        Field::expr("joint_plate_top_chamfer", tr!(app, "ui.joint_plate.top_chamfer"), &mut k.top_chamfer, ""),
+        Field::choice("joint_plate_overhang", tr!(app, "ui.joint_plate.overhang"), &mut k.overhang, &overhangs),
+    ]);
+    if overhang == FLARE {
+        fields.push(Field::choice("joint_plate_process", tr!(app, "ui.joint_plate.process"), &mut k.process, &processes));
+    }
+    fields.push(Field::choice("joint_plate_finish", tr!(app, "ui.joint_plate.finish"), &mut k.finish, &finishes));
+    let ids: Vec<String> = (0..k.weld_moved.len()).map(|i| format!("moved:{i}")).collect();
+    fields.extend(ids.iter().zip(&k.weld_moved).map(|(id, note)| Field::status(id, note)));
+    host.show([Field::section("joint_plate_weld", "ui.joint_plate.edges_weld", true, fields)])
 }
 
 /// The Checks section: the previewed plate's checks or the preview's error; "…" while the preview
 /// computes (what it shows is for other inputs) or before it has made a plate.
-pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
+pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, ResultSeverity)> {
     if app.preview.busy {
-        return vec![("…".into(), StatusTone::Dim)];
+        return vec![("…".into(), ResultSeverity::Normal)];
     }
     if let Some(checks) = app.preview.joint_plate_checks.as_deref().filter(|c| !c.is_empty()) {
         let tone = |l: Level| match l {
-            Level::Ok | Level::Info => StatusTone::Dim,
-            Level::Warn => StatusTone::Warning,
-            Level::Error => StatusTone::Error,
+            Level::Ok | Level::Info => ResultSeverity::Normal,
+            Level::Warn => ResultSeverity::Warning,
+            Level::Error => ResultSeverity::Error,
         };
         // A rule's check, then where it comes from: "clause · edition · checked".
         let source = |c: &joint_plate::Check| {
@@ -561,70 +583,70 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
             let word = |m| if m == Confidence::Checked { "ui.joint_plate.checked" } else { "ui.joint_plate.unconfirmed" };
             let mark = c.confidence.map(|m| app.tr(word(m)).to_string());
             let parts: Vec<String> = std::iter::once(clause).chain(c.edition.clone()).chain(mark).filter(|p| !p.is_empty()).collect();
-            Some((parts.join(" · "), StatusTone::Dim))
+            Some((parts.join(" · "), ResultSeverity::Normal))
         };
         return checks.iter().flat_map(|c| std::iter::once((c.text.clone(), tone(c.level))).chain(source(c))).collect();
     }
     if let Some(error) = &app.preview.error {
-        return vec![(error.clone(), StatusTone::Error)];
+        return vec![(error.clone(), ResultSeverity::Error)];
     }
     let made = app.preview.active && app.preview.joint_plate_checks.is_some();
-    vec![(if made { tr!(app, "ui.joint_plate.no_checks").to_string() } else { "…".into() }, StatusTone::Dim)]
+    vec![(if made { tr!(app, "ui.joint_plate.no_checks").to_string() } else { "…".into() }, ResultSeverity::Normal)]
 }
 
-/// The Rules section's rows: the set, and with one its mode, bolt, preset, fabrication choices and
-/// steel. The bolt list is the company set's when it has one; a rivet or plug weld (`fixing`) has
-/// no bolt, bolt grade or preset (the command takes them as Custom).
-fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fixing: usize) {
+/// The Rules section: the set, and with one its mode, bolt, preset, fabrication choices and steel.
+/// The bolt list is the company set's when it has one; a rivet or plug weld has no bolt, bolt grade
+/// or preset (the command takes them as Custom).
+fn rule_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) {
+    let editing = k.step.is_some();
+    let bolted = takes_bolt(k.fixing);
+    let r = &mut k.rules;
     let (sets, mut pick) = set_choices(app, r, editing);
     let was = pick;
     let sets: Vec<&str> = sets.iter().map(String::as_str).collect();
-    choice_row(ui, tr!(app, "ui.joint_plate.rule_set"), "joint_plate_rule_set", &mut pick, &sets);
+    let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
+    let snapshot = rule_bolt(r).map(|(s, _)| s);
+    let mut bolts = Offered::new(r.bolt, BOLTS.len(), |i| bolt_in(snapshot.as_ref(), i));
+    let bolt_names = bolts.names(&BOLTS.map(|b| b.0));
+    let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
+    let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
+    let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
+    let making = [tr!(app, "ui.joint_plate.drilled"), tr!(app, "ui.joint_plate.punched")];
+    let steels = STEELS.map(SteelGrade::name);
+    let mut manage = false;
+    let mut fields = vec![
+        Field::choice("joint_plate_rule_set", tr!(app, "ui.joint_plate.rule_set"), &mut pick, &sets),
+        Field::action("joint_plate_manage_rules", tr!(app, "ui.joint_rules.manage"), true, &mut manage),
+    ];
+    if r.set != 0 {
+        fields.push(Field::choice("joint_plate_mode", tr!(app, "ui.joint_plate.mode"), &mut r.mode, &modes));
+        if bolted {
+            fields.extend([
+                Field::choice("joint_plate_bolt", tr!(app, "ui.joint_plate.bolt"), &mut bolts.pick, &bolt_names),
+                Field::choice("joint_plate_preset", tr!(app, "ui.joint_plate.preset"), &mut r.preset, &presets),
+                Field::choice("joint_plate_bolt_grade", tr!(app, "ui.joint_plate.bolt_grade"), &mut r.bolt_grade, &BOLT_GRADES),
+            ]);
+        }
+        fields.extend([
+            Field::choice("joint_plate_steel", tr!(app, "ui.joint_plate.steel"), &mut r.steel, &steels),
+            Field::choice("joint_plate_exc", tr!(app, "ui.joint_plate.exc"), &mut r.exc, &excs),
+            Field::choice("joint_plate_edge_grade", tr!(app, "ui.joint_plate.edge_grade"), &mut r.edge_grade, &grades),
+            Field::choice("joint_plate_hole_making", tr!(app, "ui.joint_plate.hole_making"), &mut r.holes, &making),
+            Field::toggle("joint_plate_exposed", tr!(app, "ui.joint_plate.exposed"), &mut r.exposed),
+        ]);
+    }
+    host.show([Field::section("joint_plate_rules", "ui.joint_plate.rules", true, fields)]);
+    r.bolt = bolts.chosen(r.bolt);
     if pick != was {
         choose_set(app, r, pick);
     }
-    if action_row(ui, "joint_plate_manage_rules", "ui.joint_rules.manage") {
+    if manage {
         let library = &app.preferences.joint_rule_sets;
-        let shown = match &r.company {
+        k.manage = Some(match &r.company {
             Some(c) if library.get(&c.name) == Some(c) => Shown::Company(c.name.clone()),
             _ => Shown::Builtin(if r.set == 0 { Set::None } else { Set::Eurocode }),
-        };
-        crate::dialogs_fabrication_rules::open(ui.ctx(), library, shown);
+        });
     }
-    if r.set == 0 {
-        return;
-    }
-    let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
-    choice_row(ui, tr!(app, "ui.joint_plate.mode"), "joint_plate_mode", &mut r.mode, &modes);
-    if takes_bolt(fixing) {
-        bolt_rows(app, ui, r);
-        choice_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &BOLT_GRADES);
-    }
-    choice_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &STEELS.map(SteelGrade::name));
-    let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
-    choice_row(ui, tr!(app, "ui.joint_plate.exc"), "joint_plate_exc", &mut r.exc, &excs);
-    let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
-    choice_row(ui, tr!(app, "ui.joint_plate.edge_grade"), "joint_plate_edge_grade", &mut r.edge_grade, &grades);
-    let making = [tr!(app, "ui.joint_plate.drilled"), tr!(app, "ui.joint_plate.punched")];
-    choice_row(ui, tr!(app, "ui.joint_plate.hole_making"), "joint_plate_hole_making", &mut r.holes, &making);
-    row(ui, tr!(app, "ui.joint_plate.exposed"), |ui| {
-        ui_kit::checkbox(ui, "", &mut r.exposed);
-    });
-}
-
-/// The Rules rows of a fixing with a bolt: the bolt and the preset.
-fn bolt_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules) {
-    // A stored bolt the set doesn't list still shows, so the row never reads as another bolt.
-    let snapshot = rule_bolt(r).map(|(s, _)| s);
-    let shown: Vec<usize> = (0..BOLTS.len()).filter(|&i| i == r.bolt || bolt_in(snapshot.as_ref(), i)).collect();
-    let bolts: Vec<&str> = shown.iter().filter_map(|&i| BOLTS.get(i).map(|b| b.0)).collect();
-    let mut bolt = shown.iter().position(|&i| i == r.bolt).unwrap_or_default();
-    choice_row(ui, tr!(app, "ui.joint_plate.bolt"), "joint_plate_bolt", &mut bolt, &bolts);
-    if let Some(&i) = shown.get(bolt) {
-        r.bolt = i;
-    }
-    let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
-    choice_row(ui, tr!(app, "ui.joint_plate.preset"), "joint_plate_preset", &mut r.preset, &presets);
 }
 
 /// Whether fixing `i` of [`FIXINGS`] takes a bolt (a bolt or a setscrew), and so a preset.
@@ -903,48 +925,58 @@ fn hole_text(k: &JointPlate) -> Option<String> {
     Some(format!("{} mm ({} + {})", short(d0), BOLTS.get(k.rules.bolt)?.0, short(d0 - d)))
 }
 
-/// The joints found and added, each ticked or not and removable, with Add Joint under them.
-fn joint_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate, inputs: &mut [SelInput]) {
+/// The joints found and added, a card each: whether it gets a plate, its members' own reaches and
+/// what is wrong with it. Add Joint under them.
+fn joint_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate, inputs: &mut [SelInput]) -> bool {
+    host.show([Field::content("joint_plate_joints", Content::Heading(tr!(app, "ui.joint_plate.joint_section")))]);
     if let Some((text, tone)) = find_status(app, k) {
-        status_line(ui, &text, tone);
+        host.show([status("joint_plate_found", &text, tone)]);
     }
-    let mut remove = None;
+    let typed = !fitting(k);
+    let (mut enter, mut remove) = (false, None);
     for (i, j) in k.joints.iter_mut().enumerate() {
-        ui.push_id(("joint_plate_joint", i), |ui| {
-            ui.horizontal(|ui| {
-                // Long member names wrap inside the panel instead of widening it past the window.
-                let t = solidcraft_theme::Tokens::get();
-                let width = (ui.available_width() - t.space_24 - t.space_4).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.space_24), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    ui_kit::checkbox(ui, &j.members.join(", "), &mut j.on);
-                });
-                if ui_kit::button(ui, "×", Button::Small).backing_on_hover_text(tr!(app, "ui.joint_plate.remove_joint")).clicked() {
-                    remove = Some(i);
-                }
-            });
-            if let Some(e) = row_error(j) {
-                status_line(ui, &e, StatusTone::Error);
-            }
-        });
+        let id = format!("joint_plate_joint:{i}");
+        let title = j.members.join(", ");
+        let target = format!("dialog:button:{title}:×");
+        let problem = row_error(j);
+        let own_reach = j.on && typed;
+        let mut gone = false;
+        let mut fields = vec![Field::toggle("on", tr!(app, "ui.joint_plate.include"), &mut j.on)];
+        if let Some(problem) = &problem {
+            fields.push(Field::error_status("problem", problem));
+        }
+        j.reach.resize(j.members.len(), String::new());
+        let ids: Vec<String> = (0..j.members.len()).map(|m| format!("reach:{m}")).collect();
+        if own_reach {
+            let reaches = ids.iter().zip(&j.members).zip(&mut j.reach).map(|((id, member), reach)| Field::expr(id, member, reach, &k.reach));
+            fields.push(Field::section("reach", "ui.joint_plate.reach_section", false, reaches.collect()));
+        }
+        let delete = CardDelete { tooltip: tr!(app, "ui.joint_plate.remove_joint"), target: &target, clicked: &mut gone };
+        enter |= host.show([Field::reference_card(&id, &title, "joint_plate", true, fields).with_card_delete(delete)]);
+        if gone {
+            remove = Some(i);
+        }
     }
     if let Some(i) = remove.filter(|i| *i < k.joints.len()) {
         k.joints.remove(i);
     }
-    if action_row(ui, "joint_plate_add", "ui.joint_plate.add_joint") {
+    let mut add = false;
+    host.show([Field::action("joint_plate_add", tr!(app, "ui.joint_plate.add_joint"), true, &mut add)]);
+    if add {
         add_joint(app, k, inputs);
     }
     if let Some(note) = &k.note {
-        status_line(ui, note, StatusTone::Warning);
+        host.show([Field::warning("joint_plate_note", note)]);
     }
+    enter
 }
 
 /// What finding the joints said: why it failed, or that the face's plane has none.
-pub(crate) fn find_status(app: &SolveApp, k: &JointPlate) -> Option<(String, StatusTone)> {
+pub(crate) fn find_status(app: &SolveApp, k: &JointPlate) -> Option<(String, ResultSeverity)> {
     if let Some(e) = &k.find_error {
-        return Some((e.clone(), StatusTone::Error));
+        return Some((e.clone(), ResultSeverity::Error));
     }
-    k.found_none.then(|| (tr!(app, "ui.joint_plate.no_joints").to_string(), StatusTone::Dim))
+    k.found_none.then(|| (tr!(app, "ui.joint_plate.no_joints").to_string(), ResultSeverity::Normal))
 }
 
 /// Finds the joints in the picked face's plane when the pick changed: they replace the unticked
