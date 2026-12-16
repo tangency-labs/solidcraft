@@ -424,6 +424,26 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     true
 }
 
+/// Take back the last point of a spline being placed in a 3D sketch (true: one was taken back).
+/// The 3D Spline tools and a planar spline tool that has left the plane keep their points here,
+/// not in the tool's own `pts`. A line or arc is not taken back here: each segment is drawn as it
+/// is clicked, so Undo removes the segment.
+pub fn undo_spline_point(app: &SolveApp) -> bool {
+    let Some(tool) = app.tool.as_ref() else { return false };
+    if !matches!(
+        tool.cmd,
+        "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"
+    ) {
+        return false;
+    }
+    let (cmd, mut pts) = CHAIN.with(|c| c.borrow().clone());
+    if cmd != Some(tool.cmd) || pts.pop().is_none() {
+        return false;
+    }
+    set_chain(cmd, pts);
+    true
+}
+
 /// Is `p` the point the chain already ends at? The same click gives the very same point.
 fn repeats(chain: &[Vec3], p: Vec3) -> bool {
     chain.last() == Some(&p)
