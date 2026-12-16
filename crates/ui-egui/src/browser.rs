@@ -3260,6 +3260,10 @@ fn occurrence_rows_inner(
         (false, false, true) => &["free"],
         _ => &[],
     };
+    let grounding = (!placement.kept).then(|| {
+        let id = if placement.grounded { "ui.unground" } else { "cmd.occurrence_ground" };
+        (placement.grounded, solidcraft_ui_text::tr_by_id(id))
+    });
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
     #[cfg(test)]
@@ -3296,7 +3300,7 @@ fn occurrence_rows_inner(
         cut,
         radio: Some(active),
         badges,
-        grounding: (!placement.kept).then_some(placement.grounded),
+        grounding,
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
         emphasis,
         mark: if selected { Mark::Here } else { acts.lit.placement(&app.session.doc, path, placement.component) },

@@ -103,8 +103,8 @@ pub struct Row<'a> {
     pub radio: Option<bool>,
     /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
-    /// Some(grounded) for a placement that can be fixed or freed in this design.
-    pub grounding: Option<bool>,
+    /// The placement's grounding state and the host's localized action tooltip, if editable.
+    pub grounding: Option<(bool, &'a str)>,
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
     /// A message id the row's tooltip names it by (a body row: mesh, surface or solid body).
@@ -542,7 +542,7 @@ pub(crate) fn tree_row_with_badges(
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
     let badges_width = row.badges.len() as f32 * 15.0;
     let mut right = end;
-    if let Some(grounded) = grounding {
+    if let Some((grounded, _)) = grounding {
         right = grounding_rect.left() - t.space_4;
         let rect = Rect::from_center_size(grounding_rect.center(), vec2(t.space_12, t.space_12));
         let ink = if hover_on == 5 { t.text } else { t.text_dim };
@@ -676,7 +676,7 @@ pub(crate) fn tree_row_with_badges(
         } else {
             solidcraft_ui_text::tr_by_id("ui.activate")
         }),
-        5 => grounding.map(|grounded| solidcraft_ui_text::tr_by_id(if grounded { "ui.unground" } else { "cmd.occurrence_ground" })),
+        5 => grounding.map(|(_, label)| label),
         _ => None,
     };
     let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
