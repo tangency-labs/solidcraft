@@ -2630,8 +2630,8 @@ mod tests {
     /// The radius of the void about the z axis at height `z` along the ray at `angle`, from point
     /// classification (the first material going out from the axis).
     fn void_radius(body: &Body, z: f64, angle: f64) -> f64 {
-        let inside =
-            |r: f64| matches!(body.classify_point(Vec3::new(r * angle.cos(), r * angle.sin(), z)), Ok(solidcraft_kernel::PointClass::Inside));
+        let (cos, sin) = (angle.det_cos(), angle.det_sin());
+        let inside = |r: f64| matches!(body.classify_point(Vec3::new(r * cos, r * sin, z)), Ok(solidcraft_kernel::PointClass::Inside));
         let step = 0.05;
         let mut hi = 2.0;
         while hi < 9.0 && !inside(hi) {
