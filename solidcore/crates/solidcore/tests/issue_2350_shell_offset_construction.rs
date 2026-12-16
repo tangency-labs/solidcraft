@@ -5737,6 +5737,60 @@ fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
     }
 }
 
+/// A flat step wall over a rational rail records the rounding of its net's division by the
+/// weights (review of #32958): the rail's last point (0.1, 0.1, 1e5) with weight 0.1 divides
+/// to z = 1e6 exactly in floating point, the other three points are at z = 1e6, but the true
+/// point is about 5.55e-11 below. The plane z = 1e6 is still within `tol`, and the wall's
+/// bound must reach that point, where the frame's rounding alone gave about 2.8e-14.
+#[test]
+fn s2c_a_flat_step_wall_bound_holds_its_rational_rails_rounding() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::offset::construction::mitres::edges::build_step_wall_surface;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let rail = |a: CPoint, b: CPoint| {
+        Curve::from(BSplineCurve::from_data(3, 1, 3, 1, &[a, b], &knots).unwrap())
+    };
+    let w = 0.1;
+    let ra = rail(
+        CPoint::new(0.0, 0.0, 1e6, 1.0),
+        CPoint::new(2.0, 0.0, 1e6, 1.0),
+    );
+    let rb = rail(
+        CPoint::new(0.0, 1.0, 1e6, 1.0),
+        CPoint::new(0.1, 0.1, 1e5, w),
+    );
+    assert_eq!(1e5 / w, 1e6, "the division rounds onto the plane");
+    // 1e6 - 1e5 / w, exactly (1e6 w - 1e5) / w; the product's remainder from one fused step
+    let below = w.mul_add(1e6, -1e5) / w;
+    assert!((5.5e-11..5.6e-11).contains(&below), "{below}");
+    let wall = build_step_wall_surface(
+        &k,
+        &ra,
+        ra.natural_interval(),
+        &rb,
+        rb.natural_interval(),
+        tol,
+    )
+    .unwrap();
+    let SurfaceKind::Plane(plane) = wall.surface.kind() else {
+        panic!(
+            "a net within tol of a plane is that plane: {:?}",
+            wall.surface.kind()
+        );
+    };
+    let (o, n) = (plane.position().origin(), plane.position().z_axis());
+    assert!(o.z == 1e6 && n.x == 0.0 && n.y == 0.0, "{o:?}, {n:?}");
+    assert!(
+        (below..=tol).contains(&wall.tolerance),
+        "the bound {} must reach the true point {below} below the plane",
+        wall.tolerance
+    );
+}
+
 /// A corner step whose rail has a negative weight keeps its ruled surface: the curve need not
 /// lie in its control points' hull, so their lying within `tol` of a plane proves nothing (the
 /// rail's middle is 4.5 `tol` off it here).

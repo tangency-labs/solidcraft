@@ -2244,13 +2244,18 @@ fn ruled_with_proved_analytic(
     }
 }
 
-/// The Euclidean control points of `rail`, or `None` where a weight of a rational rail is not
-/// finite and positive (its curve then need not lie in the points' hull).
+/// The Euclidean control points of `rail`, each with a bound on its distance from the true
+/// point, or `None` where a weight of a rational rail is not finite and positive (its curve
+/// then need not lie in the points' hull). A polynomial rail's points are its stored ones
+/// (bound 0). A rational rail's are the quotients of its homogeneous points by their weights,
+/// each coordinate rounded to within `ε / 2` of its value relative, so a point lies within
+/// about `ε / 2` times its length of the true one. Its bound is `ε` times the sum of its
+/// coordinates' magnitudes, at least twice that, which also holds the bound's own rounding.
 ///
 /// # Errors
 ///
 /// Propagates the rail's NURB access errors.
-fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
+fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<(Point3, f64)>>> {
     let rational = rail.is_rational()?;
     let mut out = Vec::new();
     for c in rail.nurb_ref()?.cpts() {
@@ -2258,9 +2263,11 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
             if !(c.w.is_finite() && c.w > 0.0) {
                 return Ok(None);
             }
-            out.push(Point3::new(c.x / c.w, c.y / c.w, c.z / c.w));
+            let p = Point3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+            let rounding = f64::EPSILON * (p.x.abs() + p.y.abs() + p.z.abs());
+            out.push((p, rounding));
         } else {
-            out.push(Point3::new(c.x, c.y, c.z));
+            out.push((Point3::new(c.x, c.y, c.z), 0.0));
         }
     }
     Ok(Some(out))
@@ -2268,10 +2275,12 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
 
 /// The plane through the control points `net` of a ruled surface's two rails (weights
 /// positive), with the bound on their distance from it, when that bound is within `tol`; else
-/// `None` (also for a net with no two directions). The bound is the largest distance measured
-/// in the net's own frame plus its rounding (`64 ε` times the net's extent from its first
-/// point), so it encloses the true distance even where the measured one is 0, and a net too
-/// long for that rounding to stay within `tol` gets no plane. A ruled surface of positive
+/// `None` (also for a net with no two directions). Each point comes with the bound on its own
+/// rounding ([`rail_net_points`]: a rational rail's points are divided by their weights). The
+/// bound is the largest distance measured in the net's own frame plus that point's rounding
+/// and the frame's (`64 ε` times the net's extent from its first point), so it encloses the
+/// true distance even where the measured one is 0, and a net too long or too far out for that
+/// rounding to stay within `tol` gets no plane. A ruled surface of positive
 /// weights lies in the convex hull of its control points, so it lies within the bound of the
 /// plane, which the caller records as the face's tolerance. The plane is made from the points
 /// rather than recognised from the net, whose recogniser needs square corners (a trapezoid or a
@@ -2284,13 +2293,13 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
 /// # Errors
 ///
 /// Propagates the plane's NURB construction errors.
-fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>> {
-    let Some(&origin) = net.first() else {
+fn plane_of_ruled_net(net: &[(Point3, f64)], tol: f64) -> Result<Option<(Surface, f64)>> {
+    let Some(&(origin, _)) = net.first() else {
         return Ok(None);
     };
     let far = net
         .iter()
-        .copied()
+        .map(|&(p, _)| p)
         .max_by(|a, b| a.distance(origin).total_cmp(&b.distance(origin)));
     let Some(far) = far else {
         return Ok(None);
@@ -2306,8 +2315,7 @@ fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>
     };
     let side = net
         .iter()
-        .copied()
-        .map(off)
+        .map(|&(p, _)| off(p))
         .max_by(|a, b| a.length().total_cmp(&b.length()));
     let Some(side) = side else {
         return Ok(None);
@@ -2321,9 +2329,9 @@ fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>
     let rounding = 64.0 * f64::EPSILON * len;
     let mut bound = rounding;
     let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for &p in net {
+    for &(p, point_rounding) in net {
         let d = p - origin;
-        let off_plane = d.dot(n).abs() + rounding;
+        let off_plane = d.dot(n).abs() + rounding + point_rounding;
         if !off_plane.is_finite() || off_plane > tol {
             return Ok(None);
         }
