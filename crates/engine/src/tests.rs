@@ -11566,6 +11566,134 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The profiles an extrude saves when `profiles` is left out: the feature named `name`'s.
+fn saved_profiles(s: &Session, name: &str) -> ProfileSel {
+    match &s.doc.features.iter().find(|f| f.name == name).unwrap().kind {
+        FeatureKind::Extrude { profiles, .. } => profiles.clone(),
+        other => panic!("{name} is not an extrude: {other:?}"),
+    }
+}
+
+/// A square 40 mm across with a round hole 10 mm across in its middle, extruded 5 mm as `Slab`
+/// with `profiles` left out; the ids of the square's four lines.
+fn holed_slab(s: &mut Session) -> (u64, Vec<serde_json::Value>) {
+    let sk = run(s, "sketch.create", json!({"plane": "XY", "name": "Plate"}))["sketch"].as_u64().unwrap();
+    let square = run(s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true}))["curves"].as_array().unwrap().clone();
+    run(s, "sketch.circle.center", json!({"center": [20, 20], "radius": 5}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "name": "Slab"}));
+    (sk, square)
+}
+
+fn timeline_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// An extrude made with `profiles` left out, from a square with a round hole, saves that default
+/// as a rule worked out again from the sketch (`drawn_material`), not as the square's curve ids.
+/// So it keeps building, hole kept, after the square is deleted and drawn again bigger with new
+/// curves, and so does a cut after it (#33362). Before, the new curves bounded "no profile".
+#[test]
+fn default_extrude_profiles_follow_a_redrawn_outline() {
+    let mut s = Session::default();
+    let (sk, square) = holed_slab(&mut s);
+    assert_eq!(saved_profiles(&s, "Slab"), ProfileSel::DrawnMaterial);
+    run(&mut s, "solid.cylinder", json!({"base": [5, 5, -1], "radius": 1, "height": 10, "operation": "cut", "name": "Pin"}));
+    let hole = std::f64::consts::PI * 25.0;
+    let pin = std::f64::consts::PI * 5.0;
+    let expected = (1600.0 - hole) * 5.0 - pin;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+    // Draw the square again, 10 mm wider, with new curves.
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let items: Vec<_> = square.iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    run(&mut s, "selection.delete", json!({"items": items}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 40], [0, 40]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (2000.0 - hole) * 5.0 - pin;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "redrawn: {actual} vs {expected}");
+    // Saved and opened, the rule stays a rule.
+    let dir = std::env::temp_dir().join(format!("solidcraft-drawn-material-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("slab.sc");
+    run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(r#""drawn_material""#), "the saved design names the rule");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(saved_profiles(&opened, "Slab"), ProfileSel::DrawnMaterial);
+    let actual = volume(&mut opened);
+    assert!(rel(actual, expected) < 1e-6, "reopened: {actual} vs {expected}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default pick follows a sketch whose outline is changed in part (a side replaced by two
+/// lines, a roof 10 mm high), and fills the outline once its hole is deleted, as an extrude made
+/// then takes every profile (#33362).
+#[test]
+fn default_extrude_profiles_follow_a_replaced_side_and_a_deleted_hole() {
+    let mut s = Session::default();
+    let (sk, square) = holed_slab(&mut s);
+    let hole = std::f64::consts::PI * 25.0;
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": square[2]}]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [20, 50], [0, 40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (1600.0 + 200.0 - hole) * 5.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "roofed: {actual} vs {expected}");
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let circle = s.doc.sketch(sk).unwrap().curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+    run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": circle}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (1600.0 + 200.0) * 5.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "no hole: {actual} vs {expected}");
+}
+
+/// Where the default is every profile (no loop inside another) it is still saved as `all`, as
+/// older releases read it, and a pick the caller gave is saved as that pick: its curves (#33362).
+#[test]
+fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plain"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plain", "distance": 5, "name": "Plain slab"}));
+    assert_eq!(saved_profiles(&s, "Plain slab"), ProfileSel::All);
+    let mut s = Session::default();
+    holed_slab(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": [{"point": [2, 2]}], "name": "Picked"}));
+    assert!(matches!(saved_profiles(&s, "Picked"), ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
+}
+
+/// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
+/// face it projects (`linked_faces`), which keeps the face's name on the join, and is left as it
+/// was (#33362).
+#[test]
+fn default_extrude_profiles_on_a_holed_face_keep_the_face_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, -1], "radius": 5, "height": 20, "operation": "cut"}));
+    let top = {
+        let world = s.world_state().unwrap();
+        let face = world.body("Block").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+        json!({"body": "Block", "index": face.index, "face": [2.0, 2.0, 10.0]})
+    };
+    run(&mut s, "sketch.create", json!({"plane": top, "name": "Top"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "operation": "join", "name": "Riser"}));
+    let saved = saved_profiles(&s, "Riser");
+    assert!(!matches!(saved, ProfileSel::DrawnMaterial | ProfileSel::Curves { .. }), "{saved:?}");
+    let expected = (1600.0 - std::f64::consts::PI * 25.0) * 15.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+}
+
 /// BUG-32: one extrude with two separate profiles joined to a body gives both caps one name;
 /// painting the cap of one profile must leave the other cap alone.
 #[test]

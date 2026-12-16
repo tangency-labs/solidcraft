@@ -13417,6 +13417,12 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
             let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
             solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(|p| p.region).collect()
         }
+        // What a feature left without `profiles` takes, worked out from the sketch as it is now,
+        // so it follows an outline drawn again with new curves (#33362).
+        ProfileSel::DrawnMaterial => match crate::default_profile_selection(ss) {
+            ProfileSel::DrawnMaterial => return Err(DocError::Invalid("the default profile selection named itself".into())),
+            sel => return select_profiles(ss, &sel),
+        },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();

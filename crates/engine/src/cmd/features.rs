@@ -589,7 +589,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         | ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
-        | ProfileSel::LinkedFaces { .. }) => {
+        | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::DrawnMaterial) => {
             let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1017,7 +1018,8 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::SidedCurves { .. } => {
+        | ProfileSel::SidedCurves { .. }
+        | ProfileSel::DrawnMaterial => {
             // Explicit identities retain the caller's semantics. Validate through the
             // same resolver as recomputation, including reserved-role precedence.
             solidcraft_doc::profile_selection_indices(ss, sel)?;
@@ -1163,6 +1165,14 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             }
             if fields.get("type").and_then(Value::as_str) == Some("sided_curves") {
                 return solidcraft_doc::sided_curves_selection_from_value(v).map_err(|error| bad(cmd, error.to_string()));
+            }
+            // The saved form of "what an extrude takes when `profiles` is left out" (#33362), as
+            // Timeline Edit sends a stored selection back.
+            if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+                if fields.len() != 1 {
+                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
+                }
+                return Ok(ProfileSel::DrawnMaterial);
             }
             if !fields.contains_key("offset_boundaries") && fields.get("type").and_then(Value::as_str) != Some("offset_boundaries") {
                 return Err(bad(
@@ -2273,61 +2283,27 @@ fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result
     if p.get("profiles").is_none() { Ok(default_extrude_profiles(s, sketch)) } else { sketch_profiles(s, p, sketch, cmd) }
 }
 
-/// The profiles an extrude takes when `profiles` is omitted: even-odd nesting over what was drawn,
-/// so a loop inside an outline is its hole and a loop inside that hole is material again (#5172),
-/// and a gap that crossing loops close off without holding it stays out (#19963). Without nesting
-/// or gaps this is `All`, as before. When the pick cannot be stored so that it finds the
-/// same profiles again (the sketch is not solved, or two profiles share their curves), it stays
-/// `All` too.
+/// The profiles an extrude takes when `profiles` is omitted
+/// ([`solidcraft_doc::default_profile_selection`]): `All` where that is every drawn profile,
+/// otherwise [`ProfileSel::DrawnMaterial`], which the feature works out again from the sketch on
+/// every evaluation, so it follows an outline drawn again with new curves (#33362).
 pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return ProfileSel::All };
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
-    if ps.len() > 10_000 {
+    let mut saved = solidcraft_doc::default_profile_selection(ss);
+    if matches!(saved, ProfileSel::All) {
         return ProfileSel::All;
     }
-    // Regions that drawn loops crossing each other shut off, inside none of them, were not drawn:
-    // the middle of four strips laid out as a # (#19963).
-    let gaps = solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps);
-    if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
-        return ProfileSel::All;
+    // Only a pick that would be saved as the curves of its profiles is worked out again instead.
+    // One captured some other way keeps that form: the whole faces a projection outlines
+    // (`linked_faces`) keep the face's name on a join or cut and follow the face's new edges. A
+    // pick that can't be captured stays as it was, and the command refuses it as before.
+    let picked = saved.clone();
+    match stable_one(s, sketch, ss, &mut saved, false) {
+        Ok(()) if matches!(saved, ProfileSel::Curves { .. }) => ProfileSel::DrawnMaterial,
+        Ok(()) => saved,
+        Err(_) => picked,
     }
-    let material = material_profiles(&ps, &gaps);
-    let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.clone());
-    if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
-        return ProfileSel::All;
-    }
-    // Profiles of the solved sketch itself are stored by index, which `stable_profiles` turns
-    // into curves; drawn profiles of a sketch with projected references are named by curves.
-    let same = ps.len() == ss.profiles.len() && ps.iter().zip(&ss.profiles).all(|(a, b)| a.outer_curves == b.outer_curves);
-    let sel = if same {
-        let indices = ps.iter().enumerate().filter(|(_, p)| material.iter().any(|m| std::ptr::eq(*m, *p))).map(|(i, _)| i).collect();
-        ProfileSel::Indices { indices }
-    } else {
-        ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new() }
-    };
-    match solidcraft_doc::profile_selection_indices(ss, &sel) {
-        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
-        _ => ProfileSel::All,
-    }
-}
-
-/// The material among a sketch's profiles, by even-odd nesting: a loop inside an outline is its
-/// hole, a loop inside that hole material again. Each profile has the profiles directly inside it
-/// as holes, so the number of holes around a point of a profile's material is its nesting depth.
-/// A profile marked in `gaps` ([`solidcraft_sketch::enclosed_gaps`]) is never material; one past
-/// the end of `gaps` is not a gap.
-pub(super) fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
-    ps.iter()
-        .enumerate()
-        .filter(|(i, p)| {
-            let probe = p.region.interior_point();
-            !gaps.get(*i).copied().unwrap_or(false)
-                && ps.iter().filter(|other| other.region.holes.iter().any(|hole| hole.contains(probe))).count() % 2 == 0
-        })
-        .map(|(_, p)| p)
-        .collect()
 }
 
 /// The matrix taking a point of the active component's frame into the frame `b`'s geometry is

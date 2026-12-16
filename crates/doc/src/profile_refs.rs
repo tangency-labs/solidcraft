@@ -193,6 +193,62 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
     profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
 }
 
+/// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
+/// drawn, so a loop inside an outline is its hole and a loop inside that hole is material again
+/// (#5172), and a gap that crossing loops close off without holding it stays out (#19963).
+/// Without nesting or gaps this is `All`. When the pick cannot be named so that it finds the
+/// same profiles again (two profiles share their curves), it is `All` too. Otherwise the
+/// material profiles, by index where they are the solved sketch's own profiles and by their
+/// outer curves where projected references cut the drawn profiles into more.
+///
+/// A feature saves [`ProfileSel::DrawnMaterial`] for this, so the pick is worked out again from
+/// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
+pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
+    if ps.len() > 10_000 {
+        return ProfileSel::All;
+    }
+    // Regions that drawn loops crossing each other shut off, inside none of them, were not drawn:
+    // the middle of four strips laid out as a # (#19963).
+    let gaps = solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps);
+    if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
+        return ProfileSel::All;
+    }
+    let material = material_profiles(&ps, &gaps);
+    let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.clone());
+    if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
+        return ProfileSel::All;
+    }
+    // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
+    // projected references by curves.
+    let same = ps.len() == ss.profiles.len() && ps.iter().zip(&ss.profiles).all(|(a, b)| a.outer_curves == b.outer_curves);
+    let sel = if same {
+        let indices = ps.iter().enumerate().filter(|(_, p)| material.iter().any(|m| std::ptr::eq(*m, *p))).map(|(i, _)| i).collect();
+        ProfileSel::Indices { indices }
+    } else {
+        ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new() }
+    };
+    match profile_selection_indices(ss, &sel) {
+        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
+        _ => ProfileSel::All,
+    }
+}
+
+/// The profiles of `ps` that are material: inside an even number of the others' holes, and not
+/// a gap (`gaps`, by index; none when empty).
+pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
+    ps.iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let probe = p.region.interior_point();
+            !gaps.get(*i).copied().unwrap_or(false)
+                && ps.iter().filter(|other| other.region.holes.iter().any(|hole| hole.contains(probe))).count() % 2 == 0
+        })
+        .map(|(_, p)| p)
+        .collect()
+}
+
 /// What a feature that takes every profile of a sketch says when a closed loop of the sketch
 /// crosses itself (#29849): the loop bounds several regions where one was drawn, and the feature
 /// takes each of them, so a change that makes a loop cross itself makes more bodies (or cuts or
@@ -200,7 +256,13 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// the feature takes; empty for any other selection. Public so that a command's reply can say it
 /// too, from the same words.
 pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
-    if !matches!(selection, ProfileSel::All) {
+    // The default pick takes every profile too while the sketch has no loop inside another.
+    let every = match selection {
+        ProfileSel::All => true,
+        ProfileSel::DrawnMaterial => default_profile_selection(ss) == ProfileSel::All,
+        _ => false,
+    };
+    if !every {
         return Vec::new();
     }
     // The profiles "every profile" takes (`select_profiles`).
@@ -492,6 +554,11 @@ fn selection_indices_in(
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
+        // Never itself: `default_profile_selection` gives All, Indices or Curves.
+        ProfileSel::DrawnMaterial => match default_profile_selection(ss) {
+            ProfileSel::DrawnMaterial => return Err(DocError::Invalid("the default profile selection named itself".into())),
+            sel => selection_indices_in(ss, &sel, notes.as_deref_mut(), gone)?,
+        },
         ProfileSel::Curves { loops, sides } => {
             let boundaries = reserved_boundaries(ss)?;
             let mut indices = Vec::with_capacity(loops.len());

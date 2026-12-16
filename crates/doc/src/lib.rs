@@ -121,6 +121,7 @@ mod walk;
 pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
 pub use profile_refs::crossing_loop_notes;
+pub use profile_refs::{default_profile_selection, material_profiles};
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
