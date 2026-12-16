@@ -166,4 +166,118 @@ mod tests {
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());
         assert_eq!(edges(&out), 3, "the offset closes on its seam");
     }
+
+    /// One open STEP face on a loft through five elliptical sections, as an imported fuselage
+    /// skin is often held: degree 12 round the section, in two spans joined `C1` (an interior
+    /// knot of multiplicity 11), and 4 along the length, on 24 × 5 points (the half ellipse from
+    /// keel to crown, 1.2 m long), the file stating 1e-7 mm, as the exporters' default.
+    fn elliptic_loft_step() -> String {
+        use std::fmt::Write as _;
+        // (station, half width, half height, rise)
+        let stations = [
+            (-100.0, 300.0, 355.0, 0.0),
+            (250.0, 330.0, 370.0, 20.0),
+            (600.0, 360.0, 400.0, 60.0),
+            (950.0, 320.0, 360.0, 10.0),
+            (1100.0, 290.0, 330.0, 0.0),
+        ];
+        let mut lines: Vec<String> = Vec::new();
+        let mut add = |e: String| {
+            lines.push(e);
+            lines.len()
+        };
+        let rows: Vec<Vec<usize>> = (0..24)
+            .map(|i| {
+                let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 23.0;
+                stations
+                    .iter()
+                    .map(|&(x, a, b, c)| add(format!("CARTESIAN_POINT('',({x:?},{:?},{:?}))", a * th.det_sin(), b * th.det_cos() + c)))
+                    .collect()
+            })
+            .collect();
+        let list = |ids: &[usize]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let net = rows.iter().map(|r| format!("({})", list(r))).collect::<Vec<_>>().join(",");
+        let srf =
+            add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',12,4,({net}),.UNSPECIFIED.,.F.,.F.,.F.,(13,11,13),(5,5),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)"));
+        let along_u = |j: usize| rows.iter().map(|r| r[j]).collect::<Vec<_>>();
+        let u_curve =
+            |pts: &[usize]| format!("B_SPLINE_CURVE_WITH_KNOTS('',12,({}),.UNSPECIFIED.,.F.,.F.,(13,11,13),(0.,0.5,1.),.UNSPECIFIED.)", list(pts));
+        let v_curve = |pts: &[usize]| format!("B_SPLINE_CURVE_WITH_KNOTS('',4,({}),.UNSPECIFIED.,.F.,.F.,(5,5),(0.,1.),.UNSPECIFIED.)", list(pts));
+        let c1 = add(u_curve(&along_u(0)));
+        let c2 = add(v_curve(&rows[23]));
+        let c3 = add(u_curve(&along_u(4)));
+        let c4 = add(v_curve(&rows[0]));
+        let v: Vec<usize> = [rows[0][0], rows[23][0], rows[23][4], rows[0][4]].iter().map(|&p| add(format!("VERTEX_POINT('',#{p})"))).collect();
+        let e1 = add(format!("EDGE_CURVE('',#{},#{},#{c1},.T.)", v[0], v[1]));
+        let e2 = add(format!("EDGE_CURVE('',#{},#{},#{c2},.T.)", v[1], v[2]));
+        let e3 = add(format!("EDGE_CURVE('',#{},#{},#{c3},.T.)", v[3], v[2]));
+        let e4 = add(format!("EDGE_CURVE('',#{},#{},#{c4},.T.)", v[0], v[3]));
+        let o: Vec<usize> =
+            [(e1, "T"), (e2, "T"), (e3, "F"), (e4, "F")].iter().map(|(e, s)| add(format!("ORIENTED_EDGE('',*,*,#{e},.{s}.)"))).collect();
+        let lp = add(format!("EDGE_LOOP('',({}))", list(&o)));
+        let fb = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let face = add(format!("ADVANCED_FACE('',(#{fb}),#{srf},.T.)"));
+        let sh = add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = add(format!("SHELL_BASED_SURFACE_MODEL('loft',(#{sh}))"));
+        let u1 = add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".into());
+        let u2 = add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".into());
+        let u3 = add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )".into());
+        let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#{u1},'distance_accuracy_value','')"));
+        let ctx = add(format!(
+            "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3})) REPRESENTATION_CONTEXT('','3D') )"
+        ));
+        let ac = add("APPLICATION_CONTEXT('automotive design')".into());
+        let pc = add(format!("PRODUCT_CONTEXT('',#{ac},'mechanical')"));
+        let pdc = add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{ac},'design')"));
+        let pr = add(format!("PRODUCT('loft','loft','',(#{pc}))"));
+        let pdf = add(format!("PRODUCT_DEFINITION_FORMATION('','',#{pr})"));
+        let pd = add(format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
+        let pds = add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+        let origin = add("CARTESIAN_POINT('',(0.,0.,0.))".into());
+        let z = add("DIRECTION('',(0.,0.,1.))".into());
+        let x = add("DIRECTION('',(1.,0.,0.))".into());
+        let ax = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"));
+        let rep = add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{ax},#{model}),#{ctx})"));
+        add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('loft.step','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n",
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let _ = writeln!(text, "#{}={line};", i + 1);
+        }
+        text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        text
+    }
+
+    /// An imported elliptical loft of degree 12 whose two spans join `C1` (multiplicity 11), its
+    /// file stating 1e-7 mm, offset 1.2 mm inward: its certified net has a `C0` knot at the joint,
+    /// where the offset's normal is only continuous, and it is written as it is (the base is `C1`,
+    /// so the offset is tangent continuous there). Main refused it after minutes: it fitted the
+    /// face again by a sampled approximation to a quarter of 1e-7, which never got there. Every
+    /// sampled point of the offset face, 21 × 21 over its net, lies 1.2 ± 1e-6 mm from the loft
+    /// (its nearest point), at the joining tolerance 0.023 mm (the offset is exact at any).
+    #[test]
+    fn an_imported_degree_12_loft_joined_c1_offsets_by_its_certified_net() {
+        let base = crate::step_import(&elliptic_loft_step()).unwrap().bodies.remove(0).body;
+        let d = -1.2;
+        for tol in [0.023] {
+            let off = offset_surface(&base, &[0], d, tol).unwrap();
+            assert_eq!(off.face_count(), 1);
+            let face = off.record().faces.first().unwrap().clone();
+            let [[u0, u1], [v0, v1]] = face.domain;
+            let uvs: Vec<[f64; 2]> =
+                (0..=20).flat_map(|i| (0..=20).map(move |j| [u0 + (u1 - u0) * f64::from(i) / 20.0, v0 + (v1 - v0) * f64::from(j) / 20.0])).collect();
+            let points = solidcore_ops::pcurve::surface_points(face.parameters(), &uvs).unwrap();
+            let (mut least, mut largest) = (f64::INFINITY, 0.0_f64);
+            for p in points {
+                let gap = base.closest_to_point(&[0], &[], p).unwrap().unwrap().distance;
+                least = least.min(gap);
+                largest = largest.max(gap);
+            }
+            assert!(
+                (least - d.abs()).abs() <= 1e-6 && (largest - d.abs()).abs() <= 1e-6,
+                "tolerance {tol}: the offset lies {least} to {largest} from the loft, not 1.2 ± 1e-6"
+            );
+        }
+    }
 }

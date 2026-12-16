@@ -1,0 +1,1 @@
+offset: an offset face whose base is C1 everywhere is written by its certified net even where the net has a C0 knot (an imported degree-12 loft), instead of a sampled refit that failed

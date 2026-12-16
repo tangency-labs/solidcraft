@@ -779,7 +779,7 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// face as creased, though the face is smooth.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
     match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+        Ok(Some((net, bound))) if bound <= tol && (!has_interior_c0_knot(k, &net)? || base_is_c1(k, surface)?) => return Ok(net),
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
         Ok(_) | Err(_) => {}
     }
@@ -788,6 +788,20 @@ fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<S
         .map_err(sc("SmSurface::ApproximateSurface"))?
         .surface
         .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+}
+
+/// Whether `surface` is an implicit offset whose base has no interior knot of multiplicity its
+/// degree (not upstream): the base is then `C1` in its parameters, so its offset is tangent
+/// continuous across every joint, and a certified net's `C0` knot there (where the offset's
+/// normal is only continuous, an imported degree-12 loft's knot of multiplicity 11) is the
+/// offset's own, not a crease the base keeps hidden in its parametrisation (a revolution's
+/// circle at its quarter knots, which [`has_interior_c0_knot`] keeps from being written).
+fn base_is_c1(k: &Kernel, surface: &Surface) -> Result<bool> {
+    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let base = offset.extended_base_surface().unwrap_or_else(|| offset.base_surface());
+    Ok(bspline_surface_part(k, base)?.and_then(|part| part.gw_nurb()).is_some() && !has_interior_c0_knot(k, base)?)
 }
 
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
