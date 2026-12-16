@@ -5450,6 +5450,49 @@ fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
     l_sheet_with_top(k, 10.0, if slant { 0.5 } else { 0.0 })
 }
 
+/// The side an L sheet ([`l_sheet_with_top`], [`slanted_alike_l_sheet`]) faces, read from the
+/// input before any offset: `s` where leg a (x = 0) faces (s, 0, 0) and leg b (y = 0) faces
+/// (0, s, 0), each its surface's normal turned by its outer faceuse's orientation, the normal
+/// a thicken displaces along. A one-sided thicken by `d` (the request's nonzero side) puts
+/// the offset legs on x = s d and y = s d, so its corner on the mitre x = y = s d.
+fn l_sheet_facing(k: &Kernel, sheet: &Brep) -> f64 {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::topology::brep::p1::faces;
+    use solidcore::topology::face;
+
+    let (mut leg_a, mut leg_b) = (None, None);
+    for f in faces(sheet, None).unwrap() {
+        let rec = sheet.face(f).unwrap();
+        let fu = face::p2::outer_faceuse(sheet, f)
+            .unwrap()
+            .or(rec.faceuse)
+            .unwrap();
+        let surf = rec.surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(k).unwrap();
+        let mut n = surf
+            .evaluate_normal(k, dom.evaluate(0.5, 0.5), Side::Right, Side::Right)
+            .unwrap();
+        if sheet.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+            n = -n;
+        }
+        let n = n.unitize().unwrap();
+        let (leg, s) = if n.x.abs() > 1.0 - 1e-6 {
+            (&mut leg_a, n.x.signum())
+        } else if n.y.abs() > 1.0 - 1e-6 {
+            (&mut leg_b, n.y.signum())
+        } else {
+            panic!("an L sheet's faces are its legs: normal {n:?}");
+        };
+        if let Some(before) = leg.replace(s) {
+            assert_eq!(before, s, "a leg's faces face alike");
+        }
+    }
+    let (a, b) = (leg_a.unwrap(), leg_b.unwrap());
+    assert_eq!(a, b, "the L's legs face alike");
+    a
+}
+
 /// The L of [`slanted_l_sheet`] `height` tall: leg a's top at z = `height`, leg b's at
 /// z = `height` + `slope` x (`slope` at most 0.5), so the sharp edge is x = y = 0,
 /// z 0..`height`.
@@ -5727,6 +5770,7 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
 
     let mut k = Kernel::default();
     let mut sheet = slanted_l_sheet(&mut k, true);
+    let facing = l_sheet_facing(&k, &sheet);
     let tri = |c: f64| {
         vec![
             Point3::new(0.0, 0.0, 10.0),
@@ -5735,9 +5779,10 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
         ]
     };
 
-    // One-sided both ways: the two triangles, one each.
-    let mut seen = Vec::new();
+    // One-sided both ways: each request's own triangle, on the side its nonzero distance
+    // moves the legs to (x = y = c).
     for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let c: f64 = facing * (d1 + d2);
         let spec = OffsetSpec::Thicken { d1, d2 };
         let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
             .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
@@ -5759,14 +5804,11 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             "({d1}, {d2}): one free mitre segment"
         );
         let pts = step_points(&raw);
-        let c: f64 = if same_points(&pts, &tri(2.0)) {
-            2.0
-        } else if same_points(&pts, &tri(-2.0)) {
-            -2.0
-        } else {
-            panic!("({d1}, {d2}): corner step {pts:?}");
-        };
-        seen.push(c);
+        assert!(
+            same_points(&pts, &tri(c)),
+            "({d1}, {d2}): corner step {pts:?}, want {:?}",
+            tri(c)
+        );
 
         // The face reaching further keeps the free segment: leg a (the plane x = c) where leg
         // b's rail meets the mitre lower (c < 0), leg b (y = c) otherwise; the shared mitre
@@ -5817,10 +5859,6 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
         assert_eq!(lbl.cavity_components.len(), 0, "({d1}, {d2})");
         assert_eq!(lbl.boundary_shells.len(), 1, "({d1}, {d2})");
     }
-    assert!(
-        (seen[0] + seen[1]).abs() < 1e-9,
-        "the two directions step on opposite sides: {seen:?}"
-    );
 
     // Symmetric: both sides split, and the far leg differs between them (leg b reaches
     // further at c = 1, leg a at c = -1), so the walls' end rulings, (-1, -1, 10) to
@@ -5903,6 +5941,7 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
     // (c, c, 10 + c / 2), which is the corner's vertex; the input vertex's projection
     // (c, c, 10) is not on either rail.
     let mut alike = slanted_alike_l_sheet(&mut k);
+    let alike_facing = l_sheet_facing(&k, &alike);
     for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
         let raw = build_raw_offset_surface(
             &k,
@@ -5918,12 +5957,12 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             report.defects
         );
         assert_eq!(raw.sheets.len(), 10, "alike ({d1}, {d2}): no corner step");
-        let d: f64 = d1 + d2;
+        let c: f64 = alike_facing * (d1 + d2);
         let at = |p: Point3| raw.vertices.iter().any(|v| v.point.distance(p) < 1e-6);
-        let c = [d, -d]
-            .into_iter()
-            .find(|&c| at(Point3::new(c, c, 10.0 + c / 2.0)))
-            .unwrap_or_else(|| panic!("alike ({d1}, {d2}): no vertex where the rails cross"));
+        assert!(
+            at(Point3::new(c, c, 10.0 + c / 2.0)),
+            "alike ({d1}, {d2}): no vertex where the rails cross, at x = y = {c}"
+        );
         assert!(
             !at(Point3::new(c, c, 10.0)),
             "alike ({d1}, {d2}): a vertex at the input vertex's projection"
@@ -5952,8 +5991,10 @@ fn s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre() {
     let mut k = Kernel::default();
     let mut sheet = l_sheet_with_top(&mut k, height, slope);
     let tol = sheet.tolerance();
-    let mut seen = Vec::new();
+    let facing = l_sheet_facing(&k, &sheet);
     for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        // The request's side: the corner at x = y = c.
+        let c: f64 = facing * (d1 + d2);
         let spec = OffsetSpec::Thicken { d1, d2 };
         let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
             .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
@@ -5969,12 +6010,6 @@ fn s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre() {
             .collect();
         assert_eq!(free.len(), 1, "({d1}, {d2}): one free mitre segment");
         let ends = [free[0].start, free[0].end].map(|v| raw.vertices[v.0].point);
-        let c = ends[0].x;
-        assert!(
-            (c.abs() - 2.0).abs() < 1e-6,
-            "({d1}, {d2}): free segment {ends:?}"
-        );
-        seen.push(c.signum());
         let gap = 2.0 * slope;
         assert!(gap > 2.0 * tol, "the crossings must not join (tol {tol})");
         let want = [
@@ -6024,10 +6059,6 @@ fn s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre() {
             "({d1}, {d2}): corner step {pts:?}"
         );
     }
-    assert!(
-        (seen[0] + seen[1]).abs() < 1e-9,
-        "the two directions step on opposite sides: {seen:?}"
-    );
 }
 
 /// The L of [`slanted_l_sheet`] with both tops slanting alike: cut above the plane
