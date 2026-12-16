@@ -893,6 +893,8 @@ impl PrimitiveCreation {
         let mut untraced: Option<NotTraced> = None;
         let mut previous_section: Option<(Point3, Vec3)> = None;
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
+        // (whether each of those loops is one closed curve)
+        let mut previous_single: Vec<bool> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
         // (not upstream: how far each section's centroid may be from its point, 0 where it is
@@ -989,7 +991,9 @@ impl PrimitiveCreation {
                 ));
             }
             let mut current_loops = Vec::new();
+            let mut current_single = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
+                let single = composite.num_segments() == 1;
                 // Matched sections are wound and started as the match pairs them: kept.
                 if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
@@ -1001,6 +1005,33 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
+                } else if !matched && single && previous_single.get(j) == Some(&true) {
+                    // (not upstream) a loop of one closed curve after another (a circle after a
+                    // circle) has no corner to pair: where it starts is only where its curve was
+                    // drawn from. Started elsewhere than the loop before, its wall would twist
+                    // (a bore between two circles drawn from +x and +y, found by SCX's truth
+                    // catalogue), so its start moves to the one nearest the loop before's, as
+                    // on a turned section. A loop started where the one before is keeps its
+                    // curve as it is.
+                    if let Some(previous) = previous_loops.get(j) {
+                        let (mut moved, mut moved_edges) = (composite.clone(), edges.clone());
+                        align_section_loop(
+                            a.kernel(brep)?,
+                            &mut moved,
+                            &mut moved_edges,
+                            previous,
+                            false,
+                        )?;
+                        let tol = a.brep(brep)?.tolerance();
+                        let start = |c: &CompositeCurve| -> Result<Point3> {
+                            let joined = c.make_composite_nurb()?;
+                            joined.evaluate_point(joined.natural_interval().min())
+                        };
+                        if (start(&moved)? - start(&composite)?).length() > tol {
+                            composite = moved;
+                            edges = moved_edges;
+                        }
+                    }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
                 if trace.is_some() && untraced.is_none() {
@@ -1008,12 +1039,14 @@ impl PrimitiveCreation {
                     loop_spans.push((j, LoopSpans { breaks, segments }));
                 }
                 current_loops.push(joined.clone());
+                current_single.push(single);
                 skin_curves.push(joined);
                 layers.push(j);
             }
             previous_section = section;
             previous_radius = radius;
             previous_loops = current_loops;
+            previous_single = current_single;
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
