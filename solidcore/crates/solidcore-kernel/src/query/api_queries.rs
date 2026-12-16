@@ -1270,8 +1270,9 @@ const CLEAR_POINT_SHARE: f64 = 0.125;
 /// point nearest `near` toward twice that way in from it gives the point the margin in from the
 /// edge straight across from the pick (a straight or smoothly curved edge). When that far point
 /// is not clear (a corner between edges), the clear point on the way from it to `c` gives the
-/// second edge's way in, and the search runs toward both ways in from the pick; when that point
-/// is not clear either, `c` is the answer. `None` when no point of the face is clear of its
+/// second edge's way in, and the search runs from the pick along both ways in, each by twice
+/// the margin the pick still lacks from its edge; when that point is not clear either, `c` is
+/// the answer. `None` when no point of the face is clear of its
 /// edges.
 ///
 /// # Errors
@@ -1370,11 +1371,21 @@ pub fn face_point_clear_of_edges(
         return narrow(k, brep, start, across).map(Some);
     }
     // A corner: the point straight across lies too near a second edge. The clear point on the
-    // way from it to `clear` gives that edge's way in the same way; both ways in from `start`
-    // reach past the corner, and the stretch to there crosses the margin nearest the pick.
+    // way from it to `clear` gives that edge's way in the same way. Past a square corner the
+    // nearest clear point lies, from `start`, along each way in by the margin `start` still
+    // lacks from that edge (none when it is that far in already); the stretch to twice that
+    // crosses the margin of both edges at once, there.
     let beside = narrow(k, brep, across, clear)?;
-    let (_, foot) = clearance(k, brep, beside)?;
-    let corner = on_face(k, brep, start + inward + (beside - foot) * 2.0)?;
+    let (_, foot_beside) = clearance(k, brep, beside)?;
+    let lacking = |inside: Point3, edge: Point3| {
+        (inside - edge)
+            .length_and_unit()
+            .map(|(_, unit)| unit * (2.0 * (margin - start.distance_along(edge, unit)).max(0.0)))
+    };
+    let (Some(first), Some(second)) = (lacking(clear, foot), lacking(beside, foot_beside)) else {
+        return Ok(Some(clear));
+    };
+    let corner = on_face(k, brep, start + first + second)?;
     if clearance(k, brep, corner)?.0 >= margin {
         return narrow(k, brep, start, corner).map(Some);
     }
