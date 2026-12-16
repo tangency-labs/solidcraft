@@ -2092,13 +2092,20 @@ fn move_drawn_line_along_itself_by_its_length() {
 }
 
 #[test]
-fn move_drawn_curve_with_a_fixed_point_is_refused() {
+fn move_drawn_curve_with_a_fixed_point_moves_only_its_free_end() {
     let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[10,30,40],[10,30,50]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
     let before = s.doc.to_json();
-    let e = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,0]})).unwrap_err().to_string();
-    assert!(e.contains("fixed"), "{e}");
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,0]}));
+    let world = s.world_state().unwrap();
+    let wire = world.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == line).unwrap();
+    // The active frame maps local +X to world +Y. Only the free end can
+    // reach its target; fixing the start does not constrain the end.
+    near(wire.fit[0], Vec3::new(10.0, 30.0, 40.0));
+    near(wire.fit[1], Vec3::new(10.0, 33.0, 50.0));
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
 }
 
@@ -2945,6 +2952,51 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     }
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
+}
+
+/// The issue's planar/3D perpendicular pair retains free translation and rotation.
+#[test]
+fn move_copy_3d_perpendicular_uses_free_directions() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let plane = run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a":plane,"b":line}));
+    let before = stored_wire(&s, sketch, &line);
+    // A turn asks for an X component the perpendicular relation forbids. The
+    // translation in Y and Z remains available; the targets must not become pins.
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"angle":30,"z":2}));
+    let after = stored_wire(&s, sketch, &line);
+    let direction = after.fit[1] - after.fit[0];
+    assert!(direction.len() > 1.0);
+    assert!(direction.dot(Vec3::new(1.0, 0.0, 0.0)).abs() / direction.len() < 1e-6);
+    assert!(after.fit.iter().zip(&before.fit).any(|(a, b)| (a.y - b.y).abs() > 1e-6));
+    assert!(after.fit.iter().zip(&before.fit).all(|(a, b)| (a.z - b.z - 2.0).abs() < 1e-6));
+}
+
+#[test]
+fn move_copy_3d_fully_fixed_line_stays_fixed() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.end")}));
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,4],"z":2})).unwrap_err();
+    assert!(error.to_string().contains("fixed"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
+}
+
+#[test]
+fn move_copy_3d_line_with_fixed_start_moves_free_end() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    let before = stored_wire(&s, sketch, &line);
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"z":2}));
+    let after = stored_wire(&s, sketch, &line);
+    // The start stays pinned; the free end reaches its translated target.
+    assert!((after.fit[0] - before.fit[0]).len() < 1e-6);
+    assert!((after.fit[1] - before.fit[1] - Vec3::new(3.0, 4.0, 2.0)).len() < 1e-6);
 }
 
 /// #31004: a point of a drawn 3D curve is named with `@` as with `.`, and one out of range gets

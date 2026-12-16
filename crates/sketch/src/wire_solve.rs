@@ -1745,6 +1745,51 @@ impl Sketch {
         k.resolved() && self.operand_positions(ids, k).is_some_and(|at| k.residuals_at(&at).iter().all(|v| v.abs() <= ACCEPT))
     }
 
+    /// Apply move targets, then solve the design equations, as for planar move/copy.
+    /// Targets are an initial pose, not additional constraints. Commit only a feasible
+    /// pose that moves the selection towards its targets; failures leave the sketch intact.
+    pub fn move_drawn_points_towards(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let mut candidate = self.clone();
+        let moved = candidate.move_drawn_points(moves)?;
+        if self.wire_constraints.iter().all(|c| c.driven) {
+            *self = candidate;
+            return Ok(moved);
+        }
+        let held_before = self.wire_constraints_holding();
+        let mut report = candidate.solve_wires_with(None, false);
+        // An unresolved or conflicting constraint may predate this edit. Only failures
+        // of constraints that held before the move invalidate this candidate.
+        report.failing.retain(|id| held_before.contains(id));
+        let held_after = candidate.wire_constraints_holding();
+        for c in &self.wire_constraints {
+            if held_before.contains(&c.id) && !held_after.contains(&c.id) && !report.failing.contains(&c.id) {
+                report.failing.push(c.id.clone());
+            }
+        }
+        if report.oversized.is_some() || report.out_of_time || !report.failing.is_empty() {
+            return Err(SketchError::Invalid(report.failure(|ids| format!("the 3D constraints cannot hold the requested move: {ids}"))));
+        }
+        let requested = moves
+            .iter()
+            .any(|(wire, index, target)| self.wire_point_at(&WirePoint { wire: wire.clone(), index: *index }).is_some_and(|at| at != *target));
+        let progress = constraint::target_progress(
+            moves.iter().filter_map(|(wire, index, target)| {
+                let point = WirePoint { wire: wire.clone(), index: *index };
+                Some((dual::of(self.wire_point_at(&point)?), dual::of(candidate.wire_point_at(&point)?), dual::of(*target)))
+            }),
+            // Constraint acceptance is not a minimum move distance. Any movement
+            // that reduces target error counts, including an exact small move.
+            0.0,
+        );
+        if requested && !progress {
+            return Err(SketchError::Invalid(
+                "the selection is fixed in the requested direction; its constraints cannot hold a move towards that target".into(),
+            ));
+        }
+        *self = candidate;
+        Ok(moved)
+    }
+
     /// [`Sketch::solve_wires_with`], counting the freedoms left.
     pub fn solve_wires(&mut self, hold: Option<&WirePoint>) -> WireReport {
         self.solve_wires_with(hold, true)
