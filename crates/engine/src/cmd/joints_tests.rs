@@ -7295,6 +7295,19 @@ fn joint_edit_with_new_faces_warns_when_it_keeps_flip() {
     let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
     let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}}));
     assert!(r.get("warnings").is_none(), "{r}");
+    // Alignment-only edits keep the saved faces and do not warn about kept flip.
+    let mut s = stack(true);
+    let r = run(
+        &mut s,
+        "joint.edit",
+        json!({
+            "joint": "Stack",
+            "a_alignment": {"reference": {"type": "origin_axis", "axis": "X"}},
+            "b_alignment": {"reference": {"type": "origin_axis", "axis": "X"}}
+        }),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
     // The output schema describes the warnings.
     let schema = crate::schema::output_schema_for::<crate::schema::joints::EditJointResult>().as_value().to_string();
     assert!(schema.contains("\"warnings\""), "{schema}");

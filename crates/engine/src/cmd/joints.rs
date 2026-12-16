@@ -4448,8 +4448,12 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     // Both sides moved to other faces with `flip` left out: the joint keeps the flip it was given
     // for its old faces, which may turn b over on the new ones. The reply says so; the flip is not
     // changed. A kept `false` is joint.create's default, so it reads as a new joint would.
-    let flip_kept =
-        bool_(p, "flip").is_none() && saved.flip && a.as_ref().is_some_and(|a| *a != saved.a) && b.as_ref().is_some_and(|b| *b != saved.b);
+    let flip_kept = bool_(p, "flip").is_none()
+        && saved.flip
+        && p.get("a").is_some_and(|v| !v.is_null())
+        && p.get("b").is_some_and(|v| !v.is_null())
+        && a.as_ref().is_some_and(|a| *a != saved.a)
+        && b.as_ref().is_some_and(|b| *b != saved.b);
     let doc = s.doc_mut();
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
     // As they were: Edit Joint sends the type, offset and flip with every edit, changed or not.
