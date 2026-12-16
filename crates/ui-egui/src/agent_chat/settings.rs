@@ -1545,6 +1545,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
     }
     if app.agent_chat.agent_id.as_deref() == Some(id) {
         app.agent_chat.agent_id = None;
+        app.agent_chat.pending_model = None;
     }
     if app.preferences.agent_default == id {
         app.preferences.agent_default.clear();
@@ -1933,6 +1934,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         Some(old) => {
             let revoked = old.allow_insecure_http && !c.allow_insecure_http;
             let changed_protocol = old.openai_responses != c.openai_responses;
+            let drop_caches = old.kind != c.kind || old.command != c.command || old.base_url != c.base_url || changed_protocol;
             // An endpoint edited into a program (or one whose key was dropped) leaves no key behind.
             if old.key
                 && !c.key
@@ -1944,6 +1946,13 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             let id = old.id.clone();
             let secs = old.request_timeout_s;
             let effort = old.reasoning_effort.clone();
+            if drop_caches {
+                app.preferences.agent_model_cache.remove(&id);
+                app.preferences.agent_config_cache.remove(&id);
+                if app.agent_chat.agent_id.as_deref() == Some(id.as_str()) {
+                    app.agent_chat.pending_model = None;
+                }
+            }
             // A new command, endpoint or key has not been tested or signed in yet.
             app.agent_chat.settings.tests.remove(&id);
             app.agent_chat.login_results.remove(&id);
@@ -3285,5 +3294,36 @@ mod card_tests {
         let test = crate::worker::refused(|| super::start_test(&app, &entry, None));
         let Test::Done(Err(error)) = test else { panic!("still running, or passed, with no thread to test on") };
         assert!(error.message().contains("failed to spawn thread"), "{}", error.message());
+    }
+
+    #[test]
+    fn editing_agent_target_clears_cached_models_and_configs() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.agents.push(AgentConfig {
+            id: "custom-1".into(),
+            name: "Custom".into(),
+            kind: Kind::Acp,
+            command: "old-agent --acp".into(),
+            ..Default::default()
+        });
+        app.preferences
+            .agent_model_cache
+            .insert("custom-1".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "M1".into(), description: String::new() }]);
+        app.preferences.agent_config_cache.insert(
+            "custom-1".into(),
+            vec![acp::ConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                description: String::new(),
+                category: "mode".into(),
+                current_value: "auto".into(),
+                options: vec![acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None }],
+            }],
+        );
+        assert!(super::open_edit(&mut app, "custom-1"));
+        app.agent_chat.settings.add.as_mut().unwrap().command = "new-agent --acp".into();
+        super::add_agent(&mut app).unwrap();
+        assert!(!app.preferences.agent_model_cache.contains_key("custom-1"));
+        assert!(!app.preferences.agent_config_cache.contains_key("custom-1"));
     }
 }

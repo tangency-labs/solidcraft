@@ -729,6 +729,11 @@ pub struct AgentChat {
     pub agent_id: Option<String>,
     /// The agent the running backend is (for permissions and "always allow").
     running_id: String,
+    /// Model chosen while switching harnesses, to apply once the new session is ready.
+    pending_model: Option<String>,
+    /// Whether the inline composer model search picker is open.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) model_search_open: bool,
     /// The popped-out chat window was given its saved place (it is open); see `panel::window_builder`.
     pub(crate) window_placed: bool,
     /// The agent's own modes, and the current one.
@@ -938,6 +943,8 @@ impl AgentChat {
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
         self.unread_done = false;
+        self.pending_model = None;
+        self.model_search_open = false;
         self.clear_config();
         self.usage = None;
         self.stop_backend(wait);
@@ -949,6 +956,8 @@ impl AgentChat {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn disconnect_document_async(&mut self, session: &mut solidcraft_engine::Session) -> Option<std::thread::JoinHandle<()>> {
         finish_turn(self, session);
+        self.pending_model = None;
+        self.model_search_open = false;
         self.clear_config();
         self.usage = None;
         let handle = self.stop_backend_async();
@@ -1543,6 +1552,8 @@ impl AgentChat {
                 }
             }
             Event::Exited { tail } => {
+                self.pending_model = None;
+                self.model_search_open = false;
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
@@ -1736,7 +1747,9 @@ fn working_dir() -> std::path::PathBuf {
 /// Start the agent: the chat's control endpoint for its MCP bridge if needed, the process.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
+    let pending_model = app.agent_chat.pending_model.take();
     disconnect(app);
+    app.agent_chat.pending_model = pending_model;
     let entry = agents::current(app);
     let mut starter = app.agent_chat.control_starter.take();
     connect_on(&mut app.agent_chat, &mut app.preferences, &app.services, entry, starter.as_mut(), ctx);
@@ -1937,6 +1950,16 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
     app.agent_chat.pending_model_probes = startup_probe_targets(&agents::entries(app), &primary_id, &app.preferences);
 }
 
+/// Whether any model list cache already holds models for `agent`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn cached_models_known(app: &SolveApp, agent: &agents::Entry) -> bool {
+    app.preferences.agent_model_cache.get(&agent.id).is_some_and(|c| !c.is_empty())
+        || (agent.kind.is_api()
+            && !agent.base_url.trim().is_empty()
+            && app.agent_chat.models_cache.get(&agent.base_url).is_some_and(|c| !c.is_empty()))
+        || settings::cached_endpoint_models(app, agent).is_some_and(|c| !c.is_empty())
+}
+
 /// Queue background probes for configured agents whose models or ACP config options are not yet cached.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn probe_missing_agents(app: &mut SolveApp) {
@@ -1951,7 +1974,7 @@ pub(crate) fn probe_missing_agents(app: &mut SolveApp) {
     app.agent_chat.pending_model_probes = agents::entries(app)
         .into_iter()
         .filter(|e| {
-            let needs_models = app.preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
+            let needs_models = !cached_models_known(app, e);
             let needs_configs = !e.kind.is_api() && app.preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
             e.id != running_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
         })
@@ -2071,7 +2094,7 @@ fn poll_model_probes(app: &mut SolveApp, ctx: &egui::Context) {
     }
     while app.agent_chat.active_model_probe.is_none() && !app.agent_chat.pending_model_probes.is_empty() {
         let entry = app.agent_chat.pending_model_probes.remove(0);
-        let has_models = app.preferences.agent_model_cache.get(&entry.id).is_some_and(|c| !c.is_empty());
+        let has_models = cached_models_known(app, &entry);
         let has_configs = entry.kind.is_api() || app.preferences.agent_config_cache.get(&entry.id).is_some_and(|c| !c.is_empty());
         if has_models && has_configs {
             continue;
@@ -2480,7 +2503,7 @@ pub(crate) fn follow_new_tab(app: &mut SolveApp, switch: impl FnOnce(&mut SolveA
 /// A tab switch stops this turn before its session leaves the app. Keep the backend's own
 /// conversation, drafts and queue, but do not send that queue automatically on returning.
 pub(crate) fn leave_document(app: &mut SolveApp) {
-    if app.agent_chat.state() == State::Busy {
+    if app.agent_chat.state() == State::Busy || (app.agent_chat.state() == State::Ready && app.agent_chat.queued.is_some()) {
         cancel(app);
     }
     end_turn(app);
@@ -3037,7 +3060,9 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     }
     let text = if text.trim().is_empty() { String::new() } else { text };
     // No room in the queue: the words (and their picks) stay in the box.
-    if app.agent_chat.state() == State::Busy && app.agent_chat.pending.len() >= MAX_PENDING {
+    if (app.agent_chat.state() == State::Busy || (app.agent_chat.state() == State::Ready && app.agent_chat.queued.is_some()))
+        && app.agent_chat.pending.len() >= MAX_PENDING
+    {
         if app.agent_chat.input.trim().is_empty() {
             app.agent_chat.input = text;
         }
@@ -3061,7 +3086,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
         selected.items.retain(|i| !context.items.iter().any(|c| c.same_item(i)));
         context.merge(selected);
     }
-    if app.agent_chat.state() == State::Busy {
+    if app.agent_chat.state() == State::Busy || (app.agent_chat.state() == State::Ready && app.agent_chat.queued.is_some()) {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
         chat.pending.push(Pending { text, image, context, files, quotes });
@@ -3115,7 +3140,7 @@ fn submit(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
-        State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
+        State::Ready if !app.agent_chat.config_pending => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
         s => {
             app.agent_chat.queued = Some((text, image, at, files));
             #[cfg(not(target_arch = "wasm32"))]
@@ -3189,7 +3214,7 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
     if app.agent_chat.pending.is_empty() {
         return;
     }
-    if app.agent_chat.state() == State::Busy {
+    if app.agent_chat.state() == State::Busy || (app.agent_chat.state() == State::Ready && app.agent_chat.queued.is_some()) {
         app.agent_chat.steering = true;
         app.agent_chat.stopped = false;
         interrupt(app);
@@ -4483,7 +4508,7 @@ fn poll_background_events(
             }
             None => {}
         }
-        if ready || (config_arrived && chat.state() == State::Ready) {
+        if ready || ((config_arrived || (models_arrived && chat.pending_model.is_some())) && chat.state() == State::Ready) {
             apply_saved_model_on(chat, preferences);
         }
         if (ready || configured)
@@ -4785,7 +4810,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
             None => {}
         }
-        if ready || (config_arrived && app.agent_chat.state() == State::Ready) {
+        if ready || ((config_arrived || (models_arrived && app.agent_chat.pending_model.is_some())) && app.agent_chat.state() == State::Ready) {
             apply_saved_model(app);
         }
         if (ready || configured)
@@ -4887,28 +4912,28 @@ pub(crate) fn model_search_hint(custom: bool) -> &'static str {
 /// A typed model (the pickers' custom row). A listed id goes the usual way, others by the agent's
 /// kind; an agent that refuses it keeps its model and the chat says so. Returns whether it was sent.
 pub fn set_custom_model(app: &mut SolveApp, text: &str) -> bool {
+    set_custom_model_on(&mut app.agent_chat, &mut app.preferences, text)
+}
+
+fn set_custom_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, text: &str) -> bool {
     let model = text.trim();
-    if !model_id_valid(model) || !custom_models_accepted(app) {
+    if !model_id_valid(model) || !chat.custom_models_accepted() {
         return false;
     }
-    let option = app.agent_chat.config_options.as_ref().and_then(|options| options.iter().find(|o| is_model_option(o)));
+    let option = chat.config_options.as_ref().and_then(|options| options.iter().find(|o| is_model_option(o)));
     if let Some(id) = option.map(|o| o.id.clone()) {
-        let sent = set_config_option_checked(app, &id, model, false);
+        let sent = set_config_option_checked_on(chat, &id, model, false);
         if sent {
-            app.agent_chat.typed_model = Some(model.to_string());
+            chat.typed_model = Some(model.to_string());
         }
         return sent;
     }
-    send_model(app, model);
+    send_model_on(chat, preferences, model);
     true
 }
 
 /// Switch a legacy ACP agent or an endpoint to `model`: it shows as current at once and is
 /// remembered for this agent; an endpoint also keeps it as its default model.
-fn send_model(app: &mut SolveApp, model: &str) {
-    send_model_on(&mut app.agent_chat, &mut app.preferences, model);
-}
-
 fn send_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
     let agent = chat.running_id.clone();
     let unlisted = !chat.models.iter().any(|m| m.id == model);
@@ -5040,6 +5065,7 @@ pub struct ComposerModelEntry {
     pub current_effort_label: Option<String>,
     pub effort_choices: Vec<ComposerEffortChoice>,
     pub active: bool,
+    pub pending: bool,
 }
 
 /// Whether `option` represents a session/permission mode control (`Manual`, `Accept edits`, `Plan`, `Auto`, etc.).
@@ -5088,7 +5114,11 @@ pub struct ComposerModelCatalog {
     pub current_model_label: String,
     pub current_effort_label: Option<String>,
     pub probing: bool,
+    pub config_pending: bool,
     pub has_missing_metadata: bool,
+    pub running_models_note: Option<String>,
+    pub can_search_models: bool,
+    pub can_search_custom_models: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -5148,11 +5178,10 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
         let is_running_agent = running && app.agent_chat.running_id == agent.id;
         let runnable = if agent.kind.is_api() { !agent.base_url.trim().is_empty() } else { !agent.argv.is_empty() };
         if runnable {
-            let needs_models = app.preferences.agent_model_cache.get(&agent.id).is_none_or(|c| c.is_empty())
-                && !(is_running_agent && !app.agent_chat.models.is_empty());
+            let needs_models = !cached_models_known(app, agent) && !(is_running_agent && !app.agent_chat.models.is_empty());
             let needs_configs = !agent.kind.is_api()
                 && app.preferences.agent_config_cache.get(&agent.id).is_none_or(|c| c.is_empty())
-                && !(is_running_agent && app.agent_chat.config_options.is_some());
+                && !(is_running_agent && (app.agent_chat.config_options.is_some() || !app.agent_chat.modes.is_empty()));
             if needs_models || needs_configs {
                 has_missing_metadata = true;
             }
@@ -5160,7 +5189,7 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
 
         let effective_opts = if agent.kind.is_api() { Vec::new() } else { effective_config_options(app, &agent.id) };
 
-        let (effort_option_id, current_effort_value, current_effort_label, effort_choices) = if agent.kind.is_api() {
+        let (effort_option_id, current_effort_value, current_effort_label, effort_choices) = if agent.kind == agents::Kind::Api {
             let cur = agents::reasoning_effort(&agent.reasoning_effort);
             let mut choices = vec![
                 ComposerEffortChoice { value: String::new(), label: tr!("ui.standard").to_string() },
@@ -5332,9 +5361,10 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
 
         // Gather known models for this harness.
         let mut raw_models: Vec<(String, String, String)> = Vec::new();
-        let push_raw = |raw_models: &mut Vec<(String, String, String)>, id: &str, name: &str, desc: &str| {
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_raw = |raw_models: &mut Vec<(String, String, String)>, id: &str, name: &str, desc: &str| {
             let trimmed = id.trim();
-            if trimmed.is_empty() || raw_models.iter().any(|(existing, _, _)| existing == trimmed) {
+            if trimmed.is_empty() || !seen_ids.insert(trimmed.to_owned()) {
                 return;
             }
             let label = if name.trim().is_empty() { trimmed.to_owned() } else { name.trim().to_owned() };
@@ -5383,9 +5413,10 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
                         visible.iter().any(|v| v == id) || (agent.id == current_agent_id && !current_model_id.is_empty() && id == &current_model_id)
                     })
                     .collect();
+                let mut kept_ids: std::collections::HashSet<String> = kept.iter().map(|(id, _, _)| id.clone()).collect();
                 for id in visible {
                     let trimmed = id.trim();
-                    if !trimmed.is_empty() && !kept.iter().any(|(existing, _, _)| existing == trimmed) {
+                    if !trimmed.is_empty() && kept_ids.insert(trimmed.to_owned()) {
                         kept.push((trimmed.to_owned(), trimmed.to_owned(), String::new()));
                     }
                 }
@@ -5394,6 +5425,7 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
             _ => raw_models,
         };
 
+        let entry_pending = is_running_agent && app.agent_chat.config_pending;
         if filtered.is_empty() {
             // Keep every configured harness reachable in the composer menu even before its models are discovered.
             let label = if agent.name.trim().is_empty() { agent.id.clone() } else { agent.name.trim().to_string() };
@@ -5408,6 +5440,7 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
                 current_effort_label: current_effort_label.clone(),
                 effort_choices: effort_choices.clone(),
                 active: agent.id == current_agent_id,
+                pending: entry_pending,
             });
         } else {
             for (model_id, model_label, description) in filtered {
@@ -5423,6 +5456,7 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
                     current_effort_label: current_effort_label.clone(),
                     effort_choices: effort_choices.clone(),
                     active,
+                    pending: entry_pending,
                 });
             }
         }
@@ -5444,6 +5478,11 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
     #[cfg(target_arch = "wasm32")]
     let probing = false;
 
+    let has_running = running && !app.agent_chat.running_id.is_empty();
+    let running_models_note = has_running.then(|| app.agent_chat.models_note.clone()).flatten();
+    let can_search_models = has_running && (app.agent_chat.models_shown() || app.agent_chat.custom_models_accepted());
+    let can_search_custom_models = has_running && app.agent_chat.custom_models_accepted();
+
     ComposerModelCatalog {
         entries,
         harness_options,
@@ -5453,8 +5492,22 @@ pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
         current_model_label,
         current_effort_label,
         probing,
+        config_pending: app.agent_chat.config_pending,
         has_missing_metadata,
+        running_models_note,
+        can_search_models,
+        can_search_custom_models,
     }
+}
+
+/// An endpoint starts with its configured model, so a choice made before it runs is written there.
+/// False for a program, which takes its model once its session is ready.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn set_endpoint_model(preferences: &mut crate::prefs::Prefs, agent_id: &str, model: &str) -> bool {
+    let Some(a) = preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind.is_api()) else { return false };
+    a.model = model.to_string();
+    preferences.agent_models.insert(agent_id.to_string(), model.to_string());
+    true
 }
 
 /// Select a model (and optionally thinking effort) from the composer quick selector,
@@ -5464,36 +5517,27 @@ pub(super) fn select_composer_model(app: &mut SolveApp, ctx: &egui::Context, age
     if agent_id.is_empty() || (!model_id.is_empty() && !model_id_valid(model_id)) {
         return;
     }
-    if !model_id.is_empty() {
-        app.preferences.agent_models.insert(agent_id.to_string(), model_id.to_string());
-        if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind.is_api()) {
-            a.model = model_id.to_string();
-        }
-    }
-    if let Some((opt_id, val)) = effort {
-        if opt_id == API_EFFORT_OPTION_ID {
-            let cleaned = agents::reasoning_effort(val);
-            if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind.is_api()) {
-                a.reasoning_effort = cleaned;
-            }
-        } else {
-            record_saved_config_value(&mut app.preferences, agent_id, opt_id, val);
-        }
-    }
-
+    app.agent_chat.model_search_open = false;
     let same_running = app.agent_chat.state().running() && app.agent_chat.running_id == agent_id;
     if same_running {
         if let Some((opt_id, val)) = effort {
             if opt_id == API_EFFORT_OPTION_ID {
                 let cleaned = agents::reasoning_effort(val);
+                if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind == agents::Kind::Api) {
+                    a.reasoning_effort = cleaned.clone();
+                }
                 if let Some(b) = app.agent_chat.backend.as_mut() {
                     b.set_reasoning_effort(&cleaned);
                 }
             } else {
+                record_saved_config_value(&mut app.preferences, agent_id, opt_id, val);
                 app.agent_chat.applied_saved_configs.remove(&(opt_id.to_string(), val.to_string()));
             }
         }
-        if !model_id.is_empty() && app.agent_chat.model != model_id {
+        if !model_id.is_empty() && matches!(app.agent_chat.state(), State::Starting | State::NeedsAuth) {
+            // Nothing can be sent yet: applied once the session is ready.
+            app.agent_chat.pending_model = Some(model_id.to_string());
+        } else if !model_id.is_empty() && app.agent_chat.model != model_id {
             if app.agent_chat.models.iter().any(|m| m.id == model_id)
                 || app
                     .agent_chat
@@ -5513,12 +5557,37 @@ pub(super) fn select_composer_model(app: &mut SolveApp, ctx: &egui::Context, age
             set_config_option(app, opt_id, val);
         }
     } else {
-        disconnect(app);
-        app.agent_chat.agent_id = Some(agent_id.to_string());
-        #[cfg(not(target_arch = "wasm32"))]
-        connect(app, ctx);
-        #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
+        let was_running = app.agent_chat.state().running();
+        if let Some((opt_id, val)) = effort {
+            if opt_id == API_EFFORT_OPTION_ID {
+                let cleaned = agents::reasoning_effort(val);
+                if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind == agents::Kind::Api) {
+                    a.reasoning_effort = cleaned;
+                }
+            } else {
+                record_saved_config_value(&mut app.preferences, agent_id, opt_id, val);
+            }
+        }
+        if was_running {
+            disconnect(app);
+            app.agent_chat.agent_id = Some(agent_id.to_string());
+            if !model_id.is_empty() && !set_endpoint_model(&mut app.preferences, agent_id, model_id) {
+                app.agent_chat.pending_model = Some(model_id.to_string());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            connect(app, ctx);
+            #[cfg(target_arch = "wasm32")]
+            let _ = ctx;
+        } else {
+            if app.agent_chat.agent_id.as_deref() != Some(agent_id) {
+                disconnect(app);
+                app.agent_chat.agent_id = Some(agent_id.to_string());
+            }
+            if !model_id.is_empty() && !set_endpoint_model(&mut app.preferences, agent_id, model_id) {
+                app.agent_chat.pending_model = Some(model_id.to_string());
+                app.preferences.agent_models.insert(agent_id.to_string(), model_id.to_string());
+            }
+        }
     }
 }
 
@@ -5635,10 +5704,13 @@ fn legacy_mode_config_option(modes: &[(String, String)], current: &str) -> acp::
 /// with any saved override in `agent_config_values` reflected as `current_value`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) fn effective_config_options(app: &SolveApp, agent_id: &str) -> Vec<acp::ConfigOption> {
+    let mut used_live = false;
     let mut options: Vec<acp::ConfigOption> = if app.agent_chat.state().running() && app.agent_chat.running_id == agent_id {
         if let Some(live) = &app.agent_chat.config_options {
+            used_live = true;
             live.iter().filter(|o| !is_model_option(o) && !o.options.is_empty()).cloned().collect()
         } else if !app.agent_chat.modes.is_empty() {
+            used_live = true;
             vec![legacy_mode_config_option(&app.agent_chat.modes, &app.agent_chat.mode)]
         } else {
             app.preferences.agent_config_cache.get(agent_id).cloned().unwrap_or_default()
@@ -5646,7 +5718,7 @@ pub(super) fn effective_config_options(app: &SolveApp, agent_id: &str) -> Vec<ac
     } else {
         app.preferences.agent_config_cache.get(agent_id).cloned().unwrap_or_default()
     };
-    if let Some(saved) = app.preferences.agent_config_values.get(agent_id) {
+    if !used_live && let Some(saved) = app.preferences.agent_config_values.get(agent_id) {
         for option in &mut options {
             if let Some(val) = saved.get(&option.id)
                 && option.options.iter().any(|c| &c.value == val)
@@ -5759,6 +5831,36 @@ fn apply_saved_model(app: &mut SolveApp) {
 }
 
 fn apply_saved_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs) {
+    if let Some(pending) = chat.pending_model.as_deref() {
+        let has_config_model =
+            chat.config_options.as_ref().is_some_and(|opts| opts.iter().any(|o| is_model_option(o) && o.options.iter().any(|c| c.value == pending)));
+        if chat.model == pending && (chat.config_options.is_some() || !chat.models.is_empty()) {
+            if let Some(pending) = chat.pending_model.take() {
+                preferences.agent_models.insert(chat.running_id.clone(), pending.clone());
+                if let Some(a) = preferences.agents.iter_mut().find(|a| a.id == chat.running_id && a.kind.is_api()) {
+                    a.model = pending;
+                }
+            }
+            return;
+        }
+        if chat.models.iter().any(|m| m.id == pending) || has_config_model {
+            if let Some(pending) = chat.pending_model.take() {
+                set_model_on(chat, preferences, &pending);
+            }
+            return;
+        }
+        if chat.custom_models_accepted() {
+            if let Some(pending) = chat.pending_model.take() {
+                set_custom_model_on(chat, preferences, &pending);
+            }
+            return;
+        }
+        if chat.config_options.is_none() && chat.running_endpoint.is_empty() {
+            return;
+        }
+        chat.pending_model = None;
+        return;
+    }
     let Some(saved) = preferences.agent_models.get(&chat.running_id).cloned() else { return };
     if saved != chat.model && chat.models.iter().any(|m| m.id == saved) {
         set_model_on(chat, preferences, &saved);

@@ -11687,3 +11687,164 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composer_search_models_popup_opens_and_accepts_typed_custom_model() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = narrow_chat();
+    let script = Script::default();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
+    h.app.agent_chat.backend = Some(Box::new(script.clone()));
+    h.app.agent_chat.state = Some(State::Ready);
+    h.app.agent_chat.running_id = "claude".into();
+    script.report(models_reply("fast"));
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("agent_chat:composer_search_models").is_some(), "search item should be shown");
+    h.step(&json!({"click": {"handle": "agent_chat:composer_search_models"}})).unwrap();
+    h.frames(4);
+
+    assert!(handle_at("agent_chat:composer_model_search:search").is_some(), "inline search popup must open");
+    h.step(&json!({"text": "zzz"})).unwrap();
+    h.frames(2);
+    assert!(handle_at("agent_chat:composer_model_search:custom").is_some(), "typed custom model row must appear");
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model_search:custom"}})).unwrap();
+    h.frames(3);
+
+    assert_eq!(script.calls(), ["set_model: zzz"]);
+    assert_eq!(h.app.agent_chat.model, "zzz");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composer_model_selection_during_starting_defers_until_ready() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "claude".into();
+    app.agent_chat.models = vec![
+        acp::ModelInfo { id: "fast".into(), name: "Fast".into(), description: String::new() },
+        acp::ModelInfo { id: "smart".into(), name: "Smart".into(), description: String::new() },
+    ];
+    app.agent_chat.model = "fast".into();
+
+    select_composer_model(&mut app, &ctx, "claude", "smart", None);
+    assert!(script.calls().is_empty(), "must wait until session is Ready before sending set_model");
+
+    script.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+    assert_eq!(script.calls(), ["set_model: smart"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn switching_harness_from_stopped_with_typed_model_applies_on_ready() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.detection = Some(Default::default());
+    app.preferences.agents.push(agents::AgentConfig { id: "codex".into(), name: "Codex".into(), kind: agents::Kind::Acp, ..Default::default() });
+    let ctx = crate::fonts::test_context();
+    app.agent_chat.state = Some(State::Off);
+    app.agent_chat.running_id.clear();
+
+    select_composer_model(&mut app, &ctx, "codex", "custom-typed-model", None);
+    connect(&mut app, &ctx);
+
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "codex".into();
+    script.report(models_reply("gpt-5.4"));
+    script.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+
+    assert_eq!(script.calls(), ["set_model: custom-typed-model"]);
+
+    // Switching from an active harness to another also preserves a typed/chosen model across connect().
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        ..Default::default()
+    });
+    select_composer_model(&mut app, &ctx, "claude", "another-typed-model", None);
+    let script2 = Script::default();
+    app.agent_chat.backend = Some(Box::new(script2.clone()));
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "claude".into();
+    script2.report(models_reply("fast"));
+    script2.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+
+    assert_eq!(script2.calls(), ["set_model: another-typed-model"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_sends_while_config_pending_preserve_both_messages() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "claude".into();
+    let effort_opt = acp::ConfigOption {
+        id: "effort".into(),
+        name: "Reasoning".into(),
+        description: String::new(),
+        category: "thought_level".into(),
+        current_value: "low".into(),
+        options: vec![
+            acp::ConfigChoice { value: "low".into(), name: "Low".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "high".into(), name: "High".into(), description: String::new(), group: None },
+        ],
+    };
+    script.report(Event::ConfigOptions(vec![effort_opt.clone()]));
+    poll(&mut app, &ctx);
+
+    set_config_option(&mut app, "effort", "high");
+    assert!(app.agent_chat.config_pending);
+
+    send(&mut app, &ctx, "first prompt".into());
+    send(&mut app, &ctx, "second prompt".into());
+    assert!(app.agent_chat.queued.is_some(), "first prompt stays queued for config completion");
+    assert_eq!(app.agent_chat.pending.len(), 1, "second prompt must queue into pending instead of overwriting queued");
+
+    let mut finished = effort_opt;
+    finished.current_value = "high".into();
+    script.report(Event::ConfigOptionFinished { id: "effort".into(), result: Ok(vec![finished]) });
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.queued.is_none());
+    assert_eq!(app.agent_chat.pending.len(), 1);
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.pending.is_empty());
+
+    let calls = script.calls();
+    let prompts: Vec<&str> = calls.iter().filter_map(|c| c.strip_prefix("prompt: ")).collect();
+    assert!(prompts.len() == 2 && prompts[0].contains("first prompt") && prompts[1].contains("second prompt"), "got {prompts:?}");
+}
+
+/// An endpoint picked while another agent runs starts with the model that was picked: it lists its
+/// models after it is ready, and that list names the model it started with.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn switching_to_an_endpoint_starts_it_with_the_picked_model() {
+    let (mut app, _script, ctx) = app_with_script();
+    app.agent_chat.detection = Some(Default::default());
+    app.agent_chat.running_id = "codex".into();
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-1".into(),
+        name: "Endpoint".into(),
+        kind: agents::Kind::Api,
+        base_url: "http://localhost:11434/v1".into(),
+        model: "m1".into(),
+        ..Default::default()
+    });
+    select_composer_model(&mut app, &ctx, "api-1", "m2", None);
+    assert_eq!(app.preferences.agents.iter().find(|a| a.id == "api-1").map(|a| a.model.as_str()), Some("m2"));
+}

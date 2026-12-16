@@ -94,6 +94,8 @@ pub enum PanelAction {
     /// Queue background model/config probes for configured harnesses missing cached metadata.
     #[cfg(not(target_arch = "wasm32"))]
     ProbeMissingAgents,
+    /// Open the inline searchable model picker for the running harness.
+    OpenModelSearch,
     /// Open the picker for a pill in the message, which goes at this character of the message box
     /// (its end when not given).
     StartPick {
@@ -192,6 +194,10 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         }
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::ProbeMissingAgents => super::probe_missing_agents(app),
+        PanelAction::OpenModelSearch => {
+            app.agent_chat.model_search_open = true;
+            ctx.request_repaint();
+        }
         PanelAction::StartPick { at } => start_pick(app, at),
         PanelAction::AttachDropped(paths) => attach_dropped(app, paths.into_iter()),
         PanelAction::ChooseAttachment => {
@@ -1808,12 +1814,41 @@ fn append_composer_trailing_items(items: &mut Vec<ui_kit::Item>) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn append_running_models_note(items: &mut Vec<ui_kit::Item>, catalog: &super::ComposerModelCatalog, agent_id: &str) {
+    if agent_id == catalog.current_agent_id
+        && let Some(note) = catalog.running_models_note.as_deref()
+    {
+        items.push(ui_kit::Item::action("composer_models_note", compact_text(note, 120), "").on(false));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_composer_search_item(items: &mut Vec<ui_kit::Item>, catalog: &super::ComposerModelCatalog) {
+    if catalog.can_search_models {
+        items.push(ui_kit::Item::sep());
+        items.push(
+            ui_kit::Item::action("composer_search_models", super::model_search_hint(catalog.can_search_custom_models), "")
+                .with(serde_json::json!({"kind": "search_models"}))
+                .on(!catalog.config_pending)
+                .alias("agent_chat:composer_search_models"),
+        );
+    }
+}
+
 /// Builds the declarative `ui_kit::Item` tree for the cross-harness composer model menu.
 #[cfg(not(target_arch = "wasm32"))]
 fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_kit::Item> {
     if catalog.entries.is_empty() {
-        let note = if catalog.probing { tr!("ui.agent_chat_models_listing") } else { tr!("ui.ai_visible_models_empty") };
+        let note = if catalog.probing {
+            tr!("ui.agent_chat_models_listing").to_string()
+        } else if let Some(note) = catalog.running_models_note.as_deref() {
+            compact_text(note, 120)
+        } else {
+            tr!("ui.ai_visible_models_empty").to_string()
+        };
         let mut items = vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", note, "").on(false)];
+        append_composer_search_item(&mut items, catalog);
         append_composer_trailing_items(&mut items);
         return items;
     }
@@ -1823,6 +1858,7 @@ fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_ki
     for (idx, entry) in catalog.entries.iter().enumerate() {
         if prev_agent_id != Some(entry.agent_id.as_str()) {
             if let Some(prev) = prev_agent_id {
+                append_running_models_note(&mut items, catalog, prev);
                 if let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == prev) {
                     items.push(composer_harness_options_item(opts));
                 }
@@ -1837,34 +1873,40 @@ fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_ki
             "agent_id": entry.agent_id,
             "model_id": entry.model_id,
         });
-        let row_id = format!("composer_model:{idx}");
+        let row_id = format!("composer_model:{}:{}", entry.agent_id, entry.model_id);
         let row_alias = format!("agent_chat:composer_model_row:{idx}");
 
         let row = if let Some(effort_opt_id) = entry.effort_option_id.as_ref().filter(|_| !entry.effort_choices.is_empty()) {
             let mut effort_children = vec![ui_kit::Item::heading(tr!("ui.ai_reasoning_effort"))];
             for choice in &entry.effort_choices {
                 let selected = entry.current_effort_value.as_deref() == Some(choice.value.as_str());
-                let child = ui_kit::Item::action(&format!("composer_effort:{idx}:{}", choice.value), &choice.label, "")
-                    .checked(selected)
-                    .with(serde_json::json!({
-                        "kind": "model",
-                        "agent_id": entry.agent_id,
-                        "model_id": entry.model_id,
-                        "effort_opt_id": effort_opt_id,
-                        "effort_val": choice.value,
-                    }))
-                    .alias(&format!("agent_chat:composer_effort:{}", choice.value));
+                let child =
+                    ui_kit::Item::action(&format!("composer_effort:{}:{}:{}", entry.agent_id, entry.model_id, choice.value), &choice.label, "")
+                        .checked(selected)
+                        .on(!entry.pending)
+                        .with(serde_json::json!({
+                            "kind": "model",
+                            "agent_id": entry.agent_id,
+                            "model_id": entry.model_id,
+                            "effort_opt_id": effort_opt_id,
+                            "effort_val": choice.value,
+                        }))
+                        .alias(&format!("agent_chat:composer_effort:{}", choice.value));
                 effort_children.push(child);
             }
-            let mut row =
-                ui_kit::Item::submenu(&row_id, &entry.model_label, "", effort_children).checked(entry.active).with(model_params).alias(&row_alias);
+            let mut row = ui_kit::Item::submenu(&row_id, &entry.model_label, "", effort_children)
+                .checked(entry.active)
+                .on(!entry.pending)
+                .with(model_params)
+                .alias(&row_alias);
             row.submenu_action = true;
             if let Some(eff) = entry.current_effort_label.as_deref() {
                 row = row.key(eff);
             }
             row
         } else {
-            let mut row = ui_kit::Item::action(&row_id, &entry.model_label, "").checked(entry.active).with(model_params).alias(&row_alias);
+            let mut row =
+                ui_kit::Item::action(&row_id, &entry.model_label, "").checked(entry.active).on(!entry.pending).with(model_params).alias(&row_alias);
             let mut tip_parts = vec![format!("{} · {}", entry.agent_name, entry.model_id)];
             if !entry.description.is_empty() {
                 tip_parts.push(compact_text(&entry.description, 240));
@@ -1875,15 +1917,17 @@ fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_ki
         items.push(row);
     }
 
-    if let Some(last) = prev_agent_id
-        && let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == last)
-    {
-        items.push(composer_harness_options_item(opts));
+    if let Some(last) = prev_agent_id {
+        append_running_models_note(&mut items, catalog, last);
+        if let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == last) {
+            items.push(composer_harness_options_item(opts));
+        }
     }
     if catalog.probing {
         items.push(ui_kit::Item::sep());
         items.push(ui_kit::Item::action("composer_models_probing", tr!("ui.agent_chat_models_listing"), "").on(false));
     }
+    append_composer_search_item(&mut items, catalog);
     append_composer_trailing_items(&mut items);
     items
 }
@@ -1907,6 +1951,7 @@ fn composer_model_action_from_item(item: &ui_kit::Item) -> Option<PanelAction> {
             option_id: params.get("option_id")?.as_str()?.to_owned(),
             value: params.get("value")?.as_str()?.to_owned(),
         }),
+        "search_models" => Some(PanelAction::OpenModelSearch),
         "add_agent" => Some(PanelAction::AddAgent),
         "open_settings" => Some(PanelAction::OpenSettings),
         _ => None,
@@ -1928,6 +1973,72 @@ fn composer_model_button(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::
     } else {
         format!("{} · {} ({})\n{}", catalog.current_agent_name, model_text, effort_text, tr!("ui.agent_chat_model_tip"))
     };
+
+    let just_opened_id = egui::Id::unique("sc_agent_composer_model_search_opened");
+    if chat.model_search_open && catalog.can_search_models {
+        let list = chat.grouped_models();
+        let open = chat.shown_provider();
+        let custom = catalog.can_search_custom_models;
+        let choices: Vec<ui_kit::SearchChoice<'_>> = list
+            .iter()
+            .map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref(), ..Default::default() })
+            .collect();
+        let just_opened = !ui.data(|d| d.get_temp::<bool>(just_opened_id).unwrap_or(false));
+        let width = picker_width(ui, &model_text);
+        let search_enabled = enabled && !chat.config_pending;
+        let picker = ui
+            .allocate_ui(vec2(width, Tokens::get().control_height), |ui| {
+                ui.add_enabled_ui(search_enabled, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui_kit::search_picker(
+                        ui,
+                        ui_kit::SearchPicker {
+                            id: "sc_agent_composer_model_search",
+                            handles: "agent_chat:composer_model_search",
+                            current: &model_text,
+                            current_value: &chat.model,
+                            hint: super::model_search_hint(custom),
+                            choices: &choices,
+                            custom,
+                            note: chat.models_note.as_deref(),
+                            open_group: open.as_deref(),
+                            enabled: search_enabled,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .inner
+            })
+            .inner;
+        let widget = picker.response.id;
+        if just_opened {
+            egui::Popup::open_id(ui.ctx(), widget.with("popup"));
+            ui.data_mut(|d| d.insert_temp(just_opened_id, true));
+            ui.ctx().request_repaint();
+        }
+        solidcraft_ui_registry::publish_rect("agent_chat:composer_model", picker.response.rect);
+        solidcraft_ui_registry::publish_handle("agent_chat:composer_model", picker.response.rect.center());
+        match picker.inner {
+            Some(ui_kit::Picked::Listed(m)) => {
+                chat.actions.push(PanelAction::SetModel(m));
+                chat.model_search_open = false;
+                ui.data_mut(|d| d.remove::<bool>(just_opened_id));
+            }
+            Some(ui_kit::Picked::Custom(m)) => {
+                chat.actions.push(PanelAction::SetCustomModel(m));
+                chat.model_search_open = false;
+                ui.data_mut(|d| d.remove::<bool>(just_opened_id));
+            }
+            None if !just_opened && !egui::ComboBox::is_open(ui.ctx(), widget) => {
+                chat.model_search_open = false;
+                ui.data_mut(|d| d.remove::<bool>(just_opened_id));
+            }
+            None => {}
+        }
+        return;
+    }
+    chat.model_search_open = false;
+    ui.data_mut(|d| d.remove::<bool>(just_opened_id));
 
     let response = ui
         .add_enabled_ui(enabled, |ui| {
@@ -3131,7 +3242,7 @@ mod config_ui_tests {
         // Assert directly on the declarative ui_kit::Item tree built for the menu.
         let items = composer_model_menu_items(&view.composer_models);
         assert!(items.first().is_some_and(|it| it.is_heading() && it.label == "Claude Code"), "harness name is a menu heading");
-        let model_item = items.iter().find(|it| it.id == "composer_model:0").expect("model row item");
+        let model_item = items.iter().find(|it| it.id == "composer_model:claude:claude-opus-4-6").expect("model row item");
         assert_eq!(model_item.checked, Some(true));
         assert!(model_item.submenu_action, "model row can be clicked directly or hovered for effort");
         assert_eq!(model_item.shortcut, "", "Default effort is hidden from the model row shortcut");
@@ -3140,7 +3251,7 @@ mod config_ui_tests {
             composer_model_action_from_item(model_item),
             Some(PanelAction::SelectComposerModel { agent_id: "claude".into(), model_id: "claude-opus-4-6".into(), effort: None })
         );
-        let high_effort = model_item.children.iter().find(|c| c.id == "composer_effort:0:high").expect("high effort item");
+        let high_effort = model_item.children.iter().find(|c| c.id == "composer_effort:claude:claude-opus-4-6:high").expect("high effort item");
         assert_eq!(high_effort.checked, Some(false));
         assert_eq!(
             composer_model_action_from_item(high_effort),
@@ -3264,6 +3375,155 @@ mod config_ui_tests {
             [PanelAction::SelectComposerModel { agent_id: "claude".into(), model_id: "claude-opus-4-6".into(), effort: None }]
         );
         assert!(!ui_kit::Menu::any_open(&ctx), "picking a model closes the menu");
+    }
+
+    #[test]
+    fn composer_model_switch_defers_save_and_offline_switch_does_not_connect() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "codex".into(),
+            name: "Codex".into(),
+            kind: agents::Kind::Acp,
+            command: "codex --acp".into(),
+            ..Default::default()
+        });
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.models = vec![
+            acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() },
+            acp::ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() },
+        ];
+        app.agent_chat.config_options = Some(vec![acp::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: String::new(),
+            category: "model".into(),
+            current_value: "claude-opus-4-6".into(),
+            options: vec![
+                acp::ConfigChoice { value: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new(), group: None },
+                acp::ConfigChoice { value: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new(), group: None },
+            ],
+        }]);
+        app.preferences.agent_models.insert("claude".into(), "claude-opus-4-6".into());
+
+        // Same-harness switch: wait for backend confirmation before saving agent_models.
+        super::select_composer_model(&mut app, &ctx, "claude", "claude-sonnet-4-6", None);
+        assert_eq!(app.preferences.agent_models.get("claude").map(String::as_str), Some("claude-opus-4-6"));
+
+        // Offline cross-harness switch: updates selected agent & model preference without connecting.
+        app.agent_chat.state = Some(State::Off);
+        app.agent_chat.running_id.clear();
+        super::select_composer_model(&mut app, &ctx, "codex", "gpt-5.4", None);
+        assert_eq!(app.agent_chat.state(), State::Off);
+        assert_eq!(app.agent_chat.agent_id.as_deref(), Some("codex"));
+        assert_eq!(app.preferences.agent_models.get("codex").map(String::as_str), Some("gpt-5.4"));
+    }
+
+    #[test]
+    fn submit_queues_while_config_pending_and_live_configs_ignore_stale_overrides() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.config_pending = true;
+        app.agent_chat.config_options = Some(vec![option("effort", "thought_level", &[("low", "Low", None), ("high", "High", None)])]);
+        app.preferences
+            .agent_config_cache
+            .insert("claude".into(), vec![option("effort", "thought_level", &[("low", "Low", None), ("high", "High", None)])]);
+        app.preferences.agent_config_values.insert("claude".into(), [("effort".into(), "high".into())].into_iter().collect());
+
+        // Live running harness options take precedence over stale saved agent_config_values.
+        let live = super::effective_config_options(&app, "claude");
+        assert_eq!(live[0].current_value, "low");
+
+        // Submitting while a config change is in flight queues the message instead of racing turn start.
+        let ctx = crate::fonts::test_context();
+        super::submit(&mut app, &ctx, "hello".into(), false, super::Context::default(), Vec::new(), Vec::new(), false);
+        assert!(app.agent_chat.queued.is_some());
+        assert_eq!(app.agent_chat.state(), State::Ready);
+
+        // When not running live, saved overrides apply over the cached snapshot.
+        app.agent_chat.state = Some(State::Off);
+        let cached = super::effective_config_options(&app, "claude");
+        assert_eq!(cached[0].current_value, "high");
+    }
+
+    #[test]
+    fn anthropic_omits_openai_effort_and_catalog_probes_agree_on_endpoint_cache() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "anthropic-1".into(),
+            name: "Anthropic API".into(),
+            kind: agents::Kind::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-6".into(),
+            ..Default::default()
+        });
+        app.agent_chat.models_cache.insert(
+            "https://api.anthropic.com".into(),
+            vec![acp::ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() }],
+        );
+
+        let catalog = super::composer_model_catalog(&app);
+        assert_eq!(catalog.entries.len(), 1);
+        assert!(catalog.entries[0].effort_choices.is_empty());
+        assert!(!catalog.has_missing_metadata);
+        super::probe_missing_agents(&mut app);
+        assert!(app.agent_chat.pending_model_probes.is_empty());
+    }
+
+    #[test]
+    fn composer_menu_uses_stable_ids_disables_pending_rows_and_exposes_note_and_search() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.config_pending = true;
+        app.agent_chat.models_note = Some("Rate limited".into());
+        app.agent_chat.models = vec![acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() }];
+        app.agent_chat.config_options = Some(vec![acp::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: String::new(),
+            category: "model".into(),
+            current_value: "claude-opus-4-6".into(),
+            options: vec![acp::ConfigChoice {
+                value: "claude-opus-4-6".into(),
+                name: "Claude Opus 4.6".into(),
+                description: String::new(),
+                group: None,
+            }],
+        }]);
+
+        let view = PanelView::of(&mut app, &ctx);
+        let items = composer_model_menu_items(&view.composer_models);
+        let row = items.iter().find(|it| it.id == "composer_model:claude:claude-opus-4-6").expect("stable model item id");
+        assert!(!row.enabled, "running harness model row is disabled while config_pending is true");
+        let note = items.iter().find(|it| it.id == "composer_models_note").expect("models note row");
+        assert!(!note.enabled);
+        assert!(note.label.contains("Rate limited"));
+        let search = items.iter().find(|it| it.id == "composer_search_models").expect("search models item");
+        assert!(!search.enabled, "search models item is disabled while config_pending is true");
+        assert!(composer_model_action_from_item(search).is_some());
     }
 }
 
