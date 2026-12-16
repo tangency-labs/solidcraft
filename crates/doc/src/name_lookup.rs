@@ -2175,7 +2175,9 @@ fn recover_numbered_face_in(st: &ModelState, name: &str, p: Vec3, round: bool) -
             if found.is_some() {
                 return None;
             }
-            found = Some(FaceHit { body, face, point, verified: true, on_point: true });
+            // Recovery may project a stale diameter pick onto the wall.
+            let on_point = on_face(b, face, p).is_some();
+            found = Some(FaceHit { body, face, point, verified: true, on_point });
         }
     }
     found
@@ -3593,6 +3595,38 @@ mod tests {
             assert!(locate_projected_vertex(body, vertex, Vec3::new(375., 0., 400.)).is_err());
             assert!(locate_projected_vertex(body, "F1:-x|F1:+z|F2:face:4", corner).is_err());
         }
+    }
+
+    #[test]
+    fn numbered_thread_face_reports_contact_at_the_original_pick() {
+        let mut doc = crate::Document::default();
+        doc.add_feature(
+            FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "6".into(),
+                height: "40".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        // A diameter edit from 10 to 12 moves the wall from x=5 to x=6.
+        // At mid-height z=20 the old pick projects radially onto the wall.
+        let stale = locate_thread_face_on_body(&st, None, "F1:side#1", Vec3::new(5., 0., 20.)).unwrap();
+        assert!(!stale.on_point);
+        assert!(stale.verified);
+        assert!((stale.point.x - 6.).abs() < 1e-6);
+        assert!(stale.point.y.abs() < 1e-6);
+        assert!((stale.point.z - 20.).abs() < 1e-6);
+        let current = locate_thread_face_on_body(&st, None, "F1:side#1", Vec3::new(6., 0., 20.)).unwrap();
+        assert!(current.on_point);
+        assert_eq!(stale.face, current.face);
+        assert_eq!(stale.body, current.body);
     }
 
     #[test]
