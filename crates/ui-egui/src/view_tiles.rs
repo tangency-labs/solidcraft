@@ -198,6 +198,8 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
     let area = ui.max_rect();
     let visible = visible_views(app, ui.ctx());
     let views = visible.as_ref().unwrap_or(&app.docs.views);
+    let drag_view = app.tree.canvas_panel.as_ref().and_then(|p| p.drag).map(|d| d.view);
+    let drag_in_this_window = drag_view.is_some_and(|id| views.views().iter().any(|v| v.id == id));
     let tiles = views.tiles().cloned().unwrap_or(Tiles::Leaf(views.active().id));
     let focus = app.docs.views.active().id;
     let headers = crate::view_windows::child_options(app).card_headers;
@@ -218,6 +220,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         .filter(|p| app.docs.view_placement.is_none() && ui.is_enabled() && ui.rect_contains_pointer(area) && !crate::shell::covered(app, *p));
     app.viewport.pending_tile_focus = None;
     let mut cards = Vec::new();
+    let mut drawn_model_views = Vec::new();
     let mut ground = free;
     // Set aside under everything the cards draw: the ground's picture fills the whole area.
     let layer = ui.layer_id();
@@ -239,6 +242,9 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
             continue;
         }
         let Some(kind) = app.docs.views.get(id).map(|view| view.kind) else { continue };
+        if kind == ViewKind::Model {
+            drawn_model_views.push(id);
+        }
         // A press on a header button is the button's: focusing the card first would take its buttons away before the click ends.
         let header_slots = 4;
         let on_button = press.is_some_and(|p| {
@@ -337,6 +343,13 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::documents::view_close(app, id);
         }
         None => {}
+    }
+    if let Some(view) = drag_view
+        && drag_in_this_window
+        && !drawn_model_views.contains(&view)
+        && !ui.input(|i| i.pointer.primary_down())
+    {
+        crate::browser_canvas::drag_end(app);
     }
 }
 

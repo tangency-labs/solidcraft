@@ -99,9 +99,12 @@
 //!   and where the trace has run onto a singular point (#26766: its last point is one,
 //!   a junction of branches that the found curve ended on, where a stepped point takes
 //!   the tangent of whichever branch rounding names), the span ends at the curve end's
-//!   foot on the previous point's tangent, with the trace's tangent
-//!   (`end_on_previous_tangent`), where the fork steps as elsewhere and keeps the last
-//!   point past the curve end when the step is refused.
+//!   foot on the tangent of the trace's last point before the junction, with the trace's
+//!   tangent (`end_on_previous_tangent`, `last_before_junction`), where the fork steps as
+//!   elsewhere and keeps the last point past the curve end when the step is refused; a
+//!   span that ends on a singular point has reached a curve end anywhere along it, and
+//!   the trace stops with that point where the end is in the span's last 5%, where the
+//!   fork takes such an end as still ahead and steps on.
 //! - **Empty trace (WR-80).** The trace-back of `FindInteriorCurves`,
 //!   `DoIntersection` (part 5) and `SmAdvSurfaceIntersector::FindInteriorCurves` is one
 //!   method, [`SurfaceIntersector::trace_back`], which traces a curve back the other way
@@ -462,12 +465,14 @@ impl<'s> IntersectorVirtuals<'s> for SurfaceIntersector<'s> {
 
 /// The outputs of `ComputeNextPoint` that `TraceCurve` keeps between calls.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // step flags mirrored from NextPoint
 struct Step {
     found_good_point: bool,
     deviation: f64,
     angle_found: f64,
     clipped: bool,
     hit_boundary: bool,
+    terminal_contact: bool,
 }
 
 fn too_many(op: &'static str) -> SolidError {
@@ -495,6 +500,12 @@ impl SurfaceIntersector<'_> {
             return Err(too_many(OP_TRACE));
         }
         Ok(())
+    }
+
+    pub(super) fn trace_uv_tolerances(&self) -> [f64; 2] {
+        self.uv_domains
+            .each_ref()
+            .map(|domain| EFF_ZERO * (1.0 + domain.max_dimension()))
     }
 
     /// `SER(SM_ERR)` unless the UV points of `next` are in both domains (enlarged by
@@ -682,6 +693,12 @@ impl SurfaceIntersector<'_> {
     /// `bReachesFoundCurveEnd` of `TraceCurve`, fix WR-76, #392;
     /// tangency-labs/smlib@0ce09f2, which returns `t` only).
     ///
+    /// Not the fork's (#26766): where `to` is a singular point, `t` is in `[0, 1]`. The
+    /// trace is then on a junction of branches, and each further step there gives another
+    /// estimate of the junction, so no later span passes an end that this one reaches in
+    /// its last 5%: the trace of a cavity edge went on for eight such steps, 1e-4 away
+    /// from the junction that its edge ends at.
+    ///
     /// # Errors
     ///
     /// [`SolidError::Unported`] from the curve calls (other failed end evaluations
@@ -723,7 +740,12 @@ impl SurfaceIntersector<'_> {
                 } else {
                     1.0
                 };
-                if !(0.0..=0.95).contains(&t) {
+                let passed = if to.point_type == IntersectionPointType::Singularity {
+                    1.0
+                } else {
+                    0.95
+                };
+                if !(0.0..=passed).contains(&t) {
                     continue;
                 }
                 let near = from.crv_pos() + t * seg;
@@ -1194,6 +1216,7 @@ fn trace_step<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             step.clipped = n.clipped;
             step.hit_boundary = n.boundary_hit;
+            step.terminal_contact = n.terminal_contact;
             Ok(true)
         }
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -1302,6 +1325,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         let mut fresh = TsectPnt::zeroed();
         fresh.point_type = IntersectionPointType::Unknown;
@@ -1317,7 +1341,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 ));
             }
             let ok = trace_step(v, k, from, step_size, mid, &mut st)?;
-            if ok && st.hit_boundary {
+            if ok && (st.hit_boundary || st.terminal_contact) {
                 return Err(SolidError::intersect(
                     OP_APPROACH,
                     IntersectFailure::ApproachHitBoundary,
@@ -1327,7 +1351,13 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 let p = v.intersector().point(mid)?.curve_parameter;
                 start < p && p < end
             };
-            if ok && st.found_good_point && !st.clipped && before {
+            // A knot station shortens the step but remains inside the trace domains.
+            let at_knot = v
+                .intersector()
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == mid);
+            if ok && st.found_good_point && (!st.clipped || at_knot) && before {
                 break;
             }
             step_size /= 1.5;
@@ -1335,7 +1365,10 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         v.intersector().check_in_domains(mid, uv_tol)?;
         v.intersector_mut().point_mut(mid)?.deviation = st.deviation;
         v.intersector_mut().add_point_to_curve(mid)?;
-        from = mid;
+        from = v
+            .intersector_mut()
+            .append_knot_departure(mid)?
+            .unwrap_or(mid);
     }
     if certified(v, from)? {
         return Ok(());
@@ -1400,11 +1433,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     start: TsectId,
     curves_3d: &[Curve],
 ) -> Result<()> {
-    // scale tolerances by UV domain size
-    let uv_tol = [
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[0].max_dimension()),
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[1].max_dimension()),
-    ];
+    let uv_tol = v.intersector().trace_uv_tolerances();
 
     // when there are no points on the curve: pick a walking direction from the
     // start point
@@ -1496,6 +1525,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         angle_found: 0.0,
         clipped: false,
         hit_boundary: false,
+        terminal_contact: false,
     };
 
     // (not upstream, #26784) the stall window: where it began, its last point, its path and
@@ -1542,6 +1572,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4d. the next point for the current step size
         if !trace_step(v, k, tsp, step_size, next, &mut st)? {
             // an error return indicates that it can never succeed
+            break;
+        }
+
+        // stop cleanly when the previous point already reached a terminal singular contact
+        if st.terminal_contact {
             break;
         }
 
@@ -1750,6 +1785,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
         }
 
+        after_corner = false;
         // snap to a through or end point passed, then add the point
         if !done {
             let before_test = match tested_bits {
@@ -1757,13 +1793,27 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 None => span_end_bits(v.intersector().point(next)?),
             };
             trace_test(v, k, next, &mut done)?;
-            v.intersector_mut().point_mut(next)?.deviation = st.deviation;
+            let si = v.intersector_mut();
+            let at_knot = si
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == next);
+            let point = si.point_mut(next)?;
+            point.deviation = if at_knot {
+                st.deviation.max(point.deviation)
+            } else {
+                st.deviation
+            };
             // a point TestPoint left bit for bit where it was ends a span the span test
             // certified
             if done || span_end_bits(v.intersector().point(next)?) != before_test {
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
+            if !done && v.intersector_mut().append_knot_departure(next)?.is_some() {
+                step_size = 0.0;
+                after_corner = true;
+            }
 
             // (not upstream, #26784) a trace whose window walks many times as far as it gets,
             // in a speck of what the trace has covered, goes back and forth and no longer
@@ -1794,7 +1844,6 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4i. count the points
         point_count += 1;
-        after_corner = false;
         if point_count == MAX_TRACE_POINTS {
             // the tolerance is too small or a surface is poorly defined
             return Err(SolidError::intersect(
@@ -1869,9 +1918,11 @@ const END_STEP_CORRECTIONS: usize = 4;
 /// ([`SurfaceIntersector::reaches_found_curve_end`]), the last span is shortened to end
 /// there and the trace stops (`true`). The last point is dropped when the previous point
 /// is already there. Where it is a singular point, the trace has run onto a junction of
-/// branches, and it is replaced by a point on the previous point's tangent
-/// ([`end_on_previous_tangent`]). Elsewhere it is replaced by a point a shorter step from
-/// the previous one.
+/// branches, and its points from the junction on are replaced by a point on the tangent
+/// of its last point before the junction ([`last_before_junction`],
+/// [`end_on_previous_tangent`]); with the found curve's end in the last 5% of the span,
+/// the singular point is at that end, and stays. Elsewhere it is replaced by a point a
+/// shorter step from the previous one.
 fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v: &mut V,
     k: &Kernel,
@@ -1910,8 +1961,10 @@ fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // the previous point is already at that curve end
         v.intersector_mut().curve_points.pop();
     } else if end_t < 0.95 && onto_junction {
-        // a junction of branches: the trace's branch ends there on its own line
-        end_on_previous_tangent(v, k, prev, curve_end, uv_tol)?;
+        // a junction of branches: the trace's branch ends there on its own line, the line
+        // of its last point before the junction
+        let before = last_before_junction(v.intersector(), curve_end)?;
+        end_on_previous_tangent(v, k, before, curve_end, uv_tol)?;
     } else if end_t < 0.95 && prev_uv_deriv_len > EFF_ZERO {
         let last_uv0 = v.intersector().point(last)?.uv_pos(SrfIndex::First);
         let mut short_step = end_t * last_uv0.distance(prev_uv0) / prev_uv_deriv_len;
@@ -1973,8 +2026,9 @@ fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 }
 
 /// Not upstream, not the fork's (#26766): the end of the last span of
-/// [`stop_at_found_curve_end`] from `prev`, the previous point, where the trace has run
-/// onto a singular point: a junction of branches, which the found curve ended on.
+/// [`stop_at_found_curve_end`] from `prev`, the trace's last point before the junction
+/// ([`last_before_junction`]), where the trace has run onto a singular point: a junction
+/// of branches, which the found curve ended on.
 ///
 /// The surfaces are tangent at a junction, and a point there takes the values of
 /// whichever branch rounding names. Stepped onto it as onto any other curve end, the
@@ -1984,11 +2038,11 @@ fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 /// and lay 1.4e-6 beside the trace's line at the end of a span of 1.5e-5: an S-bend with
 /// a radius of curvature of 2.5e-5, which the validity check refuses as a cusp.
 ///
-/// The last point is replaced by the point at the foot of `curve_end` on the previous
-/// point's tangent, where the first-order step aims, as a point of the branch the trace is
-/// on: its curve tangent is the previous point's, and a tangent curve point there is the
+/// The curve points after `prev` are replaced by the point at the foot of `curve_end` on
+/// that point's tangent, where the first-order step aims, as a point of the branch the
+/// trace is on: its curve tangent is that point's, and a tangent curve point there is the
 /// singular point that the trace's own points are. That needs the foot more than the
-/// tolerance ahead of the previous point and within the tolerance of both surfaces at
+/// tolerance ahead of `prev` and within the tolerance of both surfaces at
 /// parameters inside the domains (the first-order step's, solved onto the foot), a point
 /// whose values can be computed there, and a span to it that passes the trace's span test
 /// ([`SurfaceIntersector::test_span_accuracy`]). Otherwise the curve points stay as they
@@ -2073,9 +2127,54 @@ fn end_on_previous_tangent<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         return Ok(false);
     }
     v.intersector_mut().point_mut(end)?.deviation = acc.deviation_found.unwrap_or(0.0);
-    v.intersector_mut().curve_points.pop();
+    // the points after `prev`: the last point and the estimates of the junction before it
+    let points = &mut v.intersector_mut().curve_points;
+    let kept = points
+        .iter()
+        .rposition(|&id| id == prev)
+        .map_or(0, |i| i + 1);
+    points.truncate(kept);
     v.intersector_mut().add_point_to_curve(end)?;
     Ok(true)
+}
+
+/// Not upstream, not the fork's (#26766): the curve point that [`stop_at_found_curve_end`]
+/// ends the trace's branch from, where the trace has run onto a junction of branches that
+/// a found curve ended on at `curve_end`: the last curve point before the last one that
+/// is not itself an estimate of the junction.
+///
+/// A trace can take more than one step at a junction before a span of it passes the found
+/// curve's end. Each step there gives another singular point, an estimate of the junction
+/// solved to ten times the tolerance. The found curve's end is not more than the tolerance
+/// ahead of such a point along its tangent, so no span from it ends there
+/// ([`end_on_previous_tangent`]), and the points stayed: the trace of a cavity edge ended
+/// with a span of 1.5e-5 onto an estimate 1e-6 beside its line, an S-bend with a radius
+/// of curvature of 3.7e-5, which the validity check refuses as a cusp. Such points are
+/// passed over, back to an ordinary point or to a singular one that the found curve's end
+/// is more than the tolerance ahead of. With no such point, it is the trace's first.
+///
+/// # Errors
+///
+/// An unknown point id, or fewer than two curve points, is [`SolidError::InvalidInput`].
+fn last_before_junction(si: &SurfaceIntersector<'_>, curve_end: Point3) -> Result<TsectId> {
+    let tol = si.this_approx_tol_3d;
+    let mut earlier = si.curve_points.iter().rev().skip(1).copied();
+    let mut before = earlier
+        .next()
+        .ok_or_else(|| SolidError::invalid_input(OP_TRACE, "no curve point before the last"))?;
+    for next in earlier {
+        let p = si.point(before)?;
+        let tangent = p.crv_deriv();
+        let len = tangent.length();
+        let at_junction = p.point_type == IntersectionPointType::Singularity
+            && len > EFF_ZERO
+            && (curve_end - p.crv_pos()).dot(tangent) / len <= tol;
+        if !at_junction {
+            break;
+        }
+        before = next;
+    }
+    Ok(before)
 }
 
 /// [`SurfaceIntersector::do_point_intersection`] on the intersector of `v`, its
@@ -2445,7 +2544,9 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                     }
                 }
             }
+            v.intersector_mut().extending_back = true;
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
+            v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
@@ -2836,6 +2937,7 @@ mod tests {
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         assert_eq!(si.trace_steps_left, u64::MAX);
         si.check_trace_budget().unwrap();
@@ -3019,6 +3121,7 @@ mod tests {
                 angle_found_rad: None,
                 clipped: false,
                 boundary_hit: false,
+                terminal_contact: false,
             })
         }
 
@@ -3114,6 +3217,153 @@ mod tests {
             assert!(end.uv_pos(s).distance(Point2::new(0.6, 0.5)) < 1e-12);
             assert!(end.uv_deriv(s).distance(Point2::new(1.0, 0.0)) < 1e-9);
         }
+    }
+
+    /// The two planes of the junction tests, half a degree apart, which meet in the line
+    /// `(x, 0.5, 0)`.
+    fn planes_half_a_degree_apart() -> (Surface, Surface) {
+        let (sin, cos) = crate::math::det::sin_cos(0.5_f64.to_radians());
+        (
+            plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            plane(
+                [0.0, 0.5 - 0.5 * cos, -0.5 * sin],
+                [1.0, 0.0, 0.0],
+                [0.0, cos, sin],
+            ),
+        )
+    }
+
+    /// The curve points of a trace along `+x` on the line `(x, 0.5, 0)` of
+    /// [`planes_half_a_degree_apart`], one per `(x, curve parameter, singular)`.
+    fn trace_along_x(v: &mut Junction<'_>, k: &Kernel, at: &[(f64, f64, bool)]) -> Vec<TsectId> {
+        let mut ids = Vec::new();
+        for &(x, t, singular) in at {
+            let uv = Point2::new(x, 0.5);
+            let mut p = TsectPnt::zeroed();
+            p.point_type = IntersectionPointType::Unknown;
+            v.si.compute_point_values(k, [uv, uv], &mut p, None, None)
+                .unwrap();
+            assert_eq!(p.point_type, IntersectionPointType::Crossing);
+            assert!(p.tangent_plane_angle_rad < 1.0_f64.to_radians());
+            if p.crv_deriv().x < 0.0 {
+                *p.crv_deriv_mut() = -p.crv_deriv();
+                for s in [SrfIndex::First, SrfIndex::Second] {
+                    *p.uv_deriv_mut(s) = -p.uv_deriv(s);
+                }
+            }
+            if singular {
+                p.point_type = IntersectionPointType::Singularity;
+            }
+            p.curve_parameter = t;
+            ids.push(v.si.alloc_point(p));
+        }
+        v.si.curve_points = ids.clone();
+        ids
+    }
+
+    /// A found curve that ends at `(0.6, 0.5, 0)`, on the line of [`trace_along_x`].
+    fn found_curve_ending_on_the_line() -> [Curve; 1] {
+        let segment = crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(0.6, 0.9, 0.0),
+            Vec3::new(0.6, 0.5, 0.0),
+        );
+        [Curve::from(segment.unwrap())]
+    }
+
+    /// The trace of `v` ends at the foot `(0.6, 0.5, 0)` of the found curve's end with
+    /// the tangent `+x`, as a singular point, after the points `kept`.
+    fn assert_ends_on_the_line(v: &Junction<'_>, kept: &[TsectId]) {
+        let points = v.si.curve_points.clone();
+        assert_eq!(points.len(), kept.len() + 1);
+        assert_eq!(&points[..kept.len()], kept);
+        let end = v.si.point(points[kept.len()]).unwrap();
+        assert!(
+            end.crv_pos().distance(Point3::new(0.6, 0.5, 0.0)) < 1e-12,
+            "{:?}",
+            end.crv_pos()
+        );
+        assert!(
+            end.crv_deriv().distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-12,
+            "{:?}",
+            end.crv_deriv()
+        );
+        assert_eq!(end.point_type, IntersectionPointType::Singularity);
+    }
+
+    /// #26766: the trace along the line of two planes half a degree apart has stepped
+    /// from `x = 0.5` onto a junction twice: to a singular point half the tolerance short
+    /// of the end `(0.6, 0.5, 0)` of a found curve, then to one four tolerances past it.
+    /// The found end is not more than the tolerance ahead of the first of the two, so no
+    /// span from that point ends there, and both singular points used to stay: the trace
+    /// ended past the junction after a span of half the tolerance between two estimates
+    /// of it. It ends at the foot of the found end on the line of its last point before
+    /// the junction, `x = 0.5`, and the two estimates are gone.
+    #[test]
+    fn a_trace_two_steps_onto_a_junction_ends_on_the_line_of_its_last_point_before_it() {
+        let k = &Kernel::default();
+        let (a, b) = planes_half_a_degree_apart();
+        let si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let tol = si.this_approx_tol_3d;
+        assert!(tol > 0.0 && tol < 0.01, "{tol}");
+        let mut v = Junction { si };
+        let ids = trace_along_x(
+            &mut v,
+            k,
+            &[
+                (0.1, 0.0, false),
+                (0.5, 0.4, false),
+                (0.6 - 0.5 * tol, 0.5 - 0.5 * tol, true),
+                (0.6 + 4.0 * tol, 0.5 + 4.0 * tol, true),
+            ],
+        );
+        let found = found_curve_ending_on_the_line();
+        assert!(stop_at_found_curve_end(&mut v, k, ids[0], ids[3], &found, [1e-9; 2]).unwrap());
+        assert_ends_on_the_line(&v, &ids[..2]);
+    }
+
+    /// #26766: on the same line, a span from `x = 0.5` that ends half the tolerance past
+    /// the end `(0.6, 0.5, 0)` of a found curve passes that end at `0.1 / (0.1 + tol / 2)`
+    /// of its length, more than the 95% up to which an end counts as passed: an end
+    /// further along may be a corner that the trace is about to reach. Where the span ends
+    /// on an ordinary point that holds, and the trace goes on. Where it ends on a singular
+    /// point, the trace is on the junction that the found curve ended on, and no later
+    /// span passes that end: it used to step on from one estimate of the junction to the
+    /// next. It has reached the end, and stops with that point.
+    #[test]
+    fn a_span_that_ends_on_a_junction_has_reached_a_found_curve_end_anywhere_along_it() {
+        let k = &Kernel::default();
+        let (a, b) = planes_half_a_degree_apart();
+        let si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let tol = si.this_approx_tol_3d;
+        assert!(tol > 0.0 && tol < 0.01, "{tol}");
+        let mut v = Junction { si };
+        let past = 0.5 * tol;
+        let at = [
+            (0.1, 0.0, false),
+            (0.5, 0.4, false),
+            (0.6 + past, 0.5 + past, false),
+        ];
+        let ids = trace_along_x(&mut v, k, &at);
+        let (start, prev, last) = (ids[0], ids[1], ids[2]);
+        let found = found_curve_ending_on_the_line();
+        let uv_tol = [1e-9; 2];
+
+        // an ordinary last point: the end is still ahead of the trace
+        let reached = v.si.reaches_found_curve_end(k, start, prev, last, &found);
+        assert_eq!(reached.unwrap(), None);
+        assert!(!stop_at_found_curve_end(&mut v, k, start, last, &found, uv_tol).unwrap());
+        assert_eq!(v.si.curve_points, ids);
+
+        // a singular last point: the trace is on the junction
+        v.si.point_mut(last).unwrap().point_type = IntersectionPointType::Singularity;
+        let reached = v.si.reaches_found_curve_end(k, start, prev, last, &found);
+        let (t, end) = reached.unwrap().unwrap();
+        assert!((t - 0.1 / (0.1 + past)).abs() < 1e-9, "{t}");
+        assert!(t > 0.95, "{t}");
+        assert!(end.distance(Point3::new(0.6, 0.5, 0.0)) < 1e-12, "{end:?}");
+        assert!(stop_at_found_curve_end(&mut v, k, start, last, &found, uv_tol).unwrap());
+        assert_eq!(v.si.curve_points, ids);
     }
 
     #[test]

@@ -142,7 +142,7 @@ pub struct SeamAngleEnclosure {
 /// twice with the same arguments (fact 4, then facts 1 and 2 where fact 4 does not close),
 /// and the value kept is the one computed afresh, bit for bit.
 struct Side {
-    net: NetSurface,
+    net: NetSurface<'static>,
     w: NurbsCurve,
     collapsed: Vec<(bool, bool, V3<Ivl>)>,
     last_gap: core::cell::Cell<Option<([u64; 2], Option<f64>)>>,
@@ -1381,6 +1381,7 @@ pub fn seam_angle_within(
         .collect();
     let mut spent = 0_usize;
     while let Some((a, b, depth)) = stack.pop() {
+        k.check_cancelled(OP)?;
         if spent >= budget {
             return Ok(false);
         }

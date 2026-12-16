@@ -49,6 +49,10 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
+    "Alt+Left",
+    "Alt+Right",
+    "Alt+Shift+Left",
+    "Alt+Shift+Right",
     "Ctrl+8",
     // Keyboard zoom (`navigation::view_key`, #717).
     "PageUp",
@@ -651,6 +655,10 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
+        // Undo while a spline is being placed takes its last point back, on any of its keys.
+        if id == "edit.undo" && crate::tools::undo_spline_point(app) {
+            return;
+        }
         if matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE) {
             if !repeat {
                 app.start(id);
@@ -1080,11 +1088,16 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         + if !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
                 })
                 .fold(0.0, f32::max);
+            // Wide enough for each row's name and the note under it, after the command icon, so a
+            // long name like "Draw Dimensioned Sketch Geometry" shows whole (#9083).
             let name_width = groups
                 .iter()
                 .flat_map(|(_, rows)| rows)
-                .filter_map(|(command, _, _)| key_source(app, command.id))
-                .map(|source| ui_kit::ContentWidth::label(ui, &source) + t.space_16 + t.space_8)
+                .flat_map(|(command, _, label)| {
+                    std::iter::once(ui_kit::ContentWidth::label(ui, label))
+                        .chain(key_source(app, command.id).map(|source| ui_kit::ContentWidth::label(ui, &source)))
+                })
+                .map(|width| width + t.space_16 + t.space_8)
                 .fold(t.form_label_width, f32::max);
             let columns = [
                 ui_kit::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
@@ -2122,6 +2135,22 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
     }
 
+    /// Undo on a key other than Z or Y takes back the spline's last point too, not the whole spline.
+    #[test]
+    fn undo_on_any_bound_key_takes_back_the_last_spline_point() {
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Shift+Comma", true).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.frames(3);
+        h.app.start("sketch.spline.fit_point");
+        if let Some(t) = h.app.tool.as_mut() {
+            t.pts = vec![Default::default(), Default::default()];
+        }
+        h.step(&json!({"key": "Comma", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    }
+
     /// A key press, the text the layout typed with it, and its release, in one frame's order as
     /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
     fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
@@ -2473,6 +2502,34 @@ mod tests {
         bind(&mut a, "sketch.mirror", &key_name(egui::Key::M, both), false).unwrap();
         assert_eq!(commands_for(&a, &key_name(egui::Key::M, both)), vec!["sketch.mirror"]);
         assert!(commands_for(&a, &key_name(egui::Key::M, extra)).is_empty());
+    }
+
+    /// #9083: the Command column is as wide as its longest name, so "Draw Dimensioned Sketch
+    /// Geometry" shows whole at 1280 x 720 instead of as "Draw Dimensioned Sketch …".
+    #[test]
+    fn the_shortcuts_page_shows_a_long_command_name_whole() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.keymap.filter = "sketch.draw.dimensioned".into();
+        h.call("ui.prefs", json!({"open": "Keyboard Shortcuts"}));
+        h.frames(3);
+        let name = "Draw Dimensioned Sketch Geometry";
+        let text = h
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.job.text == name => Some((text.clone(), s.clip_rect)),
+                _ => None,
+            })
+            .map(|(text, clip)| {
+                (text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(), egui::Rect::from_min_size(text.pos, text.galley.size()), clip)
+            });
+        let (rows, painted, clip) = text.expect("the name is painted");
+        assert_eq!(rows, [name], "one line, no ellipsis");
+        let cell = crate::scenario::rect_of("dialog:table:shortcuts:sketch.draw.dimensioned:cell:Command").expect("the Command cell");
+        assert!(painted.right() <= cell.right() + 0.5, "the name {painted:?} ends inside its cell {cell:?}");
+        assert!(painted.right() <= clip.right() + 0.5, "and is not clipped: {painted:?} in {clip:?}");
     }
 
     #[test]

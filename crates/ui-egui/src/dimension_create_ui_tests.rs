@@ -469,6 +469,40 @@ fn dimension_tool_click_on_an_existing_dimension_edits_its_value() {
     crate::dim_view::cancel();
 }
 
+/// #31535: an existing dimension's value box, emptied and taken with Enter or by clicking away,
+/// means "not typed", as an emptied field does in the draw tools and the Parameters window
+/// (#28157). It sent the empty text to `parameters.change`, which refused it ("expression: empty
+/// expression"). The box closes, the value stays as it was, no error shows and nothing is
+/// recorded for undo.
+#[test]
+fn an_emptied_dimension_value_box_leaves_the_value_as_it_was() {
+    for enter in [true, false] {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.settle();
+        let undo = h.app.session.undo.len();
+        let before = h.app.session.doc.param("d1").unwrap().expr.clone();
+        h.app.status = None;
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+        assert!(crate::dim_view::editing(), "a click on the dimension opens its value");
+        h.frames(5);
+        type_value(&mut h, "");
+        if enter {
+            h.step(&json!({"key":"Enter"})).unwrap();
+        } else {
+            h.frames(40);
+            h.step(&json!({"click":{"world":[30,30,0]}})).unwrap();
+        }
+        h.frames(3);
+        assert!(!crate::dim_view::editing(), "enter {enter}: the box stays open: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "enter {enter}: an error shows: {:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, before, "enter {enter}");
+        assert_eq!(h.app.session.undo.len(), undo, "enter {enter}: a change was recorded");
+        crate::dim_view::cancel();
+    }
+}
+
 /// With dimensions off in the selection filter, the Dimension tool leaves them alone.
 #[test]
 fn dimension_tool_click_respects_the_selection_filter() {
@@ -1532,6 +1566,230 @@ fn clicks_on_the_far_side_of_circles_dimension_to_their_far_edges() {
         assert_eq!(new.len(), 1, "{picks:?}: {new:?}");
         assert!(check(&new[0].kind), "{picks:?}: {:?}", new[0].kind);
     }
+}
+
+/// As for two points, moving the pointer while placing a dimension between two circles chooses
+/// how it measures: across from the circles the gap along the line through their centres,
+/// pulled past one up or down from it the gap along x, sideways the gap along y. Centres (0, 0)
+/// and (20, 12), radii 5 and 3: the near edges are 12 apart along x and 4 along y; clicked on
+/// their far sides, 28 apart along x.
+#[test]
+fn moving_the_text_of_a_dimension_between_circles_picks_horizontal_vertical_or_aligned() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,12],"radius":3}))];
+    let u = cad_values::Vec2::new(20.0, 12.0) / cad_geom::det::hypot(20.0, 12.0);
+    let (near, far) = ([u * 5.0, cad_values::Vec2::new(20.0, 12.0) - u * 3.0], [-u * 5.0, cad_values::Vec2::new(20.0, 12.0) + u * 3.0]);
+    let aligned = cad_geom::det::hypot(20.0, 12.0) - 8.0;
+    for (picks, at, axis, circles_are, want) in [
+        (near, [4., 16.], A::Aligned, TwoCircles::Apart, aligned),
+        (near, [22., 20.], A::Horizontal, TwoCircles::Apart, 12.0),
+        (near, [30., 14.], A::Vertical, TwoCircles::Apart, 4.0),
+        (far, [26., 22.], A::Horizontal, TwoCircles::Overall, 28.0),
+    ] {
+        let mut h = sketch_with(&circles, [10., 6.]);
+        let dims = dimension_count(&h);
+        for p in picks {
+            h.step(&json!({"click":{"world":[p.x,p.y,0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[at[0],at[1],0]}})).unwrap();
+        h.settle();
+        let preview = crate::dim_view::draft_preview().map(|(expr, c, _)| (expr, c.kind));
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{at:?}: {new:?} (preview {preview:?})");
+        assert!(
+            matches!(new[0].kind, K::CircleCircleDistance { value, circles, axis: a, .. }
+                if a == axis && circles == circles_are && (value - want).abs() < 1e-5),
+            "{at:?}: {:?} (preview {preview:?})",
+            new[0].kind
+        );
+    }
+}
+
+/// From a point, the Dimension tool measures to the edge of the circle that was clicked, aligned,
+/// horizontal or vertical as the text is placed, and Enter adds what the preview shows. The
+/// circle has radius 5 and its centre at (20, 12) from the point (0, 0). Its near and far halves
+/// face along (20, 12); along x the edges are at 15 and 25, along y at 7 and 17. Then the centre
+/// is at (3, 20), above the point: a click on its right or left side gives the edge at 8 or −2.
+#[test]
+fn a_point_dimensions_to_the_clicked_edge_of_a_circle_along_the_axis_the_text_picks() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A};
+    let apart = cad_geom::det::hypot(20.0, 12.0);
+    let u = cad_values::Vec2::new(20.0, 12.0) / apart;
+    let (near, far) = ([20.0 - 5.0 * u.x, 12.0 - 5.0 * u.y], [20.0 + 5.0 * u.x, 12.0 + 5.0 * u.y]);
+    let (slanted, above) = ([20., 12.], [3., 20.]);
+    for (centre, click, at, axis, want) in [
+        (slanted, near, [4., 14.], A::Aligned, apart - 5.0),
+        (slanted, far, [4., 14.], A::Aligned, apart + 5.0),
+        (slanted, near, [24., 24.], A::Horizontal, 15.0),
+        (slanted, far, [28., 25.], A::Horizontal, 25.0),
+        (slanted, near, [34., 14.], A::Vertical, 7.0),
+        (slanted, far, [-8., 1.], A::Vertical, 17.0),
+        (above, [8., 20.], [4., 30.], A::Horizontal, 8.0),
+        (above, [-2., 20.], [4., 30.], A::Horizontal, 2.0),
+    ] {
+        for circle_first in [false, true] {
+            let setup = [("sketch.point", json!({"point": [0, 0], "id": "pt"})), ("sketch.circle.center", json!({"center": centre, "radius": 5}))];
+            let mut h = sketch_with(&setup, [10., 10.]);
+            let dims = dimension_count(&h);
+            let mut clicks = [[0., 0.], click];
+            if circle_first {
+                clicks.reverse();
+            }
+            for p in clicks {
+                h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+            }
+            assert_live(&h);
+            h.step(&json!({"move": {"world": [at[0], at[1], 0]}})).unwrap();
+            h.settle();
+            let preview = crate::dim_view::draft_preview().map(|(_, c, _)| c.kind).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            let new = added(&h, dims);
+            assert_eq!(new.len(), 1, "{click:?} {at:?}: {new:?}");
+            for kind in [&preview, &new[0].kind] {
+                assert!(
+                    matches!(kind, K::PointCircleDistance { value, axis: a, .. } if *a == axis && (value - want).abs() < 1e-5),
+                    "{click:?} {at:?}: {kind:?}, expected {axis:?} {want}"
+                );
+            }
+        }
+    }
+}
+
+/// A point held on a circle of free radius 5 is 0 from its near edge whatever the radius is, and
+/// the diameter from its far one. Clicking the far edge gives a dimension that drives: 14 makes
+/// the radius 7.
+#[test]
+fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
+    use solidcraft_engine::sketch::ConstraintKind as K;
+    let setup = [
+        ("sketch.circle.center", json!({"center": [20, 12], "radius": 5})),
+        ("sketch.point", json!({"point": [15, 12], "id": "pt"})),
+        ("sketch.constraint.coincident", json!({"a": "pt", "b": "c1"})),
+    ];
+    let mut h = sketch_with(&setup, [10., 10.]);
+    let dims = dimension_count(&h);
+    for p in [[15., 12.], [25., 12.]] {
+        h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+    }
+    assert_live(&h);
+    keys(&mut h, "14");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(!new[0].driven && matches!(new[0].kind, K::PointCircleDistance { value, far: true, .. } if (value - 14.0).abs() < 1e-6), "{new:?}");
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!((sk.radius(sk.curve_index("c1").unwrap()).unwrap() - 7.0).abs() < 1e-6);
+}
+
+/// The side of a circle that was clicked counts for a body's round edge, and for a circle of
+/// another sketch, as it does for a circle of this sketch. The circle has radius 5 about (20, 15):
+/// 20 from the free point, 25 from the centre of the circle of radius 5 in this sketch, and 30
+/// from the line. A click at (25, 15), where the extruded circle starts and ends, or just
+/// beside it, is on its edge too.
+#[test]
+fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, measure_dimension};
+    let of_body = [("solid.extrude", json!({"distance": 10})), ("sketch.create", json!({"plane": "XY", "offset": 10}))];
+    let of_sketch = [("sketch.create", json!({"plane": "XY"}))];
+    let point = ("sketch.point", json!({"point": [4, 3], "id": "pt"}));
+    let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let line = ("sketch.line", json!({"points": [[-10, -10], [-10, 30]], "infer": false}));
+    for (then, z) in [(of_body.as_slice(), 10.0), (of_sketch.as_slice(), 0.0)] {
+        for (from, clicks, want) in [
+            (&point, [[4., 3.], [16., 12.]], 15.0),
+            (&point, [[4., 3.], [24., 18.]], 25.0),
+            (&point, [[4., 3.], [25., 15.02]], 25.0),
+            (&point, [[4., 3.], [25., 14.98]], 25.0),
+            (&circle, [[4., 3.], [16., 12.]], 15.0),
+            (&circle, [[-4., -3.], [24., 18.]], 35.0),
+            (&line, [[-10., 20.], [15., 15.]], 25.0),
+            (&line, [[-10., 20.], [25., 15.]], 35.0),
+        ] {
+            for picks in [clicks, [clicks[1], clicks[0]]] {
+                let mut setup = vec![("sketch.circle.center", json!({"center": [20, 15], "radius": 5})), ("sketch.finish", json!({}))];
+                setup.extend(then.iter().cloned());
+                setup.push(from.clone());
+                let mut h = sketch_with(&setup, [5., 8.]);
+                let dims = dimension_count(&h);
+                for p in picks {
+                    h.step(&json!({"click": {"world": [p[0], p[1], z]}})).unwrap();
+                }
+                assert!(crate::dim_view::editing(), "{picks:?} at {z}: {:?}", h.app.status);
+                h.step(&json!({"key": "Enter"})).unwrap();
+                let new = added(&h, dims);
+                assert_eq!(new.len(), 1, "{picks:?} at {z}: {new:?}");
+                assert!(
+                    matches!(new[0].kind, K::PointCircleDistance { .. } | K::CircleCircleDistance { .. } | K::LineCircleDistance { .. })
+                        && !new[0].driven,
+                    "{picks:?} at {z}: {new:?}"
+                );
+                let got = measure_dimension(&solved(&h), &new[0].kind).unwrap();
+                assert!((got - want).abs() < 1e-6, "{picks:?} at {z}: {got}, not {want}");
+            }
+        }
+    }
+    // Cancelled, the places of the clicks are forgotten.
+    crate::dim_view::note_pick("c1", cad_values::Vec2::new(25.0, 15.0));
+    crate::dim_view::cancel();
+    assert!(crate::dim_view::picked_at("c1").is_none());
+}
+
+/// A value typed before the text is placed stays, and where the text then goes still picks the
+/// axis and the clicked edge: typed 30 from the point (0, 0) to the right side of a circle whose
+/// centre is above it, text pulled up past it, puts the rightmost point at x = 30.
+#[test]
+fn a_typed_value_keeps_the_clicked_edge_of_a_circle_when_the_text_moves() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A};
+    let setup = [("sketch.point", json!({"point": [0, 0], "id": "pt"})), ("sketch.circle.center", json!({"center": [3, 20], "radius": 5}))];
+    let mut h = sketch_with(&setup, [10., 10.]);
+    let dims = dimension_count(&h);
+    for p in [[0., 0.], [8., 20.]] {
+        h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+    }
+    assert_live(&h);
+    keys(&mut h, "30");
+    h.step(&json!({"move": {"world": [4, 30, 0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::PointCircleDistance { value, far: true, axis: A::Horizontal, .. } if (value - 30.0).abs() < 1e-6),
+        "{:?}",
+        new[0].kind
+    );
+}
+
+/// Along x or y, a click picks a circle's edge by which side of its centre it is on: right of
+/// it the rightmost point, left of it the leftmost. Circles of radii 5 and 3 at (0, 0) and
+/// (4, 20), both clicked on their right side, the text pulled up past the second: the
+/// horizontal distance between their right edges, 7 − 5 = 2 (the second's far edge along x).
+/// Judged by the half that faces the other circle, both clicks would be near edges, which along
+/// x overlap; the dimension would then stay aligned.
+#[test]
+fn along_x_a_click_right_of_a_circles_centre_picks_its_rightmost_point() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[4,20],"radius":3}))];
+    let mut h = sketch_with(&circles, [4., 14.]);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let dims = dimension_count(&h);
+    for p in [[5., 0.], [7., 20.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    h.step(&json!({"move":{"world":[6,32,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::FarB, axis: A::Horizontal, .. } if (value - 2.0).abs() < 1e-5),
+        "{:?}",
+        new[0].kind
+    );
 }
 
 #[test]
@@ -2617,6 +2875,388 @@ fn edit_dimensions_hide_on_a_click_on_empty_space_or_a_command() {
     assert!(h.app.session.visibility.shown_dimensions.is_empty());
 }
 
+/// The plate's height along z, to a thousandth of a millimetre.
+fn plate_height(h: &Harness) -> f64 {
+    let b = h.app.session.world_state().unwrap().body("Plate").unwrap().mesh().bounds();
+    ((b.max.z - b.min.z) * 1000.0).round() / 1000.0
+}
+
+/// Edit Dimensions on the plate's top face, seen from the iso view: the feature's own values
+/// show with its sketch's dimensions. Returns the Distance's parameter.
+fn plate_values_shown() -> (Harness, String) {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    edit_dimensions(&mut h, &items);
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the face's feature: {:?}", h.app.session.selection);
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.label == "Distance").unwrap().name;
+    (h, distance)
+}
+
+/// Edit Dimensions on a face shows the extrude's Distance on the model with its sketch's
+/// dimensions (#6642). Dragging its arrowhead up the extrude raises the plate in whole steps of
+/// the dimension step, one undo step; a click on the value opens a box whose Enter changes it,
+/// one more undo step, and Escape there leaves it as it was.
+#[test]
+fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
+    let (mut h, distance) = plate_values_shown();
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "the sketch's dimensions show too");
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("the Distance has an arrowhead to drag");
+    assert_eq!(plate_height(&h), 5.0);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 6.0, "dragging the arrowhead up the extrude raises the plate: {raised}");
+    assert_eq!(raised, raised.round(), "in whole steps of the 1 mm dimension step");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(h.app.viewport.edit_feature.is_some(), "the values stay shown");
+
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+    crate::feature_dims::set_text("30");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(!crate::feature_dims::editing());
+    assert_eq!(plate_height(&h), raised, "Escape leaves it as it was");
+    assert!(h.app.viewport.edit_feature.is_some(), "Escape in the box keeps the values shown");
+
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    crate::feature_dims::set_text("8");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0, "a bare number is in the design's unit");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one more undo step");
+    assert_eq!(h.app.session.active_sketch, None);
+    assert!(h.app.dialog.is_none(), "no window opens");
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "Esc hides the values");
+    assert_eq!(h.app.viewport.edit_feature, None);
+}
+
+/// The Selection mode menu's "Show dimensions on click" row, ticked or not.
+fn dimensions_on_click_row(h: &Harness) -> crate::ui_kit::Item {
+    crate::context_menu::items(&h.app, &crate::context_menu::Target::SelectionMode)
+        .into_iter()
+        .find(|i| i.id == "select.dimensions_on_click")
+        .expect("the Selection mode menu has the row")
+}
+
+/// Off by default, a plain click on a face only selects it. The Selection mode menu's row turns
+/// on that it also shows the dimensions that made it, with nothing saved and no undo step: the
+/// extrude's Distance and its sketch's dimensions. A click on empty space hides them, nothing
+/// shows while a command's window is open, and the row turns it off again.
+#[test]
+fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    assert!(!crate::prefs::Prefs::default().dimensions_on_face_click, "off by default");
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected");
+    assert_eq!(h.app.viewport.edit_feature, None, "and nothing more while it is off");
+
+    let row = dimensions_on_click_row(&h);
+    assert_eq!(row.checked, Some(false), "the row is not ticked");
+    h.app.run(&row.id, row.params.clone().unwrap_or_default()).unwrap();
+    assert!(h.app.preferences.dimensions_on_face_click, "the row turns it on");
+    assert_eq!(dimensions_on_click_row(&h).checked, Some(true), "and is ticked");
+
+    let saved = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the top face's extrude");
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "and its sketch's dimensions");
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.label == "Distance").unwrap().name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_some(), "the Distance has its arrowhead");
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected as before");
+    assert_eq!(h.app.session.doc.to_json(), saved, "showing them is not saved");
+    assert_eq!(h.app.session.undo.len(), undo, "showing them is no undo step");
+
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a click on empty space hides them");
+    assert!(crate::dim_view::model_drawn().is_empty());
+
+    h.app.start("solid.fillet");
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a click inside a command picks for it");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.dialog = None;
+    h.settle();
+
+    // A sketch picked (its row, or its curve or profile in the view) shows its own dimensions,
+    // with no feature's values.
+    let sketch = crate::context_menu::feature_and_sketch(&h.app, Some(extrude)).1.expect("the extrude's sketch");
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: sketch }), None);
+    h.settle();
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "the sketch's dimensions show");
+    assert_eq!(h.app.viewport.edit_feature, None, "and no feature's values");
+    assert_eq!(crate::dim_view::model_drawn().len(), 2);
+    crate::feature_dims::clicked(&mut h.app, None, Some(sketch));
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "a click on one of its curves too");
+    crate::feature_dims::clicked(&mut h.app, None, None);
+    assert_eq!(h.app.viewport.edit_dimensions, None, "a click on nothing hides them");
+
+    // A feature picked whole (its row, or the Features selection mode) shows what a click on
+    // one of its faces does: its values and its sketch's dimensions.
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: extrude }), None);
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the extrude's values");
+    assert_eq!(h.app.viewport.edit_dimensions, Some(sketch), "and its sketch's dimensions");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_some(), "with the Distance's arrowhead");
+    h.app.run("select.mode", json!({"mode": "features"})).unwrap();
+    h.step(&json!({"click":{"world":[30.0, -40.0, 0.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None);
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Feature { .. }]), "{:?}", h.app.session.selection);
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "a click in the Features mode shows them too");
+    h.app.run("select.mode", json!({"mode": "faces"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "Esc hides them");
+
+    // The row again turns it off: the click only selects.
+    let row = dimensions_on_click_row(&h);
+    h.app.run(&row.id, row.params.clone().unwrap_or_default()).unwrap();
+    assert!(!h.app.preferences.dimensions_on_face_click);
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected");
+    assert_eq!(h.app.viewport.edit_feature, None, "with it off a click shows nothing");
+}
+
+/// With the dimensions shown, a double-click on a feature value opens the box to type in, not
+/// the feature's window; and a command started during an arrowhead's drag gives the drag up.
+#[test]
+fn a_double_click_on_a_feature_value_opens_no_window_and_a_command_ends_its_drag() {
+    let (mut h, distance) = plate_values_shown();
+    let height = plate_height(&h);
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "no Extrude window opens");
+    assert!(crate::feature_dims::editing(), "the box to type in is open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![button(grip, true)]);
+    let end = grip - egui::vec2(0.0, 40.0);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 10.0 * k as f32))]);
+    }
+    assert!(crate::feature_dims::dragging(), "the arrowhead is held");
+    h.app.start("solid.fillet");
+    h.frame_with(vec![button(end, false)]);
+    h.settle();
+    assert!(!crate::feature_dims::dragging());
+    assert_eq!(plate_height(&h), height, "the release after the command started changes nothing");
+}
+
+/// Ctrl/Cmd held on a feature value's arrowhead drags it free of the dimension step; Alt does
+/// not take the arrowhead, as Assemble turns a part with Alt.
+#[test]
+fn ctrl_drags_a_feature_value_free_of_the_step_and_alt_leaves_it() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.preferences.dimension_step_mm = 5.0;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    let alt = egui::Modifiers::ALT;
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip)], alt);
+    h.frame_with_modifiers(vec![button(grip, true, alt)], alt);
+    for k in 1..=4 {
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 9.0 * k as f32))], alt);
+    }
+    assert!(!crate::feature_dims::dragging(), "Alt leaves the arrowhead");
+    h.frame_with_modifiers(vec![button(grip - egui::vec2(0.0, 36.0), false, alt)], alt);
+    h.frame_with_modifiers(vec![], egui::Modifiers::default());
+    h.settle();
+
+    let height = plate_height(&h);
+    let ctrl = egui::Modifiers::COMMAND;
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip)], ctrl);
+    h.frame_with_modifiers(vec![button(grip, true, ctrl)], ctrl);
+    let end = grip - egui::vec2(0.0, 37.0);
+    for k in 1..=4 {
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 9.25 * k as f32))], ctrl);
+    }
+    assert!(crate::feature_dims::dragging(), "Ctrl/Cmd takes the arrowhead");
+    h.frame_with_modifiers(vec![button(end, false, ctrl)], ctrl);
+    h.frame_with_modifiers(vec![], egui::Modifiers::default());
+    h.settle();
+    let free = plate_height(&h);
+    assert!(free > height, "the drag up raised the plate: {height} to {free}");
+    assert!((free / 5.0 - (free / 5.0).round()).abs() > 1e-3, "free of the 5 mm step: {free}");
+}
+
+/// An edge picked shows the dimensions of the feature that cut it: a hole's rim, between the
+/// plate's top and the hole's wall, shows the hole's values, not the plate's.
+#[test]
+fn a_click_on_an_edge_shows_the_feature_that_cut_it() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.settle();
+    let st = crate::open_meshing::still_world(&h.app);
+    let body = st.bodies.first().unwrap();
+    let names = solidcraft_engine::doc::naming::edge_names(body);
+    // The rim: an edge whose faces are the plate's and the hole's.
+    let made = |name: &str| name.split('|').filter_map(solidcraft_engine::doc::persistent_name::made_by).collect::<Vec<_>>();
+    let rim = names
+        .iter()
+        .position(|n| {
+            let m = made(n);
+            m.contains(&hole) && m.iter().any(|f| *f != hole)
+        })
+        .expect("the hole's rim");
+    let edge = solidcraft_engine::Sel::Edge { body: body.name.clone(), index: rim, point: cad_values::Vec3::new(34.0, 20.0, 10.0) };
+    drop(st);
+    crate::feature_dims::clicked(&mut h.app, Some(&edge), None);
+    assert_eq!(h.app.viewport.edit_feature, Some(hole), "the hole's values, not the plate's");
+    let labels: Vec<_> = crate::feature_dims::inputs(&h.app, hole).iter().map(|v| v.label).collect();
+    assert_eq!(labels, ["Depth"], "of a hole's many values only its depth shows");
+
+    // A through-all hole has no depth: it shows nothing.
+    let through = h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 5, "name": "Through"})).unwrap()["feature"].as_u64().unwrap();
+    h.settle();
+    assert!(crate::feature_dims::inputs(&h.app, through).is_empty(), "{:?}", crate::feature_dims::inputs(&h.app, through));
+}
+
+/// In an assembly a click on a component's face picks it and shows no dimensions: there a click
+/// picks parts to move and join. With the component active, a click on its face shows them.
+#[test]
+fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    for (name, x) in [("Plate", 0), ("Block", 80)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    assert!(solidcraft_engine::doc::drawing::template::is_assembly(&h.app.session.doc));
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert!(!h.app.session.selection.is_empty(), "the click picks");
+    assert_eq!(h.app.viewport.edit_feature, None, "and shows no dimensions");
+
+    h.app.run("component.activate", json!({"component": "Plate"})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert!(h.app.viewport.edit_feature.is_some(), "a face of the active part shows its box's values");
+    h.step(&json!({"click":{"world":[90.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a face of another component does not");
+
+    // A body of the design itself, while no component is active: the top level is the active
+    // part, so its face shows its values; a component's face still does not.
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "name": "Base"})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[50.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    let at = h.at(&json!({"world": [50.0, 10.0, 10.0]}));
+    assert!(
+        h.app.viewport.edit_feature.is_some(),
+        "a face of the design's own body shows its values: selection {:?}, active {}, at {at:?}",
+        h.app.session.selection,
+        h.app.session.active_component,
+    );
+    h.step(&json!({"click":{"world":[90.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a component's face does not");
+}
+
+/// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
+/// arrowhead to drag, which would replace the parameter with a number.
+#[test]
+fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.run("parameters.add", json!({"name":"depth","expression":"6 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 6.0);
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for an expression");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the value still shows");
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing());
+    crate::feature_dims::set_text("depth + 1");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 7.0, "an expression is kept as typed");
+}
+
+/// A fillet has no sketch, but Edit Dimensions on it lists its radius by the edge it rounds, and
+/// a typed value changes it, one undo step.
+#[test]
+fn edit_dimensions_on_a_fillet_lists_its_radius_to_type() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges":[[20,10,20]],"radius":2})).unwrap()["feature"].as_u64().unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    let items = crate::timeline::feature_items(&h.app, fillet);
+    edit_dimensions(&mut h, &items);
+    let radius = crate::feature_dims::inputs(&h.app, fillet).into_iter().find(|v| v.label == "Radius").expect("the fillet has a Radius").name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{radius}")).is_none(), "no line to drag along");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{radius}")).expect("the radius is listed by its edge");
+    let volume = |h: &Harness| h.app.session.world_state().unwrap().body("Block").unwrap().volume().unwrap();
+    let before = volume(&h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing());
+    crate::feature_dims::set_text("4");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    // A round of radius r along a 20 mm edge takes (1 - π/4) r² × 20 off the block.
+    let cut = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 20.0;
+    let after = volume(&h);
+    assert!(((before - after) - (cut(4.0) - cut(2.0))).abs() < 1e-6, "radius 2 to 4: {before} to {after}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
 /// A sketch seen nearly edge-on, with one of its directions pointing at the eye, keeps its
 /// dimensions near the sketch: shown on a finished sketch (Show Dimensions) and on the sketch
 /// being edited. The text sizes in millimetres came from that foreshortened direction alone, so
@@ -3036,6 +3676,7 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     for (picks, typed, centre) in [(vec![[30., 20.], [0., 3.]], "40 mm", [40., 20.]), (vec![[30., 20.], [3., 0.]], "12 mm", [30., 12.])] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.circle.center", json!({"center":[30,20],"radius":5})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
@@ -3065,6 +3706,7 @@ fn a_line_is_dimensioned_against_the_sketch_x_axis() {
     for (picks, typed) in [(vec![[5., 5.], [3., 0.]], "30 deg"), (vec![[20., 20.], [3., 0.]], "12 mm")] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[0,0],[20,20]]})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
@@ -3881,6 +4523,17 @@ fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chi
     h.frames(2);
     assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on a circle");
     assert!(no_viewport_chip(&h));
+    // With a line's end picked too, the dimension runs from that point to the circle's edge: the
+    // row is back, and Horizontal measures along x, 68 − 30 = 38 to the clicked far edge.
+    h.step(&json!({"click": {"sketch": [30.0, 20.0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "row shows for a point and a circle");
+    choose_orientation(&mut h, "horizontal");
+    let kind = crate::dim_view::draft_preview().map(|(_, c, _)| c.kind);
+    assert!(
+        matches!(kind, Some(solidcraft_engine::sketch::ConstraintKind::PointCircleDistance { value, far: true, .. }) if (value - 38.0).abs() < 1e-5),
+        "{kind:?}"
+    );
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();

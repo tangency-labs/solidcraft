@@ -13,7 +13,7 @@
         "b": "l1"
       }
     },
-    "field": ".a<SketchOperand>.edge",
+    "field": ".a<ParallelOperand>.edge",
     "read": {
       "path": "dof",
       "query": {
@@ -101,7 +101,7 @@
         "b": "l1"
       }
     },
-    "field": ".a<SketchOperand>.vertex",
+    "field": ".a<ParallelOperand>.vertex",
     "note": "the projected vertex is a point (p1), and this constraint wants a curve (or a curve end); a vertex operand cannot be exercised in a valid call",
     "read": {
       "path": "dof",

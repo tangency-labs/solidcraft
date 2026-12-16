@@ -1655,6 +1655,7 @@ fn circular_quantity_keeps_its_expression_when_reopened_and_follows_parameter_ch
 fn mirror_origin_axis_picks_use_the_same_reference_as_symmetry() {
     for (plane, name, expected) in [("XY", "X", "x"), ("XY", "Y", "y"), ("XZ", "Z", "y"), ("YZ", "Y", "x")] {
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":plane})).unwrap();
         h.app.run("sketch.line", json!({"points":[[10,3],[15,8]],"ids":["source"]})).unwrap();
         h.step(&json!({"start":"sketch.mirror"})).unwrap();
@@ -2190,6 +2191,7 @@ fn starting_a_drawing_tool_closes_the_open_sketch_window() {
 #[test]
 fn rectangular_pattern_direction_picks_never_fall_into_entities() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     // Closed rectangle straddling the Y axis, with a straight line on y = 0 and a straight right
     // edge at x = 15, plus an arc ending on that right edge and a circle on the left to pattern.

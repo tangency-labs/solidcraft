@@ -471,19 +471,15 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
     let active = state.map(|s| s.handle).or(hovered);
     let hot = |h: Handle| active == Some(h);
-    // Draw resting handles first so a hovered or active handle always sits crisply on top.
+    // Draw all resting handles first so a hovered or active handle always sits crisply on top.
     for pass in [false, true] {
         for (i, pts) in sh.rings.iter().filter(|(i, _)| hot(Handle::Ring(*i)) == pass) {
             painter.add(Shape::line(pts.clone(), ring_stroke(&tk, *i, pass)));
         }
-    }
-    for pass in [false, true] {
         for (i, q) in sh.planes.iter().filter(|(i, _)| hot(Handle::Plane(*i)) == pass) {
             let (fill, stroke) = plane_paint(&tk, *i, pass);
             painter.extend(projected_polygon(q, fill, stroke));
         }
-    }
-    for pass in [false, true] {
         for (i, a, b, _) in sh.arrows.iter().filter(|(i, ..)| hot(Handle::Axis(*i)) == pass) {
             let stroke = axis_stroke(&tk, *i, pass);
             if scale {

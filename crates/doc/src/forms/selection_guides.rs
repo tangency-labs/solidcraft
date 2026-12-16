@@ -21,6 +21,7 @@ pub struct NativeGuides {
     pub edges: Vec<NativeGuide>,
 }
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Native holds a whole body; the guides are built once per edit
 pub enum SelectionGuides {
     Subdivision(Vec<EdgeCurve>),
     /// Boxed: a body and its routes are much larger than the other guides.
@@ -67,7 +68,7 @@ impl SelectionGuides {
             Self::Native(native) => {
                 let inverse = crate::mat_inverse(&old.matrix()).ok_or_else(|| DocError::Invalid("invalid native guide placement".into()))?;
                 let matrix = crate::mat_mul(&new.matrix(), &inverse);
-                if solidcraft_kernel::services::Rigid::of_matrix(&matrix).is_none() {
+                if !solidcraft_kernel::form_maths::is_rigid_placement(&matrix) {
                     return Err(DocError::Invalid("exact native guide placement requires the topology-preserving rigid path".into()));
                 }
                 let body = kernel::transform_matrix(&native.body, matrix)?;
@@ -83,9 +84,7 @@ impl SelectionGuides {
 fn station(body: &kernel::Body, piece: &kernel::DisplayGuide, first: bool) -> Result<Vec3> {
     let point = if first { piece.points.first() } else { piece.points.last() }.ok_or_else(|| DocError::Invalid("empty native guide piece".into()))?;
     match *point {
-        kernel::DisplayGuidePoint::Surface(uv) => {
-            Ok(solidcraft_geom::tess::from_kernel(kernel::face_geometry(body, piece.face as usize)?.surface.eval(uv[0], uv[1]).0))
-        }
+        kernel::DisplayGuidePoint::Surface(uv) => Ok(kernel::face_geometry(body, piece.face as usize)?.surface.eval(uv[0], uv[1]).0),
         kernel::DisplayGuidePoint::Edge { edge, parameter } => {
             let ends = body.topology().edge_vertices(edge as usize);
             let edge = body.edge_exact(edge as usize).ok_or_else(|| DocError::Invalid("missing intrinsic native guide edge".into()))?;

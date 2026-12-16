@@ -14,6 +14,7 @@ use crate::browser::CanvasPointDrag;
 use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex, mpsc};
@@ -641,7 +642,7 @@ fn update_overlay(ctx: &egui::Context, panel: &crate::browser::CanvasPanel, cach
 }
 
 /// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
-pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::GpuImage> {
+pub(crate) fn trace_overlay(app: &SolveApp, canvas: ObjectId) -> Option<crate::gpu::GpuImage> {
     let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.canvas == canvas && !p.points.is_empty())?;
     let c = app.session.doc.canvases.iter().find(|c| c.id == canvas && c.visible && c.opacity > 0.0)?;
     let mut cache = panel.trace_state.preview.lock().ok()?;
@@ -979,7 +980,7 @@ fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
     panel.trace_state.tolerances.fill(panel.tolerance);
 }
 
-fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: ObjectId) -> Value {
     sync_trace_regions(panel);
     store_shared_tolerance(panel);
     let regions: Vec<_> =
@@ -1470,6 +1471,24 @@ pub(crate) fn hit_point(app: &SolveApp, proj: &Proj, screen: Pos2) -> Option<u8>
     hit_point_in(panel, &plane, proj, screen)
 }
 
+fn current_drag_view(app: &SolveApp) -> u64 {
+    app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+}
+
+/// Whether Point A or Point B is currently being dragged in `view` (#23210).
+pub(crate) fn dragging_in(app: &SolveApp, view: u64) -> bool {
+    app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points() && p.drag.is_some_and(|d| d.view == view))
+}
+
+/// Drop an active point drag if its owning model view is no longer an open Model view.
+pub(crate) fn drag_end_if_view_gone(app: &mut SolveApp) -> bool {
+    let Some(drag) = app.tree.canvas_panel.as_ref().and_then(|p| p.drag) else { return false };
+    let gone = !crate::view_windows::layout_views(app)
+        .iter()
+        .any(|(_, v)| v.id == drag.view && !matches!(v.kind, solidcraft_views::ViewKind::Sheet | solidcraft_views::ViewKind::Render));
+    gone && drag_end(app)
+}
+
 /// Whether Point A or Point B is currently being dragged in the viewport (#23210).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points() && p.drag.is_some())
@@ -1498,20 +1517,22 @@ pub(crate) fn drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
         return false;
     };
     let origin = if point == 0 { panel.a } else { panel.b };
-    panel.drag = Some(CanvasPointDrag { point, offset: [at.x - origin[0], at.y - origin[1]] });
+    let view = current_drag_view(app);
+    panel.drag = Some(CanvasPointDrag { view, point, offset: [at.x - origin[0], at.y - origin[1]] });
     app.tree.canvas_panel = Some(panel);
     true
 }
 
 /// Move the actively dragged Point A or Point B smoothly on the canvas plane (#23210).
 pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, screen: Pos2) -> bool {
+    let view = current_drag_view(app);
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
     if !panel.picks_points() {
         return false;
     }
-    let Some(drag) = panel.drag else {
+    let Some(drag) = panel.drag.filter(|d| d.view == view) else {
         return false;
     };
     let Some(plane) = canvas_plane(app, &panel) else {
@@ -1535,10 +1556,20 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, screen: Pos2) -> bool {
 
 /// Finish dragging Point A or Point B, committing its current coordinates (#23210).
 pub(crate) fn drag_end(app: &mut SolveApp) -> bool {
-    let Some(panel) = app.tree.canvas_panel.as_mut() else {
+    let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
-    panel.drag.take().is_some()
+    let Some(drag) = panel.drag.take() else {
+        return false;
+    };
+    if panel.straighten && drag.point == 1 {
+        panel.next = 0;
+        panel.picked_both = true;
+        let status = hint_text(&panel);
+        app.set_status(status, false);
+    }
+    app.tree.canvas_panel = Some(panel);
+    true
 }
 
 /// Formatted live distance between Point A and Point B in document units.
@@ -1673,7 +1704,9 @@ mod tests {
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
-    fn canvas(h: &mut crate::scenario::Harness) -> u64 {
+    use super::ObjectId;
+
+    fn canvas(h: &mut crate::scenario::Harness) -> ObjectId {
         let mut image = image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]));
         for (cx, cy, color) in [(100, 100, [200, 0, 0, 255]), (300, 100, [0, 0, 200, 255]), (200, 50, [0, 200, 0, 255])] {
             for y in cy - 10..=cy + 10 {
@@ -1685,13 +1718,13 @@ mod tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let data = crate::scenario::image_file(png.get_ref());
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap()
     }
 
     #[test]
     fn trace_preview_updates_keep_the_following_controls_in_place() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[1.0, 1.0]];
         panel.trace_state.tolerances = vec![20.0];
         super::activate(&mut panel, 0);
@@ -1713,7 +1746,7 @@ mod tests {
     #[test]
     fn trace_list_grows_then_scrolls_without_widening_or_staggering_actions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         let mut heights = Vec::new();
         for count in [3, 4, 5, 20] {
             panel.points = vec![[1.0, 1.0]; count];
@@ -1782,7 +1815,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "fr".into();
         let _language = h.app.prepare_text(&h.ctx);
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 0);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::NIL);
         panel.points = vec![[0.0, 0.0]; 5];
         panel.trace_state.tolerances = vec![20.0; 5];
         let mut baseline: Option<egui::Rect> = None;
@@ -1984,7 +2017,7 @@ mod tests {
         let images = crate::ref_images::gpu_images(&h.app);
         assert_eq!(images.len(), 4, "each occurrence needs its picture followed by its overlay");
         for pair in images.as_chunks::<2>().0 {
-            assert_eq!(pair[0].id, c.id);
+            assert_eq!(pair[0].id, crate::ref_images::gpu_key(c.id));
             assert_eq!(pair[1].id, u64::MAX);
             assert_eq!(pair[0].corners, pair[1].corners);
         }
@@ -2092,7 +2125,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         panel.picked_both = true;
         super::sync_trace_regions(&mut panel);
@@ -2121,12 +2154,12 @@ mod tests {
     #[test]
     fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         panel.trace_state.tolerances = vec![8.0, 25.0];
         panel.trace_state.active = Some(1);
         panel.tolerance = 40.0;
-        let params = super::trace_params(&mut panel, 7);
+        let params = super::trace_params(&mut panel, ObjectId::numbered(7));
         assert_eq!(
             params,
             json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
@@ -2143,7 +2176,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         super::sync_trace_regions(&mut panel);
         panel.tolerance = f64::NAN;
@@ -2626,7 +2659,7 @@ mod tests {
     #[test]
     fn canvas_trace_preserves_the_512_px_default() {
         let h = crate::scenario::Harness::new();
-        let panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         assert_eq!(panel.trace_state.resolution, super::PreparedTrace::DEFAULT_RESOLUTION);
         assert_eq!(super::PreparedTrace::DEFAULT_RESOLUTION, 512);
     }
@@ -2634,7 +2667,7 @@ mod tests {
     #[test]
     fn removing_regions_keeps_other_tolerances_and_reselects_the_nearest_row() {
         let h = crate::scenario::Harness::new();
-        let mut p = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut p = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         p.points = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
         p.tolerance = 35.0;
         p.trace_state.tolerances = vec![35.0; 3];
@@ -3128,7 +3161,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_accelerates_then_immediately_returns_to_fine_steps() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];
@@ -3166,7 +3199,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_steps_hundredths_for_all_selected_regions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];
@@ -3190,5 +3223,137 @@ mod tests {
         assert_eq!(panel.tolerance, 100.0);
         super::step_tolerance(&mut panel, -10000.0);
         assert_eq!(panel.tolerance, 0.0);
+    }
+
+    #[test]
+    fn straighten_drag_of_b_finishes_waiting_and_two_view_drag_keeps_owning_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(&h.app, id));
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2 - 1e-6;
+        h.app.cam.distance = 200.0;
+        h.frames(4);
+
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let plane = super::canvas_plane(&h.app, h.app.tree.canvas_panel.as_ref().unwrap()).unwrap();
+        let screen_a = proj.to_screen(plane.to_world(solidcraft_kernel::api::Vec2::new(-10.0, 0.0))).unwrap();
+        assert!(super::click(&mut h.app, &proj, screen_a, false, false));
+        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().next, 1);
+
+        // Dragging Point B finishes waiting for B (`next = 0`, `picked_both = true`).
+        let panel_b = h.app.tree.canvas_panel.as_ref().unwrap().b;
+        let screen_b = proj.to_screen(plane.to_world(solidcraft_kernel::api::Vec2::new(panel_b[0], panel_b[1]))).unwrap();
+        h.app.viewport.compass_view = Some(101);
+        assert!(super::drag_start(&mut h.app, &proj, screen_b));
+
+        // Another view drawn first does not overwrite the drag or steal release.
+        h.app.viewport.compass_view = Some(202);
+        assert!(!super::dragging_in(&h.app, 202));
+        let other_pos = screen_b + egui::vec2(30.0, -25.0);
+        assert!(!super::drag_to(&mut h.app, &proj, other_pos));
+        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().b, panel_b);
+
+        // Owning view continues and finishes the drag cleanly.
+        h.app.viewport.compass_view = Some(101);
+        assert!(super::dragging_in(&h.app, 101));
+        assert!(super::drag_to(&mut h.app, &proj, other_pos));
+        assert!(super::drag_end(&mut h.app));
+        let updated = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_ne!(updated.b, panel_b);
+        assert_eq!(updated.next, 0);
+        assert!(updated.picked_both);
+
+        // Re-dragging Point A while `next == 1` keeps waiting on B.
+        h.app.tree.canvas_panel.as_mut().unwrap().next = 1;
+        h.app.tree.canvas_panel.as_mut().unwrap().picked_both = false;
+        let cur_a = h.app.tree.canvas_panel.as_ref().unwrap().a;
+        let screen_a_cur = proj.to_screen(plane.to_world(solidcraft_kernel::api::Vec2::new(cur_a[0], cur_a[1]))).unwrap();
+        assert!(super::drag_start(&mut h.app, &proj, screen_a_cur));
+        assert!(super::drag_end(&mut h.app));
+        let after_a = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(after_a.next, 1);
+        assert!(!after_a.picked_both);
+    }
+
+    #[test]
+    fn quiet_motion_stops_over_canvas_drag_point() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2 - 1e-6;
+        h.app.cam.distance = 200.0;
+        h.frames(4);
+
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let plane = super::canvas_plane(&h.app, h.app.tree.canvas_panel.as_ref().unwrap()).unwrap();
+        let a = h.app.tree.canvas_panel.as_ref().unwrap().a;
+        let on_a = proj.to_screen(plane.to_world(solidcraft_kernel::api::Vec2::new(a[0], a[1]))).unwrap();
+        let off = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+        assert!(super::hit_point(&h.app, &proj, off).is_none());
+        h.frame_with(vec![egui::Event::PointerMoved(off)]);
+        h.frames(2);
+        assert!(h.app.viewport.quiet_motion.is_some());
+        assert!(!crate::viewport::follow_pointer_without_frame(&mut h.app, &h.ctx, on_a), "pointer over Point A must draw a frame");
+        assert!(crate::viewport::follow_pointer_without_frame(&mut h.app, &h.ctx, off + egui::vec2(4.0, 4.0)));
+    }
+
+    #[test]
+    fn two_model_views_calibrate_drag_uses_owning_view_projection_without_affecting_b() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2 - 0.15;
+        h.app.cam.distance = 200.0;
+        let v1 = h.app.docs.views.active().id;
+        let cam1 = h.app.cam;
+        h.app.docs.views.set_spec(v1, solidcraft_viewport::ViewSpec::new(cam1));
+        let v2 = crate::documents::view_duplicate(&mut h.app, v1).unwrap();
+        crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+        let mut cam2 = cam1;
+        cam2.yaw = 0.75;
+        cam2.pitch = 1.05;
+        assert!(crate::documents::focus_view(&mut h.app, v1));
+        h.app.docs.views.set_spec(v2, solidcraft_viewport::ViewSpec::new(cam2));
+        h.frames(4);
+
+        let drag_via_viewport = |h: &mut crate::scenario::Harness, target_view: u64, rect: egui::Rect, delta: egui::Vec2| {
+            let proj = crate::documents::with_view_look(&mut h.app, target_view, |app| crate::viewport::projection(app, rect));
+            let panel = h.app.tree.canvas_panel.as_ref().unwrap().clone();
+            let plane = super::canvas_plane(&h.app, &panel).unwrap();
+            let start = proj.to_screen(plane.to_world(solidcraft_kernel::api::Vec2::new(panel.a[0], panel.a[1]))).unwrap();
+            let end = start + delta;
+            let want = super::on_plane(&plane, &proj, end).unwrap();
+            let orig_b = panel.b;
+            let press =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(start), press(start, true)]);
+            h.frame_with(vec![egui::Event::PointerMoved(start + delta * 0.5)]);
+            h.frame_with(vec![egui::Event::PointerMoved(end), press(end, false)]);
+            h.frames(2);
+            let updated = h.app.tree.canvas_panel.as_ref().unwrap();
+            let dist = (updated.a[0] - want.x).det_hypot(updated.a[1] - want.y);
+            assert!(dist < 0.75, "view {target_view} expected a≈({:.2}, {:.2}), got {:?} (err={dist:.3} mm)", want.x, want.y, updated.a);
+            assert_eq!(updated.b, orig_b, "dragging A in view {target_view} must leave B unchanged");
+        };
+
+        // 1. Active ground view (`v1`).
+        let rect1 = h.app.viewport.rect.unwrap();
+        drag_via_viewport(&mut h, v1, rect1, egui::vec2(24.0, -18.0));
+
+        // 2. Non-active card view (`v2`), rendered before `v1` while `v1` is still focused.
+        assert!(crate::documents::focus_view(&mut h.app, v1));
+        h.frames(2);
+        let rect2 = h.app.viewport.cards.iter().find(|(vid, _)| *vid == v2).expect("card view v2 present").1;
+        drag_via_viewport(&mut h, v2, rect2, egui::vec2(-20.0, 16.0));
     }
 }
