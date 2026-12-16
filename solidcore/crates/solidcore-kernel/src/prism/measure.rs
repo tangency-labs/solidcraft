@@ -1891,7 +1891,9 @@ mod tests {
             area: Interval::enclosing(277.25 * PI / 4.0, 1e-8).unwrap(),
         };
         for outer in [planar, radial] {
-            assert!(separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_some());
+            assert!(
+                separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_some()
+            );
             for (center, radius, accepted) in [
                 (p(5.0, 1.5), 1.0, true),
                 (p(5.0, 1.5), 30.0, false),
