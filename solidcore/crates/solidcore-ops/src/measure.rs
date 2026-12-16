@@ -31,13 +31,14 @@ use solidcore::query::api_queries::{
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
+use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::normal_angle_interval;
+use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
 };
+use solidcore::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
@@ -108,6 +109,17 @@ fn centroidal_properties(
         store: &store,
         key_of: &|_| ObjectKey(0),
     })
+}
+
+/// A circular edge with its axis out of the body ([`Body::rim_circle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    /// The circle's centre.
+    pub center: [f64; 3],
+    /// The unit axis of the circle, pointing out of the body the edge bounds.
+    pub axis: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
 }
 
 /// A planar face square to a direction ([`Body::face_square_level`]).
@@ -1072,6 +1084,25 @@ impl Body {
         Ok((lo, hi))
     }
 
+    /// A box around the whole body for culling rays, with no extremum solved: [`Body::loose_bounds`]
+    /// widened by the surface box of each face that is linear in one direction
+    /// (`solidcore::query::api_queries::brep_ray_box`), so it also holds such a face where it
+    /// bulges between interior knots, which the loose box holds only by the face's edges.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn ray_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("ray_bounds", self, |k, b| {
+            solidcore::query::api_queries::brep_ray_box(k, b)
+        })?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
     /// Which way a closed shell faces, told by a ray: `Some(true)` where the first face a ray
     /// from outside [`Body::loose_bounds`] meets, inside the face (not at an edge or a vertex)
     /// and clear of grazing it (`|n . d|` above `1e-3` past the normal's bound), faces against
@@ -1298,6 +1329,22 @@ impl Body {
     pub fn check_solid(&self) -> Result<()> {
         measure_body("check_solid", self, |k, b| {
             Ok(match outward_solid_failure(k, b)? {
+                None => Ok(()),
+                Some(test) => Err(Error::NotSolidBecause(test)),
+            })
+        })?
+    }
+
+    /// [`Body::check_solid`] with kinks allowed: a face or edge kinked at a knot of its spline
+    /// passes, as a control-point edit makes one
+    /// (`solidcore::topology::brep::solid_allowing_kinks_failure`, by the checks' typed codes);
+    /// every other test, `AssertValid`'s other findings among them, is the same.
+    ///
+    /// # Errors
+    /// [`Error::NotSolidBecause`]; the kernel's error from the tests.
+    pub fn check_solid_allowing_kinks(&self) -> Result<()> {
+        measure_body("check_solid_allowing_kinks", self, |k, b| {
+            Ok(match solid_allowing_kinks_failure(k, b)? {
                 None => Ok(()),
                 Some(test) => Err(Error::NotSolidBecause(test)),
             })
@@ -2067,6 +2114,40 @@ impl Body {
         })
     }
 
+    /// The faces among `among` (record indices) flush with record face `face`: on one plane with
+    /// it within the larger of the body's and the kernel's zone tolerance inside the body's loose
+    /// box, their outward sides the same way round
+    /// (`solidcore::query::faces_continue::planes_flush`), with or without an edge between them.
+    /// `face` itself and a face that is not flat are never among them. The pieces of a plate's
+    /// face that a notch or a slot splits apart (#24180 W19).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error.
+    pub fn faces_flush_with(
+        &self,
+        order: &Order,
+        face: usize,
+        among: &[usize],
+    ) -> Result<Vec<usize>> {
+        use solidcore::query::faces_continue::{planes_flush, Continues};
+        let f = order::face(order, face)?;
+        let ids = among
+            .iter()
+            .map(|&g| order::face(order, g).map(|id| (g, id)))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("faces_flush_with", self, |k, b| {
+            let region = brep_bounding_box(k, b, false)?;
+            let tol = zone_tol3d(k, solidcore::geom::tol::USE_DEFAULT).max(b.tolerance());
+            let mut flush = Vec::new();
+            for &(g, id) in &ids {
+                if id != f && planes_flush(b, f, id, tol, &region)? == Continues::Proved {
+                    flush.push(g);
+                }
+            }
+            Ok(flush)
+        })
+    }
+
     /// The loops of record face `face`, each as the record edges it runs along (through `order`),
     /// in the order the loop runs: the loops as the kernel lists them on the face's primary use,
     /// the outer loop first and then the holes. An edge a loop runs along twice (a seam) is
@@ -2679,6 +2760,110 @@ impl Body {
         })?
     }
 
+    /// [`Body::face_normal_angle_interval`] that also bounds a face on a ring torus by the
+    /// heights of its points over the torus's major circle
+    /// ([`solidcore::query::face_normal_angle::normal_angle_interval_on_rounds`]): a round that
+    /// runs a whole turn, on which the other proves nothing. Its own entry, so what reads the
+    /// other (a weld's footprint, an extrude to the next face) does not change.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub fn face_normal_angle_interval_on_rounds(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_rounds", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// The circular record edge (through `order`) point `p` picks, of the edges listed in
+    /// `among` (every edge when it is empty), with its distance: the edge whose circle
+    /// ([`circle_edge::edge_circle`]) is nearest `p` within `tolerance`, measured to the edge
+    /// (`edge_closest_point`) or to the circle's centre (`point_distance`), whichever is nearer,
+    /// so a pick on a rim or at its centre takes it. The first of equally near edges; `None`
+    /// when no circular edge is within `tolerance`.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges, or a coordinate or a tolerance that is
+    /// not finite; the kernel's error.
+    pub fn circle_edge_at(
+        &self,
+        order: &Order,
+        p: [f64; 3],
+        tolerance: f64,
+        among: &[usize],
+    ) -> Result<Option<(usize, f64)>> {
+        let at = point(p)?;
+        if !tolerance.is_finite() {
+            return Err(Error::Argument);
+        }
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let among = if among.is_empty() { &all[..] } else { among };
+        let edges = among
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("circle_edge_at", self, |k, b| {
+            let mut best: Option<(usize, f64)> = None;
+            for (i, e) in edges {
+                let Some(c) = circle_edge::edge_circle(k, b, e)? else {
+                    continue;
+                };
+                let to_centre = q::point_distance(at, c.center)?.value;
+                let d = match answer(q::edge_closest_point(k, b, e, at))? {
+                    Some(on) if on.closest.distance < to_centre => on.closest.distance,
+                    _ => to_centre,
+                };
+                if d <= tolerance && best.is_none_or(|(_, x)| d < x) {
+                    best = Some((i, d));
+                }
+            }
+            Ok(best)
+        })
+    }
+
+    /// Record edge `edge`'s circle ([`circle_edge::edge_circle`]) with its axis pointing out of
+    /// the body ([`circle_edge::axis_out_of_material`], from the outward normals of the faces
+    /// along the edge at its middle, [`Body::face_normal_at_edge`]): out of a hole's or a
+    /// boss's cap. `None` for an edge that is no circle, and for a circle between two faces
+    /// that lean neither way along its axis (two walls).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges; those of
+    /// [`Body::face_normal_at_edge`]; the kernel's error.
+    pub fn rim_circle(&self, order: &Order, edge: usize) -> Result<Option<RimCircle>> {
+        let e = order::edge(order, edge)?;
+        with_body("rim_circle", self, |k, b| {
+            let Some(c) = circle_edge::edge_circle(k, b, e)? else {
+                return Ok(Ok(None));
+            };
+            let mut normals = Vec::new();
+            for f in edge::faces(b, e, None)? {
+                let fu = match outer_faceuse(b, f)? {
+                    Ok(fu) => fu,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let n = face_normal_at_edge(k, b, e, f, fu)?;
+                normals.push((n.normal.value, n.normal.bound));
+            }
+            let axis = circle_edge::axis_out_of_material(c.axis, &normals)?;
+            Ok(Ok(axis.map(|axis| RimCircle {
+                center: array(c.center),
+                axis: array(axis),
+                radius: c.radius,
+            })))
+        })?
+    }
+
     /// What record face `face` gives towards the direction a set of faces runs straight along
     /// ([`straight_direction`]), with its band for the zone tolerance `zone`: its plane's normal,
     /// its cylinder's axis, or neither ([`solidcore::prism::measure::face_run`]). A unit `d`
@@ -2919,6 +3104,21 @@ impl Body {
                 out.push(p);
             }
             Ok(Ok(out))
+        })?
+    }
+
+    /// Points strictly inside this solid's material, at most one under each face, from at most
+    /// `max` faces spread over its face list (the kernel's
+    /// [`solidcore::query::api_queries::material_points`]). They lie in the walls of a hollow
+    /// body too, where points from its box fall in the hole.
+    ///
+    /// # Errors
+    /// The kernel's error (a body without faces, cancellation, an unported step); the body is
+    /// rolled back on error, refusal, cancel or panic.
+    pub fn material_points(&self, max: usize) -> Result<Vec<[f64; 3]>> {
+        with_body("material_points", self, |k, b| {
+            let points = q::material_points(k, b, max)?;
+            Ok(Ok(points.into_iter().map(array).collect()))
         })?
     }
 }
@@ -4081,6 +4281,64 @@ pub(crate) mod tests {
         ));
         assert_eq!(located[2], Ok(Located::OnBoundary));
         assert_eq!(located[3], Err(LocateFailure::NotFinite));
+    }
+
+    /// A 20 x 20 x 10 block with a hole r 3 through it at (6, 6) and a boss r 2, 5 high, on its
+    /// top at (14, 14): a pick on a rim or at its centre takes that rim, and its axis points out
+    /// of the block's top or bottom there (up at the hole's top and on the boss's top, down at
+    /// the hole's bottom); a point far from every circle, or a box's edge, takes none.
+    #[test]
+    fn a_rim_is_picked_on_it_or_at_its_centre_and_points_out_of_its_cap() {
+        all_fixes();
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        let hole = crate::make_cylinder([6.0, 6.0, -1.0], 3.0, 12.0).unwrap();
+        let boss = crate::make_cylinder([14.0, 14.0, 10.0], 2.0, 5.0).unwrap();
+        let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = kernel_order(&b);
+        let rim = |p: [f64; 3]| {
+            let (e, d) = b.circle_edge_at(&o, p, 0.1, &[]).unwrap().expect("a rim");
+            (b.rim_circle(&o, e).unwrap().expect("faces a way"), d)
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-7);
+        for (pick, centre, up, gap) in [
+            ([9.0, 6.0, 10.0], [6.0, 6.0, 10.0], 1.0, 0.0),
+            ([6.0, 6.0, 10.05], [6.0, 6.0, 10.0], 1.0, 0.05),
+            ([6.0, 3.0, 0.0], [6.0, 6.0, 0.0], -1.0, 0.0),
+            ([14.0, 14.0, 15.0], [14.0, 14.0, 15.0], 1.0, 0.0),
+            ([14.0, 16.0, 10.0], [14.0, 14.0, 10.0], 1.0, 0.0),
+        ] {
+            let (c, d) = rim(pick);
+            assert!(near(c.center, centre), "{pick:?}: {c:?}");
+            assert!(near(c.axis, [0.0, 0.0, up]), "{pick:?}: {c:?}");
+            assert!((d - gap).abs() < 1e-7, "{pick:?}: {d}");
+        }
+        assert_eq!(
+            b.circle_edge_at(&o, [10.0, 0.0, 0.0], 0.1, &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            b.circle_edge_at(&o, [6.0, 6.0, 5.0], 0.1, &[]).unwrap(),
+            None
+        );
+        // among some edges only: the nearer of the hole's two rims to a point on its wall
+        let rims: Vec<usize> = [[9.0, 6.0, 10.0], [9.0, 6.0, 0.0]]
+            .iter()
+            .map(|&p| b.circle_edge_at(&o, p, 0.1, &[]).unwrap().unwrap().0)
+            .collect();
+        let (e, d) = b
+            .circle_edge_at(&o, [9.0, 6.0, 2.0], 100.0, &rims)
+            .unwrap()
+            .unwrap();
+        assert_eq!((e, (d - 2.0).abs() < 1e-7), (rims[1], true));
+        assert_eq!(
+            b.circle_edge_at(&o, [0.0; 3], 0.1, &[o.edges.len()]),
+            Err(Error::Argument)
+        );
     }
 
     /// Two 10 mm cubes and the cube [3, 7]^3 inside the first, its faces turned

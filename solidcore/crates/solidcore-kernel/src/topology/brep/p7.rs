@@ -646,6 +646,13 @@ impl qf2::CurveOnClassifyBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
+    fn growth_is_bounded(&self) -> bool {
+        // The merge glues the two edges one self-intersection curve's two UV preimages
+        // make on the face; their distance is the construction's (the offset surface's)
+        // or the data's own approximation of that curve, which neither edge's tolerance
+        // carries. The bound has no δ to compare it with, as for the blend insertion (§8).
+        false
+    }
     fn merge_context(
         &mut self,
         o: IntersectObject,
@@ -1637,6 +1644,15 @@ fn make_face_with_curves_transfer_impl(
                     let new_start = *at(&new_points, jj)?;
                     let new_end = *at(&new_points, if jj + 1 == nc { 0 } else { jj + 1 })?;
                     let ci = *at(&to_check, jj)?;
+                    // (not upstream, solidcraft#29698) the targets are the curve's start and
+                    // end in loop order, as the gaps above are read: a curve the loop runs
+                    // against has them at its own end and start
+                    let (new_start, new_end) =
+                        if *at(&orientations, index + jj)? == OrientType::Same {
+                            (new_start, new_end)
+                        } else {
+                            (new_end, new_start)
+                        };
                     let Some(Some(curve)) = s3d.get_mut(ci) else {
                         return Err(null("missing curve"));
                     };

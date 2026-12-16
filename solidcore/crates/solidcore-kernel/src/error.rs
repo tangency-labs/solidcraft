@@ -241,6 +241,23 @@ pub enum SolidError {
         reason: &'static str,
     },
 
+    /// Mesh reduction could not certify a triangle as either zero-area or orientable.
+    #[error("mesh.reduce: invalid input: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionTriangleUncertain {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    #[error("mesh.reduce: invalid input: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionBoundarySeal {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+
     /// A source triangle mesh has invalid edge uses after welding and orientation.
     #[error(
         "mesh must be closed and consistently oriented, with two triangles per edge; found {open} open edges, {nonmanifold} non-manifold edges and {inconsistent} inconsistently oriented edges; first invalid edge joins {start:?} and {end:?}"
@@ -1014,6 +1031,12 @@ impl std::error::Error for Failure {
     }
 }
 
+/// What a plane section whose curves do not join into closed loops is called
+/// ([`intersect::IntersectFailure::SectionNotClosed`], sited at the point where the loop stays
+/// open, #25109). Tab and Slot's plate contact refuses with it; solidcore-ops reads it as its own
+/// `SectionOpen`.
+pub const OPEN_SECTION: &str = "a section that does not close";
+
 /// What failed, in solidcore's terms: one variant per subsystem whose errors are
 /// described, plus [`Reason::Failed`] for a stage whose failure is described by a phrase.
 #[derive(Debug, Clone, PartialEq)]
@@ -1467,6 +1490,8 @@ impl SolidError {
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1502,6 +1527,8 @@ impl SolidError {
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1563,6 +1590,8 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1630,7 +1659,8 @@ impl SolidError {
     /// up never becomes a different geometric result; or is a Boolean merge refused for a
     /// tolerance past the kernel's own check
     /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
-    /// may turn into a body the check refuses.
+    /// may turn into a body the check refuses; or is a curve drop that gave up
+    /// ([`SolidError::is_drop_work_limit`]).
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1641,6 +1671,15 @@ impl SolidError {
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
             || self.is_edge_merge_overreach()
+            || self.is_drop_work_limit()
+    }
+
+    /// True for a curve drop that gave up on spans too short for its accuracy test
+    /// ([`OP_DROP_SHORT_SPANS`], #30139): work given up, like a cancellation, so no fallback
+    /// may go on without the curve and build a different result.
+    #[must_use]
+    pub fn is_drop_work_limit(&self) -> bool {
+        matches!(self, Self::NotConverged { operation, .. } if *operation == OP_DROP_SHORT_SPANS)
     }
 
     /// True for a blend certificate that spent its work budget
@@ -1683,6 +1722,8 @@ impl SolidError {
         match self {
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
@@ -1946,6 +1987,8 @@ impl SolidError {
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
             Self::MeshTopology { .. } => "reconstruct mesh",
+            Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. } => "mesh.reduce",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -1965,6 +2008,8 @@ impl SolidError {
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -1997,6 +2042,12 @@ impl SolidError {
 pub fn upstream_status(error: &SolidError) -> Option<i32> {
     error.upstream_status()
 }
+
+/// The operation of [`SolidError::NotConverged`] when a curve drop's trace stops after more
+/// spans shorter than its accuracy test's floor than would cover the curve at that length
+/// (not upstream, #30139). [`SolidError::is_drop_work_limit`] reads it.
+pub const OP_DROP_SHORT_SPANS: &str =
+    "intersect::surface_drop_lib::Surface::drop_curve_base::short_spans";
 
 #[cfg(test)]
 mod tests {

@@ -131,6 +131,10 @@ impl NewerDrawing {
         }
     }
 
+    pub(super) fn has_unread_profile(&self) -> bool {
+        self.fields.iter().any(|(field, _)| field == "drafting_profile")
+    }
+
     /// What to tell the user.
     pub fn notice(&self) -> String {
         format!(
@@ -149,6 +153,16 @@ impl NewerDrawing {
                 let record = Retained::new(value, raw.get(&key).copied());
                 self.fields.push((key, record));
             }
+        }
+
+        // Keep a future profile whole, including fields this version cannot interpret.
+        if let Some(profile) = top.get("drafting_profile")
+            && !profile.is_null()
+            && crate::drafting_profile::DraftingProfile::from_record(profile.clone()).is_err()
+            && let Some(profile) = top.remove("drafting_profile")
+        {
+            self.not_understood.push("drafting profile".into());
+            self.fields.push(("drafting_profile".into(), Retained::new(profile, raw.get("drafting_profile").copied())));
         }
 
         // Accept the older inline image representation too. Keep all image records in the form
@@ -199,6 +213,15 @@ impl NewerDrawing {
         })?;
         plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
             [Some(d.view), d.controls.dimension()]
+        })?;
+        plan.read(value, "centre_marks", "centre mark", super::centre_mark::MAX_CENTRE_MARKS, |m: super::centre_mark::CentreMark| {
+            [Some(m.view), None]
+        })?;
+        plan.read(value, "centre_lines", "centre line", super::centre_line::MAX_CENTRE_LINES, |l: super::centre_line::CentreLine| {
+            [Some(l.view), None]
+        })?;
+        plan.read(value, "centre_circles", "pitch circle", super::centre_circle::MAX_CENTRE_CIRCLES, |c: super::centre_circle::CentreCircle| {
+            [Some(c.view), None]
         })?;
         plan.read(value, image::FILES, "image", image::MAX_IMAGES, |_: ImageFile| [None, None])?;
         plan.read(value, image::PLACED, "placed image", image::MAX_SHEET_IMAGES, |image: SheetImage| [Some(image.sheet), Some(image.image)])?;
@@ -267,6 +290,9 @@ impl NewerDrawing {
         }
         if self.fields.iter().any(|(field, _)| field == "revisions") && !super::no_revisions(&drawing.revisions) {
             return Err(DocError::Invalid("the revision record was saved by a newer SolidCraft. Update SolidCraft to edit it".into()));
+        }
+        if self.has_unread_profile() && drawing.drafting_profile.is_some() {
+            return Err(DocError::Invalid("the drafting profile was saved by a newer SolidCraft; update SolidCraft to edit it".into()));
         }
         for (&path, list) in &self.elements {
             let count = editable_count(drawing, path) + list.held.len();

@@ -78,13 +78,14 @@ pub fn ribbon_pressed(session: &Session, overlay: &StateOverlay, id: &str, secti
 pub fn command_choice_checked(session: &Session, id: &str, params: &Value, current: &Value) -> Option<bool> {
     let key = match id {
         "document.units" => return Some(params.get("units")?.as_str()? == session.doc.units),
+        "assembly.drag_scope" => "scope",
         "browser.opacity" => "percent",
         "layout.apply" => "name",
         "select.filter" | "select.mode" => "mode",
         "view.tool" => "tool",
         "view.visual_style" => "style",
         // The row toggles the setting, so its argument is the next value.
-        "view.ribbon_tabs_only" => return current.as_bool(),
+        "view.ribbon_tabs_only" | "select.dimensions_on_click" => return current.as_bool(),
         _ => return None,
     };
     let choice = params.get(key)?;

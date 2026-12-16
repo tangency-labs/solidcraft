@@ -30,7 +30,7 @@ fn projected_ground_shadow_preserves_gaps_and_display_opacity() {
                 256,
                 tess.then_some(solidcraft_viewport_gpu::SHADER),
                 [0.0; 8],
-                [0.0; 36],
+                [0.0; 44],
             )
         };
         let Some(ellipse) = render("ellipse") else { return };
@@ -61,7 +61,7 @@ fn projected_ground_shadow_preserves_gaps_and_display_opacity() {
             256,
             Some(solidcraft_viewport_gpu::SHADER),
             [0.0; 8],
-            [0.0; 36],
+            [0.0; 44],
         )
         .unwrap()
     };

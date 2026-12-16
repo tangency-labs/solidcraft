@@ -3,7 +3,8 @@
 
 use std::fmt::Write;
 
-use solidcraft_geom::paper::Grid;
+pub use solidcraft_color::SheetLines;
+use solidcraft_geom::paper::{Grid, GridItem, Item, ObjectKind};
 
 use crate::{IoError, Result};
 
@@ -17,7 +18,7 @@ pub use dxf::{DxfReport, paper_dxf};
 pub use pdf::{
     PdfMetadata, PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with, paper_pdf_pages_with_metadata,
 };
-pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png};
+pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png, paper_png_with};
 pub use svg::{SvgReport, paper_svg, paper_svg_on};
 
 /// A coloured paper a sheet can be exported on, besides the default white (#10679). It belongs to
@@ -39,6 +40,141 @@ impl PaperColour {
         match self {
             PaperColour::Blueprint => [0x12, 0x3A, 0x76],
             PaperColour::PrussianBlue => [0x00, 0x31, 0x53],
+        }
+    }
+}
+
+/// What a mark on a sheet draws, for the colour it is drawn in (#18989). The page and every writer
+/// ask [`line_role`], so a kind of line is the same colour wherever it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineRole {
+    /// Visible edges, hatching, borders, the title block, tables, sketches: the sheet's ink.
+    Ink,
+    Hidden,
+    Centre,
+    /// Dimension, extension and leader lines, arrowheads and a balloon's circle.
+    Line,
+    /// The words of dimensions, notes, balloons and view labels.
+    Text,
+}
+
+impl LineRole {
+    /// Its colour: `ink`, or one of `lines` (hidden, centre, line, text: [`SheetLines::all`]'s order).
+    pub fn colour<T: Copy>(self, ink: T, lines: [T; 4]) -> T {
+        let [hidden, centre, line, text] = lines;
+        match self {
+            LineRole::Ink => ink,
+            LineRole::Hidden => hidden,
+            LineRole::Centre => centre,
+            LineRole::Line => line,
+            LineRole::Text => text,
+        }
+    }
+}
+
+/// What [`line_role`] reads of an item: a stroke's number of dash lengths, or what else it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Stroke { dashes: Option<usize> },
+    Fill,
+    Text,
+    Picture,
+}
+
+impl From<&Item> for Shape {
+    fn from(item: &Item) -> Self {
+        match item {
+            Item::Stroke { pattern, .. } => Shape::Stroke { dashes: pattern.as_ref().map(|p| p.lengths_mm.len()) },
+            Item::Fill { .. } => Shape::Fill,
+            Item::Text(_) => Shape::Text,
+            Item::Picture(_) => Shape::Picture,
+        }
+    }
+}
+
+impl From<&GridItem> for Shape {
+    fn from(item: &GridItem) -> Self {
+        match item {
+            GridItem::Stroke { dashes, .. } => Shape::Stroke { dashes: dashes.as_ref().map(|d| d.lengths.len()) },
+            GridItem::Fill { .. } => Shape::Fill,
+            GridItem::Text { .. } => Shape::Text,
+            GridItem::Picture { .. } => Shape::Picture,
+        }
+    }
+}
+
+/// A dashed line's role by its pattern, as ISO 128-20 names the line types: a dash and a gap
+/// (type 02, dashed) is a hidden line; any longer pattern (types 04 and 05, chain) a centre line.
+pub fn dashed_role(lengths: usize) -> LineRole {
+    if lengths == 2 { LineRole::Hidden } else { LineRole::Centre }
+}
+
+/// The role of an item of `shape` in a group of `kind`. Every kind is named, with no catch-all: a
+/// new kind of object chooses its colour here.
+pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
+    match kind {
+        // A view's dashed lines are its hidden lines and its chain lines (centre lines, a flat
+        // pattern's bend lines); the rest is what the view shows.
+        ObjectKind::View => match shape {
+            Shape::Stroke { dashes: Some(lengths) } => dashed_role(lengths),
+            Shape::Stroke { dashes: None } | Shape::Fill | Shape::Text | Shape::Picture => LineRole::Ink,
+        },
+        // Annotation: its lines, leaders and arrowheads, and its words. A feature control frame and
+        // a datum feature symbol are annotations too, painted with the dimensions
+        // ([`ObjectKind::band`]).
+        ObjectKind::Dimension | ObjectKind::Note | ObjectKind::Balloon | ObjectKind::FeatureFrame | ObjectKind::DatumFeature => match shape {
+            Shape::Text => LineRole::Text,
+            Shape::Stroke { .. } | Shape::Fill => LineRole::Line,
+            Shape::Picture => LineRole::Ink,
+        },
+        // Centre marks and centre lines, drawn solid or as chain lines.
+        ObjectKind::CentreMark | ObjectKind::CentreLine => match shape {
+            Shape::Stroke { .. } | Shape::Fill => LineRole::Centre,
+            Shape::Text => LineRole::Text,
+            Shape::Picture => LineRole::Ink,
+        },
+        // A view label's words; a detail view's outline and the rest stay ink.
+        ObjectKind::ViewLabel => match shape {
+            Shape::Text => LineRole::Text,
+            Shape::Stroke { .. } | Shape::Fill | Shape::Picture => LineRole::Ink,
+        },
+        ObjectKind::SheetBorder
+        | ObjectKind::DrawingBorder
+        | ObjectKind::TitleBlock
+        | ObjectKind::PartsList
+        | ObjectKind::RevisionTable
+        | ObjectKind::SheetImage
+        | ObjectKind::RevisionTag
+        | ObjectKind::Sketch
+        | ObjectKind::Provenance
+        | ObjectKind::Fill
+        | ObjectKind::PlacedSymbol => LineRole::Ink,
+    }
+}
+
+/// How a sheet file colours its lines on white paper. On a blue paper, and in a grey or black and
+/// white PNG, every mark is the one ink either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lines {
+    /// Each kind of line in its colour in this set: [`SheetLines::LIGHT`], or a person's own.
+    Kinds(SheetLines),
+    /// Every mark in black.
+    Black,
+}
+
+/// One ink: a file's lines are black unless its kinds of line are asked for (#18991).
+impl Default for Lines {
+    fn default() -> Self {
+        Lines::Black
+    }
+}
+
+impl Lines {
+    /// The colours a writer draws each kind of line in on white paper, or `None` for one ink.
+    fn on_white(self) -> Option<[[u8; 3]; 4]> {
+        match self {
+            Lines::Kinds(set) => Some(set.all()),
+            Lines::Black => None,
         }
     }
 }

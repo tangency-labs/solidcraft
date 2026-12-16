@@ -334,17 +334,18 @@ fn construction_geometry() -> Harness {
     let mut h = Harness::new();
     h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Above"})).unwrap();
     h.app.run("construct.axis.two_points", json!({"a": {"point": [-30, 15, 0]}, "b": {"point": [-30, 15, 20]}, "name": "Post"})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [30, -25, 0]}, "name": "Peg"})).unwrap();
     h.call("ui.view", json!({"view": "iso"}));
     h.app.animate_fit_all();
     h.frames(30);
     h
 }
 
-/// Double-clicking a construction plane or axis in the view opens its editor, as its History
-/// row does; a single click only selects it, and a double-click with Shift is left to the
-/// selection.
+/// Double-clicking a construction plane, axis or point in the view opens its editor, as its
+/// History row does; a single click only selects it, and a double-click with Shift is left to
+/// the selection.
 #[test]
-fn double_clicking_a_construction_plane_or_axis_edits_it() {
+fn double_clicking_a_construction_plane_axis_or_point_edits_it() {
     let mut h = construction_geometry();
     let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
     let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
@@ -373,6 +374,14 @@ fn double_clicking_a_construction_plane_or_axis_edits_it() {
     h.step(&json!({"click": {"world": [-30, 15, 10]}, "double": true})).unwrap();
     h.frames(8);
     assert_eq!(editing(&h), Some(id(&h, "Post")), "the axis's editor opens");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none());
+
+    h.step(&json!({"click": {"world": [30, -25, 0]}, "double": true})).unwrap();
+    h.frames(8);
+    assert_eq!(editing(&h), Some(id(&h, "Peg")), "the point's editor opens");
 }
 
 /// The origin planes have no editor, and with a sketch open, in this view or another, a

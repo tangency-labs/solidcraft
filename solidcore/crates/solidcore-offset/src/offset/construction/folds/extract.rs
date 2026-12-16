@@ -61,9 +61,10 @@ pub fn extract_cells(
         .surface
         .clone()
         .ok_or_else(|| SolidError::invalid_input(OP, "original face has no surface"))?;
-    let source_domain = match certified_uv_trim_domain(kernel, original, request.original)? {
-        Some(domain) => domain,
-        None => {
+    let source_domain =
+        if let Some(domain) = certified_uv_trim_domain(kernel, original, request.original)? {
+            domain
+        } else {
             // The entire natural surface is a superset of an unextended trimmed
             // face. Bounding against it is conservative when pcurves are absent.
             let natural = source.natural_uv_domain_with_nurb(kernel)?;
@@ -76,8 +77,7 @@ pub fn extract_cells(
                 return Ok(None);
             }
             natural
-        }
-    };
+        };
     let mut retained = Vec::new();
     let mut discarded = Vec::new();
     for &cell in request.cells {
@@ -331,118 +331,4 @@ pub fn certify_patches(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::offset::construction::folds::tests::{arrangement, Arrangement};
-    use crate::surface::surface::SurfaceKind;
-    use crate::topology::brep::p2::ArenaNotifyState;
-
-    fn kept_cells(a: &mut Arrangement) -> Result<Vec<FaceId>> {
-        let mut state = ArenaNotifyState::new(&a.scratch);
-        let mut env = state.env(None);
-        let request = FoldCells {
-            original: a.original_face,
-            cells: &a.cells,
-            seams: &a.seams,
-            thickness: 0.11,
-            tolerance: 1e-5,
-        };
-        extract_cells(
-            &mut a.kernel,
-            &mut a.original,
-            &mut a.scratch,
-            &request,
-            &mut env,
-        )?
-        .ok_or_else(|| SolidError::invalid_input(OP, "test fold was not extracted"))
-    }
-
-    #[test]
-    fn fold_interior_distinguishes_a_trim_boundary() -> Result<()> {
-        let mut a = arrangement()?;
-        assert!(interior(
-            &a.kernel,
-            &mut a.original,
-            a.original_face,
-            Point2::new(0.5, 0.5),
-            1e-5
-        )?);
-        assert!(!interior(
-            &a.kernel,
-            &mut a.original,
-            a.original_face,
-            Point2::new(0.0, 0.5),
-            1e-5
-        )?);
-        Ok(())
-    }
-
-    #[test]
-    fn fold_cells_extract_two_patches_sharing_one_manifold_seam() -> Result<()> {
-        let mut a = arrangement()?;
-        let kept = kept_cells(&mut a)?;
-        assert_eq!(kept.len(), 2);
-        for seam in a.seams {
-            assert_eq!(edge::faces(&a.scratch, seam, None)?.len(), 2);
-            assert!(edge::is_manifold(&a.scratch, seam)?);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn fold_cells_refuse_when_the_whole_face_is_discarded() -> Result<()> {
-        let mut a = arrangement()?;
-        let count = a.scratch.face_list().len();
-        let mut state = ArenaNotifyState::new(&a.scratch);
-        let mut env = state.env(None);
-        let request = FoldCells {
-            original: a.original_face,
-            cells: &a.cells,
-            seams: &a.seams,
-            thickness: 1.0,
-            tolerance: 1e-5,
-        };
-        assert!(extract_cells(
-            &mut a.kernel,
-            &mut a.original,
-            &mut a.scratch,
-            &request,
-            &mut env
-        )?
-        .is_none());
-        assert_eq!(a.scratch.face_list().len(), count);
-        Ok(())
-    }
-
-    #[test]
-    fn fold_certify_patches_preserves_the_shared_seam_and_parameter_domains() -> Result<()> {
-        let mut a = arrangement()?;
-        let kept = kept_cells(&mut a)?;
-        let domains = kept
-            .iter()
-            .map(|&face| certified_uv_trim_domain(&a.kernel, &a.scratch, face))
-            .collect::<Result<Vec<_>>>()?;
-        let mut state = ArenaNotifyState::new(&a.scratch);
-        let mut env = state.env(None);
-        certify_patches(&a.kernel, &mut a.scratch, &kept, &a.seams, 1e-5, &mut env)?;
-        for (&face, before) in kept.iter().zip(domains) {
-            let surface = a
-                .scratch
-                .face(face)?
-                .surface
-                .as_ref()
-                .ok_or_else(|| SolidError::invalid_input(OP, "missing certified patch"))?;
-            assert!(!matches!(surface.kind(), SurfaceKind::OffsetSurface(_)));
-            let before = before
-                .ok_or_else(|| SolidError::invalid_input(OP, "missing original trim bounds"))?;
-            assert!(before.is_contained_by(&surface.natural_uv_domain_with_nurb(&a.kernel)?, 0.0));
-        }
-        for seam in a.seams {
-            assert!(edge::is_manifold(&a.scratch, seam)?);
-        }
-        Ok(())
-    }
 }

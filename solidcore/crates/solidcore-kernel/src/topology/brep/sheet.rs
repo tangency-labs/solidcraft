@@ -913,6 +913,81 @@ mod tests {
     use crate::nurbs::math::NOW;
     use crate::topology::EdgeId;
 
+    /// Independently constructed exact spline surfaces S(u,v) = (u,v,uv) have
+    /// trims overlapping on [1/4,3/4] x [1/8,7/8]. The intersection curves form
+    /// the rim of this region. If an overlap verdict is treated as a measured
+    /// whole-surface distance, `FaceIntersect` takes both faces' edges and
+    /// returns two copies of each shared side.
+    #[test]
+    fn overlapping_spline_faces_return_each_boundary_once() {
+        use crate::intersect::api_intersectors::{intersect_faces, FaceBodies};
+
+        const TOL: f64 = 1e-6;
+
+        let mut k = Kernel::default();
+        let make_face = |k: &mut Kernel, u_min, u_max| {
+            let net = NurbSurface::new(
+                vec![
+                    vec![
+                        CPoint::new(0.0, 0.0, 0.0, NOW),
+                        CPoint::new(0.0, 1.0, 0.0, NOW),
+                    ],
+                    vec![
+                        CPoint::new(1.0, 0.0, 0.0, NOW),
+                        CPoint::new(1.0, 1.0, 1.0, NOW),
+                    ],
+                ],
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            b.set_tolerance(TOL);
+            let trim = Extent2d::from_bounds(u_min, 0.125, u_max, 0.875);
+            let f = face_on(k, &mut b, of(&net), &trim).unwrap();
+            b.refresh_cached_topology();
+            (b, f)
+        };
+        let (mut a, fa) = make_face(&mut k, 0.0, 0.75);
+        let (mut b, fb) = make_face(&mut k, 0.25, 1.0);
+        let hit = intersect_faces(&k, FaceBodies::Two(&mut a, &mut b), fa, fb, true).unwrap();
+
+        assert_eq!(hit.curves.len(), 4, "one curve for each overlap side");
+        assert!(hit.points.unwrap().is_empty());
+        let sides = [
+            (true, 0.25, 0.125, 0.875),
+            (true, 0.75, 0.125, 0.875),
+            (false, 0.125, 0.25, 0.75),
+            (false, 0.875, 0.25, 0.75),
+        ];
+        let mut seen = [false; 4];
+        for curve in &hit.curves {
+            let ivl = curve.natural_interval();
+            let samples = [0.0, 0.25, 0.5, 0.75, 1.0]
+                .map(|t| curve.evaluate_point(&k, ivl.evaluate(t)).unwrap());
+            assert!(samples.iter().all(|p| (p.z - p.x * p.y).abs() < TOL));
+            let side = sides
+                .iter()
+                .position(|&(fixed_x, level, lo, hi)| {
+                    let axes = |p: Point3| if fixed_x { (p.x, p.y) } else { (p.y, p.x) };
+                    let (_, start) = axes(samples[0]);
+                    let (_, end) = axes(samples[4]);
+                    (start.min(end) - lo).abs() < TOL
+                        && (start.max(end) - hi).abs() < TOL
+                        && samples.iter().all(|&p| {
+                            let (fixed, along) = axes(p);
+                            (fixed - level).abs() < TOL && (lo - TOL..=hi + TOL).contains(&along)
+                        })
+                })
+                .expect("each curve spans one complete, expected overlap side");
+            assert!(!seen[side], "duplicate overlap side {side}");
+            seen[side] = true;
+        }
+        assert!(seen.into_iter().all(|matched| matched));
+    }
+
     /// A row of the crease's net at `x`, `z`: y from 0 to 4.
     fn row(x: f64, z: f64) -> Vec<CPoint> {
         vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 4.0, z, NOW)]
