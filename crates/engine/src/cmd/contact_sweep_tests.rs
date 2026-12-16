@@ -111,6 +111,24 @@ fn contact_depth_refuses_an_overflowing_placement() {
     assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
 }
 
+#[test]
+fn contact_depth_at_the_threshold_leaves_a_partial_check() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let frames = geometry.frames(&s).unwrap();
+    assert_eq!(frames.len(), 2);
+    // The overlap is exactly 0.125 mm. Choose the cached size that gives the
+    // motion check this same threshold so the analytic bracket can straddle it.
+    for ((cached, frame), x) in geometry.bodies.iter_mut().zip(frames).zip([0.0, 1.875]) {
+        let local = solidcraft_doc::mat_inverse(&frame).unwrap();
+        let centre = apply_point(&local, Vec3::new(x, 0.0, 0.0));
+        cached.body = solidcraft_kernel::sphere(centre, 1.0).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = 1250.0;
+    }
+    assert!(geometry.hits(&s, &mut 0, usize::MAX, true).is_ok());
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
