@@ -1,0 +1,26 @@
+{
+  "en": {
+    "report.back_to_form": "Back to the form"
+  },
+  "ar": {
+    "report.back_to_form": "العودة إلى النموذج"
+  },
+  "de": {
+    "report.back_to_form": "Zurück zum Formular"
+  },
+  "he": {
+    "report.back_to_form": "חזרה לטופס"
+  },
+  "ja": {
+    "report.back_to_form": "フォームに戻る"
+  },
+  "ko": {
+    "report.back_to_form": "양식으로 돌아가기"
+  },
+  "vi": {
+    "report.back_to_form": "Quay lại biểu mẫu"
+  },
+  "zh": {
+    "report.back_to_form": "返回表单"
+  }
+}

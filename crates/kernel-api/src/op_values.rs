@@ -1,0 +1,1043 @@
+//! The values of the operations the router does not ask a kernel through one of kernel-api's
+//! families yet (`docs/design/kernel-layer.md` §3): their options and what they report, defined
+//! here so every build, the stub build included, names them. Each moved unchanged from solidcore's
+//! adapter, which re-exports it where it was.
+
+use crate::record::Vec3;
+use crate::record::brep;
+
+/// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Growth {
+    /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
+    Enclosed,
+    /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
+    /// a notch.
+    Emptied,
+    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
+    /// wall whose top, ends and other side are picked.
+    Stranded,
+    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
+    /// short of a side or its top.
+    Lump,
+}
+
+/// One piece of an isoparametric curve of a face, inside the face.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IsoLine {
+    /// The curve runs along the surface's first parameter (u runs, v is held), or its second.
+    pub along_u: bool,
+    /// The parameter held: v when `along_u`, else u.
+    pub fixed: f64,
+    /// The exact record curve on `interval` of its own parameter.
+    pub curve: brep::Curve,
+    pub interval: [f64; 2],
+    /// The surface parameter that runs along the curve (u when `along_u`, else v), from the
+    /// start of `interval` to its end.
+    pub span: [f64; 2],
+    /// Its points from the start of `interval` to its end, at the chord tolerance asked for.
+    pub points: Vec<Vec3>,
+}
+
+/// One edge where two bodies meet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetingEdge {
+    /// The edge's record curve, exactly as SMLib made it.
+    pub curve: brep::Curve,
+    /// Its interval on `curve`.
+    pub interval: [f64; 2],
+    /// Its points at the chord tolerance asked for, from its start to its end.
+    pub points: Vec<Vec3>,
+}
+
+/// An offset of a curve along a face (`offset_on_face`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceOffset {
+    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
+    pub curves: Vec<(brep::Curve, [f64; 2])>,
+    /// The largest distance (mm) found between the curves and the ends of geodesics shot between
+    /// the ones they were made through: measured, not proved.
+    pub deviation: f64,
+    /// The offset was cut where it left the face's boundary.
+    pub clipped: bool,
+    /// From an edge: the edge's point nearest the point asked, where the link finds the edge
+    /// again next time (so it follows the edge as the model changes).
+    pub edge_at: Option<Vec3>,
+}
+
+/// The direction a ruled strip leaves its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RuledMode {
+    /// Along the normal of the face beside the edge.
+    Normal,
+    /// Continuing the face beside the edge, square to the edge.
+    Tangent,
+    /// `angle` (radians) from `reference` (default: the face's normal), turned away from the
+    /// face about the edge: 0 is the reference, 90° square to it.
+    Angle { angle: f64, reference: Option<Vec3> },
+    /// Along a fixed vector.
+    Direction(Vec3),
+}
+
+/// How strips meet at a sharp corner of the chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuledCorners {
+    /// Extended (or cut back) until they meet.
+    #[default]
+    Mitre,
+    /// Joined by a sector turning one ruling into the other (inside corners are cut back).
+    Round,
+}
+
+/// A ruled surface's settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ruled {
+    /// How far the strip reaches along its rulings (mm, positive).
+    pub distance: f64,
+    pub mode: RuledMode,
+    /// The strip on the other side: every ruling reversed.
+    pub flip: bool,
+    pub corners: RuledCorners,
+    /// A point on the face the directions are taken from, for the edges it borders; elsewhere
+    /// the face beside the most picked edges (the first in face order on a tie).
+    pub face: Option<Vec3>,
+}
+
+/// How a surface continues past its edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExtendMode {
+    /// The surface itself, continued.
+    #[default]
+    Natural,
+    /// Continued tangent to the surface across the edge (G1).
+    Tangent,
+    /// Continued keeping the surface's curvature across the edge (G2).
+    Curvature,
+    /// A strip built from the picked edges themselves, ruled by straight lines leaving each edge
+    /// at the extend options' angle to the surface (0: tangent to it, square to the edge), so a
+    /// trimmed edge extends too.
+    Law,
+}
+
+/// What a repair may do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RepairOptions {
+    /// The widest gap between two free edges that is sewn, mm (> 0).
+    pub gap: f64,
+    /// Patch the loops of free edges no pair explains (missing faces), and sew the patches in.
+    pub patch_holes: bool,
+    /// Heal the part's tolerance-scale defects first, when SMLib takes it and its check fails
+    /// (`heal_tolerance_defects`); the app passes its preference
+    /// (`heals_tolerance_defects`). Off: the repair starts from the part as it is, as
+    /// before the heal.
+    pub heal_first: bool,
+}
+/// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
+pub use crate::modelling::UntrimHoles;
+
+/// What the offset is taken from.
+#[derive(Clone, Copy, Debug)]
+pub enum OffsetFrom<'a> {
+    /// The face's edge nearest the point.
+    Edge(Vec3),
+    /// Curves lying on the face, each its exact record curve on its interval.
+    Curves(&'a [(brep::Curve, [f64; 2])]),
+}
+
+/// What a loft end's arrows are drawn from: their foot, the other end's foot, the kernel's frame
+/// there (`LoftEndFrame`; each part `None` where it gives none), and the section's outline with
+/// its `loft_outline_lengths`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoftArrowsGiven<'a> {
+    pub foot: Vec3,
+    pub other: Option<Vec3>,
+    pub leaving: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    pub tangent: Option<Vec3>,
+    pub outward: Option<Vec3>,
+    pub outline: &'a [Vec3],
+    pub lengths: &'a [f64],
+}
+
+/// How far an extension goes, over a build's body `B`.
+#[derive(Debug)]
+pub enum ExtendLimit<'a, B> {
+    /// This far from the edge, measured across the surface.
+    Distance(f64),
+    /// To where it meets a plane, or the surface of a face (extended).
+    UpTo(&'a crate::SplitTool<'a, B>),
+    /// To where it first runs into a whole body (natural or law): its faces as they are where they
+    /// stop all of the extension; where the body is smaller than the extension, the surfaces of
+    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
+    /// the body from in front, or runs on past those surfaces too, is refused.
+    UpToBody(&'a B),
+    /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
+    /// parameter box, an analytic surface's the box of the face's own span.
+    Bounds,
+    /// Two faces at each other: two edges picked, the end edge of each of two faces at a corner
+    /// they share; each face continued past its edge until it reaches the other's surface, both
+    /// cut where they meet and sewn there (natural, tangent or curvature; not law, which builds
+    /// a new strip).
+    EachOther,
+}
+
+/// What an extension of a surface (`extend_surface`) does, over a build's body `B`.
+#[derive(Debug)]
+pub struct ExtendOptions<'a, B> {
+    pub mode: ExtendMode,
+    pub limit: ExtendLimit<'a, B>,
+    /// Lengthen the edges next to an extended edge to meet the extension. On a face that is its
+    /// surface's whole box those edges are parameter lines, which the extension continues.
+    pub neighbours: bool,
+    /// The law extension's angle to the surface at the edge (radians, between −90° and 90°
+    /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
+    /// side the face's normal points to, negative away. The other modes ignore it.
+    pub angle: f64,
+}
+
+// Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
+impl<B> Clone for ExtendLimit<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B> Copy for ExtendLimit<'_, B> {}
+impl<B> Clone for ExtendOptions<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B> Copy for ExtendOptions<'_, B> {}
+
+/// A point on a loft section as the app gives it: the section's piece (its segment index, as
+/// the section is given) and the fraction of that piece's own parameter, 0 at its start and 1 at
+/// its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftPoint {
+    pub piece: usize,
+    pub fraction: f64,
+}
+
+/// How a loft leaves its first section or arrives at its last, against the loft without it:
+/// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
+/// the section plane's normal towards the section's outward normal) and its strength scaled by
+/// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftLeave {
+    pub angle: f64,
+    pub strength: f64,
+}
+
+impl Default for LoftLeave {
+    fn default() -> Self {
+        Self { angle: 0.0, strength: 1.0 }
+    }
+}
+
+impl LoftLeave {
+    /// The most an end's angle turns, either way (degrees).
+    pub const MOST_ANGLE: f64 = 85.0;
+    /// An end's strength is below this (and above 0).
+    pub const STRENGTH_BELOW: f64 = 3.0;
+
+    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Whether its numbers are in range: a finite angle within [`Self::MOST_ANGLE`] either way,
+    /// a strength above 0 and below [`Self::STRENGTH_BELOW`].
+    pub fn in_range(&self) -> bool {
+        self.angle.is_finite()
+            && self.angle.abs() <= Self::MOST_ANGLE
+            && self.strength.is_finite()
+            && self.strength > 0.0
+            && self.strength < Self::STRENGTH_BELOW
+    }
+}
+
+/// A loft's shape control: its connectors, each one point on every section in the order the
+/// sections are given, how it leaves its first and arrives at its last section given, and how
+/// smoothly it meets each end section's extrusion (`continuity`, `g0` at both ends: as without
+/// it). Moved unchanged from solidcore's adapter, whose free functions turn it into solidcore's
+/// loft ends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftShape {
+    pub connectors: Vec<Vec<LoftPoint>>,
+    pub leave: [LoftLeave; 2],
+    pub continuity: [crate::Continuity; 2],
+    /// The draft (radians) each end above `g0` leaves along: 0 square to the section's plane,
+    /// otherwise along the section's extrusion drafted by it, outward from its inside when
+    /// positive (a body's drafted walls, where the section is its face).
+    pub draft: [f64; 2],
+}
+
+impl Default for LoftShape {
+    fn default() -> Self {
+        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+    }
+}
+
+impl LoftShape {
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    pub fn is_plain(&self) -> bool {
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+    }
+
+    /// Whether both ends only pass through their sections (`g0`).
+    pub fn free_ends(&self) -> bool {
+        self.continuity == [crate::Continuity::G0; 2]
+    }
+
+    /// Whether both ends leave as the loft without them does.
+    pub fn leaves_default(&self) -> bool {
+        self.leave.iter().all(LoftLeave::is_default)
+    }
+}
+
+/// What a loft with no end condition does at a point of its first or last section (#16528): what
+/// an end's angle and strength act on there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndFrame {
+    /// The point, on the loft.
+    pub foot: Vec3,
+    /// The unit direction the loft leaves the section in, into the loft.
+    pub leaving: Vec3,
+    /// The length of the loft's derivative across the sections there, the parameter across them
+    /// running from 0 to 1.
+    pub speed: f64,
+    /// The section's unit tangent there.
+    pub tangent: Vec3,
+    /// The section plane's unit normal towards the loft; `None` where the section does not lie
+    /// in a plane.
+    pub normal: Option<Vec3>,
+    /// The section's unit outward normal in its plane there (the side a positive angle turns
+    /// to); `None` with `normal`.
+    pub outward: Option<Vec3>,
+}
+
+/// A connector the loft shows: one given (its place in the list), or a pair of vertices the
+/// matching found by itself (`None`), with its point on every section in the order given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftShown {
+    pub connector: Option<usize>,
+    pub points: Vec<LoftPoint>,
+}
+
+/// One station of a bridge or patch boundary: where the bridge starts, the direction it leaves in, and what the
+/// support surface does there along that direction.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    /// The point on the boundary.
+    pub p: Vec3,
+    /// Unit direction the bridge leaves *towards the other boundary*, in the tangent plane of
+    /// the support surface at `p`.
+    pub leave: Vec3,
+    /// The support surface's curvature vector along `leave` (zero on a plane).
+    pub bend: Vec3,
+    /// The arclength derivative of `bend` along `leave` (zero on a plane).
+    pub bend_change: Vec3,
+}
+
+/// One boundary of a patch: the stations along it, and how much of the surface it was taken from
+/// the patch repeats there.
+#[derive(Clone, Debug)]
+pub struct Boundary {
+    /// The stations along the boundary, in the order they run: the end of one boundary meets the
+    /// start of the next, and the last meets the first.
+    pub frames: Vec<Frame>,
+    /// How much of the neighbouring surface the patch repeats at this boundary.
+    pub order: crate::Continuity,
+}
+
+/// A fillet radius along an edge: a clamped B-spline of the position along it (0 at one end, 1
+/// at the other), given by its degree, knots and control radii. The radius is a smooth curve
+/// shaped by its control radii, each pulling it toward itself near its Greville position.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RadiusSpline {
+    pub degree: usize,
+    pub knots: Vec<f64>,
+    pub radii: Vec<f64>,
+}
+
+impl RadiusSpline {
+    /// Through (position, radius) points sorted by position from 0 to 1: straight between them,
+    /// or `smooth` (cubic pieces with Catmull-Rom slopes, C¹ through every point).
+    pub fn through(pts: &[(f64, f64)], smooth: bool) -> RadiusSpline {
+        if !smooth || pts.len() < 3 {
+            let mut knots = vec![0.0];
+            knots.extend(pts.iter().map(|p| p.0));
+            knots.push(1.0);
+            return RadiusSpline { degree: 1, knots, radii: pts.iter().map(|p| p.1).collect() };
+        }
+        let n = pts.len();
+        let at = |i: usize| pts.get(i).copied().unwrap_or((0.0, 0.0));
+        let slope = |i: usize| {
+            let (a, b) = (at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
+            if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
+        };
+        let mut knots = vec![0.0; 4];
+        let mut radii = vec![at(0).1];
+        for i in 0..n - 1 {
+            let ((t0, r0), (t1, r1)) = (at(i), at(i + 1));
+            let h = t1 - t0;
+            radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
+            knots.extend(if i + 2 == n { vec![1.0; 4] } else { vec![t1; 3] });
+        }
+        RadiusSpline { degree: 3, knots, radii }
+    }
+
+    /// [`RadiusSpline::through`] (position, radius) points in any order, checked: 2 to 100 of
+    /// them, positions from 0 to 1 with both ends given (points at one position are one).
+    pub fn of_points(points: &[(f64, f64)], smooth: bool) -> crate::error::Result<RadiusSpline> {
+        if points.len() < 2 || points.len() > 100 {
+            return Err(crate::KernelError::Invalid("a variable radius needs 2…100 points".into()));
+        }
+        if points.iter().any(|(t, _)| !(t.is_finite() && (0.0..=1.0).contains(t))) {
+            return Err(crate::KernelError::Invalid("radius positions run from 0 to 1 along the edge".into()));
+        }
+        let mut pts = points.to_vec();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
+        if pts.first().map(|p| p.0) != Some(0.0) || pts.last().map(|p| p.0) != Some(1.0) || pts.len() < 2 {
+            return Err(crate::KernelError::Invalid("give the radius at both ends of the edge".into()));
+        }
+        Ok(RadiusSpline::through(&pts, smooth))
+    }
+
+    /// Greville abscissae: where each control radius sits along the edge.
+    pub fn greville(&self) -> Vec<f64> {
+        (0..self.radii.len()).map(|j| self.knots.iter().skip(j + 1).take(self.degree).sum::<f64>() / self.degree as f64).collect()
+    }
+
+    /// The radius at position `t`.
+    pub fn eval(&self, t: f64) -> f64 {
+        use solidcore_nurbs::basis::{Side, local_basis};
+        let t = t.clamp(0.0, 1.0);
+        // At the end of the domain the closing span's left limit holds.
+        let side = if t >= 1.0 { Side::Left } else { Side::Right };
+        self.radii.iter().enumerate().filter_map(|(j, r)| Some(local_basis(self.knots.get(j..=j + self.degree + 1)?, t, side, 0).first()? * r)).sum()
+    }
+
+    /// The same radius with its positions taken from the other end.
+    pub fn reversed(&self) -> RadiusSpline {
+        RadiusSpline {
+            degree: self.degree,
+            knots: self.knots.iter().rev().map(|k| 1.0 - k).collect(),
+            radii: self.radii.iter().rev().copied().collect(),
+        }
+    }
+
+    /// The same radius with one more control radius: the knot `u` inserted (Boehm), which leaves
+    /// the curve as it was. None for `u` at or beyond an end, on an existing knot, or a spline
+    /// already at 100 control radii.
+    pub fn insert(&self, u: f64) -> Option<RadiusSpline> {
+        let (n, p) = (self.radii.len(), self.degree);
+        if !(u > 1e-6 && u < 1.0 - 1e-6) || n >= 100 || self.knots.iter().any(|k| (k - u).abs() < 1e-6) {
+            return None;
+        }
+        // The span holding u: knots[k] <= u < knots[k + 1], p <= k < n.
+        let k = (p..n).rev().find(|i| self.knots.get(*i).is_some_and(|x| *x <= u))?;
+        let mut radii = Vec::with_capacity(n + 1);
+        radii.extend_from_slice(self.radii.get(..=k - p)?);
+        for i in k - p + 1..=k {
+            let (lo, hi) = (*self.knots.get(i)?, *self.knots.get(i + p)?);
+            let a = (u - lo) / (hi - lo);
+            radii.push((1.0 - a) * self.radii.get(i - 1)? + a * self.radii.get(i)?);
+        }
+        radii.extend_from_slice(self.radii.get(k..)?);
+        let mut knots = self.knots.clone();
+        knots.insert(k + 1, u);
+        Some(RadiusSpline { degree: self.degree, knots, radii })
+    }
+
+    /// The same spline without control radius `j` and the inner knot nearest its position: the
+    /// curve changes around it, the ends stay. None for an end radius or a spline with no inner
+    /// knot to remove.
+    pub fn remove(&self, j: usize) -> Option<RadiusSpline> {
+        let (n, p) = (self.radii.len(), self.degree);
+        if j == 0 || j + 1 >= n || n <= p + 1 {
+            return None;
+        }
+        let at = *self.greville().get(j)?;
+        let inner = p + 1..n;
+        let drop = inner.min_by(|a, b| (self.knots[*a] - at).abs().total_cmp(&(self.knots[*b] - at).abs()))?;
+        let mut knots = self.knots.clone();
+        knots.remove(drop);
+        let mut radii = self.radii.clone();
+        radii.remove(j);
+        Some(RadiusSpline { degree: self.degree, knots, radii })
+    }
+
+    /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control
+    /// radii, positive along the edge and zero at most at one end.
+    pub fn check(&self) -> crate::error::Result<()> {
+        let (n, deg) = (self.radii.len(), self.degree);
+        if !(1..=3).contains(&deg) || !(2..=100).contains(&n) || n <= deg || self.knots.len() != n + deg + 1 {
+            return Err(crate::KernelError::Invalid(
+                "a radius spline has degree 1…3, 2…100 control radii and as many knots as both and one more".into(),
+            ));
+        }
+        let clamped = self.knots.iter().take(deg + 1).all(|k| *k == 0.0) && self.knots.iter().skip(n).all(|k| *k == 1.0);
+        if !clamped || !self.knots.iter().all(|k| k.is_finite()) || self.knots.windows(2).any(|w| w[1] < w[0]) {
+            return Err(crate::KernelError::Invalid("radius spline knots rise from 0 to 1, repeated degree + 1 times at each end".into()));
+        }
+        if self.radii.iter().any(|r| !(r.is_finite() && (*r == 0.0 || *r > 1e-6) && *r < 1e6)) {
+            return Err(crate::KernelError::Invalid("fillet radii must be positive (zero only at an end)".into()));
+        }
+        let zeros: Vec<usize> = (0..n).filter(|i| self.radii.get(*i) == Some(&0.0)).collect();
+        if !matches!(zeros[..], [] | [0]) && zeros[..] != [n - 1] {
+            return Err(crate::KernelError::Invalid("the radius may be zero at one end of the edge only".into()));
+        }
+        // Positive inside the edge (a zero end is given exactly, as a control radius).
+        if (1..200).any(|k| self.eval(k as f64 / 200.0) <= 1e-6) {
+            return Err(crate::KernelError::Invalid("the radius must stay positive along the edge".into()));
+        }
+        Ok(())
+    }
+}
+
+impl From<&RadiusSpline> for crate::RadiusLaw {
+    fn from(s: &RadiusSpline) -> Self {
+        crate::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
+    }
+}
+
+impl From<crate::RadiusLaw> for RadiusSpline {
+    fn from(l: crate::RadiusLaw) -> Self {
+        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
+    }
+}
+
+/// The radius a fillet taper gives one edge: its positions from `start`. (Not
+/// [`crate::modelling::Taper`], a tapered extrusion.)
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Taper {
+    pub start: Vec3,
+    pub spline: RadiusSpline,
+}
+
+/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
+/// or a chain of 3D sketch curves ([`crate::PointPath`]).
+#[derive(Clone, Debug)]
+pub enum SpaceLoftSection {
+    Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
+    Space(crate::PointPath),
+}
+
+/// What a search for the largest blend size that fits found: the largest size it built, with its
+/// result, or (none built) the smallest size it tried and that candidate's own refusal, so a
+/// caller can describe what was tried instead of repeating the first refusal's estimate. `B` is
+/// the kernel's body and `E` its error. A copy of solidcore's `FitSearch`, which the adapter
+/// converts.
+pub struct FitSearch<B, E> {
+    /// The largest size built, with its result.
+    pub found: Option<(f64, B)>,
+    /// When nothing built: the smallest size tried and how it failed.
+    pub smallest_refused: Option<(f64, E)>,
+    /// How many candidates were built or refused (the search's work).
+    pub tried: usize,
+}
+
+/// What the nearest points of two faces held to a section plane are
+/// (`Body::nearest_in_section`). A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SectionNearest {
+    /// Each face's point in the section, within `tol` of its plane, and their distance, settled
+    /// to `tol` (what the points still have to go, at the rate they slow, is no more than `tol`).
+    Found {
+        /// The first face's point, then the second's.
+        points: [[f64; 3]; 2],
+        /// Their distance.
+        gap: f64,
+    },
+    /// A face with no nearest point, or no normal at one (a point off the face).
+    NoAnswer,
+    /// A face that does not reach the section: parallel to it off it, or trimmed short of it.
+    OffSection,
+    /// The points not settled when the kernel's turns ran out: the distance is not established.
+    Unsettled,
+}
+
+/// The arc a run turns along: from the run's first end round `axis` (right-hand rule) by `sweep`
+/// to its second, on the circle about `centre` of `radius`. A copy of solidcore's, which the
+/// adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunArc {
+    /// The circle's centre.
+    pub centre: [f64; 3],
+    /// The unit axis it turns about.
+    pub axis: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
+    /// The angle it turns through, radians, more than 0 and less than a whole turn.
+    pub sweep: f64,
+}
+
+/// How two bodies meet along a [`Contact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    /// An edge of one body on a planar face of the other, in an open inside corner.
+    InsideCorner,
+    /// An edge of each body side by side, the faces beside them flush.
+    Flush,
+}
+
+/// A place where two bodies meet along a straight run or an arc (`Body::contacts_with`), in
+/// record indices. A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    /// Whether it is an inside corner or flush edges.
+    pub kind: ContactKind,
+    /// `(body, face)`, the body 0 or 1 as given. Inside corner: the face the edge lies on, then
+    /// the face beside the edge rising from it. Flush: the two flush faces, body 0's first.
+    pub faces: [(usize, usize); 2],
+    /// `(body, edge)`: the edge lying on the other body (inside corner), body 0's edge (flush).
+    pub edge: (usize, usize),
+    /// The stretch where the bodies meet, its two ends.
+    pub run: [[f64; 3]; 2],
+    /// The arc the run turns along between its ends; None for a straight run.
+    pub arc: Option<RunArc>,
+    /// The gap across the contact at the run's ends; negative where the bodies overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space beside it, for
+    /// `Body::open_stretches` (straight runs only).
+    pub air: [f64; 3],
+}
+
+/// A stretch of a run that a body leaves open (`Body::open_stretches`). A copy of solidcore's,
+/// which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenStretch {
+    /// Where it starts and ends along the run, from 0 at its first end to 1 at its second.
+    pub t: [f64; 2],
+    /// Its two ends on the run.
+    pub run: [[f64; 3]; 2],
+    /// The gap at its two ends, taken along the run from the run's own.
+    pub gap: [f64; 2],
+}
+
+/// Which face of a channel fill something is about. A copy of solidcore's, which the adapter
+/// converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FillSide {
+    /// The face (across the toes, the side the walls start from).
+    Face,
+    /// The second face, closing the far side between the wall ends.
+    Second,
+}
+
+/// How one side of a channel fill is closed between its toes. A copy of solidcore's, which the
+/// adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Contour {
+    /// A straight chord between the toes.
+    Flat,
+    /// An arc through the toes, its crest `height` off the chord, the toes sharp.
+    Convex {
+        /// The crest's height above the chord (> 0).
+        height: f64,
+    },
+    /// The convex arc with its toes blended: run out tangentially `overlap` past each toe.
+    ConvexBlended {
+        /// The crest's height above the chord (> 0).
+        height: f64,
+        /// How far the blend runs past each toe (>= 0; 0 is the plain convex face).
+        overlap: f64,
+    },
+    /// An arc through the toes dipping `depth` below the chord.
+    Concave {
+        /// How deep the arc dips below the chord (> 0).
+        depth: f64,
+    },
+}
+
+/// How a channel is filled: every option set (the caller gives the defaults). A copy of
+/// solidcore's, which the adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FillOptions {
+    /// The face's contour.
+    pub face: Contour,
+    /// The second face's contour, closing the far side between the wall ends; `None` for a
+    /// flat one. Used where the channel is open on the far side and filled whole.
+    pub second_face: Option<Contour>,
+    /// The depth (measured from the deeper toe along the depth normal, or from the chord);
+    /// `None` fills the whole channel.
+    pub depth: Option<f64>,
+}
+
+/// What a caller may want to report about a channel fill that built. A copy of solidcore's,
+/// which the adapter converts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum FillNote {
+    /// The depth asked for is deeper than the channel, which is closed where its walls meet:
+    /// the whole channel is filled, no deeper.
+    DeeperThanChannel {
+        /// The depth asked for.
+        asked: f64,
+        /// The channel's depth.
+        channel: f64,
+    },
+    /// The depth asked for is past where the channel opens on the far side: it is filled
+    /// whole.
+    DeeperThanOpening {
+        /// The depth asked for.
+        asked: f64,
+        /// The depth where the channel opens on the far side (the shallower wall end's depth).
+        opening: f64,
+    },
+    /// A face asked for no higher or deeper than the kernel's zone tolerance: built flat (no
+    /// arc builds that shallow).
+    BuiltFlat {
+        /// Which side.
+        side: FillSide,
+        /// The height or depth asked for.
+        asked: f64,
+    },
+    /// Blended toes asked with an overlap no longer than the kernel's zone tolerance: built with
+    /// sharp toes (the blend's end is one point with the toe), the crest at most half the chord.
+    SharpToes {
+        /// Which side.
+        side: FillSide,
+        /// The overlap asked for.
+        overlap: f64,
+        /// The height asked for.
+        asked: f64,
+        /// The sharp face's height: the one asked, at most half the chord where the blended face
+        /// allows more (a height at or below the zone tolerance is then built flat, with
+        /// [`FillNote::BuiltFlat`] too).
+        height: f64,
+    },
+    /// A concave contour dips below the chord between its toes.
+    BelowToes {
+        /// Which side.
+        side: FillSide,
+        /// How deep below the chord.
+        depth: f64,
+        /// How deep the face's lowest point lies below each toe's level, left then right:
+        /// along `depth_normal` where it is given, else below the chord (both `depth`).
+        below: [f64; 2],
+        /// `depth` over the channel's depth.
+        ratio: f64,
+    },
+}
+
+/// Why a channel fill cannot be built as asked. A copy of solidcore's, which the adapter
+/// converts; its words are solidcore's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum FillFailure {
+    /// A concave face `depth` deep reaches the section's other sides (a wall, the other face or
+    /// the bottom).
+    ConcaveFaceCrossesWall {
+        /// Which face.
+        side: FillSide,
+        /// The depth asked for.
+        depth: f64,
+    },
+    /// A concave face `depth` deep dips past half a circle, touching nothing.
+    ConcaveFaceTooDeep {
+        /// Which face.
+        side: FillSide,
+        /// The depth asked for.
+        depth: f64,
+    },
+    /// A face (convex or concave) `size` high or deep: past the kernel's zone tolerance, so not
+    /// built flat, but shallower than the smallest arc the profile builds on its chord.
+    FaceTooShallow {
+        /// Which face.
+        side: FillSide,
+        /// The height or depth asked for.
+        size: f64,
+    },
+    /// A convex face `height` high is past half a circle.
+    ConvexFaceTooHigh {
+        /// Which face.
+        side: FillSide,
+        /// The height asked for.
+        height: f64,
+    },
+    /// Blended toes the sides beyond the toes cannot take: no depth normal given, or sides at
+    /// two levels so far apart for the overlap and the height that a blend has no circle
+    /// tangent to its side and to the crest's arc.
+    BlendedToesOffChord {
+        /// Which face.
+        side: FillSide,
+    },
+    /// No line touches both walls from the side asked.
+    NoTouchingLine,
+    /// A face `below` under the line touching both walls reaches a wall's root or past it.
+    FaceBelowRoot {
+        /// How far below the line the face was asked for.
+        below: f64,
+    },
+}
+
+impl std::fmt::Display for FillFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = |side: FillSide| match side {
+            FillSide::Face => "face",
+            FillSide::Second => "second face",
+        };
+        match *self {
+            Self::ConcaveFaceCrossesWall { side, depth } => write!(f, "a concave {} {depth} deep reaches the section's other sides", name(side)),
+            Self::ConcaveFaceTooDeep { side, depth } => write!(f, "a concave {} {depth} deep is past half a circle", name(side)),
+            Self::FaceTooShallow { side, size } => {
+                write!(f, "a {} {size} high or deep is too shallow for an arc and past being built flat", name(side))
+            }
+            Self::ConvexFaceTooHigh { side, height } => write!(f, "a convex {} {height} high is past half a circle", name(side)),
+            Self::BlendedToesOffChord { side } => write!(
+                f,
+                "blended toes on a {} with no direction for the sides beyond its toes (no depth normal), or with sides at levels too far apart for a blend circle tangent to a side and the crest's arc",
+                name(side)
+            ),
+            Self::NoTouchingLine => write!(f, "no line touches both walls from the side asked"),
+            Self::FaceBelowRoot { below } => write!(f, "a face {below} below the line touching both walls reaches their root"),
+        }
+    }
+}
+
+/// A channel filled (`fill_channel`). A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelFill {
+    /// The filled section: one counter-clockwise loop, no holes.
+    pub region: crate::record::Region2,
+    /// How deep the channel reaches, measured as the depth is.
+    pub channel_depth: f64,
+    /// How deep it is filled.
+    pub filled_depth: f64,
+    /// Whether the channel is open on the far side.
+    pub through: bool,
+    /// What a caller may report.
+    pub notes: Vec<FillNote>,
+}
+
+/// Why `fill_channel` or `bridge_walls` refuses, and the size that builds where there is one.
+/// A copy of solidcore's, which the adapter converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillRefusal {
+    /// Why.
+    pub why: FillFailure,
+    /// The nearest size that builds (a face's height or depth), where there is one.
+    pub fit: Option<f64>,
+}
+
+/// Two walls cut back to the line touching both from one side (`bridge_walls`). A copy of
+/// solidcore's, which the adapter converts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgedWalls {
+    /// The left wall from its toe down to the root.
+    pub left: Vec<crate::record::Seg2>,
+    /// The right wall from its toe down to the root.
+    pub right: Vec<crate::record::Seg2>,
+    /// The toes, left then right.
+    pub toes: [crate::record::Vec2; 2],
+    /// The touching line's unit normal, on the asked side.
+    pub normal: crate::record::Vec2,
+    /// How far below the touching line the root lies.
+    pub depth: f64,
+}
+
+/// Why a rule cannot close a corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerRefusal {
+    /// The continued curves do not meet (two parallel lines, two circles that part).
+    Apart,
+    /// A curve of the profile is neither a line nor an arc: its wall has no exact continuation.
+    NotExact,
+    /// A wall at the corner closes before the far end (its arc shrinks to its centre).
+    WallCloses,
+}
+
+/// What one rule gives at a corner, at the far end of the extrusion.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerFill {
+    /// How far the offset curve before the corner and the one after it run on past their ends
+    /// to close it (negative: trimmed back where they overlap). For [`crate::DraftCorner::Round`] the
+    /// arc's length is split between the two.
+    pub extension: [f64; 2],
+    /// Whether the corner cuts inside the exact offset of the corner itself (its far point is
+    /// nearer the profile's corner than the offset distance): the notch preserving curvature
+    /// makes where a curve bends back toward the solid.
+    pub inward: bool,
+}
+
+/// What one rule gives at a corner, or why it cannot close it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerOption {
+    pub rule: crate::DraftCorner,
+    pub fill: std::result::Result<CornerFill, CornerRefusal>,
+}
+
+/// One sharp corner of a profile and what each rule gives there.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerReport {
+    /// The corner on the profile, in the sketch's coordinates.
+    pub at: crate::record::Vec2,
+    /// Whether the offset opens a gap there (the rules differ) or the offset curves overlap
+    /// (every rule trims them where they cross).
+    pub gap: bool,
+    /// [`crate::DraftCorner::ALL`] in order.
+    pub options: [CornerOption; 3],
+}
+
+/// Most steps one fairing run takes (see [`FairOptions::iterations`]).
+pub const MAX_FAIR_ITERATIONS: usize = 1000;
+
+/// How a fairing run is asked to behave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FairOptions {
+    /// The fraction of each energy step to apply, `0 < strength ≤ 1`: `1` is the full least
+    /// squares solution (the exact minimiser of the energy at the held boundary), a smaller
+    /// value takes that fraction of the way there. The energy falls at every step either way.
+    pub strength: f64,
+    /// How many steps at most, one to [`MAX_FAIR_ITERATIONS`].
+    pub iterations: usize,
+    /// Hold the layer of control points next to the boundary as well as the boundary itself (two
+    /// layers held at each end). For a clamped knot vector the boundary row fixes the position
+    /// along the edge and the row next to it fixes the derivative across the edge, so with this
+    /// set the boundary keeps the position and the tangent the design gave it.
+    pub keep_edges: bool,
+    /// The farthest a control point may move from where the design put it, in mm. The geometry
+    /// then stays within this distance of the input at the same parameters (see the module
+    /// docs), so a fairing run can never make a design jump.
+    pub tolerance: f64,
+}
+
+impl FairOptions {
+    /// Checked options for one fairing run: an error, never a panic, for a strength outside
+    /// `(0, 1]`, zero iterations, more than [`MAX_FAIR_ITERATIONS`] of them, or a tolerance that
+    /// is not a positive finite number.
+    pub fn new(strength: f64, iterations: usize, keep_edges: bool, tolerance: f64) -> crate::error::Result<FairOptions> {
+        FairOptions { strength, iterations, keep_edges, tolerance }.checked()
+    }
+
+    /// The same checks as [`FairOptions::new`], for options built field by field.
+    pub fn checked(self) -> crate::error::Result<FairOptions> {
+        if !(self.strength.is_finite() && self.strength > 0.0 && self.strength <= 1.0) {
+            return Err(crate::KernelError::Invalid(format!("the fairing strength {} must be greater than 0 and at most 1", self.strength)));
+        }
+        if self.iterations == 0 || self.iterations > MAX_FAIR_ITERATIONS {
+            return Err(crate::KernelError::Invalid(format!("{} fairing iterations (1 to {MAX_FAIR_ITERATIONS})", self.iterations)));
+        }
+        if !(self.tolerance.is_finite() && self.tolerance > 0.0) {
+            return Err(crate::KernelError::Invalid(format!("the fairing tolerance {} must be a positive number of mm", self.tolerance)));
+        }
+        Ok(self)
+    }
+}
+
+impl Default for FairOptions {
+    /// One full step with the boundary held, at most 1 mm of movement: the defaults a command can
+    /// start from before a user picks their own.
+    fn default() -> Self {
+        FairOptions { strength: 1.0, iterations: 1, keep_edges: false, tolerance: 1.0 }
+    }
+}
+
+/// What a fairing run did: the energy before and after, how many steps were applied, how far the
+/// control points moved and the energy after every applied step. The energy is a sum of squares,
+/// so where rounding leaves it a hair below zero the true value is zero: it is reported as zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FairReport {
+    /// The fairness energy of the input, in the parameter units of the net's own knots.
+    pub energy_before: f64,
+    /// The fairness energy of the result: never more than `energy_before`, and equal to it only
+    /// when no step could lower it.
+    pub energy_after: f64,
+    /// How many steps were applied (at most the requested `iterations`).
+    pub steps: usize,
+    /// The farthest any control point moved from where the design put it, in mm. It bounds how
+    /// far the geometry moved from the input (see the module docs) and never exceeds the
+    /// requested tolerance.
+    pub movement: f64,
+    /// The energy after each applied step, the last equal to `energy_after`: it never rises, and
+    /// falls strictly at every step until the run reaches the rounding of its own arithmetic.
+    pub energy_trace: Vec<f64>,
+}
+
+/// What a patch on a loop of edges must do besides filling it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchSpec {
+    /// How every edge's neighbour is met (G0 … G4).
+    pub continuity: crate::Continuity,
+    /// Edges met otherwise: a point on the edge and its continuity.
+    pub edges: Vec<(Vec3, crate::Continuity)>,
+    /// Points the patch passes through.
+    pub points: Vec<Vec3>,
+    /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
+    /// `patch_edges_crowned`, laid along the general fill's own normal there (to the side its
+    /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
+    /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
+    pub crown: f64,
+}
+
+impl Default for PatchSpec {
+    fn default() -> PatchSpec {
+        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+    }
+}
+
+impl PatchSpec {
+    /// Whether this is the plain patch of `patch_edges_crowned`: G0 everywhere, no points.
+    pub fn is_plain(&self) -> bool {
+        self.continuity == crate::Continuity::G0 && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0) && self.points.is_empty()
+    }
+}
+
+/// What a general fill achieved (all zero for a planar or height-field patch, which meet their
+/// edges within `face_tolerance` and ask nothing else).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PatchReport {
+    /// Whether the general fill made the face.
+    pub general: bool,
+    /// The farthest loop station from the surface.
+    pub gap: f64,
+    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
+    /// corners where the neighbours themselves disagree, and anywhere.
+    pub normal_deviation_deg: f64,
+    pub normal_deviation_all_deg: f64,
+    /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
+    /// loop edge's own lean out of that neighbour's tangent plane (what the tolerance holds).
+    pub normal_excess_deg: f64,
+    /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more, clear
+    /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
+    /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
+    /// (3) and that rate's (4) (the general fill's `Achieved::jumps`).
+    pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
+    /// The farthest point from the surface.
+    pub point_gap: f64,
+}
+
+/// Where a curve of a boundary surface comes from, `B` the kernel's body.
+pub enum CurveSource<'a, B> {
+    /// Sketch segments on a plane, each starting where the one before it ends.
+    Sketch { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
+    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
+    /// a side of the face, the curve the side is proved against is the lines between the points.
+    Points(Vec<Vec3>),
+    /// A 3D sketch curve as its path: followed smoothly through the path's points
+    /// (`point_path_points`), as [`CurveSource::Points`] is. Where it is a side of the face, the
+    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
+    /// line), one proof a curve, not against each line between two of those points.
+    Path(&'a crate::PointPath),
+    /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
+    /// user sees, every piece a seam cuts it into (`edge_chain`).
+    Edges { body: &'a B, at: Vec<Vec3> },
+    /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
+    /// meet.
+    Point(Vec3),
+}
+
+/// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
+/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
+/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
+/// `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
+pub struct BoundaryCurve<'a, B> {
+    pub label: String,
+    pub source: CurveSource<'a, B>,
+    pub continuity: crate::Continuity,
+    pub strength: f64,
+}
