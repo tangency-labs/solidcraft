@@ -290,23 +290,40 @@ or for CAD edges the normal the loop runs anticlockwise about. A negative
 distance goes the other way, and **Symmetric** splits the distance to both
 sides. **Segments around profile** points are set on the profile at equal
 lengths between its corners, and the cage is solved so that the Form's surface
-passes through them. A corner that turns by more than the **Corner angle**
-takes a point of its own and stays a sharp edge along the distance. **Close
-ends** fills each end with one grid of quads behind a sharp rim, so that the
-ends are flat and the Form finishes to a solid; it takes an even number of
-segments and raises an odd one by one. Like a pipe, the cage follows its
-source until it is sculpted, and regenerating replaces the sculpted cage.
+passes through them. The profile is followed from the exact form of its
+curves, so the points lie within 0.001 mm of it, from a sketch as from CAD
+edges. A corner is where two curves meet, or two pieces of one curve such as
+the straight spans of a control point spline of degree 1 or the two sides of a
+kink in an edge, never on a curved stretch. One that turns by more than the
+**Corner angle** takes a point of its own and stays a sharp edge along the
+distance. **Close ends** fills each end with one grid of quads behind a sharp
+rim, so that the ends are flat and the Form finishes to a solid; it takes an
+even number of segments and raises an odd one by one. Like a pipe, the cage
+follows its source until it is sculpted, and regenerating replaces the
+sculpted cage.
 
 Form Extrude refuses a profile that is open, branches, has more than one loop
-(a hole inside an outline) or does not lie in one plane. In the panel the
-profile is every curve of the chosen sketch that is not construction geometry,
-or picked CAD edges; the command also takes a list of curves. Closed ends are
-refused for a profile with a sharp corner that turns inward, such as an L or a
-T, and where no grid of quads fills the outline without folding: clear **Close
-ends** and close the Form with Fill Hole. The grid's four corners go where the
-outline turns. On an outline of straight sides whose corners cannot all be
-corners of the grid, such as a triangle, one lies on a side; Finish is then
-slower and can ask for a larger CAD fit tolerance.
+(a hole inside an outline), does not lie in one plane, or crosses or touches
+itself, with open and with closed ends. Two parts of a curved profile that
+touch are refused wherever its points fall, and two that stay more than 0.0011
+mm apart are not; in between it depends on where the points fall. A thin tip,
+such as a trailing edge, is no touch, and neither is a part that stays within
+about 0.0015 mm of another all the way to the tip where they meet. A profile
+is at most 128 sketch curves or edges: draw a run of many short lines, such as
+an imported airfoil, as one spline through its points. A curve of a 3D sketch
+that is known only as points, such as one taken from a mesh body, is refused:
+draw the curve, or pick the edges of a body. The cage has at most 1875 faces,
+those of closed ends included, so the largest numbers of segments do not go
+together: with open ends 125 around the profile take 15 along the distance. In
+the panel the profile is every curve of the chosen sketch that is not
+construction geometry, or picked CAD edges; the command also takes a list of
+curves. Closed ends are refused for a profile with a sharp corner that turns
+inward, such as an L or a T, and where no grid of quads fills the outline
+without folding: clear **Close ends** and close the Form with Fill Hole. The
+grid's four corners go where the outline turns. On an outline of straight
+sides whose corners cannot all be corners of the grid, such as a triangle, one
+lies on a side; Finish is then slower and can ask for a larger CAD fit
+tolerance.
 
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the

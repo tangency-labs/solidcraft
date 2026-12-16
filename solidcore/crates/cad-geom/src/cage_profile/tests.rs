@@ -18,8 +18,19 @@ fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
         .collect()
 }
 
-fn forward(paths: &[Vec<Vec3>]) -> Vec<(&[Vec3], bool)> {
-    paths.iter().map(|path| (path.as_slice(), true)).collect()
+/// Each of `paths` as a polyline the chain runs along forward, or backward.
+fn polylines(paths: &[Vec<Vec3>], forward: bool) -> Vec<Path<'_>> {
+    let polyline = |points| Path {
+        points,
+        pieces: &[],
+        tolerance: 0.0,
+        forward,
+    };
+    paths.iter().map(|path| polyline(path)).collect()
+}
+
+fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
+    polylines(paths, true)
 }
 
 fn rectangle() -> Vec<Vec<Vec3>> {
@@ -187,7 +198,8 @@ fn a_circle_of_sixteen_segments_keeps_its_stations_and_takes_a_square_grid() {
             p(10.0 * cos, 10.0 * sin)
         })
         .collect();
-    let cage = extruded(&[(&circle, true)], None, &settings(16, 30.0, true)).unwrap();
+    let circle = [circle];
+    let cage = extruded(&forward(&circle), None, &settings(16, 30.0, true)).unwrap();
     let radius = 60.0 / (4.0 + 2.0 * det::cos(22.5_f64.to_radians()));
     for control in &cage.points[..16] {
         assert!((control.len() - radius).abs() < 1e-9);
@@ -206,7 +218,8 @@ fn a_circle_of_sixteen_segments_keeps_its_stations_and_takes_a_square_grid() {
             p(10.0 * cos, 10.0 * sin)
         })
         .collect();
-    let cage = extruded(&[(&coarse, true)], None, &settings(16, 30.0, true)).unwrap();
+    let coarse = [coarse];
+    let cage = extruded(&forward(&coarse), None, &settings(16, 30.0, true)).unwrap();
     assert_eq!(cage.points.len(), 3 * 16 + 2 * 9);
     assert_eq!(open_edges(&cage), 0);
 }
@@ -215,7 +228,7 @@ fn a_circle_of_sixteen_segments_keeps_its_stations_and_takes_a_square_grid() {
 fn the_faces_point_outward_whichever_way_the_profile_runs_and_goes() {
     let mut paths = rectangle();
     paths.reverse();
-    let backward: Vec<(&[Vec3], bool)> = paths.iter().map(|path| (&path[..], false)).collect();
+    let backward = polylines(&paths, false);
     let z_range = |cage: &Extruded| {
         let z = cage.points.iter().map(|point| point.z);
         [
@@ -409,6 +422,7 @@ fn refusals_say_what_is_wrong_with_the_settings_or_the_source() {
     // Three sides of the rectangle, and four of which the second starts 1 mm from the end of
     // the first.
     assert_eq!(refusal(&paths[..3]), Err(Refused::Open));
+    assert_eq!(refusal(&paths[..1]), Err(Refused::Open));
     let mut apart = paths.clone();
     apart[1][0] = p(40.0, 1.0);
     assert_eq!(refusal(&apart), Err(Refused::Open));
@@ -429,4 +443,640 @@ fn refusals_say_what_is_wrong_with_the_settings_or_the_source() {
     // A sliver whose short sides are below the least distance between two stations.
     let sliver = sides(&[p(0.0, 0.0), p(10.0, 0.0), p(10.0, 8e-8), p(0.0, 8e-8)]);
     assert_eq!(refusal(&sliver), Err(Refused::Crowded));
+}
+
+/// The corners of a regular octagon of radius 10 from (10, 0), anticlockwise, and the first
+/// again: a circle as eight chords that turn by 45 degrees each.
+fn octagon() -> Vec<Vec3> {
+    (0..=8)
+        .map(|step| {
+            let (sin, cos) = det::sin_cos(f64::from(step % 8 * 45).to_radians());
+            p(10.0 * cos, 10.0 * sin)
+        })
+        .collect()
+}
+
+#[test]
+fn a_profile_has_corners_only_where_the_directions_of_two_pieces_differ() {
+    let (up, down) = (p(0.0, 1.0), p(0.0, -1.0));
+    let (right, left) = (p(1.0, 0.0), p(-1.0, 0.0));
+    let points = octagon();
+    let open = |paths: &[Path], corner_angle: f64| {
+        extruded(paths, None, &settings(8, corner_angle, false))
+    };
+    // Eight stations on a circle: the neighbours of a control add up to 2 cos 45 degrees of
+    // it, so the controls lie at 10 * 6 / (4 + 2 cos 45 degrees) from the centre.
+    let radius = 60.0 / (4.0 + 2.0_f64.sqrt());
+    let round = |cage: &Extruded| {
+        let from_centre = |control: &Vec3| p(control.x, control.y).len();
+        cage.creases.is_empty()
+            && cage
+                .points
+                .iter()
+                .all(|control| (from_centre(control) - radius).abs() < 1e-9)
+    };
+    // One smooth piece that ends as it starts, heading up at (10, 0). No chord is a corner,
+    // even with corners above 1 degree.
+    let whole = [Piece {
+        last: 8,
+        tangents: [up, up],
+    }];
+    let circle = Path {
+        points: &points,
+        pieces: &whole,
+        tolerance: 0.0,
+        forward: true,
+    };
+    assert!(round(&open(&[circle], 1.0).unwrap()));
+    // Where a piece gives no direction, its first and last chords are its directions: they
+    // differ by 45 degrees at (10, 0), the one corner, sharp over the two layers.
+    let unknown = [Piece {
+        last: 8,
+        tangents: [Vec3::ZERO; 2],
+    }];
+    let undirected = Path {
+        pieces: &unknown,
+        tolerance: 0.0,
+        ..circle
+    };
+    assert_eq!(
+        open(&[undirected], 30.0).unwrap().creases,
+        [[0, 8], [8, 16]]
+    );
+    assert!(round(&open(&[undirected], 50.0).unwrap()));
+    // As a polyline it has eight corners of 45 degrees, which are its controls.
+    let polyline = Path {
+        pieces: &[],
+        tolerance: 0.0,
+        ..circle
+    };
+    let cage = open(&[polyline], 30.0).unwrap();
+    assert_eq!(cage.creases.len(), 8 * 2);
+    for (control, corner) in cage.points.iter().zip(&points[..8]) {
+        assert!(near(*control, *corner));
+    }
+    assert!(round(&open(&[polyline], 50.0).unwrap()));
+    // Two pieces that meet at (-10, 0) heading down. Then two half circles as two curves, the
+    // lower one stored clockwise from (10, 0) and read backward: a quarter that leaves heading
+    // down and arrives at (0, -10) heading left, and one that goes on to arrive heading up.
+    let upper_half = Piece {
+        last: 4,
+        tangents: [up, down],
+    };
+    let halves = [
+        upper_half,
+        Piece {
+            last: 8,
+            tangents: [down, up],
+        },
+    ];
+    let two_pieces = Path {
+        pieces: &halves,
+        tolerance: 0.0,
+        ..circle
+    };
+    assert!(round(&open(&[two_pieces], 1.0).unwrap()));
+    let upper = Path {
+        points: &points[..5],
+        pieces: &[upper_half],
+        tolerance: 0.0,
+        forward: true,
+    };
+    let clockwise: Vec<Vec3> = points[4..].iter().rev().copied().collect();
+    let quarters = [
+        Piece {
+            last: 2,
+            tangents: [down, left],
+        },
+        Piece {
+            last: 4,
+            tangents: [left, up],
+        },
+    ];
+    let lower = Path {
+        points: &clockwise,
+        pieces: &quarters,
+        tolerance: 0.0,
+        forward: false,
+    };
+    assert!(round(&open(&[upper, lower], 1.0).unwrap()));
+    // The upper half circle closed by a straight side: it arrives at (-10, 0) heading down
+    // and leaves to the right, and arrives at (10, 0) heading right and leaves up. Those are
+    // the two corners, of 90 degrees; the chords of the half circle turn by 45 degrees and
+    // are none. The half circle's four chords are 30.6 mm and take five of eight segments.
+    let straight = [p(-10.0, 0.0), p(10.0, 0.0)];
+    let side = Path {
+        points: &straight,
+        pieces: &[],
+        tolerance: 0.0,
+        forward: true,
+    };
+    let lens = open(&[upper, side], 30.0).unwrap();
+    assert_eq!(lens.creases, [[0, 8], [5, 13], [8, 16], [13, 21]]);
+    assert!(near(lens.points[0], p(10.0, 0.0)) && near(lens.points[5], p(-10.0, 0.0)));
+    assert!(matches!(open(&[upper, side], 91.0), Ok(cage) if cage.creases.is_empty()));
+    // The same outline as one curve of two pieces.
+    let mut outline = points[..5].to_vec();
+    outline.push(p(10.0, 0.0));
+    let kinked = [
+        upper_half,
+        Piece {
+            last: 5,
+            tangents: [right, right],
+        },
+    ];
+    let one_curve = |pieces| Path {
+        points: &outline,
+        pieces,
+        tolerance: 0.0,
+        forward: true,
+    };
+    assert_eq!(open(&[one_curve(&kinked)], 30.0).unwrap(), lens);
+    // Pieces that do not match the samples: one past the last sample, none that reaches it,
+    // one without a sample of its own, and a direction that is no number.
+    let past = Piece {
+        last: 6,
+        ..kinked[1]
+    };
+    let nowhere = Piece {
+        tangents: [right, p(f64::NAN, 0.0)],
+        ..kinked[1]
+    };
+    for wrong in [
+        &[upper_half, past][..],
+        &[upper_half],
+        &[upper_half, upper_half, kinked[1]],
+        &[upper_half, nowhere],
+    ] {
+        assert_eq!(
+            open(&[one_curve(wrong)], 30.0).map(|cage| cage.around),
+            Err(Refused::Source)
+        );
+    }
+}
+
+#[test]
+fn a_sketch_curve_is_sampled_piece_by_piece_within_the_tolerance() {
+    // On a plane through (1, 2, 3) whose x is +X and whose y is +Z: a line from (0, 0) to
+    // (10, 0), then a quarter circle of radius 10 about (10, 10) up to (20, 10).
+    let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let plane = Plane {
+        origin: Vec3::new(1.0, 2.0, 3.0),
+        x,
+        y: z,
+    };
+    let line = Seg2::Line {
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(10.0, 0.0),
+    };
+    let quarter = Seg2::Arc {
+        center: Vec2::new(10.0, 10.0),
+        radius: 10.0,
+        start: -std::f64::consts::FRAC_PI_2,
+        sweep: std::f64::consts::FRAC_PI_2,
+    };
+    let curve = Sampled::on_plane(&[line, quarter], &plane, 0.001, 58).unwrap();
+    // A chord within 0.001 mm of a circle of radius 10 spans 2 acos(1 - 0.0001) = 0.0282845:
+    // a quarter turn is 55.5 of them, so 56 chords, each 0.00098 mm from the arc at most.
+    assert_eq!(curve.points.len(), 2 + 56);
+    // One point fewer than that is refused, before the arc is sampled.
+    assert_eq!(Sampled::on_plane(&[line, quarter], &plane, 0.001, 57), None);
+    // The chords of the arc lie up to the tolerance from it, and those of a line on it.
+    assert_eq!(curve.tolerance, 0.001);
+    let straight = Sampled::on_plane(&[line], &plane, 0.001, 2).unwrap();
+    assert_eq!((straight.points.len(), straight.tolerance), (2, 0.0));
+    let pieces = [
+        Piece {
+            last: 1,
+            tangents: [x, x],
+        },
+        Piece {
+            last: 57,
+            tangents: [x, z],
+        },
+    ];
+    assert_eq!(curve.pieces.len(), 2);
+    for (piece, expected) in curve.pieces.iter().zip(pieces) {
+        assert_eq!(piece.last, expected.last);
+        assert!(near(piece.tangents[0], expected.tangents[0]));
+        assert!(near(piece.tangents[1], expected.tangents[1]));
+    }
+    assert!(near(curve.points[0], Vec3::new(1.0, 2.0, 3.0)));
+    assert!(near(curve.points[1], Vec3::new(11.0, 2.0, 3.0)));
+    assert!(near(curve.points[57], Vec3::new(21.0, 2.0, 13.0)));
+    // Half way round, at 45 degrees below the centre's level.
+    let half = 10.0 * 0.5_f64.sqrt();
+    assert!(near(
+        curve.points[29],
+        Vec3::new(11.0 + half, 2.0, 13.0 - half)
+    ));
+    for sample in &curve.points[1..] {
+        assert!((sample.dist(Vec3::new(11.0, 2.0, 13.0)) - 10.0).abs() < 1e-9);
+    }
+    // A quarter of an ellipse of 400 x 240 mm and of one of 50 x 3 mm, each a conic of weight
+    // cos 45 degrees: the middle of every chord lies within the tolerance of the ellipse. How
+    // far, to first order: what the ellipse's equation misses 1 by over its gradient there.
+    for (a, b) in [(200.0, 120.0), (25.0, 1.5)] {
+        let quarter = Seg2::Conic {
+            a: Vec2::new(a, 0.0),
+            apex: Vec2::new(a, b),
+            b: Vec2::new(0.0, b),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let curve = Sampled::on_plane(&[quarter], &Plane::XY, 0.001, MAX_SOURCE_POINTS).unwrap();
+        let mut worst = 0.0_f64;
+        for pair in curve.points.windows(2) {
+            let middle = (pair[0] + pair[1]) * 0.5;
+            let square = |v: f64| v * v;
+            let miss = square(middle.x / a) + square(middle.y / b) - 1.0;
+            let gradient = 2.0 * (square(middle.x / (a * a)) + square(middle.y / (b * b))).sqrt();
+            worst = worst.max(miss.abs() / gradient);
+        }
+        assert!(
+            worst < 0.001,
+            "{a} x {b}: {worst} with {}",
+            curve.points.len()
+        );
+    }
+    // A full circle of radius 10 km takes 6.2832 / (2 sqrt(2 * 1e-10)) = 222144 chords, more
+    // than a profile has points.
+    let huge = Seg2::Arc {
+        center: Vec2::new(0.0, 0.0),
+        radius: 1e7,
+        start: 0.0,
+        sweep: std::f64::consts::TAU,
+    };
+    assert_eq!(
+        Sampled::on_plane(&[huge], &plane, 0.001, MAX_SOURCE_POINTS),
+        None
+    );
+    // A repeated sample is dropped, and a piece without length is none.
+    let mut curve = Sampled::default();
+    curve.push([p(0.0, 0.0), p(0.0, 0.0), p(1.0, 0.0)], [x, x]);
+    curve.push([p(1.0, 0.0), p(1.0, 0.0)], [z, z]);
+    curve.push([p(1.0, 0.0), p(1.0, 2.0)], [z, z]);
+    assert_eq!(curve.points, [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 2.0)]);
+    assert_eq!(
+        curve
+            .pieces
+            .iter()
+            .map(|piece| piece.last)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
+fn a_curve_in_space_is_sampled_span_by_span_within_the_tolerance() {
+    use crate::bezier::{HPoint, SpaceBezier};
+    use crate::path::PathSpan;
+    let bezier = |ctrl: &[(f64, f64, f64)]| {
+        let weighted: Vec<HPoint> = ctrl
+            .iter()
+            .map(|&(x, y, w)| HPoint::weighted(p(x, y), w))
+            .collect();
+        PathSpan::Bezier(SpaceBezier::new(&weighted).unwrap())
+    };
+    // The parabola y = x2 from 0 to 1 as a span of degree 2. Over a step h of x its middle
+    // control lies h2 / 2 below the chord, which rises by the sum s of its ends' x: that is
+    // h2 / 2 / sqrt(1 + s2) from it. Halved to h = 1/16 that is 0.00195 / sqrt(1 + s2), within
+    // 0.001 from s = 27/16 on, so for the last three steps; the first 13 are halved once
+    // more, to 0.00049 below the chord. 3 + 26 chords.
+    let parabola = bezier(&[(0.0, 0.0, 1.0), (0.5, 0.0, 1.0), (1.0, 1.0, 1.0)]);
+    let curve = Sampled::along(&[parabola], 0.001, 30).unwrap();
+    assert_eq!(curve.points.len(), 30);
+    for (index, point) in curve.points.iter().enumerate() {
+        let x = if index < 26 {
+            index as f64 / 32.0
+        } else {
+            (index - 13) as f64 / 16.0
+        };
+        assert!(near(*point, p(x, x * x)), "{index}: {point:?}");
+    }
+    // It leaves along +X and arrives along (1, 2).
+    let [leaves, arrives] = curve.pieces[0].tangents;
+    assert!(near(leaves, p(1.0, 0.0)) && near(arrives, p(0.2_f64.sqrt(), 0.8_f64.sqrt())));
+    assert_eq!(Sampled::along(&[parabola], 0.001, 29), None);
+    // A line, a quarter circle of radius 10 about (10, 10) in 56 chords (as in a sketch), and
+    // a span of an edge with a corner at each end: a piece each, with its own directions.
+    let line = PathSpan::Line {
+        a: p(0.0, 0.0),
+        b: p(10.0, 0.0),
+    };
+    let quarter = PathSpan::Arc {
+        a: p(10.0, 0.0),
+        center: p(10.0, 10.0),
+        axis: Vec3::new(0.0, 0.0, 2.0),
+        angle: std::f64::consts::FRAC_PI_2,
+    };
+    let bent = bezier(&[(20.0, 10.0, 1.0), (14.0, 10.0, 1.0), (14.0, 16.0, 1.0)]);
+    // The line and the arc take 2 + 56 points and no fewer; a line's chord lies on it.
+    let arc = Sampled::along(&[line, quarter], 0.001, 58).unwrap();
+    assert_eq!((arc.points.len(), arc.tolerance), (58, 0.001));
+    assert_eq!(Sampled::along(&[line, quarter], 0.001, 57), None);
+    assert_eq!(Sampled::along(&[line], 0.001, 2).unwrap().tolerance, 0.0);
+    let curve = Sampled::along(&[line, quarter, bent], 0.001, MAX_SOURCE_POINTS).unwrap();
+    let lasts: Vec<usize> = curve.pieces.iter().map(|piece| piece.last).collect();
+    assert_eq!(lasts[..2], [1, 57]);
+    assert_eq!(lasts.len(), 3);
+    let half = 10.0 * 0.5_f64.sqrt();
+    assert!(near(curve.points[29], p(10.0 + half, 10.0 - half)));
+    assert!(near(curve.points[57], p(20.0, 10.0)));
+    let directions: Vec<[Vec3; 2]> = curve.pieces.iter().map(|piece| piece.tangents).collect();
+    let (right, up, left) = (p(1.0, 0.0), p(0.0, 1.0), p(-1.0, 0.0));
+    for (piece, expected) in directions
+        .iter()
+        .zip([[right, right], [right, up], [left, up]])
+    {
+        assert!(near(piece[0], expected[0]) && near(piece[1], expected[1]));
+    }
+    // A quarter of the ellipse of 400 x 240 mm as an edge has it: a span of degree 2 whose
+    // middle control weighs cos 45 degrees. Its samples lie on the ellipse, and the middle of
+    // every chord within the tolerance of it.
+    let (a, b) = (200.0, 120.0);
+    let weight = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = bezier(&[(a, 0.0, 1.0), (a, b, weight), (0.0, b, 1.0)]);
+    let curve = Sampled::along(&[quarter], 0.001, MAX_SOURCE_POINTS).unwrap();
+    let square = |v: f64| v * v;
+    let miss = |point: Vec3| {
+        let gradient = 2.0 * (square(point.x / (a * a)) + square(point.y / (b * b))).sqrt();
+        (square(point.x / a) + square(point.y / b) - 1.0).abs() / gradient
+    };
+    assert!(curve.points.len() > 64);
+    for pair in curve.points.windows(2) {
+        assert!(miss(pair[0]) < 1e-9 && miss(pair[1]) < 1e-9);
+        assert!(miss((pair[0] + pair[1]) * 0.5) < 0.001);
+    }
+    // A full circle smaller than the tolerance is the two chords of its halves.
+    let dot = PathSpan::Arc {
+        a: p(1e-4, 0.0),
+        center: p(0.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: std::f64::consts::TAU,
+    };
+    let curve = Sampled::along(&[dot], 0.001, MAX_SOURCE_POINTS).unwrap();
+    assert_eq!(curve.points.len(), 3);
+    assert!(near(curve.points[1], p(-1e-4, 0.0)));
+    // An arc about no axis does not evaluate.
+    let flat = PathSpan::Arc {
+        a: p(1.0, 0.0),
+        center: p(0.0, 0.0),
+        axis: Vec3::ZERO,
+        angle: 1.0,
+    };
+    assert_eq!(Sampled::along(&[flat], 0.001, MAX_SOURCE_POINTS), None);
+}
+
+/// The lower half of the circle of radius 10 about (0, `height`) from (10, `height`) to
+/// (-10, `height`) in `chords` chords, and the outline round it whose side from (-20, 0) to
+/// (20, 0) passes under it. With `bump` that side lies at -`height` instead and rises to the
+/// half circle in its mirror image, the upper half of the circle about (0, -`height`). The
+/// chords lie up to `tolerance` from the half circles. Extruded with open ends.
+fn dipping(height: f64, chords: usize, tolerance: f64, bump: bool) -> Result<usize, Refused> {
+    let half = |sign: f64| -> Vec<Vec3> {
+        (0..=chords)
+            .map(|step| {
+                let angle = std::f64::consts::PI * step as f64 / chords as f64;
+                let (sin, cos) = det::sin_cos(angle);
+                p(sign * 10.0 * cos, sign * (height - 10.0 * sin))
+            })
+            .collect()
+    };
+    let arc = half(1.0);
+    let floor = if bump { -height } else { 0.0 };
+    let mut around = vec![p(-10.0, height), p(-20.0, height), p(-20.0, floor)];
+    if bump {
+        around.extend(half(-1.0));
+    }
+    around.extend([p(20.0, floor), p(20.0, height), p(10.0, height)]);
+    let down = p(0.0, -1.0);
+    let piece = Piece {
+        last: chords,
+        tangents: [down, -down],
+    };
+    let paths = [
+        Path {
+            points: &arc,
+            pieces: std::slice::from_ref(&piece),
+            tolerance,
+            forward: true,
+        },
+        Path {
+            points: &around,
+            pieces: &[],
+            tolerance,
+            forward: true,
+        },
+    ];
+    extruded(&paths, None, &settings(24, 30.0, false)).map(|cage| cage.around)
+}
+
+#[test]
+fn a_curve_that_touches_another_part_is_refused_wherever_its_samples_fall() {
+    // A half circle that touches the side under it at (0, 0). In 16 chords it has a sample
+    // there; in 15 its lowest chord passes 10 (1 - cos 6 degrees) = 0.0548 above the side.
+    // Both are within 0.06 of the half circle, and both are refused as its samples.
+    assert_eq!(dipping(10.0, 16, 0.06, false), Err(Refused::MeetsItself));
+    assert_eq!(dipping(10.0, 15, 0.06, false), Err(Refused::MeetsItself));
+    // Taken as the profile themselves, the 15 chords touch nothing.
+    assert_eq!(dipping(10.0, 15, 0.0, false), Ok(24));
+    // Two half circles that touch at (0, 0), each in 15 chords: the two chords nearest to it
+    // are twice 0.0548 apart, and each within 0.06 of its half circle.
+    assert_eq!(dipping(10.0, 15, 0.06, true), Err(Refused::MeetsItself));
+    // A quarter of a millimetre higher, more than four times the 0.06, the half circle is
+    // clear of the side however it is sampled, and half a millimetre clear of its mirror image.
+    assert_eq!(dipping(10.25, 16, 0.06, false), Ok(24));
+    assert_eq!(dipping(10.25, 15, 0.06, false), Ok(24));
+    assert_eq!(dipping(10.25, 15, 0.06, true), Ok(24));
+}
+
+/// A lens between (-`half`, 0) and (`half`, 0) of two arcs of radius `radius`, each in
+/// `chords` chords up to `tolerance` from it, extruded with open ends.
+fn lens(half: f64, radius: f64, chords: usize, tolerance: f64) -> Result<usize, Refused> {
+    let reach = det::asin(half / radius);
+    let drop = (radius * radius - half * half).sqrt();
+    // The lower arc from the left tip to the right one about (0, drop), the upper one back.
+    let arc = |sign: f64| -> Vec<Vec3> {
+        (0..=chords)
+            .map(|step| {
+                let angle = reach * (2.0 * step as f64 / chords as f64 - 1.0);
+                let (sin, cos) = det::sin_cos(angle);
+                p(sign * radius * sin, sign * (drop - radius * cos))
+            })
+            .collect()
+    };
+    let (lower, upper) = (arc(1.0), arc(-1.0));
+    let (sin, cos) = det::sin_cos(reach);
+    let pieces = |sign: f64| Piece {
+        last: chords,
+        tangents: [p(sign * cos, -sign * sin), p(sign * cos, sign * sin)],
+    };
+    let (below, above) = (pieces(1.0), pieces(-1.0));
+    let side = |points, piece| Path {
+        points,
+        pieces: std::slice::from_ref(piece),
+        tolerance,
+        forward: true,
+    };
+    let paths = [side(&lower, &below), side(&upper, &above)];
+    extruded(&paths, None, &settings(24, 5.0, false)).map(|cage| cage.around)
+}
+
+#[test]
+fn a_thin_tip_and_a_thin_profile_are_not_a_curve_that_touches_another_part() {
+    // Arcs of radius 100 between tips 20 apart meet at 2 asin 0.1 = 11.5 degrees and are 1 mm
+    // apart in the middle. In 16 chords of 1.25 mm each, the first chord of one and the second
+    // of the other are 1.25 sin 11.5 degrees = 0.25 mm apart, within twice a tolerance of 0.15:
+    // the two sides of a tip, between which the profile is that thin.
+    assert_eq!(lens(10.0, 100.0, 16, 0.15), Ok(24));
+    assert_eq!(lens(10.0, 100.0, 16, 0.0), Ok(24));
+    // Arcs of radius 4000 between tips 40 apart meet at 0.57 degrees and are 0.1 mm apart in
+    // the middle: every chord of one is within 0.3 of the other, from tip to tip.
+    assert_eq!(lens(20.0, 4000.0, 16, 0.15), Ok(24));
+    assert_eq!(lens(20.0, 4000.0, 16, 0.001), Ok(24));
+}
+
+/// A tip at (0, 0) whose one side runs along y = 0 to (30, 0) and whose other side passes
+/// through (10, 0.6) and (20, 0.6) to (30, `mouth`), each in three chords, and the triangle
+/// through (40, 10) and (40, -10) that closes it. The chords lie up to 0.15 from their curves.
+fn wavering_tip(mouth: f64) -> Result<usize, Refused> {
+    let corners = [
+        (0.0, 0.0),
+        (10.0, 0.6),
+        (20.0, 0.6),
+        (30.0, mouth),
+        (40.0, 10.0),
+        (40.0, -10.0),
+        (30.0, 0.0),
+        (20.0, 0.0),
+        (10.0, 0.0),
+        (0.0, 0.0),
+    ];
+    let points: Vec<Vec3> = corners.iter().map(|&(x, y)| p(x, y)).collect();
+    let paths = [Path {
+        points: &points,
+        pieces: &[],
+        tolerance: 0.15,
+        forward: true,
+    }];
+    extruded(&paths, None, &settings(24, 30.0, false)).map(|cage| cage.around)
+}
+
+#[test]
+fn a_tip_is_followed_to_its_point_where_its_chords_waver() {
+    // The two sides of the tip are 0.25 apart at x = 30, within twice 0.15, and 0.6 apart at
+    // x = 10 and 20: within six times 0.15, as far as chords 0.15 from two curves that are
+    // 0.3 apart or closer can be. The tip is thin from there to its point.
+    assert_eq!(wavering_tip(0.25), Ok(24));
+    // The triangle beyond is not: its two sides from the tip's mouth touch there, and no
+    // tip joins them.
+    let pinched = [
+        (0.0, 0.0),
+        (20.0, 10.0),
+        (30.0, 0.25),
+        (40.0, 10.0),
+        (40.0, -10.0),
+        (30.0, 0.0),
+        (20.0, -10.0),
+    ];
+    let points: Vec<Vec3> = pinched
+        .iter()
+        .chain(pinched.first())
+        .map(|&(x, y)| p(x, y))
+        .collect();
+    let paths = [Path {
+        points: &points,
+        pieces: &[],
+        tolerance: 0.15,
+        forward: true,
+    }];
+    let cage = extruded(&paths, None, &settings(24, 30.0, false));
+    assert_eq!(cage.map(|cage| cage.around), Err(Refused::MeetsItself));
+}
+
+#[test]
+fn a_profile_that_crosses_or_touches_itself_is_refused_with_open_and_with_closed_ends() {
+    let extrude = |outline: &[(f64, f64)], caps: bool| {
+        let paths = sides(&outline.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>());
+        extruded(&forward(&paths), None, &settings(12, 30.0, caps)).map(|cage| cage.around)
+    };
+    // A bow tie whose second and fourth sides cross at (120/7, 80/7), a pentagram, a corner
+    // that lies on another side, and two triangles that share a corner.
+    let star = [0.0, 1.0, 2.0, 3.0, 4.0].map(|k: f64| {
+        let (sin, cos) = det::sin_cos(0.8 * std::f64::consts::PI * k);
+        (20.0 * cos, 20.0 * sin)
+    });
+    let on_a_side = |height: f64| {
+        [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 3.0),
+            (2.0, height),
+            (0.0, 3.0),
+        ]
+    };
+    for outline in [
+        &[(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (30.0, 20.0)][..],
+        &star,
+        &on_a_side(0.0),
+        // Within the distance at which two curves join.
+        &on_a_side(5e-8),
+        &[
+            (0.0, 0.0),
+            (2.0, -1.0),
+            (2.0, 1.0),
+            (0.0, 0.0),
+            (-2.0, 1.0),
+            (-2.0, -1.0),
+        ],
+    ] {
+        for caps in [false, true] {
+            assert_eq!(extrude(outline, caps), Err(Refused::MeetsItself));
+        }
+    }
+    // A thousandth of a millimetre above the side the corner touches nothing.
+    assert_eq!(extrude(&on_a_side(0.001), false), Ok(12));
+}
+
+#[test]
+fn a_profile_with_too_many_sides_close_together_is_refused_and_not_searched() {
+    let around = |corners: &[Vec3]| {
+        let closed: Vec<Vec3> = corners.iter().chain(corners.first()).copied().collect();
+        let paths = [closed];
+        extruded(&forward(&paths), None, &settings(256, 30.0, false)).map(|cage| cage.around)
+    };
+    // A zigzag between the corners (-k h, k h) and (1, 1) + (k + 1/2) h (-1, 1), with
+    // h = 0.00005: sides 1.4 mm long and 0.00007 mm apart, whose boxes all meet one another.
+    // It returns through (-5, -5), clear of them and nearly in line with its last and its
+    // first side, so each side of the zigzag adds a corner.
+    let zigzag = |teeth: usize| {
+        let at = |tooth: f64| p(-tooth * 5e-5, tooth * 5e-5);
+        let mut corners = Vec::new();
+        for tooth in 0..teeth {
+            corners.push(at(tooth as f64));
+            corners.push(p(1.0, 1.0) + at(tooth as f64 + 0.5));
+        }
+        corners.extend([at(teeth as f64), p(-5.0, -5.0)]);
+        around(&corners)
+    };
+    // 50 teeth are 100 sides and 100 corners.
+    assert_eq!(zigzag(50), Ok(256));
+    // 2200 teeth are 4400 sides, 4400 * 4399 / 2 = 9677800 pairs of them: all but the
+    // neighbours are measured, none meets, and 4400 corners are more than 256 segments.
+    assert_eq!(zigzag(2200), Err(Refused::Corners(4400)));
+    // 2300 teeth are 4600 * 4599 / 2 - 4599 = 10573101 pairs that are not neighbours, above
+    // the 10 million that are measured.
+    assert_eq!(zigzag(2300), Err(Refused::Tangled));
+    // A comb of 8000 sides between x = 0 and x = 1, each 0.001 mm above the last: 32 million
+    // pairs lie beside one another along x, but no box meets another but its neighbours', so
+    // none is measured. It returns from (0, 8) through (40, 9) and (40, -1), above and below
+    // the comb, and each of its 8003 points is a corner. The same comb with x and y exchanged
+    // lies the other way to whichever direction the sides are swept along.
+    let mut comb: Vec<Vec3> = (0..=8000)
+        .map(|step| p(f64::from(step % 2), f64::from(step) * 1e-3))
+        .collect();
+    comb.extend([p(40.0, 9.0), p(40.0, -1.0)]);
+    assert_eq!(around(&comb), Err(Refused::Corners(8003)));
+    let turned: Vec<Vec3> = comb.iter().map(|corner| p(corner.y, corner.x)).collect();
+    assert_eq!(around(&turned), Err(Refused::Corners(8003)));
 }

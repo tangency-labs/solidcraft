@@ -125,6 +125,9 @@ pub struct Pipe {
     pub regenerate: bool,
 }
 /// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
+/// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
+/// within 0.0011 mm of each other may count as touching, a thin tip such as a trailing edge does
+/// not. A 3D sketch curve known only as points (as from a mesh body) is refused.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Extrude {
@@ -138,7 +141,8 @@ pub struct Extrude {
     pub symmetric: Option<bool>,
     /// Segments around the profile, 3..256 (16). Closed ends raise an odd number by one.
     pub segments: Option<usize>,
-    /// Segments along the distance, 1..64 (2).
+    /// Segments along the distance, 1..64 (2). The cage has at most 1875 faces, those of closed
+    /// ends included: with open ends, `segments` times `layers`.
     pub layers: Option<usize>,
     /// The change of direction in degrees above which the profile has a sharp corner, 1..180 (30).
     pub corner_angle: Option<f64>,
