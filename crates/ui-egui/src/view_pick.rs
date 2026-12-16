@@ -804,7 +804,8 @@ fn cloud_candidates(
             continue;
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let cloud = crate::point_clouds::as_drawn(raw_cloud, playing);
+        let placed = crate::point_clouds::previewed(app, raw_cloud);
+        let cloud = crate::point_clouds::as_drawn(&placed, playing);
         let index = app.viewport.cloud_pick_index.of(raw_cloud.points.values());
         let hit = match input.pixel {
             Some(pos) => {
