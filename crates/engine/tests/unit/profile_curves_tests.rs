@@ -572,7 +572,14 @@ fn timeline_edit_takes_the_stored_curve_pick_without_its_type() {
     assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
 
     // An object of another shape is refused as before, and the message gives the stored form.
-    for profiles in [json!({"loops": [["a1", "a2", "a3", "a4"]], "curves": ["a1"]}), json!({"loops": ["a1", "a2"]}), json!({})] {
+    for profiles in [
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "curves": ["a1"]}),
+        json!({"loops": ["a1", "a2"]}),
+        json!({}),
+        json!({"loops": [[{}]]}),
+        json!({"loops": [[{"curve": "a1"}]]}),
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "sides": 5}),
+    ] {
         let e = s.execute("timeline.edit", &json!({"feature": "Pad", "set": {"profiles": profiles}})).unwrap_err().to_string();
         assert!(e.contains(r#"curve-id picks such as `[{"curves": ["c1"]}]`"#), "{profiles}: {e}");
         assert!(e.contains(r#"`{"type": "curves", "loops": [["c1"]]}`"#), "{profiles}: {e}");

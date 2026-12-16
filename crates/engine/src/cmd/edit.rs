@@ -1764,7 +1764,11 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
         if let Some(kind) = v.get("profiles").and_then(untyped_stored_profiles)
             && let Some(pv) = v.get_mut("profiles").and_then(Value::as_object_mut)
         {
-            pv.insert("type".into(), json!(kind));
+            let mut typed = pv.clone();
+            typed.insert("type".into(), json!(kind));
+            if serde_json::from_value::<solidcraft_doc::ProfileSel>(Value::Object(typed.clone())).is_ok() {
+                *pv = typed;
+            }
         }
         let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };
         let given = json!({"profiles": pv});
