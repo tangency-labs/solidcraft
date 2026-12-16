@@ -2,7 +2,7 @@
   "ca": {
     "help.note.add": "Fixa una nota en un punt del model, dibuixada com una crida que sempre mira cap a tu. Serveix per deixar recordatoris i comentaris de revisió allà on toquen.",
     "help.sheet.jog": "Puja o baixa un panell pla una distància al llarg d'una línia d'esbós: dos plecs i una paret recta curta en una sola operació. Serveix quan un suport, una tapa o una placa de muntatge ha de passar per sobre d'una altra peça.",
-    "help.sketch.blend_curve3d": "Uneix l'extrem d'una corba 3D amb l'extrem d'una altra mitjançant una corba suau tangent a totes dues, amb el Esbós 3D activat. Serveix per salvar el buit entre corbes o arestes del model que surten del pla de l'esbós.",
+    "help.sketch.blend_curve3d": "Uneix l'extrem d'una corba 3D amb l'extrem d'una altra mitjançant una corba suau tangent a totes dues, amb l'Esbós 3D activat. Serveix per salvar el buit entre corbes o arestes del model que surten del pla de l'esbós.",
     "help.sketch.constraint.pierce": "Manté un punt allà on una corba d'un esbós anterior travessa el pla d'aquest esbós. El punt segueix la corba quan aquell esbós canvia.",
     "help.sketch.group.close": "Tanca el grup obert i en conserva la forma nova, amb les corbes dibuixades mentre estava obert. Fes-ho servir quan les corbes del grup estiguin com vols.",
     "help.sketch.group.make": "Converteix les corbes d'esbós seleccionades en un grup que conserva la forma mentre es mou i gira. Serveix per col·locar un perfil amb poques restriccions sobre el seu origen i el seu eix.",
