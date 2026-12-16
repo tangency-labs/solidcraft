@@ -420,11 +420,7 @@ mod requested_tolerance_tests {
                 .enumerate()
                 .map(|(i, point)| {
                     let face = copy_faces(&cube, &[*point]).unwrap();
-                    if i == 1 {
-                        crate::transform(&face, Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap()
-                    } else {
-                        face
-                    }
+                    if i == 1 { crate::transform(&face, Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap() } else { face }
                 })
                 .collect();
             let refs: Vec<&Body> = faces.iter().collect();
