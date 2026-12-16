@@ -1146,6 +1146,13 @@ pub struct WeldRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symbol_deleted: bool,
 }
+/// A weld converted to bodies (#24180 W78): `feature`, a base feature, holds a copy of one of the
+/// beads of weld `weld`. While that feature builds, the weld's own beads are not drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeldBody {
+    pub weld: u64,
+    pub feature: u64,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WrittenRecord {

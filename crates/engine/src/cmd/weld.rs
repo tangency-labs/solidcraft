@@ -6,7 +6,9 @@ use crate::schema::weld::{
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
     WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams,
     WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldBodyMade, WeldNotConverted, WeldToBodiesParams, WeldsToBodies,
 };
+use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
@@ -21,6 +23,7 @@ const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
+const TO_BODIES: TypedContract<WeldToBodiesParams> = TypedContract::new();
 const SYMBOL_DELETE: TypedContract<WeldSymbolDeleteParams> = TypedContract::new();
 const SYMBOL_LOOK: TypedContract<WeldSymbolLookParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
@@ -33,6 +36,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.suppress", "Suppress Weld", crate::checked!("weld.suppress", suppress))
         .icon("suppress").contract(&SUPPRESS).output(output_schema_for::<WeldSuppressed>)
         .params("ids: weld graphic identities; suppressed: bool (true: no bead built or drawn, no symbol; false: back) → ids, suppressed"),
+    CommandSpec::new("weld.to_bodies", "Convert Welds to Bodies", crate::checked!("weld.to_bodies", to_bodies)).begins_edit()
+        .icon("body").contract(&TO_BODIES).output(output_schema_for::<WeldsToBodies>)
+        .params("ids?: weld identities (else every weld) → converted: [{weld, feature, body}], a base feature per bead holding a copy of it, an ordinary body that does not follow the weld or its parts; skipped: [{id, name, why}]. The welds stay, their own beads not drawn while the bodies are there. One undo step; refused when none can be converted"),
     CommandSpec::new("weld.symbol.delete", "Delete Weld Symbol", crate::checked!("weld.symbol.delete", symbol_delete))
         .icon("delete").contract(&SYMBOL_DELETE).output(output_schema_for::<WeldSymbolDeleted>)
         .params("ids: weld graphic identities; restore?: bool, the symbols come back → ids, deleted; the beads stay"),
@@ -459,6 +465,78 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldSuppressed { ids, suppressed: params.suppressed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The base feature that holds bead `bead` as it is, in its colour: its native records, else (a
+/// body the native check does not pass) its STEP text.
+fn bead_base(bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::FeatureKind> {
+    let (step, records): (std::sync::Arc<str>, _) = match try_freeze_native(bead) {
+        Some(FrozenPayload::Records(records)) => ("".into(), Some(records)),
+        _ => {
+            let list = [solidcraft_kernel::ExportBody { name: bead.name.clone(), body: &bead.body, color: bead.body.color() }];
+            let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
+            (solidcraft_kernel::step_export_bodies(&list, &header)?.into(), None)
+        }
+    };
+    Ok(solidcraft_doc::FeatureKind::Import { file: bead.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None })
+}
+/// W78: the beads of welds as ordinary bodies, a base feature each holding a copy; one undo step.
+/// The welds stay, their own beads not drawn while the bodies are there
+/// ([`Session::converted_welds`]). The bodies are in the root component, where the beads are drawn.
+fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.to_bodies";
+    let params: WeldToBodiesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let asked = if params.ids.is_empty() { s.doc.welds.iter().map(|w| w.id).collect() } else { params.ids };
+    let ids = named_welds(s, CMD, asked)?;
+    let world = s.world_state()?;
+    // builds what is still shown by a stand-in, so the bodies are the beads themselves
+    let _ = s.with_weld_beads(world.clone());
+    let already = s.converted_welds();
+    let mut scratch = s.scratch();
+    let (mut made, mut skipped) = (Vec::new(), Vec::new());
+    for id in ids {
+        let Some(weld) = s.doc.welds.iter().find(|w| w.id == id) else { continue };
+        let bases = if weld.suppressed {
+            Err("it is suppressed".to_string())
+        } else if already.contains(&id) {
+            Err("it is converted already".to_string())
+        } else {
+            s.built_weld_beads(id).and_then(|beads| {
+                let base = |b: &solidcraft_doc::ModelBody| bead_base(b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());
+                beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
+            })
+        };
+        let bases = match bases {
+            Ok(bases) => bases,
+            Err(why) => {
+                skipped.push(WeldNotConverted { id, name: weld.name(), why });
+                continue;
+            }
+        };
+        // a weld converted before whose bodies are gone: those entries say nothing more
+        scratch.doc_mut().weld_bodies.retain(|b| b.weld != id);
+        for (name, kind) in bases {
+            let taken = |n: &str| world.body(n).is_some() || scratch.doc.features.iter().any(|f| f.name == n);
+            let name = if taken(&name) { solidcraft_doc::copy_name(&name, taken) } else { name };
+            let feature = scratch.doc_mut().add_feature(kind, Some(&name))?;
+            if let Some(f) = scratch.doc_mut().feature_mut(feature) {
+                f.body_names = vec![name.clone()];
+            }
+            scratch.doc_mut().weld_bodies.push(solidcraft_doc::weld::WeldBody { weld: id, feature });
+            made.push(WeldBodyMade { weld: id, feature, body: name });
+        }
+    }
+    if made.is_empty() {
+        let why: Vec<String> = skipped.iter().map(|w| format!("{}: {}", w.name, w.why)).collect();
+        return Err(bad(CMD, why.join("; ")));
+    }
+    scratch.refresh();
+    for body in &made {
+        if let Some(error) = scratch.model.result(body.feature).and_then(|r| r.error.as_ref()) {
+            return Err(bad(CMD, format!("{} did not come out as a body: {error}", body.body)));
+        }
+    }
+    s.accept_computed(scratch)?;
+    serde_json::to_value(WeldsToBodies { converted: made, skipped, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// W87: delete welds' symbols from the model (the beads stay), or bring them back, one undo step.
 fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {

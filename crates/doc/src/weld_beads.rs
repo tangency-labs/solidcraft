@@ -5,7 +5,7 @@
 //! A bead is display only, for the Welds folder: it is not listed under Bodies and the model's
 //! state does not hold it, so mass properties, assembly mass and exports leave it out.
 //! Most of the time a weld needs no real body. Beads become bodies of the model only through
-//! "Convert welds to bodies" (not built yet, #24180 W78), when the user asks for it.
+//! "Convert to Bodies" (`weld.to_bodies`, #24180 W78), when the user asks for it.
 //!
 //! - A bead is named after its weld: `W1 bead`, or the weld's label (`Rail weld bead`); a weld
 //!   built as several bodies gives `W1 bead`, `W1 bead (2)`… A name a body of the design already

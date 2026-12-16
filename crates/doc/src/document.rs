@@ -7242,6 +7242,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
+    /// of its beads. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_bodies: Vec<crate::weld::WeldBody>,
     /// The look every weld symbol in the 3D view takes where its own leaves a part unset (W79);
     /// none: the view's own. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld_symbol_place::checked_look")]
@@ -7766,6 +7770,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
             bend_notes: Vec::new(),
@@ -8126,6 +8131,7 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_bodies,
             weld_execution_class,
             weld_symbol_look,
             bend_notes,
@@ -8155,6 +8161,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
             && *weld_symbol_look == other.weld_symbol_look
             && *bend_notes == other.bend_notes

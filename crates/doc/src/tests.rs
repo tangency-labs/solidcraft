@@ -78,6 +78,16 @@ mod weld_tests {
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert!(back.welds[0].suppressed && back.welds[0].symbol_deleted);
     }
+    /// W78: which features hold a converted weld's bodies is saved; a design with none saves nothing.
+    #[test]
+    fn welds_converted_to_bodies_round_trip() {
+        let mut doc = Document::new("Converted");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_bodies"));
+        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43 });
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.weld_bodies, doc.weld_bodies);
+    }
     /// W79: the design's own look of the weld symbols is saved, and dropped when out of range.
     #[test]
     fn weld_symbol_look_round_trips_on_the_design() {

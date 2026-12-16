@@ -3214,6 +3214,25 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.session.set_weld_hidden(id, hide);
             }
         }
+        // welds as bodies (W78); the ones left as they are say why. No weld named is none here, where
+        // the command takes every one.
+        "ui.weldToBodies" if p.get("welds").and_then(Value::as_array).is_none_or(Vec::is_empty) => {}
+        "ui.weldToBodies" => match app.run("weld.to_bodies", json!({ "ids": p.get("welds") })) {
+            Ok(made) => {
+                let text = |w: &Value, key: &str| w.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+                let left: Vec<String> = made
+                    .get("skipped")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|w| format!("{}: {}", text(w, "name"), crate::i18n::tr_diagnostic(&text(w, "why"))))
+                    .collect();
+                if !left.is_empty() {
+                    app.set_localized_status(tr!("ui.weld.not_converted", welds = &left.join("; ")), true);
+                }
+            }
+            Err(why) => app.set_status(why, true),
+        },
         "ui.weldDelete" => {
             let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             if !ids.is_empty() {

@@ -3361,6 +3361,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     }
     let picked = selected_welds(app);
     let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
+    let converted = app.session.converted_welds();
     weld_tree(app, rows, "welds", &ids, depth + 1, folder_hidden, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
         let label = format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)));
@@ -3378,7 +3379,8 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
             &row_key,
             Row {
                 depth: place.depth,
-                eye: Some(shown),
+                // a weld that is bodies now shows and hides by their rows
+                eye: (!converted.contains(&id)).then_some(shown),
                 icon: "weld",
                 label: &label,
                 name: true,
@@ -3868,9 +3870,22 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.push(Item::action("weld.symbol.delete", tr!("ui.weld.add_symbol"), "weld").with(json!({ "ids": deleted, "restore": true })));
     }
     items.push(new_weld_group_item("welds", &ids));
+    let label = if ids.len() > 1 { tr!("ui.weld.to_bodies") } else { tr!("ui.weld.to_body") };
+    items.push(weld_to_bodies_item(app, label, &ids));
     items.push(Item::sep());
     items.push(Item::action("ui.weldDelete", "Delete", "delete").key("Del").with(json!({ "welds": ids })));
     items
+}
+
+/// Convert to Body, or to Bodies, for those of welds `ids` that are not bodies yet (W78); greyed
+/// out when none of them has a bead to convert. A suppressed one among them is told as left out.
+fn weld_to_bodies_item(app: &SolveApp, label: &str, ids: &[u64]) -> Item {
+    let converted = app.session.converted_welds();
+    let left: Vec<_> = app.session.doc.welds.iter().filter(|w| ids.contains(&w.id) && !converted.contains(&w.id)).collect();
+    let welds: Vec<u64> = left.iter().map(|w| w.id).collect();
+    let mut item = Item::action("ui.weldToBodies", label, "body").with(json!({ "welds": welds }));
+    item.enabled = left.iter().any(|w| !w.suppressed);
+    item
 }
 
 /// New Group from welds `ids` in weld folder `folder` (W41): they leave their groups for it.
@@ -3880,7 +3895,8 @@ fn new_weld_group_item(folder: &str, ids: &[u64]) -> Item {
 }
 
 /// The menu of a weld folder's row (W41): the Welds folder, or the Annotations folder's weld
-/// symbols. New Group, and the listing by type and size, on or off.
+/// symbols. New Group, and the listing by type and size, on or off; the Welds folder's also
+/// converts every weld to bodies (W78).
 fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
     let by_kind = app.tree.weld_kind_folders.contains(folder);
     let mut by = Item::action("ui.weldsByKind", "Group by Type and Size", "folder").with(json!({ "folder": folder }));
@@ -3888,7 +3904,12 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
     let mut new = Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": 0, "folder": folder }));
     // the user's groups are not listed meanwhile
     new.enabled = !by_kind;
-    vec![new, by]
+    let mut items = vec![new, by];
+    if folder == "welds" {
+        let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
+        items.push(weld_to_bodies_item(app, tr!("ui.weld.to_bodies"), &ids));
+    }
+    items
 }
 
 /// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol,

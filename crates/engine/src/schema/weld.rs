@@ -1287,6 +1287,39 @@ pub struct WeldSuppressed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Convert welds to bodies (W78): each bead copied into a body of its own, as any other.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldToBodiesParams {
+    /// Weld identities returned by weld.create; none: every weld.
+    #[serde(default)]
+    pub ids: Vec<u64>,
+}
+/// A bead that is a body now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldBodyMade {
+    /// The weld's identity.
+    pub weld: u64,
+    /// The base feature that holds the body.
+    pub feature: u64,
+    /// The body's name.
+    pub body: String,
+}
+/// A weld left as it is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldNotConverted {
+    pub id: u64,
+    pub name: String,
+    pub why: String,
+}
+/// The welds converted to bodies, and those that could not be.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldsToBodies {
+    pub converted: Vec<WeldBodyMade>,
+    pub skipped: Vec<WeldNotConverted>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Delete welds' symbols from the model, or bring them back (W87): the beads stay.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

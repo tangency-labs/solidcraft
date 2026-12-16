@@ -58,7 +58,7 @@ pub(super) struct Frozen {
     pub(super) component: u64,
 }
 
-fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
+pub(super) fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     if body.body.smlib_refusal().is_some() {
         return None;
     }

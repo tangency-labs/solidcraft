@@ -2233,8 +2233,9 @@ fn drawn_plan(
     opaque: bool,
 ) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     let shaded = app.ui.visual_style != 2;
-    // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh)
-    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !is_bead(app, &b.name))
+    // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh; a bead that
+    // is a body now is drawn from its mesh while it has its process's texture)
+    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !is_bead(app, &b.name) && bead_look(app, &b.name).is_none())
         .then(|| match refined(app, b) {
             Some((plan, _)) => Some(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>),
             None if repeated_copy(app, b) => None,
@@ -2385,8 +2386,8 @@ fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
     app.ui.visual_style != 2 && is_bead(app, name)
 }
 
-/// The process's texture body `name` is shown with (W73), where it is a weld's bead or the open
-/// Weld panel's preview of one.
+/// The process's texture body `name` is shown with (W73), where it is a weld's bead, the open
+/// Weld panel's preview of one, or a bead converted to a body and not changed since (W78).
 fn bead_look(app: &SolveApp, name: &str) -> Option<solidcraft_engine::doc::weld_process::Look> {
     if !app.preferences.process_textures {
         return None;
@@ -2394,8 +2395,13 @@ fn bead_look(app: &SolveApp, name: &str) -> Option<solidcraft_engine::doc::weld_
     if let Some((look, _)) = crate::dialogs_weld::preview_look(app, name) {
         return Some(look);
     }
-    let id = if app.session.doc.welds.is_empty() { None } else { app.session.weld_of_body(name) }?;
-    let weld = app.session.doc.welds.iter().find(|w| w.id == id)?;
+    if app.session.doc.welds.is_empty() {
+        return None;
+    }
+    let weld = match app.session.weld_of_body(name) {
+        Some(id) => app.session.doc.welds.iter().find(|w| w.id == id)?,
+        None => app.session.weld_copied_in(name)?,
+    };
     solidcraft_engine::doc::weld_process::look_of(&weld.settings)
 }
 
@@ -24684,6 +24690,15 @@ mod tests {
         assert_ne!(scene_key(&h.app), key, "the switch draws the scene again");
         assert_eq!(textured(&h.app), 0);
         h.app.preferences.process_textures = true;
+        // converted to a body from the Welds folder's menu (W78): the body has the texture, until undone
+        let folder = crate::context_menu::Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+        let item = crate::context_menu::items(&h.app, &folder).into_iter().find(|i| i.label == tr!("ui.weld.to_bodies")).unwrap();
+        crate::context_menu::run_item(&mut h.app, &item, Pos2::ZERO);
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3, "the bead is a body of the design");
+        assert_eq!(textured(&h.app), faces, "textured as the bead was");
+        assert!(!crate::context_menu::items(&h.app, &folder).iter().any(|i| i.label == tr!("ui.weld.to_bodies") && i.enabled), "nothing left");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(textured(&h.app), drawn);
         // opened in its panel, the preview stands in the bead's place and shows another process
         // and colour as they are chosen, before Done
         let id = h.app.session.doc.welds[0].id;

@@ -1,0 +1,8 @@
+{
+  "en": {
+    "cmd.weld.to_bodies": "Convert Welds to Bodies",
+    "ui.weld.not_converted": "Not converted: {welds}",
+    "ui.weld.to_bodies": "Convert to Bodies",
+    "ui.weld.to_body": "Convert to Body"
+  }
+}

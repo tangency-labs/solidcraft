@@ -252,6 +252,69 @@ mod weld_tests {
         let world = s.world_state().unwrap();
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world), "a symbol only draws no bead");
     }
+    /// W78: a weld converted to a body: the bead's own shape in the weld's colour, listed with the
+    /// design's bodies; the weld stays and draws no bead of its own beside it. The body keeps the
+    /// process's look until a feature changes its shape. Deleting the body, or undo, brings the
+    /// bead back. A suppressed weld is left out and named; a weld converted twice is refused.
+    #[test]
+    fn a_weld_converted_to_a_body_keeps_its_look_until_it_is_changed() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        let (id, other) = (s.doc.welds[0].id, s.doc.welds[1].id);
+        s.execute("weld.suppress", &json!({"ids":[other],"suppressed":true})).unwrap();
+        s.doc_mut().welds[0].settings.bead_colour = Some([200, 30, 30]);
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let bodies = world.bodies.len();
+            s.with_weld_beads(world).bodies.len() - bodies
+        };
+        let volume = s.with_weld_beads(s.world_state().unwrap()).bodies[2].body.volume_at(1e-9).unwrap();
+        assert_eq!(beads(&s), 1);
+
+        let made = s.execute("weld.to_bodies", &json!({})).unwrap();
+        assert_eq!(made["skipped"][0]["id"], other, "{made}");
+        let name = made["converted"][0]["body"].as_str().unwrap().to_string();
+        assert_eq!((s.doc.welds.len(), beads(&s)), (2, 0), "the weld stays, its bead is the body now");
+        assert!(s.converted_welds().contains(&id));
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 3);
+        let body = &world.body(&name).unwrap().body;
+        assert!((body.volume_at(1e-9).unwrap() - volume).abs() <= 1e-6 * volume);
+        assert_eq!(body.color().map(|c| c.map(|v| (v * 255.0).round() as u8)), Some([200, 30, 30]));
+        assert_eq!(s.weld_bead_looks().get(&name).map(|l| l.1), Some(Some([200, 30, 30])), "its process's look");
+        assert!(s.execute("weld.to_bodies", &json!({"ids":[id]})).is_err(), "it is a body already");
+
+        // a cut through it changes its shape: the look goes, the body and the converted weld stay
+        s.execute("solid.box", &json!({"length":10,"width":60,"height":60,"corner":[-5,-60,-10],"operation":"cut","targets":[name]})).unwrap();
+        assert!(s.world_state().unwrap().body(&name).is_some());
+        assert!(!s.weld_bead_looks().contains_key(&name));
+        assert_eq!(beads(&s), 0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.weld_bead_looks().contains_key(&name));
+
+        // the body deleted: the weld draws its bead again, and converts again
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":name}]})).unwrap();
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1));
+        s.execute("weld.to_bodies", &json!({"ids":[id]})).unwrap();
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (3, 0));
+        for _ in 0..3 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
+        assert!(s.doc.weld_bodies.is_empty());
+    }
     #[test]
     fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
         let mut s = Session::default();

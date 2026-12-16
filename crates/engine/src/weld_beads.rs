@@ -1,6 +1,7 @@
 //! Weld beads in the view: each saved weld's bead bodies, built from its record on the model as
 //! it is now (so they follow moved parts), weld blue. Display only: no timeline feature, no body
 //! of the design, never saved. Hiding a weld (its eye in the Welds folder) is not saved either.
+//! A weld converted to bodies (`weld.to_bodies`) draws none: its bodies are copies, saved as any.
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
@@ -760,10 +761,11 @@ impl Session {
         if self.doc.welds.is_empty() {
             return world;
         }
+        let converted = self.converted_welds();
         let Ok(mut held) = self.weld_beads.lock() else { return world };
         let held = &mut *held;
         let standard = held.standard;
-        held.built.retain(|id, _| self.doc.welds.iter().any(|w| w.id == *id));
+        held.built.retain(|id, _| !converted.contains(id) && self.doc.welds.iter().any(|w| w.id == *id));
         // beads are current while the world they were built on is unchanged where they are (the
         // view may draw a copy of it, an opened design's picture: no reason to build them again);
         // the world, not the model, since a weld reads its parts where they are placed
@@ -773,8 +775,8 @@ impl Session {
             .doc
             .welds
             .iter()
-            // a suppressed weld is neither built nor drawn (W87)
-            .filter(|weld| !weld.suppressed)
+            // a suppressed weld is neither built nor drawn (W87), nor one that is bodies now (W78)
+            .filter(|weld| !weld.suppressed && !converted.contains(&weld.id))
             .filter_map(|weld| {
                 let name = weld.name();
                 // only its colour or texture changed (W68): the same beads, in the new colour
@@ -818,7 +820,7 @@ impl Session {
             .doc
             .welds
             .iter()
-            .filter(|weld| !weld.suppressed)
+            .filter(|weld| !weld.suppressed && !converted.contains(&weld.id))
             .map(|weld| weld.id)
             .filter(|id| {
                 !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
@@ -916,18 +918,87 @@ impl Session {
             return Default::default();
         }
         let Ok(held) = self.weld_beads.lock() else { return Default::default() };
-        held.built
+        let mut looks: std::collections::HashMap<_, _> = held
+            .built
             .values()
             .filter_map(|b| {
                 Some((solidcraft_doc::weld_process::look_of(&b.settings)?, b.settings.bead_colour.or(held.standard), b.beads.as_ref().ok()?))
             })
             .flat_map(|(look, own, beads)| beads.iter().map(move |bead| (bead.name.clone(), (look, own))))
-            .collect()
+            .collect();
+        // a weld's beads converted to bodies keep its look until something changes their shape
+        if !self.doc.weld_bodies.is_empty() {
+            for body in &self.model.state().bodies {
+                if let Some(weld) = self.weld_copied_in(&body.name)
+                    && let Some(look) = solidcraft_doc::weld_process::look_of(&weld.settings)
+                {
+                    looks.insert(body.name.clone(), (look, weld.settings.bead_colour.or(held.standard)));
+                }
+            }
+        }
+        looks
+    }
+
+    /// The welds that are bodies of the model now (`weld.to_bodies`, #24180 W78): a feature made
+    /// from them builds, and its body was not deleted since. Their own beads are not drawn.
+    pub fn converted_welds(&self) -> BTreeSet<u64> {
+        let stands = |feature: u64| {
+            let Some(made) = self.model.result(feature).filter(|r| !r.skipped && r.error.is_none()) else { return false };
+            // deleting a body adds a Remove feature after the one that made it
+            let removed: BTreeSet<&str> = self
+                .doc
+                .features
+                .iter()
+                .skip_while(|f| f.id != feature)
+                .filter(|f| self.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()))
+                .filter_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::Remove { bodies } => Some(bodies),
+                    _ => None,
+                })
+                .flatten()
+                .map(|b| b.0.as_str())
+                .collect();
+            made.state.bodies.iter().any(|b| b.feature == feature && !removed.contains(b.name.as_str()))
+        };
+        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
+    }
+
+    /// The weld whose bead body `name` of the model is, converted (`weld.to_bodies`), while the
+    /// body is as it was made: none once a feature changed its shape.
+    pub fn weld_copied_in(&self, name: &str) -> Option<&solidcraft_doc::weld::WeldRecord> {
+        if self.doc.weld_bodies.is_empty() {
+            return None;
+        }
+        let state = self.model.state();
+        let body = state.body(name)?;
+        let made = self.doc.weld_bodies.iter().find(|b| b.feature == body.feature)?;
+        let as_made = self.model.result(made.feature)?;
+        as_made
+            .state
+            .bodies
+            .iter()
+            .any(|b| b.feature == made.feature && b.body.solid_id() == body.body.solid_id())
+            .then(|| self.doc.welds.iter().find(|w| w.id == made.weld))?
+    }
+
+    /// The beads of weld `id` as last built ([`Session::with_weld_beads`]), or why it has none.
+    pub(crate) fn built_weld_beads(&self, id: u64) -> Result<Vec<ModelBody>, String> {
+        let held = self.weld_beads.lock().map_err(|_| "its beads cannot be read".to_string())?;
+        match held.built.get(&id).map(|b| &b.beads) {
+            Some(Ok(beads)) if !beads.is_empty() => Ok(beads.clone()),
+            Some(Err(why)) => Err(why.clone()),
+            _ => Err("it has no bead".into()),
+        }
     }
 
     /// The path the texture of the bead drawn as body `name` runs along, where its weld is several
     /// bodies and lengths of one run (a seam); none for any other bead.
     pub fn weld_course(&self, name: &str) -> Option<Arc<Course>> {
+        // (a bead that is a body now: its weld's path on the parts as they are)
+        if let Some(weld) = self.weld_copied_in(name) {
+            let world = self.world_state().ok()?;
+            return course(&weld.settings, &world);
+        }
         let held = self.weld_beads.lock().ok()?;
         held.built.values().find(|b| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name)))?.course.clone()
     }
