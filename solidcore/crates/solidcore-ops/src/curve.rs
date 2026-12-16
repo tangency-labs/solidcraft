@@ -479,10 +479,10 @@ pub fn helix(
     turns: f64,
     right_handed: bool,
 ) -> Result<Curve> {
-    if !coord_ok(&[height, radius_start, radius_end, turns]) || !(turns <= HELIX_MAX_TURNS) {
+    if !coord_ok(&[height, radius_start, radius_end, turns]) || turns > HELIX_MAX_TURNS {
         return Err(Error::Argument);
     }
-    let tolerance = (height.max(radius_start).max(radius_end) * 1.0e-6).max(1.0e-6);
+    let tolerance = cad_geom::helix::helix_tolerance(height, radius_start, radius_end);
     let params = solidcore::primitive::api_curves::HelixParams {
         origin: Point3::new(0.0, 0.0, 0.0),
         height,

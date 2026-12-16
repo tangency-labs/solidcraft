@@ -182,6 +182,13 @@ impl std::fmt::Display for HelixRefusal {
 
 impl std::error::Error for HelixRefusal {}
 
+/// The chord tolerance a helix of `height` and radii `radius_start` and `radius_end` is made to:
+/// a millionth of its largest size, at least 1e-6.
+#[must_use]
+pub fn helix_tolerance(height: f64, radius_start: f64, radius_end: f64) -> f64 {
+    (height.max(radius_start).max(radius_end) * 1.0e-6).max(1.0e-6)
+}
+
 /// The direction angles about `axis` are measured from: the world axis X, Y or Z least aligned
 /// with `axis` (the first of them on a tie), with its part along `axis` taken away, made unit.
 /// `None` when `axis` has no length.
@@ -401,6 +408,18 @@ pub fn place_helix(ask: &HelixAsk) -> Result<HelixPlacement, HelixRefusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helix_is_made_to_a_millionth_of_its_largest_size_at_least_1e_6() {
+        for ((h, r0, r1), want) in [
+            ((40.0, 10.0, 10.0), 40.0e-6),
+            ((5.0, 20.0, 30.0), 30.0e-6),
+            ((0.5, 0.2, 0.2), 1.0e-6),
+        ] {
+            let got = helix_tolerance(h, r0, r1);
+            assert!((got - want).abs() <= 1e-18, "{h} {r0} {r1}: {got}");
+        }
+    }
 
     /// A cylinder of radius 10 about Z through the origin, its face from z = 0 to z = 30.
     fn cylinder() -> HelixAsk {
