@@ -8,11 +8,11 @@ pub const MAX_ID_CHARS: usize = 100;
 /// Stable ids, independent of the measured layout engine's slot ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemId {
-    Documents,
     Separator(u64),
     Space(u64),
     File,
     Home,
+    Hub,
     Save,
     Undo,
     Redo,
@@ -35,9 +35,9 @@ impl ItemId {
             return None;
         }
         Some(match id {
-            "documents" => Self::Documents,
             "file" => Self::File,
             "home" => Self::Home,
+            "hub" => Self::Hub,
             "save" => Self::Save,
             "undo" => Self::Undo,
             "redo" => Self::Redo,
@@ -58,12 +58,12 @@ impl ItemId {
 
     pub fn id(&self) -> String {
         match self {
-            Self::Documents => "documents".into(),
             Self::Separator(n) => format!("separator:{n}"),
             Self::Space(n) => format!("space:{n}"),
             Self::File => "file".into(),
             Self::Quick(id) => format!("quick:{id}"),
             Self::Home => "home".into(),
+            Self::Hub => "hub".into(),
             Self::Save => "save".into(),
             Self::Undo => "undo".into(),
             Self::Redo => "redo".into(),
@@ -358,7 +358,7 @@ impl Layout {
     /// placements. Legacy visibility preferences remain an additional draw-time condition.
     pub fn default_for<'a>(quick: impl IntoIterator<Item = &'a str>) -> Self {
         let mut items = Vec::new();
-        for id in ["documents", "home", "separator:1", "file", "save", "undo", "redo"] {
+        for id in ["home", "hub", "separator:1", "file", "save", "undo", "redo"] {
             items.push(Placement { id: id.into(), zone: Zone::Start, shown: true });
         }
         for id in quick.into_iter().take(24) {
@@ -449,14 +449,17 @@ impl Layout {
 
     /// Parse entries independently: one hostile row must not discard the rest of the list.
     pub fn from_value(value: &serde_json::Value, defaults: &Self) -> Self {
-        let items = value
-            .get("items")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .take(4096)
+        let saved = || value.get("items").and_then(serde_json::Value::as_array).into_iter().flatten().take(4096);
+        // `documents` was the removed parts library's button: the Hub replaces it, so a layout saved
+        // with it keeps its place, side and visibility for the Hub (unless it has the Hub already).
+        let has_hub = saved().any(|v| v.get("id").and_then(serde_json::Value::as_str) == Some("hub"));
+        let items = saved()
             .filter_map(|v| {
-                let id = v.get("id")?.as_str()?;
+                let id = match v.get("id")?.as_str()? {
+                    "documents" if has_hub => return None,
+                    "documents" => "hub",
+                    id => id,
+                };
                 if !placement_id(id) {
                     return None;
                 }
@@ -527,5 +530,5 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn placement_id(id: &str) -> bool {
-    valid_id(id) && !matches!(id, "logo" | "tabs" | "more" | "overflow" | "update" | "managed" | "leading")
+    valid_id(id) && !matches!(id, "logo" | "tabs" | "more" | "overflow" | "update" | "managed" | "leading" | "documents")
 }

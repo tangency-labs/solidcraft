@@ -1341,102 +1341,6 @@ impl ExtrudeStart {
     }
 }
 
-/// The parts library's card size; the columns follow it (three Small, two Medium, one Large
-/// across), and List shows names only. A saved value this version doesn't know (the first
-/// library's 0 to 3) reads as Medium.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LibrarySize {
-    Small,
-    #[default]
-    Medium,
-    Large,
-    List,
-}
-
-impl<'de> Deserialize<'de> for LibrarySize {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = serde_json::Value::deserialize(d)?;
-        Ok(v.as_str().and_then(Self::from_id).unwrap_or_default())
-    }
-}
-
-impl LibrarySize {
-    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::List];
-
-    /// The size as `ui.library` and the saved preferences spell it.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Small => "small",
-            Self::Medium => "medium",
-            Self::Large => "large",
-            Self::List => "list",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.id() == id)
-    }
-
-    /// The message id of the size's label.
-    pub fn label_id(self) -> &'static str {
-        match self {
-            Self::Small => "parts_library.size_small",
-            Self::Medium => "parts_library.size_medium",
-            Self::Large => "parts_library.size_large",
-            Self::List => "parts_library.size_list",
-        }
-    }
-}
-
-/// The order the parts library lists a folder's cards in (#23334): by name (A–Z or Z–A) or by
-/// the files' date modified (newest or oldest first). Folders come first in every order, and a
-/// saved value this version doesn't know reads as name A–Z.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LibrarySort {
-    #[default]
-    NameAscending,
-    NameDescending,
-    ModifiedDescending,
-    ModifiedAscending,
-}
-
-impl<'de> Deserialize<'de> for LibrarySort {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = serde_json::Value::deserialize(d)?;
-        Ok(v.as_str().and_then(Self::from_id).unwrap_or_default())
-    }
-}
-
-impl LibrarySort {
-    pub const ALL: [Self; 4] = [Self::NameAscending, Self::NameDescending, Self::ModifiedDescending, Self::ModifiedAscending];
-
-    /// The sort as `ui.library` and the saved preferences spell it.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::NameAscending => "name_ascending",
-            Self::NameDescending => "name_descending",
-            Self::ModifiedDescending => "modified_descending",
-            Self::ModifiedAscending => "modified_ascending",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.id() == id)
-    }
-
-    /// The message id of the order's label.
-    pub fn label_id(self) -> &'static str {
-        match self {
-            Self::NameAscending => "parts_library.sort_name_ascending",
-            Self::NameDescending => "parts_library.sort_name_descending",
-            Self::ModifiedDescending => "parts_library.sort_modified_descending",
-            Self::ModifiedAscending => "parts_library.sort_modified_ascending",
-        }
-    }
-}
-
 /// Which program reads the 3D mouse on Linux when both spacenavd and the device itself (hidraw)
 /// are there (Preferences: "3D mouse driver"). Read by the app's reader, not by this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1743,6 +1647,10 @@ all_preferences! {
         agent_chat_side: String = "right".into();
         agent_chat_width: f32 = 380.0;
         agent_chat_minimized: bool = false;
+        // The old Parts Library panel's folder and whether it was open; `migrate` turns them into a
+        // Hub folder project and the Hub open.
+        library_folder: String = String::new();
+        library_open: bool = false;
     }
 }
 
@@ -4864,6 +4772,22 @@ pub fn migrate(mut p: Prefs) -> Prefs {
             p.accent.clear();
         }
     }
+    // The Parts Library panel's folder became a folder project of the Hub, read again every 15
+    // seconds as the panel did; the panel left open leaves the Hub open.
+    crate::hub::config::repair_ids(&mut p.hub_projects);
+    if std::mem::take(&mut p.library_open) {
+        p.hub_open = true;
+    }
+    if !p.library_folder.is_empty() {
+        let folder = std::mem::take(&mut p.library_folder);
+        if !p.hub_projects.iter().any(|project| project.source == "folder" && project.setting("path") == folder) {
+            let name = std::path::Path::new(&folder).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or(&folder).to_string();
+            let id = crate::hub::config::fresh_id(&p.hub_projects);
+            let settings = std::iter::once(("path".to_string(), folder)).collect();
+            let sync = Some(crate::hub::config::SyncMode::Auto(crate::hub::config::Every::Seconds15));
+            p.hub_projects.push(crate::hub::config::ProjectConfig { id, name, source: "folder".into(), settings, sync });
+        }
+    }
     // Every file saved while 24 was the default limit carries it, chosen or not; it reads as no
     // limit, once. 24 chosen from then on (what "Limited" starts at) stays.
     if !p.agent_chat_turn_limit_migrated {
@@ -5235,16 +5159,6 @@ fn prepare_preferences(
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
         return Err("`extrude_start` must be fixed, last_used or custom".into());
-    }
-    if let Some(v) = p.get("library_size")
-        && v.as_str().and_then(LibrarySize::from_id).is_none()
-    {
-        return Err("`library_size` must be small, medium, large or list".into());
-    }
-    if let Some(v) = p.get("library_sort")
-        && v.as_str().and_then(LibrarySort::from_id).is_none()
-    {
-        return Err("`library_sort` must be name_ascending, name_descending, modified_descending or modified_ascending".into());
     }
     if let Some(v) = p.get("dimension_input")
         && !matches!(v.as_str(), Some("view" | "window"))
@@ -6143,37 +6057,61 @@ mod tests {
     #[test]
     fn the_old_document_browser_settings_load_and_drop_away() {
         use serde_json::json;
-        // Preferences saved by a build with the documents browser: its keys are read past, and the
-        // parts library keeps its own setting (#8206 replaced the browser).
+        // Preferences saved by a build with the documents browser or the Parts Library panel: their
+        // keys are read past and not written back.
         let saved = json!({
-            "preferences": {"show_document_browser": true, "library_thumbnail_size": "small", "library_open": true},
+            "preferences": {"show_document_browser": true, "library_thumbnail_size": "small", "library_open": true, "library_size": "list"},
             "document_library": {"root": "/legacy/CAD", "collapsed": false},
         });
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.load_prefs(&saved.to_string());
-        assert!(app.preferences.library_open, "the parts library's own setting loads");
         let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
         assert!(written.get("document_library").is_none(), "the browser's state is not written back");
-        for key in ["show_document_browser", "library_thumbnail_size"] {
+        for key in ["show_document_browser", "library_thumbnail_size", "library_open", "library_size"] {
             assert!(written["preferences"].get(key).is_none(), "{key} is gone");
         }
-        super::reset_preferences(&mut app.preferences, super::PAGE_LAYOUT);
-        assert!(!app.preferences.library_open);
     }
 
     #[test]
-    fn parts_library_checkbox_obeys_cancel_and_ok() {
+    fn the_parts_library_left_open_leaves_the_hub_open_and_the_hub_remembers_it() {
+        let saved = serde_json::json!({"preferences": {"library_open": true}});
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.load_prefs(&saved.to_string());
+        assert!(app.hub.open && app.preferences.hub_open);
+        assert!(!app.prefs().contains("\"library_open\""));
+        let mut again = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        again.load_prefs(&serde_json::json!({"preferences": {"hub_open": false}}).to_string());
+        assert!(!again.hub.open);
+    }
+
+    #[test]
+    fn the_old_parts_library_folder_becomes_one_hub_folder_project() {
         use serde_json::json;
-        let mut h = crate::scenario::Harness::new();
-        for button in ["cancel", "ok"] {
-            h.call("ui.prefs", json!({"open": "Layout"}));
-            h.app.prefs_window.shell.filter = "Show parts library".into();
-            h.frames(3);
-            h.step(&json!({"click": {"handle": "prefs:library_open"}})).unwrap();
-            assert!(h.app.preferences.library_open);
-            h.call("ui.prefs", json!({"button": button}));
-            assert_eq!(h.app.preferences.library_open, button == "ok");
+        let saved = json!({
+            "preferences": {"library_folder": "/data/libs/Fasteners", "library_sort": "modified_ascending", "library_subfolder": "M3"},
+        });
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.load_prefs(&saved.to_string());
+        let projects = &app.preferences.hub_projects;
+        assert_eq!(projects.len(), 1);
+        assert_eq!((projects[0].name.as_str(), projects[0].source.as_str()), ("Fasteners", "folder"));
+        assert_eq!(projects[0].setting("path"), "/data/libs/Fasteners");
+        let every_15s = Some(crate::hub::config::SyncMode::Auto(crate::hub::config::Every::Seconds15));
+        assert_eq!(projects[0].sync, every_15s, "read again every 15 seconds, as the panel did");
+        assert!(!app.hub.open, "the panel was closed");
+        assert!(app.preferences.library_folder.is_empty());
+        let written = app.prefs();
+        // `library_places` and `my_library_folder` are the engine's library places (#12982), not the panel's.
+        for key in ["library_folder", "library_open", "library_sort", "library_subfolder"] {
+            assert!(!written.contains(&format!("\"{key}\"")), "{key} is not written back: {written}");
         }
+        // Loading what was written again adds nothing; the same folder already there is not repeated.
+        let mut again = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        again.load_prefs(&written);
+        assert_eq!(again.preferences.hub_projects, app.preferences.hub_projects);
+        let mut twice: super::Prefs = serde_json::from_value(json!({"library_folder": "/data/libs/Fasteners"})).unwrap();
+        twice.hub_projects = app.preferences.hub_projects.clone();
+        assert_eq!(super::migrate(twice).hub_projects.len(), 1);
     }
 
     #[test]

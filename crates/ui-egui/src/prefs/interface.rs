@@ -566,7 +566,6 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &mut app.preferences.history_in_browser,
                 "history_in_browser",
             );
-            layout_check(ui, tr!(app, "parts_library.show"), tr!(app, "parts_library.show_help"), &mut app.preferences.library_open, "library_open");
             // The Browser tree panel can be closed from its own host menu; this control brings it
             // back (#16058).
             let browser_label = tr!(app, "prefs.layout_page.browser_tree");

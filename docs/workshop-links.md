@@ -34,7 +34,7 @@ in the Workshop's `docs/link-scheme.md`; the app's parser is `crates/ui-egui/src
    - A **plugin** goes to Install plugin…'s review, which asks you to approve its permissions as it
      does for any plugin `.zip`.
    - A **parts library** unpacks into the data folder (`parts-libraries/<id>/<version>`) and the
-     Parts Library panel shows it. A library zip with links, paths outside its folder, or programs
+     Hub shows it as a folder project. A library zip with links, paths outside its folder, or programs
      and scripts is refused whole.
 
 If SolidCraft is already running, a link opened from the browser goes to that window

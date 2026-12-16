@@ -2242,6 +2242,37 @@ pub const ELEMENTS: &[Element] = &[
     element!("progress", "dialog:progress:gallery", None, |ui, _| {
         progress(ui, "gallery", 0.4);
     }),
+    element!("breadcrumbs", "gallery:path:Brackets", None, |ui, _| {
+        ui.horizontal(|ui| breadcrumbs(ui, "gallery:path", "Top", &["Rover", "Chassis", "Brackets"]));
+    }),
+    element!("sync_mark", |ui, _| {
+        let t = Tokens::get();
+        let (rect, _) = ui.allocate_exact_size(vec2(4.0 * t.space_24, t.space_24), egui::Sense::hover());
+        let states = [
+            (SyncState::Synced, "Up to date"),
+            (SyncState::ToSend, "To send"),
+            (SyncState::ToReceive, "Newer copy shared"),
+            (SyncState::Busy, "Synchronizing"),
+        ];
+        for (i, (state, tip)) in states.into_iter().enumerate() {
+            let centre = egui::pos2(rect.left() + t.space_12 + i as f32 * t.space_24, rect.center().y);
+            sync_mark(ui, ui.scope_id().with(("gallery_sync", i)), centre, state, tip, false);
+        }
+    }),
+    element!("file_row", |ui, _| {
+        let accent = solidcraft_theme::TabAccent::for_ramp(&Tokens::get(), solidcraft_theme::AccentRamp::Surface);
+        for (i, (name, detail, folder)) in [("Chassis", "4 files", true), ("Rover hinge", "v3 · Yesterday", false)].into_iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 66.0), egui::Sense::hover());
+            let row = FileRow { name, detail, folder, picture: None, icon: "body", selected: i == 1, progress: None, trailing: 0.0, accent };
+            file_row(ui, ui.scope_id().with(("gallery_file", i)), rect, &row);
+        }
+    }),
+    element!("carry_band", "gallery:carry:put", None, |ui, _| {
+        let t = Tokens::get();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), t.control_height + t.space_10), egui::Sense::hover());
+        let mut band = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        carry_band(&mut band, "gallery:carry", "move", "Rover hinge", "Move here", None, "Cancel");
+    }),
     element!("steps", "dialog:step:gallery:0:done", None, |ui, _| {
         steps(ui, "gallery", &["Read", "Mesh", "Show"], 1, Some("40%"));
     }),

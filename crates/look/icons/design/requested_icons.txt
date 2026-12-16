@@ -208,6 +208,7 @@ help	false
 hem	false
 hole	false
 home	false
+hub	false
 import	false
 import_tray	false
 include	false

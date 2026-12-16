@@ -421,7 +421,6 @@
     "parts.family.set_screw_dog": "Stavěcí šroub s vnitřním šestihranem, s čípkem",
     "parts.family.shoulder_screw": "Lícovaný šroub s osazením",
     "parts.family.spring_washer": "Pružná podložka",
-    "parts_library.card_size": "Velikost karty",
     "pattern.components_placed_once": "Tato umístění se umístí jednou a neuchovávají se na časové ose. Pole, které lze později upravit, vznikne jen z prvního umístění komponenty mimo jakoukoli podsestavu.",
     "plugin_data.not_loaded": "{count} souborů pluginů se nenačetlo (první: {file}: {reason}). Změny uložte pomocí Uložit jako; původní soubor se nepřepíše.",
     "plugin_error.fuel_fixed_budget": "Posluchač nebo záznam háku pracovního prostoru tohoto pluginu spotřeboval všech {allowed} jednotek paliva. Tyto záznamy mají pevný limit, který žádné nastavení nezvýší. Požádejte autora pluginu, aby záznam dělal méně práce.",

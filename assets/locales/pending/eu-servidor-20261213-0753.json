@@ -4,7 +4,6 @@
     "diagnostic.delete_face_grew_lump_one": "Ezabatu aurpegia: aurpegi 1 gehiago ere kendu da (irtengune edo hutsarte honen gainerakoa)",
     "diagnostic.delete_face_grew_stranded": "Ezabatu aurpegia: {count} aurpegi gehiago ere kendu dira (itxitzeko ezer gabe geratu diren aurpegiak)",
     "diagnostic.delete_face_grew_stranded_one": "Ezabatu aurpegia: aurpegi 1 gehiago ere kendu da (itxitzeko ezer gabe geratu den aurpegia)",
-    "parts_library.card_size": "Txartelaren tamaina",
     "prefs.kernel": "Nukleoa",
     "prefs.kernel_build_on": "Eraiki diseinuak hemen",
     "prefs.kernel_note": "Beste nukleo bat aukeratzean, irekitako diseinuak horretan berreraikitzen dira. Hark egiten ez duena solidcore-n exekutatzen da oraindik.",

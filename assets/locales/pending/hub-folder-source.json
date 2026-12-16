@@ -1,0 +1,50 @@
+{
+  "en": {
+    "hub.folder_bad_name": "“{name}” is not a name a file or folder can have",
+    "hub.folder_into_itself": "A folder can't be put into itself",
+    "hub.folder_not_inside": "“{what}” is not a place inside the project folder",
+    "hub.folder_not_a_folder": "“{what}” is not a folder"
+  },
+  "ar": {
+    "hub.folder_bad_name": "“{name}” ليس اسمًا يصلح لملف أو مجلد",
+    "hub.folder_into_itself": "لا يمكن وضع مجلد داخل نفسه",
+    "hub.folder_not_inside": "“{what}” ليس مكانًا داخل مجلد المشروع",
+    "hub.folder_not_a_folder": "“{what}” ليس مجلدًا"
+  },
+  "de": {
+    "hub.folder_bad_name": "„{name}“ ist kein zulässiger Name für eine Datei oder einen Ordner",
+    "hub.folder_into_itself": "Ein Ordner kann nicht in sich selbst verschoben werden",
+    "hub.folder_not_inside": "„{what}“ liegt nicht im Projektordner",
+    "hub.folder_not_a_folder": "„{what}“ ist kein Ordner"
+  },
+  "he": {
+    "hub.folder_bad_name": "“{name}” אינו שם שאפשר לתת לקובץ או לתיקייה",
+    "hub.folder_into_itself": "אי אפשר להכניס תיקייה לתוך עצמה",
+    "hub.folder_not_inside": "“{what}” אינו מקום בתוך תיקיית הפרויקט",
+    "hub.folder_not_a_folder": "“{what}” אינו תיקייה"
+  },
+  "ja": {
+    "hub.folder_bad_name": "「{name}」はファイルまたはフォルダの名前として使えません",
+    "hub.folder_into_itself": "フォルダを自分自身の中に入れることはできません",
+    "hub.folder_not_inside": "「{what}」はプロジェクトフォルダ内の場所ではありません",
+    "hub.folder_not_a_folder": "「{what}」はフォルダではありません"
+  },
+  "ko": {
+    "hub.folder_bad_name": "“{name}”은(는) 파일이나 폴더 이름으로 쓸 수 없습니다",
+    "hub.folder_into_itself": "폴더를 자기 자신 안에 넣을 수 없습니다",
+    "hub.folder_not_inside": "“{what}”은(는) 프로젝트 폴더 안의 위치가 아닙니다",
+    "hub.folder_not_a_folder": "“{what}”은(는) 폴더가 아닙니다"
+  },
+  "vi": {
+    "hub.folder_bad_name": "“{name}” không thể dùng làm tên tệp hoặc thư mục",
+    "hub.folder_into_itself": "Không thể đặt thư mục vào chính nó",
+    "hub.folder_not_inside": "“{what}” không nằm trong thư mục dự án",
+    "hub.folder_not_a_folder": "“{what}” không phải là thư mục"
+  },
+  "zh": {
+    "hub.folder_bad_name": "“{name}” 不是有效的文件或文件夹名称",
+    "hub.folder_into_itself": "不能把文件夹放到它自身里面",
+    "hub.folder_not_inside": "“{what}” 不在项目文件夹内",
+    "hub.folder_not_a_folder": "“{what}” 不是文件夹"
+  }
+}

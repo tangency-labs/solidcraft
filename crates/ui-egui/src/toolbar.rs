@@ -117,7 +117,6 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
     OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
-    OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
     OpenWindow {
         commands: &["view.shots_strip"],
         open: |app| app.preferences.render_shots_strip,
@@ -315,11 +314,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 quick_ids: &quick_ids,
                 mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
                 name: "SolidCraft",
-                leading: crate::parts_library::available(app).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
                 home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false },
                 file: tr!(app, "ui.file"),
                 file_open,
+                hub_open: app.hub.open,
                 actions: vec![
+                    app_bar::BarButton { id: "hub", icon: "hub", tip: tr!(app, "hub.toggle"), enabled: idle, narrow: true, wide_only: false },
                     action("save", "save", &save_tip, shown, false),
                     action("undo", "undo", &undo_tip, shown, true),
                     action("redo", "redo", &redo_tip, shown, true),
@@ -364,21 +364,6 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             if let Some(action) = app_bar::overflow_menu(ui.ctx(), &out.overflow_items, out.overflow_button) {
                 out.actions.push(action);
             }
-            if let Some(rect) = out.leading {
-                if customizing {
-                    let response = ui.interact(rect, ui.scope_id().with("documents_preview"), egui::Sense::hover());
-                    app_bar::paint_item(ui, rect, app_bar::Control::Documents, &response, app_bar::item_opacity(ui.ctx(), "documents"), "documents");
-                    crate::scenario::publish_target("library:toggle", rect);
-                } else {
-                    // Keep the parts library button's own interaction, tooltip and focus, while the
-                    // shared bar renderer owns the same shape in the bar and tray.
-                    let id = ui.scope_id().with("document_browser_toggle");
-                    let available = app_bar::interaction_only(ui, |ui| crate::parts_library::app_bar_toggle(app, ui, rect));
-                    if available && let Some(response) = ui.ctx().read_response(id) {
-                        app_bar::paint_item(ui, rect, app_bar::Control::Documents, &response, 1.0, "documents");
-                    }
-                }
-            }
             ui.ctx().data_mut(|d| {
                 d.insert_temp(egui::Id::unique("sc_file_menu_x"), out.file.left());
                 d.insert_temp(egui::Id::unique("sc_file_menu_anchor"), out.file);
@@ -408,6 +393,11 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         "undo" => FileAction::Undo.run(app),
                         "redo" => FileAction::Redo.run(app),
                         "settings" => crate::prefs::open_at(app, 0),
+                        "hub" => {
+                            if let Err(error) = app.run("view.hub", serde_json::json!({})) {
+                                app.set_status(error, true);
+                            }
+                        }
                         _ => {}
                     },
                     app_bar::BarAction::Help { x } => {
@@ -548,10 +538,6 @@ fn fill_overflow_rows(app: &SolveApp, rows: &mut [app_bar::OverflowItem], shown:
                 row.label = tr!(app, "cmd.ui.palette").to_string();
                 row.icon = "zoom".to_string();
             }
-            "leading" => {
-                row.label = crate::parts_library::toggle_label(app).to_string();
-                row.icon = "document_browser".to_string();
-            }
             _ => {
                 if let Some(command) = row
                     .id
@@ -579,7 +565,6 @@ fn run_overflow_control(app: &mut SolveApp, id: &str) {
         "managed" => crate::prefs::open_at(app, 0),
         "assistant" => crate::agent_chat::toggle(app),
         "search" => app.start("ui.palette"),
-        "leading" => crate::parts_library::toggle(app),
         _ => {
             if let Some(command) = id
                 .strip_prefix("quick:")
@@ -4009,8 +3994,7 @@ fn header_geometry(width: f32, captions: f32, label: f32, version: f32, layout: 
         origin: 0.0,
         name: 50.0,
         file: 40.0,
-        leading: None,
-        actions: vec![false, true, true],
+        actions: vec![false, false, true, true],
         quick: 0,
         report: label,
         report_icon_only: layout.report == ReportButton::Icon,
@@ -5119,9 +5103,6 @@ mod header_report_tests {
         for name in ["titlebar:home", "titlebar:save", "appbar:undo", "appbar:redo", "titlebar:assistant", "titlebar:preferences", "appbar:help"] {
             assert_eq!(rect(name).size(), vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT));
             assert!(rect(name).top() >= 0.0 && rect(name).bottom() <= APP_BAR_HEIGHT);
-        }
-        if let Some(documents) = crate::scenario::rect_of("library:toggle") {
-            assert_eq!(documents.size(), vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT));
         }
         assert!(at("titlebar:preferences") < at("appbar:help") && (at("appbar:help") as f64) < report);
         assert!(at("appbar:home") < at("appbar:file"));
@@ -6801,10 +6782,9 @@ mod dropdown_toggle_tests {
         }
         h.app.preferences.ribbon_click_ends_tool = true;
         // The other windows with a place of their own light and close the same way.
-        let open: [(&str, fn(&SolveApp) -> bool); 4] = [
+        let open: [(&str, fn(&SolveApp) -> bool); 3] = [
             ("document.metadata", |app| app.design_properties.is_some()),
             ("document.inspect", |app| app.design_report.is_some()),
-            ("view.parts_library", |app| app.preferences.library_open),
             ("sketch.inspect", |app| app.sketch_report.is_some()),
         ];
         for (id, is_open) in open {
@@ -7384,18 +7364,18 @@ mod app_bar_tests {
     }
 
     #[test]
-    fn app_bar_repeatable_separator_and_documents_tray_edits_persist() {
+    fn app_bar_repeatable_separator_and_hub_tray_edits_persist() {
         use ui_kit::app_bar_items::{Layout, Preset, Zone};
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":1200}));
-        crate::app_bar_custom::run(&mut h.app, &json!({"item":"documents","action":"hide"}));
+        crate::app_bar_custom::run(&mut h.app, &json!({"item":"hub","action":"hide"}));
         h.app.start("ui.appBarCustomize");
         h.frames(4);
-        h.step(&json!({"click":{"handle":"appbar:tile:documents"}})).unwrap();
+        h.step(&json!({"click":{"handle":"appbar:tile:hub"}})).unwrap();
         h.frames(3);
-        let documents = h.app.toolbar_custom.app_bar.items.iter().find(|p| p.id == "documents").unwrap();
-        assert!(documents.shown && documents.zone == Zone::End);
+        let hub = h.app.toolbar_custom.app_bar.items.iter().find(|p| p.id == "hub").unwrap();
+        assert!(hub.shown && hub.zone == Zone::End);
         for _ in 0..2 {
             h.step(&json!({"click":{"handle":"appbar:tile:separator"}})).unwrap();
             h.frames(3);
@@ -7457,7 +7437,7 @@ mod app_bar_tests {
             assert!((card.top() - app_bar::height(true) - 12.0).abs() <= 1.0);
             let mut tiles = Vec::new();
             for (column, ids) in [
-                (0, &["documents", "home", "save", "undo", "redo", "assistant", "settings", "help"][..]),
+                (0, &["home", "hub", "save", "undo", "redo", "assistant", "settings", "help"][..]),
                 (1, &["report", "donate", "discord", "version"][..]),
                 (2, &["separator", "space"][..]),
             ] {

@@ -114,17 +114,6 @@ macro_rules! layout_preferences {
             layout: crate::ui_kit::LayoutMode = Default::default(), PAGE_LAYOUT;
             /// Restore the former Surface Create and Convert sections.
             legacy_surface_toolbar: bool = false, PAGE_LAYOUT => check_id("prefs.legacy_surface_toolbar");
-            /// The parts library panel (`library`, shown and hidden by the app bar's documents button):
-            /// its folder (a local folder or a server share; empty: none chosen), whether it shows, the
-            /// card size and the subfolder last browsed into
-            /// (relative to the folder).
-            library_folder: String = String::new(), PAGE_LAYOUT;
-            library_open: bool = false, PAGE_LAYOUT;
-            library_size: LibrarySize = LibrarySize::default(), PAGE_LAYOUT;
-            /// The order the parts library lists a folder's cards in: by name (folders first) or
-            /// by the files' date modified, each ascending or descending. Name A–Z, as before.
-            library_sort: LibrarySort = LibrarySort::default(), PAGE_LAYOUT;
-            library_subfolder: String = String::new(), PAGE_LAYOUT;
             /// Preview panel placement and reflow while dragging. Off shows the drop outline.
             live_panel_drag_preview: bool = true, PAGE_LAYOUT;
             /// Ordered view controls and their appearance.

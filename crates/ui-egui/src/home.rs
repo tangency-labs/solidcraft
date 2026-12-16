@@ -413,7 +413,7 @@ pub(crate) fn install(h: &mut HomeState, ctx: &egui::Context, key: &str, img: Op
     }
 }
 
-/// A file's picture for the parts library (on a worker thread): the one it already has, or,
+/// A file's picture for the Hub's folder projects (on a worker thread): the one it already has, or,
 /// for a file without one, drawn by opening it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
@@ -423,12 +423,6 @@ pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
     let mut s = Session::default();
     s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
     remember_file(&s, key)
-}
-
-/// Upload a picture into a texture map (the parts library's).
-pub(crate) fn install_texture(map: &mut HashMap<String, Option<PreviewTextures>>, ctx: &egui::Context, key: &str, img: Option<PreviewImage>) {
-    let tex = img.map(|i| PreviewTextures::load(ctx, &format!("library:{key}"), i));
-    map.insert(key.to_string(), tex);
 }
 
 /// Read a disposable picture without evaluating, importing or meshing a model.

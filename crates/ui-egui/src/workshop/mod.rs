@@ -13,7 +13,7 @@
 //! - a plugin goes to Install plugin…'s review, which asks for its permissions as for any `.zip`
 //!   (not in the Mac App Store build, which installs plugins from a file only and refuses a plugin
 //!   link before looking it up: [`crate::plugin_install::from_addresses`]);
-//! - a parts library unpacks into the data folder (`library`) and the Parts Library panel shows it.
+//! - a parts library unpacks into the data folder (`library`) and the Hub shows it as a folder project.
 //!
 //! Lookups and downloads run on worker threads; the window never waits on the network.
 
@@ -430,8 +430,8 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
         }
         Kind::Plugin => crate::plugin_install::review(app, shown),
         Kind::Part => {
-            crate::parts_library::set_folder(app, &shown);
             let name = std::format!("{} {}", item.name, item.version);
+            crate::hub::add_folder_project(app, &name, &shown);
             app.set_status(tr!("workshop.library_installed", name = &name), false);
         }
     }

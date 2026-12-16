@@ -8,6 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+pub mod dependencies;
 mod drawing;
 mod import_cache;
 mod native_cache;

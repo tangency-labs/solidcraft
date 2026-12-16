@@ -391,11 +391,11 @@ fn label_icon(app: &SolveApp, id: &str) -> (String, String) {
         return (app.tr_command(c.id, c.label).into(), c.info(&app.session).icon.into());
     }
     let (key, icon) = match id {
-        "documents" => ("parts_library.title", "document_browser"),
         "separator" => ("app_bar.separator", "help"),
         "space" => ("app_bar.space", "help"),
         "file" => ("ui.file", "new"),
         "home" => ("ui.start_page", "home"),
+        "hub" => ("hub.title", "hub"),
         "save" => ("ui.save", "save"),
         "undo" => ("ui.undo", "undo"),
         "redo" => ("ui.redo", "redo"),
@@ -414,12 +414,12 @@ fn label_icon(app: &SolveApp, id: &str) -> (String, String) {
 }
 fn control<'a>(app: &'a SolveApp, id: &'a str, version: &'a str) -> Control<'a> {
     match id {
-        "documents" => Control::Documents,
         "separator" => Control::Separator,
         "space" => Control::Space,
         _ if id.starts_with("separator:") => Control::Separator,
         _ if id.starts_with("space:") => Control::Space,
         "file" => Control::File { label: tr!(app, "ui.file"), enabled: true, open: false },
+        "hub" => Control::Hub { enabled: true, open: false },
         "report" => Control::Report { label: tr!(app, "ui.report_a_bug"), labelled: true },
         "version" => Control::Version(version),
         "assistant" => Control::Assistant { state: crate::toolbar::assistant_state(app), open: app.agent_chat.open },
@@ -663,7 +663,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, width: f32, version: &str) {
     let t = solidcraft_theme::Tokens::get();
     let gap = t.space_24 + t.space_2;
     let sections = [
-        ("app_bar.commands", &["documents", "home", "save", "undo", "redo", "assistant", "settings", "help"][..]),
+        ("app_bar.commands", &["home", "hub", "save", "undo", "redo", "assistant", "settings", "help"][..]),
         ("app_bar.links", &["report", "donate", "discord", "version"][..]),
         ("app_bar.layout", &["separator", "space"][..]),
     ];

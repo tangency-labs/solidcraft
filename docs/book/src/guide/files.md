@@ -429,7 +429,7 @@ create one. Ordinary saves and browser downloads default to `cache: false`. An a
 with `preview: true`. Unsupported or mismatched caches are ignored. Browser opening
 still rebuilds synchronously.
 A save also includes a picture of the design, from the window, the command line or a script. It
-travels with the file, so Home and the parts library can show the design without rebuilding it.
+travels with the file, so Home and the Hub can show the design without rebuilding it.
 It shows the model alone from the isometric view. SolidCraft draws a grid under it in your theme's
 3D view colours, and the model lifts off the grid while the pointer is on its card. If your system
 turns animations off, it stays still. A missing picture is drawn again, and saving with

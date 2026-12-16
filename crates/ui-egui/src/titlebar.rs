@@ -153,7 +153,7 @@ mod tests {
         v
     }
 
-    /// Home follows the preceding name or document button with the stack's one shared gap.
+    /// Home follows the name with the stack's one shared gap.
     #[test]
     fn home_follows_solidcrafts_name_with_the_uniform_gap() {
         let mut w = Win::new(1600.0);
@@ -162,8 +162,7 @@ mod tests {
         let out = w.frame(vec![]);
         let name = texts(&out).into_iter().find(|(text, _)| text == "SolidCraft").map(|(_, rect)| rect).expect("the name is drawn");
         let home = crate::scenario::rect_of("titlebar:home").expect("Home is drawn");
-        let previous = crate::scenario::rect_of("library:toggle").unwrap_or(name);
-        assert!((home.left() - previous.right() - solidcraft_ui_kit::app_bar_layout::application::GAP).abs() <= 0.5);
+        assert!((home.left() - name.right() - solidcraft_ui_kit::app_bar_layout::application::GAP).abs() <= 0.5);
         assert!(name.right() < home.left());
     }
 

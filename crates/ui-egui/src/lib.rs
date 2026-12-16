@@ -167,6 +167,7 @@ pub(crate) mod hole_refs;
 #[cfg(test)]
 mod hole_refs_ui_tests;
 pub mod home;
+pub mod hub;
 pub mod i18n;
 #[cfg(test)]
 mod i18n_menu_tests;
@@ -352,7 +353,6 @@ pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
 pub mod params_dialog;
-pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
 pub mod pen_buttons;
@@ -1439,8 +1439,8 @@ pub struct SolveApp {
     pub flat_view: dialogs_sheet::FlatView,
     /// The start page.
     pub home: home::HomeState,
-    /// The parts library panel's folder listing and pictures.
-    pub parts_library: parts_library::LibraryState,
+    /// The Hub panel (a prototype on made-up data).
+    pub hub: hub::HubState,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
     /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
@@ -1799,7 +1799,7 @@ impl SolveApp {
             embedded: false,
             embed_editor: false,
             home: home::HomeState::default(),
-            parts_library: parts_library::LibraryState::default(),
+            hub: hub::HubState::default(),
             space_mouse: Default::default(),
             pen_offer: Default::default(),
             wheel_hint: Default::default(),
@@ -2213,6 +2213,7 @@ impl SolveApp {
                 navigation_slots::upgrade_legacy_bar(&mut p.navigation_bar);
             }
             self.ui.layout = p.layout;
+            self.hub.open = p.hub_open;
             self.preferences = p;
         }
         // 0.43 removed the cube navigator (#17003), and a cube saved before reads as the signed
@@ -2783,9 +2784,6 @@ impl SolveApp {
                 "view.navigation_bar" => {
                     self.ui.show_navigation_bar = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.ui.show_navigation_bar)
                 }
-                "view.parts_library" => {
-                    self.preferences.library_open = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.preferences.library_open)
-                }
                 // The Browser tree panel is a panel of the layout: closing it from its host menu
                 // leaves no way back, so this command opens it again (#16058). Closing it here
                 // closes it in the layout too, so a second toggle reads the closed state.
@@ -2799,6 +2797,7 @@ impl SolveApp {
                     }
                 }
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
+                "view.hub" => self.hub.open = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.hub.open),
                 "view.next_tab" | "view.previous_tab" => {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
@@ -3526,7 +3525,7 @@ impl SolveApp {
             && !(self.session.active_sheet_sketch.is_some() && id.starts_with("sketch."))
             && !id.starts_with("drawing.")
             && !matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "view.layout")
-            && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom")
+            && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom" | "view.hub")
             // Undo and Redo take the open drawing's steps here, from a menu as from their keys.
             && !matches!(id, "edit.undo" | "edit.redo")
         {
@@ -3741,8 +3740,8 @@ impl SolveApp {
                 | "view.navigation_bar"
                 | "view.browser"
                 | "view.timeline"
-                | "view.parts_library"
                 | "view.review"
+                | "view.hub"
                 | "view.next_tab"
                 | "view.previous_tab"
                 | "tab.view.open"
@@ -5924,7 +5923,6 @@ impl SolveApp {
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
-        parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
@@ -5958,7 +5956,7 @@ impl SolveApp {
             if first_pass || !crate::viewport_status::enabled(self) {
                 self.esc_handled = false;
             }
-            if parts_library::takes_esc(ctx) {
+            if hub::takes_esc(&self.hub, ctx) {
                 self.esc_handled = true;
             }
         }
@@ -6484,6 +6482,10 @@ impl SolveApp {
         }
         if !self.embedded && !self.embed_editor {
             toolbar::app_bar(self, ui);
+            // Under the bar, before the Start page or the workspace takes what is left.
+            if !self.view_windows.is_child() {
+                hub::show(self, ui);
+            }
         }
         app_bar_custom::shield(self, ui.ctx());
         if self.toolbar_custom.app_bar_customizing {

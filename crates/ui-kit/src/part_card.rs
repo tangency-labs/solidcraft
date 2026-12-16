@@ -161,23 +161,18 @@ pub fn part_row(ui: &mut Ui, name: &str, icon: &str, badge: Option<&str>, select
     response.on_hover_text(name)
 }
 
-/// The breadcrumb's first segment: the folder's icon, its name (cut short) and a chevron; it
-/// opens the choose-folder action. Tokens: control fill, border and radius; the icon in the host's `accent`.
-pub fn folder_button(ui: &mut Ui, name: &str, max_width: f32, accent: TabAccent) -> Response {
+/// A panel title that opens a menu: the folder's icon and its name on the panel's own background,
+/// the chevron at the right end of `width`. Only a hover fill marks it as a button. Tokens: hover
+/// fill, control radius; the icon in the host's `accent`.
+pub fn folder_button(ui: &mut Ui, name: &str, width: f32, accent: TabAccent) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_small);
-    let text = ui.painter().layout_no_wrap(name.to_owned(), font.clone(), t.form_ink).size().x;
     let chrome = t.space_8 + t.space_14 + t.space_6 + t.space_6 + t.space_10 + t.space_8;
-    let width = (text + chrome).min(max_width.max(chrome + t.space_24));
-    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width.max(chrome + t.space_24), t.control_height), Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect(
-        rect,
-        t.control_radius,
-        if response.hovered() { t.hover } else { t.control_fill },
-        t.control_border_stroke(t.control_border),
-        egui::StrokeKind::Inside,
-    );
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, t.control_radius, t.hover);
+    }
     let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_8 + t.space_14 / 2.0, rect.center().y), vec2(t.space_14, t.space_14));
     crate::icons::paint_ink(&painter, icon, "folder", accent.color);
     let chevron =

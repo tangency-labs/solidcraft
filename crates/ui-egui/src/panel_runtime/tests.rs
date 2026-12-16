@@ -9339,11 +9339,10 @@ fn panels_floated_by_letting_go_resize_from_every_edge_and_corner_in_the_app() {
         (BottomRight, egui::vec2(24.0, 16.0)),
     ];
     for scale in [1.0, 1.5] {
-        for instance in ["parts-library", "browser"] {
+        for instance in ["browser"] {
             for (edge, delta) in cases {
                 let mut h = production_content_harness(false, false);
                 h.app.preferences.ui_scale = scale;
-                h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
                 h.frames(4);
                 let at = app_empty_point(&h, instance);
                 let from = app_header(&h, instance);
@@ -9388,12 +9387,11 @@ fn a_floated_panels_corners_show_the_diagonal_cursor_and_resize_both_sides_where
             let mut h = production_content_harness(false, false);
             h.app.preferences.ui_scale = scale;
             h.app.preferences.language = language.into();
-            h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
             h.frames(4);
-            let at = app_empty_point(&h, "parts-library");
-            let from = app_header(&h, "parts-library");
+            let at = app_empty_point(&h, "browser");
+            let from = app_header(&h, "browser");
             app_drag(&mut h, from, at);
-            let card = egui_rect(app_card(&h, "parts-library").outer);
+            let card = egui_rect(app_card(&h, "browser").outer);
             let corner = match edge {
                 TopLeft => card.left_top(),
                 TopRight => card.right_top(),
@@ -9408,7 +9406,7 @@ fn a_floated_panels_corners_show_the_diagonal_cursor_and_resize_both_sides_where
             h.frame_with(vec![egui::Event::PointerMoved(press + delta)]);
             h.frame_with(vec![button_event(press + delta, false)]);
             settle_panels(&mut h);
-            let after = egui_rect(app_card(&h, "parts-library").outer);
+            let after = egui_rect(app_card(&h, "browser").outer);
             assert!(
                 after.width() != card.width() && after.height() != card.height(),
                 "{scale} {language} {edge:?}: both sides move: {card:?} -> {after:?}"
@@ -17069,18 +17067,14 @@ fn app_header(h: &crate::scenario::Harness, instance: &str) -> egui::Pos2 {
 }
 
 #[test]
-fn browser_history_and_parts_library_float_where_let_go_dock_again_resize_and_restore() {
+fn browser_and_history_float_where_let_go_dock_again_resize_and_restore() {
     for scale in [1.0, 1.5] {
         let mut h = production_content_harness(false, false);
         h.app.preferences.ui_scale = scale;
-        h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
         h.frames(4);
-        for instance in ["browser", "history", "parts-library"] {
-            let others: Vec<_> = ["browser", "history", "parts-library"]
-                .into_iter()
-                .filter(|other| *other != instance)
-                .map(|other| (other, app_zone(&h, other)))
-                .collect();
+        for instance in ["browser", "history"] {
+            let others: Vec<_> =
+                ["browser", "history"].into_iter().filter(|other| *other != instance).map(|other| (other, app_zone(&h, other))).collect();
             let drop = app_empty_point(&h, instance);
             let from = app_header(&h, instance);
             let preview = app_drag(&mut h, from, drop).unwrap_or_else(|| panic!("{scale} {instance}: a drag preview"));
@@ -17139,13 +17133,12 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
     for scale in [1.0, 1.5] {
         let mut h = production_content_harness(false, false);
         h.app.preferences.ui_scale = scale;
-        h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
         h.frames(4);
-        let origin = app_card(&h, "parts-library").outer;
+        let origin = app_card(&h, "browser").outer;
         let frame = h.app.universal_panel_frame().unwrap();
         let (cap, domain) = (egui_rect(frame.layout.capacity), egui_rect(frame.layout.render_domain));
         let band = (cap.top() - 18.0).max(domain.top() + 2.0);
-        let from = app_header(&h, "parts-library");
+        let from = app_header(&h, "browser");
         h.frame_with(vec![egui::Event::PointerMoved(from)]);
         h.frame_with(vec![button_event(from, true)]);
         let mut last = from;
@@ -17161,8 +17154,8 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
         }
         h.frame_with(vec![button_event(last, false)]);
         settle_panels(&mut h);
-        assert_eq!(app_zone(&h, "parts-library"), Zone::Floating, "{scale}: let go on the band, it floats");
-        let card = app_card(&h, "parts-library").outer;
+        assert_eq!(app_zone(&h, "browser"), Zone::Floating, "{scale}: let go on the band, it floats");
+        let card = app_card(&h, "browser").outer;
         assert_ne!(card.origin, origin.origin, "{scale}: it does not snap back");
         assert!((card.origin.y - cap.top()).abs() < 1.0, "{scale}: just below the band: {card:?} vs {cap:?}");
         assert!(card.origin.x <= last.x && right(card) >= last.x, "{scale}: under the pointer's x");
@@ -17332,12 +17325,11 @@ fn a_held_panel_stays_drawn_across_the_toolbar_band_and_all_around_the_navigator
     for scale in [1.0, 1.5] {
         let mut h = production_content_harness(false, false);
         h.app.preferences.ui_scale = scale;
-        h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
         h.frames(4);
         let home = app_axis(&h);
         let frame = h.app.universal_panel_frame().unwrap();
         let (cap, domain) = (egui_rect(frame.layout.capacity), egui_rect(frame.layout.render_domain));
-        let from = app_header(&h, "parts-library");
+        let from = app_header(&h, "browser");
         h.frame_with(vec![egui::Event::PointerMoved(from)]);
         h.frame_with(vec![button_event(from, true)]);
         let band = (cap.top() - 18.0).max(domain.top() + 2.0);

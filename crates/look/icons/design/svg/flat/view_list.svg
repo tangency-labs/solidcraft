@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Large list</title>
+  <path d="M12 12L25 12L25 25L12 25ZM12 39L25 39L25 52L12 52Z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 15L52 15M32 22L45 22M32 42L52 42M32 49L45 49" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

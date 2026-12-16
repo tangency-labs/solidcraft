@@ -16,6 +16,7 @@ pub mod blend;
 mod build_script;
 pub mod catalog;
 mod design;
+pub use design::dependencies;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;

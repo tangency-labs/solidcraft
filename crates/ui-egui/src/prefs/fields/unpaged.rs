@@ -80,6 +80,14 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The hub's projects (the Hub panel's settings window): each one's data source and that
+            /// source's settings. Secrets are never here: they live in the system keychain.
+            hub_projects: Vec<crate::hub::config::ProjectConfig> = Vec::new();
+            /// How the hub's projects are synchronised unless a project has its own mode: when asked,
+            /// or every so often. Manual by default.
+            hub_sync: crate::hub::config::SyncMode = crate::hub::config::SyncMode::Manual;
+            /// Whether the Hub panel was open when the app last closed: it opens again as it was.
+            hub_open: bool = false;
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.

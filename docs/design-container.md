@@ -407,7 +407,7 @@ writer is used by desktop and browser saves.
 
 The seekable thumbnail reader checks the small key, retained document metadata,
 PNG size/header and hashes without resolving source blobs. The Home/Recent Files
-and parts library reader tries its local picture cache, then this portable
+and Hub reader tries its local picture cache, then this portable
 picture, then its existing background reconstruction. PNG decoding, of the picture
 and of its footprint, has dimension and allocation limits. Missing, mismatched,
 truncated or malformed pictures are misses and never prevent authoritative

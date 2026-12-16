@@ -39,10 +39,10 @@ for action in out.actions { /* BarAction::Home, File { rect }, Button { id }, â€
             quick_ids: &[],
             mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
             name: "SolidCraft",
-            leading: None,
             home: app_bar::BarButton { narrow: false, ..button("home", "home", "Home") },
             file: "File",
             file_open: false,
+            hub_open: false,
             actions: vec![
                 button("save", "save", "Save"),
                 app_bar::BarButton { enabled: false, wide_only: true, ..button("undo", "undo", "Undo") },

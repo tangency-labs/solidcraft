@@ -115,7 +115,6 @@ crates/ui-egui/src/open_elsewhere.rs::show_lock_prompt
 crates/ui-egui/src/operations.rs::show
 crates/ui-egui/src/params_dialog.rs::show
 crates/ui-egui/src/params_named.rs::confirm_demote
-crates/ui-egui/src/parts_library.rs::shared_content
 crates/ui-egui/src/personal_sheet_rules.rs::name_prompt
 crates/ui-egui/src/plugin_install.rs::show
 crates/ui-egui/src/plugin_install.rs::show_url

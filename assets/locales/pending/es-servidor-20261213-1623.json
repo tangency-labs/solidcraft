@@ -2,7 +2,6 @@
   "es": {
     "diagnostic.delete_face_grew_lump": "Eliminar cara: también se quitaron {count} caras (el resto de este saliente o vaciado)",
     "diagnostic.delete_face_grew_lump_one": "Eliminar cara: también se quitó 1 cara (el resto de este saliente o vaciado)",
-    "parts_library.card_size": "Tamaño de las tarjetas",
     "prefs.kernel": "Núcleo",
     "prefs.kernel_build_on": "Construir los diseños sobre",
     "prefs.kernel_note": "Si eliges otro núcleo, los diseños abiertos se reconstruyen sobre él. Lo que ese núcleo no hace sigue ejecutándose en solidcore.",
