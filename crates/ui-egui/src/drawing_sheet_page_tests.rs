@@ -5903,10 +5903,10 @@ fn a_table_held_on_a_border_line_rebuilds_nothing_while_the_pointer_moves() {
 
 /// A step of a table's snap does a fixed, small amount of work: the lines of a crowded sheet (its
 /// drawing border, its title block and 48 tables) are gathered once, and every step of a sweep across
-/// the sheet measures eight distances per target box (each of its four side lines against both moved sides), wherever the table is, snapped or not. Work is
+/// the sheet measures two distances per distinct target line (one per moved side), at most eight per box, wherever the table is, snapped or not; a line boxes share (the first row and column of tables on the border) is measured once. Work is
 /// what the test holds, not wall time; the mean time a step is printed for the record (budget 0.05 ms).
 #[test]
-fn a_table_snap_step_measures_eight_distances_per_target_box() {
+fn a_table_snap_step_measures_two_distances_per_target_line() {
     use solidcraft_engine::geom::Aabb2;
 
     let (mut h, table, border) = table_in_the_middle("parts_list");
@@ -5918,8 +5918,17 @@ fn a_table_snap_step_measures_eight_distances_per_target_box() {
         Aabb2 { min: at, max: Vec2::new(at.x + 40.0, at.y + 20.0) }
     });
     assert!(title.is_some(), "the sheet has a title block");
-    let boxes = 1 + 1 + 48;
-    let lines = cad_geom::EdgeSnap::new([border].into_iter().chain(title).chain(tables));
+    let targets: Vec<Aabb2> = [border].into_iter().chain(title).chain(tables).collect();
+    let boxes = targets.len();
+    let distinct = |side: fn(&Aabb2) -> [f64; 2]| {
+        let mut lines: Vec<f64> = targets.iter().flat_map(side).collect();
+        lines.sort_by(f64::total_cmp);
+        lines.dedup();
+        lines.len()
+    };
+    let work = 2 * (distinct(|b| [b.min.x, b.max.x]) + distinct(|b| [b.min.y, b.max.y]));
+    assert!(work < 8 * boxes, "the tables on the border share its lines: {work} of {}", 8 * boxes);
+    let lines = cad_geom::EdgeSnap::new(targets.iter().copied());
     let steps = 20_000;
     let (mut snapped, mut most) = (0, 0);
     let start = std::time::Instant::now();
@@ -5928,7 +5937,7 @@ fn a_table_snap_step_measures_eight_distances_per_target_box() {
         let step = std::hint::black_box(lines.snap(std::hint::black_box(moving), by, 3.0));
         snapped += usize::from(step.lines.iter().any(Option::is_some));
         most = most.max(step.compared);
-        assert_eq!(step.compared, 8 * boxes, "step {i}: the same work wherever the table is");
+        assert_eq!(step.compared, work, "step {i}: the same work wherever the table is");
     }
     let per_step = start.elapsed().as_secs_f64() * 1000.0 / f64::from(steps);
     eprintln!("TABLE-SNAP per step {per_step:.6} ms, {most} distances, over {steps} steps ({snapped} snapped), {boxes} boxes");
