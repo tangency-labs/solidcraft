@@ -1024,7 +1024,7 @@ impl PrimitiveCreation {
                         )?;
                         let tol = a.brep(brep)?.tolerance();
                         let start = |c: &CompositeCurve| -> Result<Point3> {
-                            let joined = c.make_composite_nurb()?;
+                            let joined = c.clone().make_composite_nurb()?;
                             joined.evaluate_point(joined.natural_interval().min())
                         };
                         if (start(&moved)? - start(&composite)?).length() > tol {
