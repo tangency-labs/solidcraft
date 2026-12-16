@@ -31,8 +31,7 @@ use crate::topology::{Brep, BrepId, EdgeId, FaceId};
 /// The turn (degrees) of a skin's section curves across a knot below which the walls on either
 /// side are one: the kernel's own first-derivative tolerance ([`crate::math::EFF_ZERO_SQRT`], as
 /// an angle), rounding between spans of one curve and no more.
-pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 =
-    crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
+pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 = crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
 
 /// Topology adapters used by primitive construction. Contexts, record ids and
 /// resolver identities are shared with `SweepAccess`; construction tails never
@@ -168,8 +167,8 @@ pub trait PrimitiveAccess: SweepAccess {
     }
     /// A skin wall retains the ordinary continuity splits, and also splits at drawn
     /// section vertices whose turn exceeds [`SKIN_CORNER_ANGLE_DEG`]. `vertices` contains
-    /// the original loop breaks mapped to the surface's V parameters; fitted span joints
-    /// and knots across sections must not introduce additional walls.
+    /// the exact line-to-line loop breaks mapped to the surface's V parameters; fitted
+    /// span joints and knots across sections must not introduce additional walls.
     fn skin_faces(
         &mut self,
         brep: BrepId,

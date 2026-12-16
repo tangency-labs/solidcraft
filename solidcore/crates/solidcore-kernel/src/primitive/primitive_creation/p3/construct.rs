@@ -1005,7 +1005,7 @@ impl PrimitiveCreation {
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
                 if untraced.is_none() {
                     let segments = edges.into_iter().map(Segment::Edge).collect();
-                    loop_spans.push((j, LoopSpans { breaks, segments }));
+                    loop_spans.push((j, LoopSpans::new(&composite, breaks, segments)?));
                 }
                 current_loops.push(joined.clone());
                 skin_curves.push(joined);
@@ -1255,15 +1255,15 @@ impl PrimitiveCreation {
             // (a B-spline surface just made: never lazy)
             let domain = surface.natural_uv_domain_if_built();
             // fork c8f6a31 (WR-662): SER(CreateFacesFromSurface(..)).
-            // Only original segment boundaries are drawn vertices. Interior knots of an
-            // interpolated section (and knots added across sections) are not vertices.
+            // Only joins between exact line segments get the finer angle rule.
+            // Curved and fitted section joints retain ordinary continuity splits.
             let vertices: Vec<f64> = loop_spans
                 .iter()
                 .filter(|(l, _)| *l == layer)
                 .zip(maps.iter().flatten())
                 .flat_map(|((_, spans), map)| {
                     spans
-                        .breaks
+                        .linear_breaks
                         .iter()
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })

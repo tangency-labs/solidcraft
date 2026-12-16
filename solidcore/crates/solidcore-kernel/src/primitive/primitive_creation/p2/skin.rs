@@ -491,7 +491,8 @@ fn skin_with_scratch(
                     .into_iter()
                     .map(|i| i.map_or(Segment::GapLine, |i| Segment::Curve(profile_start + i)))
                     .collect();
-                t.open_loops.push(LoopSpans { breaks, segments });
+                t.open_loops
+                    .push(LoopSpans::new(&composite, breaks, segments)?);
                 nurbs.push(joined);
             } else {
                 nurbs.push(composite.make_composite_nurb()?);
