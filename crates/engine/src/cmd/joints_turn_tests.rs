@@ -78,3 +78,51 @@ fn an_angle_typed_as_an_expression_is_not_replaced_by_the_kept_turn() {
     assert!(stays(&s), "{:?}", place(&s, "Hinge", Vec3::new(20.0, 15.0, 0.0)));
     assert!(s.doc.assembly.joints.last().is_some_and(|j| j.exprs.angle.as_deref() == Some("turn")));
 }
+
+/// Probe for #33792: which features a joint drive evaluates again, with modelled threads before
+/// and after the joints.
+#[test]
+#[ignore = "probe"]
+fn probe_33792_drive_with_threads() {
+    let n: usize = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let modeled = std::env::var("PROBE_MODELED").map_or(true, |v| v == "1");
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 40.0 * n as f64, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "BaseBlock"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let thread = |s: &mut Session, body: &str, x: f64, y: f64| {
+        run(s, "solid.thread", json!({"faces": [{"body": body, "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
+    };
+    for i in 0..n {
+        let x = 40.0 * i as f64;
+        run(&mut s, "component.create", json!({"name": format!("Arm{i}")}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, 0, 10], "body_name": format!("Pin{i}")}));
+        thread(&mut s, &format!("Pin{i}"), x, 0.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "revolute", "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
+        );
+        // A thread made after the joint, in the same part.
+        run(&mut s, "component.activate", json!({"component": format!("Arm{i}")}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, 20, 10], "body_name": format!("Late{i}")}));
+        thread(&mut s, &format!("Late{i}"), x, 20.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    for step in 0..4 {
+        let before: Vec<_> = s.model.results.iter().map(|r| (r.id, std::sync::Arc::as_ptr(&r.state))).collect();
+        let t = std::time::Instant::now();
+        run(&mut s, "joint.drive", json!({"joint": "J0", "value": 10.0 * (step + 1) as f64}));
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let reran: Vec<String> = s
+            .model
+            .results
+            .iter()
+            .zip(&before)
+            .filter(|(r, (id, p))| r.id != *id || std::sync::Arc::as_ptr(&r.state) != *p)
+            .map(|(r, _)| s.doc.feature(r.id).map(|f| format!("{}:{}", f.name, f.component)).unwrap_or_default())
+            .collect();
+        eprintln!("PROBE step {step}: {ms:.0} ms, last_recomputed {}, restored {}, features {}, state changed for {}: {:?}", s.model.last_recomputed, s.model.last_restored, s.model.results.len(), reran.len(), reran);
+    }
+}
