@@ -3018,4 +3018,139 @@ mod tests {
         // still tight: about 8 ulps of the parameter, times the scale
         assert!(hi.1 < 1e-2);
     }
+
+    /// tangency-labs/solidcore#3751: joining two line segments whose shared join point lies
+    /// within `tol` of the chord between their outer ends must pass through both outer ends.
+    /// Extending `self`'s original ray instead amplifies the collinearity offset by
+    /// `(L1 + L2) / L1`, missing `other_end` by more than `tol`.
+    #[test]
+    fn join_with_slightly_bent_line_preserves_both_outer_endpoints() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let tol = 1e-5;
+        let cases = [
+            // d_chord = 6e-6 <= 1e-5, old ray misses by 6e-6 * 2.0 / 1.1 = 1.0909e-5 > tol
+            (p(0.0, 0.0), p(1.1, 6e-6), p(2.0, 0.0)),
+            // d_chord = 9e-6 * 100 / 101 <= 1e-5, old ray misses by ~9.09e-4 (~91 * tol)
+            (p(0.0, 0.0), p(1.0, 9e-6), p(101.0, 0.0)),
+        ];
+        for (a, mid, b) in cases {
+            for inside_out in [false, true] {
+                for join_end_this in [0u64, 1u64] {
+                    let (start1, end1, start2, end2, join_end_other, want_start, want_end) =
+                        if join_end_this == 1 {
+                            (a, mid, mid, b, 0u64, a, b)
+                        } else {
+                            (mid, b, a, mid, 1u64, a, b)
+                        };
+                    let dir1 = end1 - start1;
+                    let len1 = dir1.length();
+                    let (origin, vec) = if inside_out {
+                        (end1, -dir1 / len1)
+                    } else {
+                        (start1, dir1 / len1)
+                    };
+                    let mut line = Line::bounded(
+                        origin,
+                        vec,
+                        &Extent1d::from_min_max(0.0, 1.0),
+                        &BoundedLineOptions {
+                            scale: len1,
+                            inside_out,
+                            ..BoundedLineOptions::default()
+                        },
+                    );
+                    let other = Curve::from(Line::from_points(start2, end2, 3));
+                    line.join_with(join_end_this, &other, join_end_other, Some(tol))
+                        .unwrap();
+                    let ends = line.ends().unwrap();
+                    assert!(
+                        ends.start.distance(want_start) < 1e-12,
+                        "inside_out={inside_out} join_end_this={join_end_this}: start {:?} vs {:?}",
+                        ends.start,
+                        want_start
+                    );
+                    assert!(
+                        ends.end.distance(want_end) < 1e-12,
+                        "inside_out={inside_out} join_end_this={join_end_this}: end {:?} vs {:?}",
+                        ends.end,
+                        want_end
+                    );
+                    let ivl = line.natural_interval();
+                    let p0 = line.evaluate_point(ivl.min());
+                    let p1 = line.evaluate_point(ivl.max());
+                    assert!(p0.distance(want_start) < 1e-12);
+                    assert!(p1.distance(want_end) < 1e-12);
+                    let (d_mid, _) = line_point_distance(line.point, line.vector, mid);
+                    assert!(d_mid <= tol, "mid distance {d_mid} exceeds {tol}");
+                }
+            }
+        }
+
+        // A parameter domain far from 0 must not lose endpoint precision to cancellation
+        // when anchoring `point` at parameter 0.
+        let u = (1u64 << 50) as f64;
+        let mut shifted = Line::bounded(
+            p(1.0 - u, 2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            &Extent1d::from_min_max(u, u + 1.0),
+            &BoundedLineOptions::default(),
+        );
+        let other = Curve::from(Line::from_points(p(2.0, 2.0), p(4.0, 2.000_005), 3));
+        shifted.join_with(1, &other, 0, Some(tol)).unwrap();
+        let shifted_ends = shifted.ends().unwrap();
+        assert!(
+            shifted_ends.start.distance(p(1.0, 2.0)) < 1e-12,
+            "shifted start {:?}",
+            shifted_ends.start
+        );
+        assert!(
+            shifted_ends.end.distance(p(4.0, 2.000_005)) < 1e-12,
+            "shifted end {:?}",
+            shifted_ends.end
+        );
+        let shifted_ivl = shifted.natural_interval();
+        assert!(
+            shifted
+                .evaluate_point(shifted_ivl.min())
+                .distance(p(1.0, 2.0))
+                < 1e-12
+        );
+        assert!(
+            shifted
+                .evaluate_point(shifted_ivl.max())
+                .distance(p(4.0, 2.000_005))
+                < 1e-12
+        );
+
+        // Both join endpoints must stay within `tol` of the joined chord: here `this_common`
+        // is ~4.5e-6 off the chord, but `other_common` is ~1.35e-5 > 1e-5 off it.
+        let mut base = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
+        let offset_other = Curve::from(Line::from_points(p(5.0, -9e-6), p(10.0, 9e-6), 3));
+        let err = base.join_with(1, &offset_other, 0, Some(tol)).unwrap_err();
+        assert!(
+            matches!(
+                err.curve_failure(),
+                Some(CurveFailure::JoinMismatch {
+                    check: JoinCheck::Collinear,
+                    ..
+                })
+            ),
+            "expected collinearity refusal, got {err:?}"
+        );
+
+        // A folded-back join whose outer endpoints coincide within `EFF_ZERO` must be
+        // refused without mutating `self`.
+        let mut fold = Line::from_points(p(0.0, 0.0), p(6e-6, 0.0), 3);
+        let before_ivl = fold.step_interval();
+        let back = Curve::from(Line::from_points(p(6e-6, 0.0), p(5e-13, 0.0), 3));
+        assert!(fold.join_with(1, &back, 0, Some(tol)).is_err());
+        assert_eq!(fold.step_interval(), before_ivl);
+
+        // A NaN tolerance must be refused without mutating `self`.
+        let mut nan_line = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
+        let before_nan_ivl = nan_line.step_interval();
+        let cont = Curve::from(Line::from_points(p(5.0, 0.0), p(10.0, 0.0), 3));
+        assert!(nan_line.join_with(1, &cont, 0, Some(f64::NAN)).is_err());
+        assert_eq!(nan_line.step_interval(), before_nan_ivl);
+    }
 }
