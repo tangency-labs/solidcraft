@@ -665,14 +665,12 @@ pub fn axial_lines(
         let d = p - on_axis;
         d - along * d.dot(along)
     };
-    // The ends of the line pieces no longer than `gap`: all of a short piece's cuts are within
-    // `gap` of both its ends, and a longer piece beside it, so a cut belongs to the end of such a
-    // piece it is nearest to, and to no other end that is farther from it. Ends of longer pieces
-    // keep every cut within `gap`, as welding their vertices needs.
+    // Every end of a line piece: a cut within `gap` of an end belongs to it only if no end of any
+    // piece (a short piece's other end, or a longer piece's) is nearer to the cut.
     let all_ends: Vec<Point3> = pieces
         .iter()
         .filter_map(|piece| match *piece {
-            AxialPiece::Line { start, end } if (end - start).length() <= gap => Some([start, end]),
+            AxialPiece::Line { start, end } => Some([start, end]),
             _ => None,
         })
         .flatten()
@@ -703,11 +701,7 @@ pub fn axial_lines(
                 from_axis(end).length() - from_axis(start).length()
             };
             // No length is no length at all, as a number: a piece shorter than `gap` is a line.
-            let scale = from_axis(start)
-                .length()
-                .max(from_axis(end).length())
-                .max(1.0);
-            if past.abs().partial_cmp(&(1e-12 * scale)) != Some(std::cmp::Ordering::Greater) {
+            if past.partial_cmp(&0.0).is_none() || past == 0.0 {
                 return None;
             }
             let ends = if past > 0.0 {

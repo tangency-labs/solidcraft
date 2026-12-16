@@ -429,3 +429,47 @@ fn a_piece_shorter_than_the_weld_gap_is_a_line_with_one_cut_at_each_end() {
 fn hair_start() -> Vec3 {
     v(0.0, 2.0, -2.0)
 }
+
+/// A line is a line while its ends differ at all: a cone's piece whose radius changes by less than
+/// the weld gap far from the axis is kept, whatever the radius.
+#[test]
+fn a_piece_far_from_the_axis_is_a_line_while_its_ends_differ() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let (r0, r1) = (1e9, 1e9 + 0.0005);
+    let piece = AxialPiece::Line {
+        start: v(0.0, r0, -r0),
+        end: v(0.0, r1, -r1),
+    };
+    let lines = axial_lines(&cone, v(1.0, 0.0, 0.0), &[piece], &[], 16.0 * 2e-5).unwrap();
+    assert_eq!(lines.len(), 1);
+}
+
+/// A cut belongs to the end nearest it of any piece: a hair piece beside a long one does not take
+/// the cut that lies exactly on the long piece's end.
+#[test]
+fn a_cut_goes_to_the_nearest_end_of_any_piece() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let at = |r: f64| v(0.0, r, -r);
+    let pieces = [
+        AxialPiece::Line {
+            start: at(1.0),
+            end: at(2.0),
+        },
+        AxialPiece::Line {
+            start: at(2.0001),
+            end: at(2.0002),
+        },
+    ];
+    let cuts = [at(1.0), at(2.0), at(2.0001), at(2.0002)];
+    let lines = axial_lines(&cone, v(1.0, 0.0, 0.0), &pieces, &cuts, 16.0 * 2e-5).unwrap();
+    assert_eq!(lines[0].cuts, [vec![0], vec![1]]);
+    assert_eq!(lines[1].cuts, [vec![2], vec![3]]);
+}
