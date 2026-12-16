@@ -764,6 +764,8 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
