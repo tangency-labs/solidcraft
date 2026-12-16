@@ -915,6 +915,7 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
         viewport_height_px: 0,
+        ladder: crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units),
     }
 }
 
@@ -967,6 +968,7 @@ pub(crate) fn view_png_for(
         grid: session.active_sketch.is_some() || show_grid,
         axes: origin_shown_for(session, preferences),
         viewport_height_px: h,
+        ladder: crate::prefs::grid_ladder(preferences, &session.doc.units),
     };
     let scene = view_scene_for(session, cam, preferences, dark, guides)?;
     let rgba = solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)?;
@@ -2296,6 +2298,7 @@ fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
         grid: q.grid.unwrap_or(shown.grid),
         axes: q.axes.unwrap_or(shown.axes),
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: shown.ladder,
     };
     ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
 }
@@ -2307,6 +2310,7 @@ fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &Bac
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
     ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
 }

@@ -1232,7 +1232,7 @@ pub fn sketch_grid_frame(plane: &Plane, target: Vec3, major: f64) -> (Vec3, Vec3
 
 /// What a headless render draws besides the model: the ground grid and the origin's axes.
 /// Both are on by default; the grid lies on Z 0, so it cuts through a model that straddles it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guides {
     /// The ground grid.
     pub grid: bool,
@@ -1243,11 +1243,14 @@ pub struct Guides {
     /// height, as they do in the window. `0` leaves them at full strength: the caller has no
     /// picture size.
     pub viewport_height_px: u32,
+    /// Spacing ladder the grid is drawn with. [`GridLadder::DEFAULT`] is one millimetre
+    /// subdivided by ten. A window picture and a motion export set the design's ladder.
+    pub ladder: GridLadder,
 }
 
 impl Default for Guides {
     fn default() -> Self {
-        Guides { grid: true, axes: true, viewport_height_px: 0 }
+        Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
     }
 }
 
@@ -1402,7 +1405,7 @@ fn build_scene(
         // Two lines through the point `c + u * t`: one along v, one along u.
         // Minor lines fade by their spacing on the picture, as they do in the window. With no
         // picture height they stay at full strength.
-        let grid_ctx = GridDrawContext { ladder: GridLadder::DEFAULT, viewport_height_px: f64::from(guides.viewport_height_px) };
+        let grid_ctx = GridDrawContext { ladder: guides.ladder, viewport_height_px: f64::from(guides.viewport_height_px) };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
             for line in grid_lines_with(cam.half_height(), at, fade.end, 400, grid_ctx) {
                 let t = line.offset;
@@ -2274,11 +2277,11 @@ mod tests {
         assert_eq!(count(&all, &axes), 3);
         assert_eq!(all.lines.len(), scene_with_guides(&s, &cam, &s.section, Guides::default()).unwrap().lines.len());
         let render = |g: Guides| scene_with_guides(&s, &cam, &s.section, g).unwrap();
-        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0 });
+        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_grid, &grid), count(&no_grid, &axes), count(&no_grid, &[colors::EDGE])), (0, 3, edges));
-        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0 });
+        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
-        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0 });
+        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
     }
 
@@ -2299,7 +2302,7 @@ mod tests {
         assert_eq!(shown(&s), [colors::AXIS_X, colors::AXIS_Z]);
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": false})).unwrap();
         assert!(shown(&s).is_empty());
-        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0 }).unwrap();
+        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }).unwrap();
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);
