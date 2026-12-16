@@ -13,12 +13,14 @@
 //! The cases taken: a screw sweep (live, or its label) of at least a whole turn with no radial
 //! law (a law moves the profile off its radius as it turns), a cylinder whose axis is the
 //! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile of straight spans that either crosses the radius inside
-//! them or stays strictly away from it (certified on the net's own control grid, not on the
-//! label's profile). Anything else is `None`, and the general intersection runs as before.
+//! round the whole turn, and a profile that either crosses the radius inside its spans, each
+//! crossing simple and at an angle (straight spans in closed form, curved ones isolated in
+//! Bernstein form, [`curve_crossings`]), or stays strictly away from it (certified on the net's
+//! own control grid, not on the label's profile). Anything else is `None`, and the general
+//! intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
-//! closed form per profile span, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
+//! closed form per straight span or by at most [`ISOLATION_DEPTH`] halvings per curved one, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
 //! the seam's samples and bisections per crossing; a miss reads each control point of the net
 //! once (rows times spans), with a cancellation check per span.
 
@@ -1567,12 +1569,12 @@ mod tests {
         let apart = |c: &BSplineCurve, radius: f64| -> Vec<f64> {
             let gap = |w: f64| {
                 let p = c.evaluate_point(w).unwrap();
-                p.x.hypot(p.y) - radius
+                Vec3::new(p.x, p.y, 0.0).length() - radius
             };
-            let n = 20_000;
+            let n = 20_000_i32;
             let mut found = Vec::new();
             for i in 0..n {
-                let (mut a, mut b) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+                let (mut a, mut b) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
                 if gap(a).signum() == gap(b).signum() {
                     continue;
                 }
@@ -1596,8 +1598,8 @@ mod tests {
                 Point3::new(6.5, 0.0, 1.0),
             ],
             None,
-            &[0.0, 0.5, 1.0],
-            &[3, 1, 3],
+            &[0.0, 1.0],
+            &[3, 3],
         );
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let arc = curve(
@@ -1620,7 +1622,8 @@ mod tests {
             for (f, e) in found.iter().zip(&expected) {
                 assert!((f - e).abs() <= 1e-12, "{name}: {f} against {e}");
                 let p = c.evaluate_point(*f).unwrap();
-                assert!((p.x.hypot(p.y) - radius).abs() <= 1e-12, "{name}: {p:?}");
+                let off = Vec3::new(p.x, p.y, 0.0).length() - radius;
+                assert!(off.abs() <= 1e-12, "{name}: {p:?}");
             }
         }
         // x = 5 + 2 cos θ = 6 at θ = 60°, where z = 2 sin θ = √3
