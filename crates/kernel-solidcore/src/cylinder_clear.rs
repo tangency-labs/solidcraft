@@ -301,7 +301,7 @@ fn aabb_clear_of_run_on(aabb: Aabb3, extra_bound: f64, record_tol: f64, col: &Ru
 
 /// Extra deviation bound between a face's stored `nurbs` net and its procedural definition, or
 /// `None` when the net's deviation is not directly stored on the record.
-fn face_nurbs_extra_bound(surface: &Surface) -> Option<f64> {
+pub(crate) fn face_nurbs_extra_bound(surface: &Surface) -> Option<f64> {
     match surface {
         Surface::Blend { definition } => match definition.as_ref() {
             BlendDefinition::ExactRound(_) => Some(0.0),
@@ -315,7 +315,7 @@ fn face_nurbs_extra_bound(surface: &Surface) -> Option<f64> {
 }
 
 /// Certified convex-hull AABB of a B-spline or positive-weight rational B-spline surface.
-fn nurbs_surface_aabb(surface: &Surface) -> Option<Aabb3> {
+pub(crate) fn nurbs_surface_aabb(surface: &Surface) -> Option<Aabb3> {
     let mut bb = Aabb3::EMPTY;
     match surface {
         Surface::Spline { points, .. } => {

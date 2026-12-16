@@ -3346,7 +3346,7 @@ impl Body {
             return Some(held);
         }
         if self.is_mesh() {
-            return Some(self.outline_bounds());
+            return self.exact_bounds().ok();
         }
         if let Some(b) = self.cached_bounds() {
             return Some(b);
@@ -6534,15 +6534,24 @@ fn record_slack(record: &Brep, b: &Aabb3) -> f64 {
 ///   apex, a vertex);
 /// - a face on a sphere or a ball patch lies in the sphere's box, and one on a torus in the box of
 ///   the sphere about its centre with the radii's sum for radius;
-/// - a face on a spline (or one parameterised on its NURBS form, which is then its geometry),
-///   with its domain within the knots' (degree at least 1, knots finite and not decreasing) and
-///   every weight above zero, is a convex combination of the control points there.
+/// - a face on a spline, with its domain within the knots' (degree at least 1, knots finite and
+///   not decreasing) and every weight above zero, is a convex combination of the control points
+///   there;
+/// - a face with a stored NURBS form (`face.nurbs`, including a procedural blend or sweep) lies
+///   within the net's hull grown by the definition's stored deviation bound
+///   ([`crate::cylinder_clear::face_nurbs_extra_bound`]); `None` when the bound is not stored
+///   (such as a blend offset), which falls back to measuring the exact box.
 ///
-/// A revolution, a blend or a sweep by its definition, or a spline that fails those checks gives
-/// no box.
+/// A revolution, or a blend or a sweep without a NURBS form, or a spline that fails those checks
+/// gives no box.
 fn face_reach(face: &brep::Face, b: &mut Aabb3) -> Option<()> {
     if let Some(form) = &face.nurbs {
-        return surface_hull(form, face.domain, b);
+        let extra = crate::cylinder_clear::face_nurbs_extra_bound(&face.surface)?;
+        let mut hull = Aabb3::EMPTY;
+        surface_hull(form, face.domain, &mut hull)?;
+        let grown = hull.inflated(extra);
+        hold_point(b, grown.min)?;
+        return hold_point(b, grown.max);
     }
     match &face.surface {
         Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => Some(()),
@@ -6568,38 +6577,25 @@ fn hold_ball(b: &mut Aabb3, center: [f64; 3], radius: f64) -> Option<()> {
 /// Grows `b` by the control points of a spline surface over `domain` (`[[u0, u1], [v0, v1]]`),
 /// as [`face_reach`] says; `None` for any other surface, or one that fails its checks.
 fn surface_hull(surface: &Surface, [[u0, u1], [v0, v1]]: [[f64; 2]; 2], b: &mut Aabb3) -> Option<()> {
-    let (u_knots, v_knots, rows) = match surface {
-        Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len()),
-        Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len()),
+    let (u_knots, v_knots, rows, columns, equal_rows) = match surface {
+        Surface::Spline { u_knots, v_knots, points } => {
+            let cols = points.first().map(Vec::len)?;
+            (u_knots, v_knots, points.len(), cols, points.iter().all(|row| row.len() == cols))
+        }
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            let cols = homogeneous.first().map(Vec::len)?;
+            (u_knots, v_knots, homogeneous.len(), cols, homogeneous.iter().all(|row| row.len() == cols))
+        }
         _ => return None,
     };
-    let columns = match surface {
-        Surface::Spline { points, .. } => points.first().map(Vec::len),
-        Surface::RationalSpline { homogeneous, .. } => homogeneous.first().map(Vec::len),
-        _ => None,
-    }?;
-    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+    if !equal_rows || !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
         return None;
     }
     within_knots(u_knots, rows, u0.min(u1), u0.max(u1))?;
     within_knots(v_knots, columns, v0.min(v1), v0.max(v1))?;
-    match surface {
-        Surface::Spline { points, .. } => points.iter().try_for_each(|row| {
-            (row.len() == columns).then_some(())?;
-            row.iter().try_for_each(|p| hold_point(b, v3(*p)))
-        }),
-        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().try_for_each(|row| {
-            (row.len() == columns).then_some(())?;
-            row.iter().try_for_each(|h| {
-                let w = h[3];
-                if !(w > 0.0) {
-                    return None;
-                }
-                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
-            })
-        }),
-        _ => None,
-    }
+    let hull = crate::cylinder_clear::nurbs_surface_aabb(surface)?;
+    hold_point(b, hull.min)?;
+    hold_point(b, hull.max)
 }
 
 /// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).

@@ -68,3 +68,73 @@ fn a_box_known_without_measuring_holds_the_exact_box() {
         assert!(holds(&enclosing, &placed.exact_bounds().unwrap()), "{name}: placed from its part's measured box");
     }
 }
+
+#[test]
+fn mesh_enclosing_bounds_caches_exact_bounds() {
+    let m = crate::mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 2.0)], &[[0, 1, 2]]).unwrap();
+    assert!(!m.has_cached_exact_bounds(), "fresh mesh starts unmeasured");
+    let enc = m.enclosing_bounds().unwrap();
+    assert!(m.has_cached_exact_bounds(), "mesh enclosing_bounds caches exact_bounds");
+    assert_eq!(enc, m.exact_bounds().unwrap());
+}
+
+/// The box of a face's stored net ([`surface_hull`]).
+fn net_hull(face: &brep::Face) -> Aabb3 {
+    let mut h = Aabb3::EMPTY;
+    surface_hull(face.nurbs.as_ref().expect("a net"), face.domain, &mut h).expect("a valid net");
+    h
+}
+
+/// A procedural blend's surface lies within its definition's bound of its net, not on it: the box
+/// takes the net's hull grown by that bound, and is refused where the bound is no number.
+#[test]
+fn a_procedural_blends_box_takes_in_its_bound() {
+    use solidcore_record::brep::blend::BlendDefinition;
+
+    // Two cylinders meeting at a tee: the round along their quartic edge is of no exact class.
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+    let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+    let rounded = crate::fillet(&tee, &[Vec3::new(4.0, 0.0, 13.0)], 1.0).unwrap();
+    let mut record = rounded.record().clone();
+    // As built: a box is proved, and it holds the exact one.
+    let built = record_enclosure(&record).expect("a box is proved");
+    assert!(holds(&built, &rounded.exact_bounds().unwrap()));
+    let set = |record: &mut Brep, bound: f64| -> Option<Aabb3> {
+        let mut hull = None;
+        for face in &mut record.faces {
+            if let Surface::Blend { definition } = &mut face.surface
+                && let BlendDefinition::Procedural(r) = definition.as_mut()
+            {
+                r.bound = bound;
+                hull = Some(net_hull(face));
+            }
+        }
+        hull
+    };
+    // Far past the body, so that nothing else in the box covers it.
+    let hull = set(&mut record, 50.0).expect("a procedural blend");
+    let grown = record_enclosure(&record).expect("a box is proved");
+    assert!(holds(&grown, &hull.inflated(50.0)), "{grown:?} holds {hull:?} grown by 50");
+    set(&mut record, f64::NAN);
+    assert_eq!(record_enclosure(&record), None, "no bound, no box");
+}
+
+/// So does a screw-swept wall's.
+#[test]
+fn a_screw_sweeps_box_takes_in_its_bound() {
+    let bar = box_solid(Vec3::new(4.5, -8.0, -0.45), Vec3::new(12.0, 8.0, 0.45)).unwrap();
+    let motion = solidcraft_kernel_api::sweep::SolidMotion::Screw { point: Vec3::ZERO, axis: Vec3::Z, angle: std::f64::consts::TAU, rise: 1.0 };
+    let mut record = crate::swept_volume(&bar, &motion).unwrap().record().clone();
+    let mut hull = None;
+    for face in &mut record.faces {
+        if let Surface::Sweep { definition } = &mut face.surface {
+            definition.bound = 50.0;
+            hull = Some(net_hull(face));
+            break;
+        }
+    }
+    let hull = hull.expect("a swept wall by its definition");
+    let grown = record_enclosure(&record).expect("a box is proved");
+    assert!(holds(&grown, &hull.inflated(50.0)), "{grown:?} holds {hull:?} grown by 50");
+}
