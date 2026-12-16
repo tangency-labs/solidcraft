@@ -374,28 +374,29 @@ fn project_layers(file: &DxfFile<DxfShape>, allowed: Option<&[String]>) -> Resul
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
+    let allowed_set: Option<std::collections::HashSet<&str>> = allowed.map(|list| list.iter().map(String::as_str).collect());
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), allowed, 0, &mut out, &mut work)?;
+    project_records(file, file.entities(), allowed_set.as_ref(), 0, &mut out, &mut work)?;
     Ok(out)
 }
 
 fn project_records(
     file: &DxfFile<DxfShape>,
     records: &[DxfFileEntity<DxfShape>],
-    allowed: Option<&[String]>,
+    allowed: Option<&std::collections::HashSet<&str>>,
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
 ) -> Result<()> {
     for entity in records {
+        visit(work, 1)?;
         if depth == 0
             && let Some(layers) = allowed
-            && !file.source_layer_name(entity.layer()).is_ok_and(|name| layers.iter().any(|a| a == name))
+            && !file.source_layer_name(entity.layer()).is_ok_and(|name| layers.contains(name))
         {
             continue;
         }
-        visit(work, 1)?;
         match entity.geometry() {
             DxfShape::SourceOmitted { .. } => {}
             DxfShape::Insert { block, at, scale, angle_deg, columns, rows, column_spacing, row_spacing } => {

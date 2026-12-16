@@ -1059,6 +1059,18 @@ fn refusal(app: &SolveApp, d: &Dialog, before: &[Sel]) -> Result<Option<Vec<(Str
     if (lines.len(), pairs.len()) == had {
         return Ok(None);
     }
+    // Defer preview/geometry refusal while the user has chosen Sketch or From File mode but has
+    // not yet selected an enclosed area, so valid path picks are kept instead of rolled back.
+    if let Kind::Frame(m) = &d.kind {
+        let section_pending = match m.section_source {
+            crate::frame_section_picker::SectionSource::Builtin => false,
+            crate::frame_section_picker::SectionSource::Sketch => crate::selection::items(&d.inputs, 1).profiles().is_empty() && m.whole.is_none(),
+            crate::frame_section_picker::SectionSource::File => m.picker.file_selected_regions().is_empty(),
+        };
+        if section_pending {
+            return Ok(None);
+        }
+    }
     // What fails already (a value, a point gone) is not this pick's doing: its own error shows.
     // Nor is a failure whose path before isn't known to build yet (its preview still computing).
     if had != (0, 0) {
@@ -1416,7 +1428,11 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
         host,
         [
             Field::hint("frame_section_source_label", tr!(app, "ui.frame_section.source")),
-            Field::segments("frame_section_source", "", &mut src_idx, &src_refs, &src_targets).target("dialog:frame_section:source"),
+            Field::control(
+                "frame_section_source",
+                crate::tool_form::Control::FullWidthSegments { selected: &mut src_idx, options: &src_refs, targets: &src_targets },
+            )
+            .target("dialog:frame_section:source"),
         ],
     );
     let new_src = SectionSource::from_index(src_idx);
@@ -1873,23 +1889,35 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         }
         p["continuous"] = json!(true);
     }
-    if m.section_source == crate::frame_section_picker::SectionSource::File {
-        p["profile_custom"] = m.picker.custom_profile_param()?;
-    } else if let Some(ps) = section_sketch {
-        p["profile_sketch"] = json!(ps);
-        if !section.is_empty() {
-            p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+    match m.section_source {
+        crate::frame_section_picker::SectionSource::File => {
+            p["profile_custom"] = m.picker.custom_profile_param()?;
         }
-    } else {
-        let kinds = frame::profile_kinds();
-        let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
-        let mut profile = json!({"kind": k.kind});
-        for (name, v) in k.required.iter().chain(k.optional).zip(values) {
-            if !v.trim().is_empty() {
-                profile[*name] = json!(v);
+        crate::frame_section_picker::SectionSource::Sketch => {
+            let ps = section_sketch.ok_or("select at least one enclosed area in the Section Picker")?;
+            p["profile_sketch"] = json!(ps);
+            if !section.is_empty() {
+                p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
             }
         }
-        p["profile"] = profile;
+        crate::frame_section_picker::SectionSource::Builtin => {
+            if let Some(ps) = section_sketch {
+                p["profile_sketch"] = json!(ps);
+                if !section.is_empty() {
+                    p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+                }
+            } else {
+                let kinds = frame::profile_kinds();
+                let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
+                let mut profile = json!({"kind": k.kind});
+                for (name, v) in k.required.iter().chain(k.optional).zip(values) {
+                    if !v.trim().is_empty() {
+                        profile[*name] = json!(v);
+                    }
+                }
+                p["profile"] = profile;
+            }
+        }
     }
     if m.anchor != 0
         && let Some((anchor, _)) = ANCHORS.get(m.anchor)
@@ -2098,7 +2126,6 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         }
         MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => {
             m.whole = Some(sketch.0);
-            m.section_source = crate::frame_section_picker::SectionSource::Sketch;
             m.picker.design_sketch = Some(sketch.0);
         }
         MemberProfile::Sketch { sketch, profiles } => {

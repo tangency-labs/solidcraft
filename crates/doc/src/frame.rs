@@ -404,6 +404,9 @@ pub struct ProfileSource {
     /// Optional DXF unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<String>,
+    /// Optional DXF layer allow-list active when the section was picked (`None` = all layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<String>>,
     /// Selected enclosed area indices in the source file or sketch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<usize>,

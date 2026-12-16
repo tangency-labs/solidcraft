@@ -317,7 +317,7 @@ pub fn validate_custom_regions(cmd: &str, regions: &[Region2]) -> Result<()> {
     }
     let mut total_segs = 0usize;
     for r in regions {
-        for lp in r.loops() {
+        for (loop_idx, lp) in r.loops().enumerate() {
             if lp.segs.is_empty() {
                 return Err(bad(cmd, "custom section contains an empty loop"));
             }
@@ -345,6 +345,14 @@ pub fn validate_custom_regions(cmd: &str, regions: &[Region2]) -> Result<()> {
                 };
                 if !valid {
                     return Err(bad(cmd, "custom section contains non-finite or out-of-range coordinates"));
+                }
+            }
+            let n = lp.segs.len();
+            for i in 0..n {
+                let end = lp.segs[i].end();
+                let next_start = lp.segs[(i + 1) % n].start();
+                if end.dist(next_start) > 1e-3 {
+                    return Err(bad(cmd, format!("`profile_custom` loop {loop_idx} is open between segment {i} and the next segment")));
                 }
             }
         }
@@ -453,6 +461,7 @@ pub(super) fn profile_from_file_param(cmd: &str, v: &Value) -> Result<(MemberPro
         file_path,
         sketch_name,
         units: (inspected.format == FileSectionFormat::Dxf).then(|| units.as_str().to_string()),
+        layers: (inspected.format == FileSectionFormat::Dxf).then_some(layers).flatten(),
         regions: indices,
     };
     Ok((MemberProfile::Custom { regions: merged, label: label.clone(), origin: Some(origin) }, label))
@@ -495,11 +504,22 @@ fn read_source_from_obj(
     units: DxfUnitMode,
     layers: Option<&[String]>,
 ) -> Result<InspectedSectionFile> {
+    let has_text = obj.get("text").is_some_and(|v| !v.is_null());
+    let has_path = obj.get("path").is_some_and(|v| !v.is_null());
+    if has_text && has_path {
+        return Err(bad(cmd, "give either `path` or `text`, not both"));
+    }
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
         if text.len() > solidcraft_io::limits::max_design_bytes() {
             return Err(bad(cmd, "the file text is too large"));
         }
-        let file_name = obj.get("file_name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("section.dxf");
+        let default_name = match format {
+            Some(FileSectionFormat::Solidcraft) => "section.sc",
+            Some(FileSectionFormat::Dxf) => "section.dxf",
+            None if text.trim_start().starts_with('{') => "section.sc",
+            None => "section.dxf",
+        };
+        let file_name = obj.get("file_name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(default_name);
         return inspect_bytes(text.as_bytes(), file_name, format, units, layers);
     }
     if let Some(path) = obj.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty() && s.len() < 4096) {

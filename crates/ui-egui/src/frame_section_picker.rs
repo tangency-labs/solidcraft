@@ -139,8 +139,11 @@ pub struct SectionPicker {
     pub enabled_layers: Option<BTreeSet<String>>,
     /// Error message from loading a file, if any.
     pub error: Option<String>,
-    /// True when Edit Feature could not reload the original source file from disk.
+    /// True when Edit Feature could not reload the original source file or saved selection.
     pub source_missing: bool,
+    /// Original `ProfileSource` preserved during Edit Feature fallback so saving an unrelated edit
+    /// (such as angle or offset) does not overwrite the source path/filter while a file is offline.
+    saved_origin: Option<ProfileSource>,
     /// When true (and at least one area is selected), hide unselected areas in the canvas and list.
     /// Defaults to `false` (`All Sections` shown).
     pub show_selected_only: bool,
@@ -152,23 +155,25 @@ pub struct SectionPicker {
 
 impl SectionPicker {
     /// Load a DXF or SolidCraft file from `path` (desktop or WASM VFS) into the picker.
+    /// Commits path, options, and loaded data atomically only on success so a failed browse
+    /// never leaves mismatched source metadata beside the previously loaded section.
     pub fn load_file_path(&mut self, path: &str) {
-        self.file_path = Some(path.to_string());
-        self.dxf_units = DxfUnitMode::File;
-        self.enabled_layers = None;
-        self.source_missing = false;
-        self.show_selected_only = false;
-        self.reload_file(true);
+        self.reload_file_with(path.to_string(), DxfUnitMode::File, None, true);
     }
 
-    /// Re-inspect the currently loaded file with the active DXF units and layer filter.
-    pub fn reload_file(&mut self, reset_selection: bool) {
-        let Some(path) = self.file_path.clone() else { return };
-        let layers_vec: Option<Vec<String>> = self.enabled_layers.as_ref().map(|set| set.iter().cloned().collect());
-        match inspect_path(&path, None, self.dxf_units, layers_vec.as_deref()) {
+    /// Re-inspect a file with candidate `(path, dxf_units, enabled_layers)`, committing all fields
+    /// together on success and preserving the last consistent state on error.
+    fn reload_file_with(&mut self, path: String, dxf_units: DxfUnitMode, enabled_layers: Option<BTreeSet<String>>, reset_selection: bool) {
+        let layers_vec: Option<Vec<String>> = enabled_layers.as_ref().map(|set| set.iter().cloned().collect());
+        match inspect_path(&path, None, dxf_units, layers_vec.as_deref()) {
             Ok(inspected) => {
+                self.file_path = Some(path);
+                self.dxf_units = dxf_units;
+                self.enabled_layers = enabled_layers;
                 self.error = None;
                 self.source_missing = false;
+                self.saved_origin = None;
+                self.show_selected_only = false;
                 let first_valid = inspected.sketches.iter().position(|s| !s.profiles.is_empty()).unwrap_or(0);
                 if reset_selection || self.file_sketch_idx >= inspected.sketches.len() {
                     self.file_sketch_idx = first_valid;
@@ -193,17 +198,20 @@ impl SectionPicker {
     /// Seed the picker from an already-saved `MemberProfile::Custom` during Edit Feature.
     pub fn load_saved_custom(&mut self, regions: &[Region2], label: &str, source: Option<&ProfileSource>) {
         let dxf_units = source.and_then(|s| s.units.as_deref()).and_then(DxfUnitMode::parse).unwrap_or(DxfUnitMode::File);
+        let saved_layers: Option<BTreeSet<String>> = source.and_then(|s| s.layers.as_ref()).map(|v| v.iter().cloned().collect());
+        let layers_vec: Option<Vec<String>> = saved_layers.as_ref().map(|set| set.iter().cloned().collect());
         self.dxf_units = dxf_units;
-        self.enabled_layers = None;
+        self.enabled_layers = saved_layers.clone();
         self.error = None;
         self.show_selected_only = false;
         self.source_missing = false;
+        self.saved_origin = None;
 
-        // When the original DXF or SolidCraft file is still readable on disk, reload all sketches
-        // and enclosed areas so Edit Feature offers every section from that file while preserving
-        // the saved selection.
+        // When the original DXF or SolidCraft file is still readable on disk, reload with its saved
+        // units and layer filter so Edit Feature offers sibling sections while keeping the exact
+        // saved region indices valid.
         if let Some(path) = source.and_then(|s| s.file_path.as_deref()).filter(|p| !p.trim().is_empty())
-            && let Ok(inspected) = inspect_path(path, None, dxf_units, None)
+            && let Ok(inspected) = inspect_path(path, None, dxf_units, layers_vec.as_deref())
             && !inspected.sketches.is_empty()
         {
             let sketch_idx = source
@@ -215,6 +223,7 @@ impl SectionPicker {
             let restored: BTreeSet<usize> = source.map(|s| s.regions.iter().copied().filter(|&i| i < sk_len).collect()).unwrap_or_default();
             if !restored.is_empty() {
                 self.file_path = Some(path.to_string());
+                self.enabled_layers = saved_layers;
                 self.file_sketch_idx = sketch_idx;
                 self.file_selected = restored;
                 self.loaded = Some(inspected);
@@ -224,7 +233,8 @@ impl SectionPicker {
             }
         }
 
-        // Fallback when the source file moved or isn't on disk: show the embedded saved section.
+        // Fallback when the source file moved, is offline, or its saved selection no longer maps:
+        // show the embedded saved section and preserve the original ProfileSource metadata.
         let file_name = source.map(|s| s.file_name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| label.to_string());
         let sketch_name = source.and_then(|s| s.sketch_name.clone()).unwrap_or_else(|| "Model Space".to_string());
         let profiles: Vec<Profile> = regions.iter().map(|r| Profile::from_region(r.clone())).collect();
@@ -232,7 +242,9 @@ impl SectionPicker {
         let selected: BTreeSet<usize> = (0..profiles.len()).collect();
         let format = FileSectionFormat::from_name(&file_name).unwrap_or(FileSectionFormat::Dxf);
         self.file_path = None;
+        self.enabled_layers = None;
         self.source_missing = source.and_then(|s| s.file_path.as_deref()).is_some();
+        self.saved_origin = source.cloned();
         self.file_sketch_idx = 0;
         self.file_selected = selected;
         self.loaded = Some(InspectedSectionFile {
@@ -264,12 +276,28 @@ impl SectionPicker {
         }
         let sketch_name = (loaded.format == FileSectionFormat::Solidcraft).then(|| sk.name.clone());
         let label = default_section_label(&loaded.file_name, sketch_name.as_deref());
-        let origin = ProfileSource {
-            file_name: loaded.file_name.clone(),
-            file_path: self.file_path.clone(),
-            sketch_name,
-            units: (loaded.format == FileSectionFormat::Dxf).then(|| self.dxf_units.as_str().to_string()),
-            regions: self.file_selected.iter().copied().collect(),
+        // If we fell back to embedded geometry because the source file is temporarily offline and
+        // the user kept all embedded regions unchanged, preserve the original ProfileSource intact.
+        let origin = if self.source_missing && self.file_selected.len() == sk.profiles.len() {
+            self.saved_origin.clone().unwrap_or_else(|| ProfileSource {
+                file_name: loaded.file_name.clone(),
+                file_path: None,
+                sketch_name,
+                units: (loaded.format == FileSectionFormat::Dxf).then(|| self.dxf_units.as_str().to_string()),
+                layers: None,
+                regions: self.file_selected.iter().copied().collect(),
+            })
+        } else {
+            ProfileSource {
+                file_name: loaded.file_name.clone(),
+                file_path: self.file_path.clone(),
+                sketch_name,
+                units: (loaded.format == FileSectionFormat::Dxf).then(|| self.dxf_units.as_str().to_string()),
+                layers: (loaded.format == FileSectionFormat::Dxf)
+                    .then(|| self.enabled_layers.as_ref().map(|set| set.iter().cloned().collect()))
+                    .flatten(),
+                regions: self.file_selected.iter().copied().collect(),
+            }
         };
         Ok(json!({
             "regions": regions,
@@ -428,11 +456,18 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inpu
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let mut bounds = crate::shell::bottom_readout_rect(app, crate::shell::tool_drag_rect(app, vp));
     let gap = ui_kit::Container::new(ctx, ui_kit::Surface::Feature).gap();
-    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
-        bounds.min.x = bounds.left().max(browser.right() + gap);
-    }
-    const MIN_W: f32 = 280.0;
+    const MIN_W: f32 = 220.0;
     const TARGET_W: f32 = 410.0;
+    let base_left = bounds.left();
+    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
+        let beside_browser = browser.right() + gap;
+        // Prefer clearing the browser, but on narrow windows allow the picker to use full left space.
+        if (dialog.left() - gap) - beside_browser >= MIN_W {
+            bounds.min.x = bounds.left().max(beside_browser);
+        } else {
+            bounds.min.x = base_left;
+        }
+    }
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
     let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN_W {
@@ -607,9 +642,10 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
                 choice_row(ui, tr!(app, "ui.frame_section.dxf_units"), "frame_section_dxf_units", &mut u_idx, &unit_labels);
                 if u_idx != prev
                     && let Some(&mode) = DxfUnitMode::ALL.get(u_idx)
+                    && let Some(path) = m.picker.file_path.clone()
                 {
-                    m.picker.dxf_units = mode;
-                    m.picker.reload_file(false);
+                    let layers = m.picker.enabled_layers.clone();
+                    m.picker.reload_file_with(path, mode, layers, false);
                 }
 
                 let layers: Vec<(String, usize)> = m.picker.loaded.as_ref().map(|l| l.layers.clone()).unwrap_or_default();
@@ -625,12 +661,16 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
                             }
                         }
                     });
-                    if let Some(name) = toggled {
-                        let set = m.picker.enabled_layers.get_or_insert_with(|| layers.iter().map(|(n, _)| n.clone()).collect());
-                        if !set.remove(&name) {
-                            set.insert(name);
+                    if let Some(name) = toggled
+                        && let Some(path) = m.picker.file_path.clone()
+                    {
+                        let mut next_layers = m.picker.enabled_layers.clone().unwrap_or_else(|| layers.iter().map(|(n, _)| n.clone()).collect());
+                        if !next_layers.remove(&name) {
+                            next_layers.insert(name);
                         }
-                        m.picker.reload_file(false);
+                        let units = m.picker.dxf_units;
+                        // Clear selection on layer changes because region indices shift across layers.
+                        m.picker.reload_file_with(path, units, Some(next_layers), true);
                     }
                 }
             }
@@ -749,12 +789,11 @@ fn show_sketch_canvas_and_list(
             .min_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
             .map(|(i, _)| i);
     }
-    if response.hovered() {
-        picker.hovered = canvas_hover;
-        if canvas_hover.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+    let active_canvas_hover = response.hovered().then_some(canvas_hover).flatten();
+    if active_canvas_hover.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let paint_hover = active_canvas_hover.or(picker.hovered);
     let frame_nr = ui.ctx().cumulative_frame_nr();
     if response.clicked()
         && picker.last_click_frame != Some(frame_nr)
@@ -777,7 +816,7 @@ fn show_sketch_canvas_and_list(
         &visible_indices,
         &picker.cache,
         selected,
-        picker.hovered,
+        paint_hover,
         &selected_regions,
         sel_bounds,
         anchor,
@@ -840,9 +879,9 @@ fn show_sketch_canvas_and_list(
             }
         }
     });
-    if list_hover.is_some() {
-        picker.hovered = list_hover;
-    }
+    // Derive hover unconditionally from current canvas and list responses so leaving both
+    // surfaces clears the highlight on the next frame.
+    picker.hovered = active_canvas_hover.or(list_hover);
 
     ui.add_space(t.space_4);
     ui_kit::text(ui, tr!(app, "ui.frame_section.hint"), ui_kit::Text::Hint("frame_section_hint"));

@@ -3938,11 +3938,18 @@ fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensio
     let line_id = app.session.doc.sketch(frame_sk).unwrap().curves[0].id.clone();
     d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: frame_sk, id: line_id }];
 
-    // Select both adjacent regions in Sketch mode and check combined overall W x H = 40 x 30 mm.
+    // Sketch mode with no selected enclosed area must require a selection rather than falling back to Built-in.
     if let Kind::Frame(m) = &mut d.kind {
         m.section_source = SectionSource::Sketch;
         m.picker.open = true;
         m.picker.design_sketch = Some(sec_id);
+        m.whole = None;
+        d.inputs[1].items.clear();
+    }
+    assert!(apply_commands(app, &d).is_err(), "empty Sketch mode must not fall back to Built-in");
+
+    // Select both adjacent regions in Sketch mode and check combined overall W x H = 40 x 30 mm.
+    if let Kind::Frame(m) = &mut d.kind {
         d.inputs[1].items = vec![Sel::Profile { sketch: sec_id, index: 0 }, Sel::Profile { sketch: sec_id, index: 1 }];
         let (title, count, overall) = m.picker.summary(app, m.section_source, &d.inputs, m.whole);
         assert_eq!(title, "DoubleCell");
@@ -3981,6 +3988,12 @@ fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensio
         let sz = overall.expect("dxf bounds").size();
         assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "got {sz:?}");
         assert_eq!(crate::frame_section_picker::format_dim(&app.session.doc, 429.191588902), "429.19 mm");
+
+        // A failed Change File keeps the previously loaded file, path, and selection intact.
+        m.picker.load_file_path("/nonexistent/definitely-missing-section.dxf");
+        assert!(m.picker.error.is_some());
+        assert_eq!(m.picker.file_path.as_deref(), Some(path_str.as_str()));
+        assert_eq!(m.picker.file_selected.len(), 1);
     }
 
     let cmds = apply_commands(app, &d).unwrap();
@@ -4006,6 +4019,9 @@ fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensio
     assert_eq!(count, 1);
     let sz = overall.expect("recalled bounds").size();
     assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "got {sz:?}");
+    // Saving while offline preserves the original source file_path metadata.
+    let offline_cmds = apply_commands(app, &edit).unwrap();
+    assert_eq!(offline_cmds[0].1["params"]["profile_custom"]["origin"]["file_path"], json!(path_str));
 }
 
 #[test]

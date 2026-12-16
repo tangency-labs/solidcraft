@@ -833,6 +833,13 @@ pub enum Control<'a> {
         label: &'a str,
         items: Vec<(&'a str, &'a str, &'a mut bool)>,
     },
+    /// Unlabelled segmented selector that spans the full form width (opt-in so existing
+    /// labelled/unlabelled `Field::segments` rows keep their standard control-column layout).
+    FullWidthSegments {
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        targets: &'a [&'a str],
+    },
 }
 
 /// Child fields keep their own identity scope under their parent.
@@ -908,6 +915,10 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 }
                 Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
                 Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Control(Control::FullWidthSegments { options, targets, .. }) if !targets.is_empty() => {
+                    same_length(field.id, options.len(), targets.len(), "targets")?;
+                    unique(targets.iter().copied(), field.id)?;
+                }
                 _ => {}
             }
             if !field.children().is_empty() {

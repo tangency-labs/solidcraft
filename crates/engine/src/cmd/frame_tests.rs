@@ -12863,12 +12863,27 @@ fn frame_profile_file_hostile_params_never_panic() {
         }
     }
 
+    let valid_dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n20\n21\n0\n31\n0\n\
+0\nLINE\n8\n0\n10\n20\n20\n0\n30\n0\n11\n20\n21\n10\n31\n0\n\
+0\nLINE\n8\n0\n10\n20\n20\n10\n30\n0\n11\n0\n21\n10\n31\n0\n\
+0\nLINE\n8\n0\n10\n0\n20\n10\n30\n0\n11\n0\n21\n0\n31\n0\n\
+0\nENDSEC\n0\nEOF\n";
+
+    // Both `path` and `text` supplied together must be refused.
+    let both_err = s.execute("frame.profile_file.inspect", &json!({"path": "/tmp/a.dxf", "text": valid_dxf})).unwrap_err();
+    assert!(both_err.to_string().contains("not both"), "expected mutual exclusion error, got: {both_err}");
+
     for p in [
         json!({"sketch": "Path", "profile_file": {}}),
         json!({"sketch": "Path", "profile_file": {"text": "0\nEOF\n"}}),
         json!({"sketch": "Path", "profile_custom": {"regions": []}}),
         json!({"sketch": "Path", "profile_custom": {"regions": [{"outer": {"segs": []}, "holes": []}]}}),
-        json!({"sketch": "Path", "profile": {"kind": "bar", "width": 10, "height": 10}, "profile_file": {"text": "0\nEOF\n"}}),
+        // Open loop in profile_custom must be refused during parameter validation.
+        json!({"sketch": "Path", "profile_custom": {"regions": [{"outer": {"segs": [
+            {"kind": "line", "a": [0.0, 0.0], "b": [20.0, 0.0]},
+            {"kind": "line", "a": [20.0, 0.0], "b": [20.0, 10.0]}
+        ]}, "holes": []}]}}),
     ] {
         let before = s.doc.to_json();
         match s.execute("frame.member", &p) {
@@ -12877,4 +12892,23 @@ fn frame_profile_file_hostile_params_never_panic() {
         }
         assert_eq!(s.doc.to_json(), before, "{p} modified document on error");
     }
+
+    // Two valid profile sources must fail with the mutual-exclusion error, not a parser error.
+    let conflict = s
+        .execute(
+            "frame.member",
+            &json!({"sketch": "Path", "profile": {"kind": "bar", "width": 10, "height": 10}, "profile_file": {"text": valid_dxf}}),
+        )
+        .unwrap_err();
+    assert!(conflict.to_string().contains("one of them"), "expected one-source error, got: {conflict}");
+
+    // Inline SolidCraft JSON text without file_name/format must auto-detect as SolidCraft, not DXF.
+    let mut part = Session::default();
+    part.execute("sketch.create", &json!({"plane": "XY", "name": "Sec"})).unwrap();
+    part.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    part.execute("sketch.finish", &json!({})).unwrap();
+    let sc_json = part.doc.to_json();
+    let inspected = s.execute("frame.profile_file.inspect", &json!({"text": sc_json})).unwrap();
+    assert_eq!(inspected["format"], "solidcraft");
+    assert_eq!(inspected["sketches"].as_array().map(Vec::len), Some(1));
 }
