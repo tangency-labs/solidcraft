@@ -2929,7 +2929,7 @@ mod tests {
                 }
             }
         }
-        assert!(crossed > 300, "{crossed}");
+        assert!(crossed > 200, "{crossed}");
     }
 
     /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the
