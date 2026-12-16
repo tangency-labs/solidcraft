@@ -1031,10 +1031,14 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
 /// B-rep, missing UV trim curves made by the solves, touches neither, and the kept trimmed
 /// face caches inside the queries are checked against what they were built from before each
 /// read ([`FaceCaches`]). The queries are dropped and made again when the B-rep's faces are not
-/// the ones they were made for, so a caller that keeps this across a change of B-rep gets
-/// fresh queries, not stale ones.
+/// the ones they were made for, or the B-rep is another value (a copy, a body put in its
+/// place), so a caller that keeps this across a change of B-rep gets fresh queries, not stale
+/// ones.
 #[derive(Default)]
 pub struct KeptRays {
+    /// The B-rep value `query` was made for ([`Brep::value_identity`]): two bodies with the
+    /// same face ids are still two bodies.
+    body: Option<crate::topology::stamped::Origin>,
     /// The faces (`GetFaces` order) of the B-rep `query` was made for.
     faces: Vec<FaceId>,
     /// The B-rep's queries, made by the first ray that needed them.
@@ -1135,7 +1139,9 @@ pub fn face_hits_kept(
     }
     // each hit with its face's place in `faces`, for ties
     let mut hits: Vec<(Option<usize>, FaceHit)> = Vec::new();
-    if kept.faces != faces {
+    let body = b.value_identity();
+    if kept.body.as_ref() != Some(&body) || kept.faces != faces {
+        kept.body = Some(body);
         kept.faces.clone_from(&faces);
         kept.query = None;
     }
@@ -2718,8 +2724,9 @@ mod tests {
     /// B-rep's missing UV trim curves (every one taken off first), and its kept queries are not
     /// read for another B-rep: a scan over a cylinder, then over a box with a sphere on top
     /// (two lumps), with one [`KeptRays`] for both, hit for hit (distance, point, face) as
-    /// fresh rays on copies of each. Rays along and across the axes, through edges, seams and
-    /// poles and past the bodies.
+    /// fresh rays on copies of each; between them a narrower cylinder whose faces have the
+    /// cylinder's ids, so only the body's identity tells its queries from the cylinder's. Rays
+    /// along and across the axes, through edges, seams and poles and past the bodies.
     #[test]
     fn rays_kept_on_one_brep_hit_as_fresh_rays_do() {
         let mut k = Kernel::default();
@@ -2731,6 +2738,10 @@ mod tests {
         };
         let cylinder = |k: &mut Kernel| {
             crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 5.0, 20.0).unwrap()
+        };
+        // the same faces by id as `cylinder`'s, another body
+        let narrower = |k: &mut Kernel| {
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 3.0, 20.0).unwrap()
         };
         let two = |k: &mut Kernel| {
             let block = crate::primitive::api_primitives::create_box(
@@ -2768,7 +2779,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut kept = KeptRays::default();
-        for make in [&cylinder as &dyn Fn(&mut Kernel) -> Brep, &two] {
+        for make in [&cylinder as &dyn Fn(&mut Kernel) -> Brep, &narrower, &two] {
             let (mut scanned, mut fresh) = (make(&mut k), make(&mut k));
             strip(&mut scanned);
             strip(&mut fresh);
