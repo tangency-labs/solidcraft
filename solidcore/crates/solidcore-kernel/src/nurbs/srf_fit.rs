@@ -256,7 +256,7 @@ pub fn euclidean_interp_params(
         .map(|row| row.iter().map(|p| p.to_euclid()).collect())
         .collect();
     let t = interp_params(&points, par, dir)?;
-    if t.windows(2).all(|w| w[0] < w[1]) {
+    if t.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
         Ok(t)
     } else {
         interp_params(a, par, dir)
