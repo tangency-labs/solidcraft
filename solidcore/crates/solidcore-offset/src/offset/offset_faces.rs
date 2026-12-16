@@ -5790,16 +5790,22 @@ mod tests {
     /// A 42 x 44 x 56 block, its vertical edges rounded `vertical` and its top rim (all
     /// round) rounded `rim`, under every upstream fix (as SolidCraft runs the kernel).
     fn block_rounded(vertical: f64, rim: f64) -> (Kernel, Brep) {
+        block_rounded_sized(42.0, 44.0, 56.0, vertical, rim)
+    }
+
+    /// A block `lx` x `ly` x `h` centred on the z axis, standing on z = 0, its vertical edges
+    /// rounded `vertical`, then its top rim `rim` all round.
+    fn block_rounded_sized(lx: f64, ly: f64, h: f64, vertical: f64, rim: f64) -> (Kernel, Brep) {
         let mut k = Kernel::default();
         for name in crate::kernel::UpstreamFixes::NAMES {
             *k.fixes.flag_mut(name).unwrap() = true;
         }
-        let mut b = create_box(&mut k, Point3::new(-21.0, -22.0, 0.0), 42.0, 44.0, 56.0).unwrap();
-        let vertical_edges: Vec<EdgeId> =
-            [(-21.0, -22.0), (21.0, -22.0), (21.0, 22.0), (-21.0, 22.0)]
-                .into_iter()
-                .map(|(x, y)| edge_where(&b, |p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6))
-                .collect();
+        let (x, y) = (lx / 2.0, ly / 2.0);
+        let mut b = create_box(&mut k, Point3::new(-x, -y, 0.0), lx, ly, h).unwrap();
+        let vertical_edges: Vec<EdgeId> = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            .into_iter()
+            .map(|(x, y)| edge_where(&b, |p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6))
+            .collect();
         fillet_edges(&mut k, &mut b, &vertical_edges, vertical, 1, 1, 1.0).unwrap();
         let rim_edges: Vec<EdgeId> = b
             .edges()
@@ -5809,11 +5815,74 @@ mod tests {
                 [s, t]
                     .into_iter()
                     .flatten()
-                    .all(|v| (vertex::point(&b, v).unwrap().z - 56.0).abs() < 1e-6)
+                    .all(|v| (vertex::point(&b, v).unwrap().z - h).abs() < 1e-6)
             })
             .collect();
         fillet_edges(&mut k, &mut b, &rim_edges, rim, 1, 1, 1.0).unwrap();
         (k, b)
+    }
+
+    /// Not in the fork: a 20 x 20 x 40 block, its vertical edges and its top rim rounded R6
+    /// (ball corners, a side only 8 wide between its rounds), its top first turned `deg`
+    /// about the x axis through its middle with the rim following (none for 0), then its side
+    /// x = 10 moved out 2, by Offset Face and by Transform Face's move. The side's rounds and
+    /// corners move with it, the rounds the turn put back included (their surfaces run past
+    /// their rails). The section across x is the 20 x 40 trapezoid less its two top corners
+    /// rounded R6, whose angles the turn makes 90 - deg and 90 + deg; a corner of angle a
+    /// rounded R loses R^2 (cot(a/2) - (pi - a)/2). V = V0 + 2 * the section.
+    #[test]
+    fn a_side_moves_with_its_rounds_after_the_top_is_turned() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let r: f64 = 6.0;
+        let corner = |a: f64| r * r * (1.0 / det::tan(a / 2.0) - (crate::math::PI - a) / 2.0);
+        for deg in [0.0, 5.0, 16.0, 40.0, 45.0] {
+            for transform in [false, true] {
+                let (mut k, mut b) = block_rounded_sized(20.0, 20.0, 40.0, r, r);
+                let faces = b.face_list().len();
+                if deg > 0.0 {
+                    let top = face_where(&b, |p| (p.z - 40.0).abs() < 1e-6);
+                    let turn = FaceMotion::new(
+                        Vec3::ZERO,
+                        Vec3::new(0.0, 0.0, 40.0),
+                        Vec3::new(1.0, 0.0, 0.0),
+                        f64::to_radians(deg),
+                    )
+                    .unwrap();
+                    let surface = transformed_face_surface(&k, &b, top, &turn)
+                        .unwrap()
+                        .unwrap();
+                    OffsetFacesExecutive::new()
+                        .transform_following(&mut k, &mut b, top, &turn, surface)
+                        .unwrap();
+                }
+                let v0 = volume(&k, &mut b);
+                let side = face_where(&b, |p| (p.x - 10.0).abs() < 1e-6);
+                let mut ex = OffsetFacesExecutive::new();
+                let moved = if transform {
+                    let motion =
+                        FaceMotion::new(Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)
+                            .unwrap();
+                    let surface = transformed_face_surface(&k, &b, side, &motion)
+                        .unwrap()
+                        .unwrap();
+                    ex.transform_following(&mut k, &mut b, side, &motion, surface)
+                } else {
+                    ex.offset_faces(&mut k, &mut b, &[side], 2.0)
+                };
+                assert!(moved.is_ok(), "{deg} deg, transform {transform}: {moved:?}");
+                assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+                assert_eq!(b.face_list().len(), faces, "{deg} deg");
+                let th = f64::to_radians(deg);
+                let half = crate::math::PI / 2.0;
+                let section = 20.0 * 40.0 - corner(half - th) - corner(half + th);
+                let expected = v0 + 2.0 * section;
+                let v = volume(&k, &mut b);
+                assert!(
+                    ((v - expected) / expected).abs() < 1e-9,
+                    "{deg} deg, transform {transform}: {v} against {expected}"
+                );
+            }
+        }
     }
 
     /// The block's side x = 21 moved by `d` grows the body by `d` times its section across

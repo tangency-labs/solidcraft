@@ -36,12 +36,48 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// The tangency the cap's flood crosses, in degrees (as the blends that follow are found).
 const TANGENCY_TOL_DEG: f64 = super::TANGENCY_TOL_DEG;
+
+/// The part of the body's tolerance that a plane or cylinder may move across itself and still
+/// count as kept by the translation: a frame read back from a record carries rounding (an
+/// axis off by 3e-16), which an exact test reads as a move across the surface.
+const SLIP: f64 = 1e-3;
+
+/// How far a translation `t` moves a plane or a cylinder across itself: along the plane's
+/// normal, or square to the cylinder's axis. `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of the face's surface lookup.
+fn slip_across(b: &Brep, f: FaceId, t: Vec3) -> Result<Option<f64>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    Ok(match surface.kind() {
+        SurfaceKind::Plane(p) => {
+            let p = p.position();
+            p.x_axis()
+                .cross(p.y_axis())
+                .unitize()
+                .ok()
+                .map(|n| t.dot(n).abs())
+        }
+        SurfaceKind::Cone(c) if c.cylinder || c.semi_angle_deg == 0.0 => c
+            .rev
+            .position
+            .z_axis()
+            .unitize()
+            .ok()
+            .map(|a| (t - a * t.dot(a)).length()),
+        _ => None,
+    })
+}
 
 /// What a stretch moves: found by [`plan`], applied by [`apply`].
 #[derive(Debug)]
@@ -89,6 +125,9 @@ pub(super) fn plan(
     };
     // whether a face's surface changes under the translation (`None`: not decided)
     let changes = |b: &Brep, f: FaceId| -> Result<Option<bool>> {
+        if let Some(slips) = slip_across(b, f, t)? {
+            return Ok(Some(slips > SLIP * tol));
+        }
         match transformed_face_surface(k, b, f, &motion) {
             Ok(moved) => Ok(Some(moved.is_some())),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -114,7 +153,7 @@ pub(super) fn plan(
                 // only a round or a corner patch hangs on the face: any other face the move
                 // changes (a ball's sphere beside its rounded flat) stays where it is, so no
                 // stretch moves it (#22811)
-                Some(true) if hangs_on(k, b, g, tol)? => cap.push(g),
+                Some(true) if hangs_on(k, b, g, tol, &changes)? => cap.push(g),
                 Some(false) => {}
                 Some(true) | None => return Ok(None),
             }
@@ -222,13 +261,23 @@ pub(super) fn plan(
 }
 
 /// Whether the face `g` can hang on a moved face: a round (a constant or variable round
-/// between two faces, [`identify_fillet`]), or a corner patch where rounds meet (every edge
-/// tangent, at least three, at least two of its neighbours rounds).
+/// between two faces, [`identify_fillet`]), or a face that meets the faces round it as a
+/// round or a corner patch does: at least three edges, at least two of them tangent, and
+/// each edge that is not tangent on a face the translation keeps (a round put back by an
+/// earlier edit, whose surface runs past its rails so that [`identify_fillet`] does not
+/// find them, cut off square by the floor). A ball's sphere beside its rounded flat, with
+/// one edge, does not hang on the flat (#22811).
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of the round's recognition.
-fn hangs_on(k: &Kernel, b: &mut Brep, g: FaceId, tol: f64) -> Result<bool> {
+/// Those of the topology queries, of the round's recognition and of `changes`.
+fn hangs_on(
+    k: &Kernel,
+    b: &mut Brep,
+    g: FaceId,
+    tol: f64,
+    changes: &dyn Fn(&Brep, FaceId) -> Result<Option<bool>>,
+) -> Result<bool> {
     let options = IdentifyFilletOptions {
         tol_3d: tol,
         tangency_tol_deg: TANGENCY_TOL_DEG,
@@ -243,19 +292,18 @@ fn hangs_on(k: &Kernel, b: &mut Brep, g: FaceId, tol: f64) -> Result<bool> {
     if edges.len() < 3 {
         return Ok(false);
     }
-    let mut rounds = 0;
+    let mut tangent = 0;
     for e in edges {
-        if !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)? {
-            return Ok(false);
-        }
         let Some(h) = face_across(b, e, g)? else {
             return Ok(false);
         };
-        if identify_fillet(k, b, h, &options)?.is_fillet {
-            rounds += 1;
+        if edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)? {
+            tangent += 1;
+        } else if changes(b, h)? != Some(false) {
+            return Ok(false);
         }
     }
-    Ok(rounds >= 2)
+    Ok(tangent >= 2)
 }
 
 /// `stretch` applied to `b`: the ring faces that grow extended along `t`, the cap moved, the
