@@ -254,10 +254,36 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
+    // known already: no copy to check
+    if let Some(known) = known_now(body) {
+        return Ok(DecodedCheck::of(known));
+    }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
-        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Ok(copy) => known_or_checked(body, || copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error(format!("{what}: check"), e))),
         Err(_) => check_decoded(what, body.record()),
     }
+}
+
+/// The check known of `body`'s record ([`Known::check`]), unless the work is stopped: a blend
+/// takes a pass of it for its input (`crate::blend_smlib`).
+pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return None;
+    }
+    known_check(body)
+}
+
+/// SMLib's whole check of `body`'s record as `check` makes it, made once ([`Known::check`]):
+/// what [`failing_check`] or an earlier check of the body (or of a clone) found is taken unless
+/// the work is stopped (a stopped check says so, as it always has), and a check made here is
+/// kept for every later one. The checks it stands for are the same check of the same record.
+fn known_or_checked(body: &Body, check: impl FnOnce() -> Result<solidcraft_smlib::CheckReport>) -> Result<DecodedCheck> {
+    if let Some(known) = known_now(body) {
+        return Ok(DecodedCheck::of(known));
+    }
+    let check = check()?;
+    know(body, |k| k.check = Some(check.clone()));
+    Ok(DecodedCheck::of(check))
 }
 
 /// The check of a body another kernel holds, by that kernel
@@ -646,7 +672,7 @@ pub fn check_kept(body: &Body) -> Result<()> {
         None => verdict(
             "SMLib",
             Some(body),
-            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
+            known_or_checked(body, || body.smlib()?.check(CheckLevel::All).map_err(|e| crate::smlib_error("SMLib: check", e))),
             &[],
             None,
         ),
@@ -1080,6 +1106,37 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body
+    /// and its clones, so [`failing_check`] and a later end-of-feature check of the same record
+    /// take it instead of checking again; a verdict known first is what the end-of-feature check
+    /// gives.
+    #[test]
+    fn the_end_of_feature_check_is_known_to_later_checks() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let square = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(4.0, 0.0) },
+                Seg2::Line { a: Vec2::new(4.0, 0.0), b: Vec2::new(4.0, 4.0) },
+                Seg2::Line { a: Vec2::new(4.0, 4.0), b: Vec2::new(0.0, 4.0) },
+                Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let region = Region2 { outer: square, holes: vec![] };
+        let body = crate::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 2.0).unwrap().remove(0);
+        assert!(known_check(&body).is_none());
+        let clone = body.clone();
+        check_kept(&clone).unwrap();
+        let known = known_check(&body).expect("the check is known to the body its clone was checked as");
+        assert!(known.is_valid());
+        assert_eq!(failing_check(&body).unwrap(), Checked::Passed);
+        // a verdict known first is the end-of-feature check's
+        let other = crate::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0).unwrap().remove(0);
+        know(&other, |k| {
+            k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
+        });
+        assert!(matches!(check_imported("SMLib", &other), Ok(DecodedCheck::Refused(t)) if t.contains("known")));
+    }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed
     /// beside them, or alone, does not (#31225).
