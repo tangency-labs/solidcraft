@@ -695,39 +695,45 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
 /// Resolve a construction reference that uses the supporting circle or line, not its extent.
 /// A former half-rim may become a full circle; this must never be used by blends or paths.
 pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let mut recovered = false;
     let hit = locate_edge(b, name, near).or_else(|miss| {
         let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
         if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
             return Err(miss);
         }
-        let mut hit = locate_edge(b, &whole.join("|"), near)?;
+        let hit = locate_edge(b, &whole.join("|"), near)?;
         if !hit.verified {
             return Err(miss);
         }
-        let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).map_err(|e| e.to_string())?.ok_or_else(|| miss.clone())?;
-        if !distance.is_finite() || distance > pick_reach(b) {
-            return Err(miss);
-        }
-        hit.point = near;
-        hit.on_point = true;
+        recovered = true;
         Ok(hit)
     })?;
-    // A whole periodic side names its seam. At the rim junction the circular boundary
-    // supplies the construction support; retain its identity rather than repicking a point.
+    // Some kernels store a periodic seam with one use, others with two uses of
+    // the same face. The deduplicated face list identifies both representations.
     let topology = b.body.topology();
-    if let Some([a, c]) = topology.edge_face_pair(hit.edge)
-        && a == c
-    {
+    let faces = topology.edge_faces(hit.edge);
+    if let [face] = faces.as_slice() {
+        // Only the actual junction selects a rim. A point just below it still
+        // selects the straight seam, even within the display pick tolerance.
+        let reach = (b.body.size() * 1e-6).max(1e-6);
         let mut rims = (0..topology.edge_count()).filter(|&edge| {
-            topology.edge_face_pair(edge).is_some_and(|pair| pair.contains(&a) && pair[0] != pair[1])
+            let adjacent = topology.edge_faces(edge);
+            adjacent.len() == 2
+                && adjacent.contains(face)
                 && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
-                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b))
+                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= reach)
         });
         if let Some(edge) = rims.next()
             && rims.next().is_none()
         {
             return Ok(EdgeHit { edge, point: near, verified: hit.verified, on_point: true });
         }
+    }
+    if recovered
+        && (solidcraft_kernel::edge_circle(&b.body, hit.edge).is_none()
+            || !solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b)))
+    {
+        return Err(format!("edge `{name}` no longer exists at the pick"));
     }
     Ok(hit)
 }

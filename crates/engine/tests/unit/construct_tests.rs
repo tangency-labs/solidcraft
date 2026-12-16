@@ -3011,7 +3011,7 @@ fn seam_near_rim_keeps_its_path_and_straight_axis() {
     let pick = json!({"edge": [10, 0, 19.99]});
     run(&mut s, "construct.point.along_path", json!({"path": pick, "t": 0.5, "name": "Middle"}));
     run(&mut s, "construct.axis.edge", json!({"edge": pick, "name": "Seam"}));
-    run(&mut s, "construct.plane.at_angle", json!({"axis": pick, "angle": "10 deg", "name": "Hinge"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": pick, "angle": "10 deg", "name": "Hinge"}));
     let check = |s: &Session| {
         // Half the straight seam's length gives (10,0,10), not a point on either rim.
         assert!(near(point(s, "Middle"), Vec3::new(10.0, 0.0, 10.0)));

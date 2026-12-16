@@ -2595,7 +2595,7 @@ fn numbered_round_wall_pattern_axis_reopens_on_the_same_rim() {
     run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "join", "name": "Boss"}));
-    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss"], "axis": {"edge": [10, 0, 5]}, "count": 4, "name": "Ring"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss"], "axis": {"edge": [0, 10, 5]}, "count": 4, "name": "Ring"}));
     let check = |s: &Session| {
         assert_eq!(error(s, "Ring"), None);
         assert_eq!(reselect(s, "Ring"), None);
@@ -2624,8 +2624,8 @@ fn numbered_round_wall_pattern_axis_reopens_on_the_same_rim() {
     check(&cold);
     let state = cold.model.state();
     let body = state.body("Body1").unwrap();
-    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, Vec3::new(10.0, 0.0, 5.0)).is_ok());
-    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(10.0, 0.0, 5.0)).is_err());
+    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, Vec3::new(0.0, 10.0, 5.0)).is_ok());
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(0.0, 10.0, 5.0)).is_err());
     // Same saved name, but a pick halfway down the wall cannot recover the rim axis.
     let ring = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ring").unwrap();
     ring["pattern"]["axis_ref"]["at"] = json!([10, 0, 2.5]);

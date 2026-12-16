@@ -986,15 +986,8 @@ fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
 fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     match g {
         GeoRef::Edge { at, name } => {
-            // A seam is a valid line even beside a circular rim. Only a circular
-            // axis may recover a former half-rim's supporting edge.
-            if let Ok((b, i, _)) = edge_pick(st, *at, name)
-                && let Ok(line) = kernel::datum::edge_line(&b.body, i)
-            {
-                return Ok(line);
-            }
             let (b, i) = supporting_edge(st, *at, name)?;
-            kernel::datum::edge_circle(&b.body, i).map(|(c, axis, _)| (c, axis)).map_err(|e| worded(Asked::ModelLine, e))
+            line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi) = if let Some(name) = name {
