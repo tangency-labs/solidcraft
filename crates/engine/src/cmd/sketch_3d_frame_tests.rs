@@ -430,6 +430,28 @@ fn arc3d_pipes_along_the_arc() {
 }
 
 #[test]
+fn a_pipe_that_starts_on_a_3d_curve_stands_square_to_the_curve() {
+    // The section was taken square to the chord to the curve's first drawn point, so it leaned:
+    // the end faces stood off their planes and the tube was thinner than its diameter.
+    let pipe = |draw: &str, p: Value| {
+        let (mut s, sketch) = sketch_3d();
+        let wire = run(&mut s, draw, p)["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch":sketch,"path":[wire],"diameter":2}));
+        run(&mut s, "inspect.measure", json!({}))["bodies"][0].clone()
+    };
+    // A half turn of radius 4 from +X to -X: both ends are flat in the XZ plane.
+    let arc = pipe("sketch.arc3d", json!({"start":[4,0,0],"through":[0,4,0],"end":[-4,0,0]}));
+    let area = std::f64::consts::PI;
+    let along = area * 4.0 * std::f64::consts::PI;
+    assert!((arc["volume_mm3"].as_f64().unwrap() - along).abs() < 1e-3, "{arc}");
+    assert!(arc["bbox"]["min"][1].as_f64().unwrap().abs() < 1e-6, "{arc}");
+    // A control point spline leaves its first point towards its second: straight up here.
+    let spline = pipe(CONTROL, json!({"points":[[0,0,0],[0,0,4],[4,0,8],[10,0,8]]}));
+    assert!(spline["bbox"]["min"][2].as_f64().unwrap().abs() < 1e-6, "{spline}");
+}
+
+#[test]
 fn line3d_spline3d_point3d_need_a_3d_sketch() {
     // Same rule as sketch.arc3d: these buttons start interactive tools, so they are only
     // offered while a 3D sketch is being edited.

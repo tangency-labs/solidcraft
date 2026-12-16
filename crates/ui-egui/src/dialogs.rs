@@ -925,9 +925,22 @@ struct HolePlacementDraft {
     direction: Option<Value>,
 }
 
+/// The viewport picks before a command distributed them among its inputs (#32769).
+/// A dialog may convert a face to a body, skip a pick or replace it during editing.
+#[derive(Clone, Debug)]
+struct Preselection {
+    design: solidcraft_engine::plugin::DesignToken,
+    history: u64,
+    sketch: Option<u64>,
+    all_bodies: bool,
+    items: Vec<Sel>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Dialog {
     pub kind: Kind,
+    /// Preview copies of the dialog share the original selection until Cancel or Apply.
+    preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
     pub active: usize,
@@ -1417,6 +1430,7 @@ impl Dialog {
             reset_scroll: true,
             preview_enabled: true,
             repeat_after_apply: false,
+            preselection: None,
             extra: serde_json::Map::new(),
             projection_alternate: None,
             revolve_second_angle: None,
@@ -2471,7 +2485,7 @@ impl Dialog {
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
         // A spacing list is no single length to drag or type on the canvas.
-        let pattern_list = pattern_distance(&self.extra, 0) == PatternDistance::CountList;
+        let pattern_list = matches!(pattern_distance(&self.extra, 0), PatternDistance::CountList | PatternDistance::CountTotal);
         Some(match &mut self.kind {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
@@ -2553,6 +2567,33 @@ impl Dialog {
 
     pub fn wants_picks(&self) -> bool {
         !self.inputs.is_empty()
+    }
+
+    /// While a pick dialog is open, its inputs alone show what the command will use.
+    pub(crate) fn take_preselection(&mut self, s: &mut Session) {
+        if self.wants_picks() && s.has_selection() {
+            self.preselection = Some(std::sync::Arc::new(Preselection {
+                design: s.design_token(),
+                history: s.history_traversals(),
+                sketch: s.active_sketch,
+                all_bodies: s.all_bodies_selected(),
+                items: std::mem::take(&mut s.selection),
+            }));
+            let _ = s.execute("select.clear", &json!({}));
+        }
+    }
+
+    fn restore_preselection(&mut self, s: &mut Session) {
+        let Some(saved) = self.preselection.take() else { return };
+        // A newer selection wins. Even an identical face index can mean another face after an edit.
+        // Undo also clears picks for steps that leave the authored design unchanged.
+        if s.has_selection() || s.design_token() != saved.design || s.active_sketch != saved.sketch || s.history_traversals() != saved.history {
+            return;
+        }
+        let saved = std::sync::Arc::unwrap_or_clone(saved);
+        // The viewport keys highlights on the picks themselves. Restoring them leaves the view revision alone.
+        s.selection = saved.items;
+        s.selection_all_bodies = saved.all_bodies;
     }
 
     pub fn active_input(&self) -> Option<&SelInput> {
@@ -6195,6 +6236,9 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
     (PatternDistance::CountList, "ui.pattern_count_list"),
 ];
 
+pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
+    [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
+
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
 pub(crate) fn pattern_distance(extra: &serde_json::Map<String, Value>, index: usize) -> PatternDistance {
@@ -7924,6 +7968,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if applied && apply_again {
+        d.preselection = None;
         d.other_hole_placement = None;
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
@@ -8011,6 +8056,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             restore_editing(app, marker);
         }
+    } else if !applied {
+        d.restore_preselection(&mut app.session);
     }
     // The shortcut that asked for this sketch starts its tool in it.
     if let Some(id) = then_start {
@@ -8202,6 +8249,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::MeshSectionStack { from, to, .. }, Kind::MeshSectionStack { from: fresh_from, to: fresh_to, .. }) => {
             *from = fresh_from.clone();
             *to = fresh_to.clone();
+        }
+        // The rule comes back with its own value; the Offset under it starts in this design's unit.
+        (Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)), Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(fresh))) => {
+            f.offset.clone_from(&fresh.offset);
         }
         (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
         (
@@ -8443,10 +8494,12 @@ pub fn cancel(app: &mut SolveApp) {
         }
         app.dialog = Some(d);
     }
-    if let Some(d) = app.dialog.take()
-        && let Some((_, marker)) = d.editing
-    {
-        restore_editing(app, marker);
+    if let Some(mut d) = app.dialog.take() {
+        if let Some((_, marker)) = d.editing {
+            restore_editing(app, marker);
+        } else {
+            d.restore_preselection(&mut app.session);
+        }
     }
     app.editing_state = None;
 }
@@ -9681,6 +9734,9 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane
             .find(|(_, n, _)| n == name)
             .map(|(_, _, pl)| pl)
             .or_else(|| plane_by_name(s, name))
+            // A component's origin plane that was picked cuts even while its Origin folder is
+            // hidden, as it is by default: the Browser lets it be picked there (#30152).
+            .or_else(|| if s.doc.find_feature(name).is_none() { s.origin_plane(name) } else { None })
             .ok_or_else(|| "unknown plane".into()),
         _ => Err("pick a plane or a planar face".into()),
     }
@@ -9913,8 +9969,7 @@ pub struct SectionDraft {
 
 /// The same cut, up to rounding.
 fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
-    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+    cad_geom::plane_geom::same_cut(a, b)
 }
 
 /// Placement used to edit a definition in the selected authoring occurrence.
@@ -17538,6 +17593,27 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,
+    /// as it is by default: the cut goes on that plane, at its placement (#30152).
+    #[test]
+    fn section_cuts_on_a_picked_component_origin_plane_while_its_folder_is_hidden() {
+        use solidcraft_engine::origins;
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).unwrap().id;
+        h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,5]})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let key = origins::key(&[occurrence], "XY");
+        assert!(!h.app.session.construction_visible(&key), "a component's origin starts hidden");
+        h.step(&json!({"start":"inspect.section"})).unwrap();
+        h.frames(2);
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: key, feature: None });
+        let d = h.app.dialog.as_ref().expect("the section dialog opens");
+        let commands = dialog_commands(&h.app, d).unwrap();
+        let (_, p) = commands.first().unwrap();
+        assert_eq!(p["plane"]["origin"], json!([0.0, 0.0, 5.0]), "the picked plane, at its placement: {p}");
     }
 }
 
