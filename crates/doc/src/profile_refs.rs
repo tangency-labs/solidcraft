@@ -205,7 +205,7 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
 pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
     match default_pick(ss) {
-        DefaultPick::Every | DefaultPick::Unnamed(_) => ProfileSel::All,
+        DefaultPick::Every | DefaultPick::Unnamed(_) | DefaultPick::TooMany(_) => ProfileSel::All,
         DefaultPick::Named(sel) => sel,
     }
 }
@@ -213,8 +213,12 @@ pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
 /// What a feature left without `profiles` takes ([`default_profile_selection`]), as a rebuild of a
 /// saved [`ProfileSel::DrawnMaterial`] needs it.
 pub(crate) enum DefaultPick {
-    /// Every profile: no loop inside another and no gap, or too many profiles to look.
+    /// Every profile: no loop inside another and no gap.
     Every,
+    /// More profiles than a feature made takes the material of (it takes every profile, as
+    /// before): the material a saved default pick keeps, worked out without looking for the gaps
+    /// of drawn loops crossing each other, so its holes stay open.
+    TooMany(Vec<solidcraft_sketch::Profile>),
     /// The material profiles, named so that the selection finds them among the solved ones.
     Named(ProfileSel),
     /// The material profiles, where no such name finds them (a projected edge across the drawn
@@ -223,11 +227,23 @@ pub(crate) enum DefaultPick {
     Unnamed(Vec<solidcraft_sketch::Profile>),
 }
 
+/// The most profiles whose nesting the default pick works out.
+const MAX_DEFAULT_PROFILES: usize = 10_000;
+
 pub(crate) fn default_pick(ss: &SolvedSketch) -> DefaultPick {
+    default_pick_within(ss, MAX_DEFAULT_PROFILES)
+}
+
+/// [`default_pick`] for a sketch of at most `limit` profiles.
+fn default_pick_within(ss: &SolvedSketch, limit: usize) -> DefaultPick {
     let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
     let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
-    if ps.len() > 10_000 {
-        return DefaultPick::Every;
+    if ps.len() > limit {
+        if ps.iter().all(|p| p.region.holes.is_empty()) {
+            return DefaultPick::Every;
+        }
+        let material = material_profiles(&ps, &[]).into_iter().cloned().collect();
+        return DefaultPick::TooMany(material);
     }
     // Regions that drawn loops crossing each other shut off, inside none of them, were not drawn:
     // the middle of four strips laid out as a # (#19963).
@@ -284,12 +300,16 @@ pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::P
 /// The profiles of `ps` that are material: inside an even number of the others' holes, and not
 /// a gap (`gaps`, by index; none when empty).
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
+    // Only a profile with holes has others inside it.
+    let holed: Vec<&solidcraft_sketch::Profile> = ps.iter().filter(|other| !other.region.holes.is_empty()).collect();
     ps.iter()
         .enumerate()
         .filter(|(i, p)| {
+            if gaps.get(*i).copied().unwrap_or(false) {
+                return false;
+            }
             let probe = p.region.interior_point();
-            !gaps.get(*i).copied().unwrap_or(false)
-                && ps.iter().filter(|other| other.region.holes.iter().any(|hole| hole.contains(probe))).count() % 2 == 0
+            holed.iter().filter(|other| other.region.holes.iter().any(|hole| hole.contains(probe))).count() % 2 == 0
         })
         .map(|(_, p)| p)
         .collect()
@@ -603,7 +623,7 @@ fn selection_indices_in(
         // Never itself: `default_profile_selection` gives All, Indices or Curves.
         ProfileSel::DrawnMaterial => match default_pick(ss) {
             DefaultPick::Every => drawn_profile_indices(ss),
-            DefaultPick::Unnamed(material) => profiles_inside(ss, &material),
+            DefaultPick::TooMany(material) | DefaultPick::Unnamed(material) => profiles_inside(ss, &material),
             // Never itself: a named default is All, Indices or Curves.
             DefaultPick::Named(ProfileSel::DrawnMaterial) => {
                 return Err(DocError::Invalid("the default profile selection named itself".into()));
@@ -1772,6 +1792,24 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// Past the profile limit a feature made takes every profile, as before, but a saved default
+    /// pick (#33362) keeps the material it worked out: the hole stays open.
+    #[test]
+    fn the_default_pick_keeps_its_holes_past_the_profile_limit() {
+        let holed = solved_square(&[("h1", [3., 3., 7., 3.]), ("h2", [7., 3., 7., 7.]), ("h3", [7., 7., 3., 7.]), ("h4", [3., 7., 3., 3.])]);
+        let area = |pick: DefaultPick| match pick {
+            DefaultPick::TooMany(material) => Some(material.iter().map(|p| p.region.area()).sum::<f64>()),
+            _ => None,
+        };
+        let within = default_pick_within(&holed, 1);
+        assert!(matches!(within, DefaultPick::TooMany(_)));
+        assert!(area(within).is_some_and(|a| (a - 84.).abs() < 1e-9));
+        let DefaultPick::Named(sel) = default_pick_within(&holed, MAX_DEFAULT_PROFILES) else { panic!("named under the limit") };
+        let named: f64 = crate::select_profiles(&holed, &sel).unwrap().iter().map(|r| r.area()).sum();
+        assert!((named - 84.).abs() < 1e-9, "{named}");
+        assert!(matches!(default_pick_within(&solved_square(&[]), 0), DefaultPick::Every));
     }
 
     #[test]

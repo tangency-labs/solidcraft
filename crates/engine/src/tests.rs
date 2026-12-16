@@ -11745,6 +11745,30 @@ fn the_default_pick_names_the_regions_it_builds_on_a_face_sketch() {
     }
 }
 
+/// A default pick saved on a 60-long face, whose projected edges stay clear of the drawn plate, is
+/// rebuilt once the box is 45 long and its projected edge cuts the plate: the plate's pieces build
+/// with the hole still open (#33362).
+#[test]
+fn the_default_pick_keeps_its_hole_once_a_projected_edge_cuts_the_plate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "name": "Base"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 20]}, "name": "Top", "project_edges": true}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 30]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "name": "Slab"}));
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "45"}}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let st = s.model.state();
+    let ss = st.sketch(sk).unwrap();
+    let named: f64 =
+        solidcraft_doc::profile_selection_indices(ss, &solidcraft_doc::ProfileSel::DrawnMaterial).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+    assert!((named - 600.0).abs() < 1e-6, "{named}");
+    assert!(rel(volume(&mut s), 45.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
+}
+
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
 /// face it projects (`linked_faces`), which keeps the face's name on the join, and is left as it
 /// was (#33362).

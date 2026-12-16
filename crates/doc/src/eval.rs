@@ -13421,9 +13421,11 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         // so it follows an outline drawn again with new curves (#33362).
         ProfileSel::DrawnMaterial => match crate::profile_refs::default_pick(ss) {
             crate::profile_refs::DefaultPick::Every => return select_profiles(ss, &ProfileSel::All),
-            // Material no curve list names (a projected edge across the outline): its regions as
-            // they are, so the hole stays open.
-            crate::profile_refs::DefaultPick::Unnamed(material) => material.into_iter().map(|p| p.region).collect(),
+            // Material no curve list names (a projected edge across the outline), or of more
+            // profiles than are named: its regions as they are, so the hole stays open.
+            crate::profile_refs::DefaultPick::TooMany(material) | crate::profile_refs::DefaultPick::Unnamed(material) => {
+                material.into_iter().map(|p| p.region).collect()
+            }
             crate::profile_refs::DefaultPick::Named(ProfileSel::DrawnMaterial) => {
                 return Err(DocError::Invalid("the default profile selection named itself".into()));
             }
