@@ -55,6 +55,10 @@ fn iso_thin_nuts_and_unhardened_parallel_pins_follow_their_tables() {
         assert_eq!((l["family"].as_str(), l["standard"].as_str(), l["system"].as_str()), (Some(family), Some(standard), Some("metric")), "{l}");
         assert_eq!((listed.first().copied(), listed.last().copied(), listed.len()), (Some(sizes.0), Some(sizes.1), sizes.2), "{family}");
         assert_eq!(ladder.first().zip(ladder.last()).map(|(a, b)| (*a, *b, ladder.len())), lengths, "{family}");
+        let expected_materials =
+            if family == "parallel_pin_unhardened" { vec!["Steel", "A1", "A4"] } else { vec!["8.8", "10.9", "12.9", "A2", "A4", "Aluminium"] };
+        let got_materials: Vec<&str> = l["materials"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        assert_eq!(got_materials, expected_materials, "{family}: {l}");
     }
     let nuts = run(&mut crate::session(), "parts.library", json!({"family": "hex_nut_thin"}));
     let m6 = nuts["sizes"].as_array().and_then(|a| a.iter().find(|x| x["size"] == "M6")).cloned().unwrap_or_default();
