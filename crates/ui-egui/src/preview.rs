@@ -1683,8 +1683,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         });
     }
     // (A plugin run never comes here: `world_preview` draws it, [`build_plugin_run`].)
-    let looks: HashMap<String, [u8; 4]> =
-        lit.iter().filter(|name| p.before.body(name).is_some()).map(|name| (name.clone(), colors.selected)).collect();
+    // A Join's result keeps its target's own colour: only the material it adds is tinted
+    // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
+    let _ = lit;
+    let looks = HashMap::new();
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
