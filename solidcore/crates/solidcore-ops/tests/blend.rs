@@ -13987,6 +13987,68 @@ fn delete_fillet_chain_takes_separate_rounds_off_together() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// A round taken off a cube whose planes are only as large as their faces, as a STEP file's
+/// planes come in: each plane face's domain shrunk to the box of its loops. The new sharp edge
+/// is where the two tangent planes meet, past both faces' edges (where the round stood); the
+/// intersection that finds it kept to each plane's domain, so its trace stopped at the old
+/// corner, the new edge had no length, and the removal's own check refused it ("an end of the
+/// edge's curve is 20 from its vertex"). Every edge is tried. The cube comes back, 8000.
+#[test]
+fn delete_fillet_chain_takes_a_round_off_between_planes_as_large_as_their_faces() {
+    use solidcore_record::brep::{Curve2, Loop, Surface as S};
+    all_fixes();
+    for edge in 0..12 {
+        let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+        blend(&cube, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        let (mut record, _) = cube.to_record().unwrap();
+        for face in &mut record.faces {
+            if !matches!(face.surface, S::Plane { .. } | S::PlaneThrough { .. }) {
+                continue;
+            }
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for lp in &face.loops {
+                let Loop::Edges { edges } = lp else { continue };
+                for oe in edges {
+                    // the control polygon holds the curve (positive weights)
+                    let points: Vec<[f64; 2]> = match &oe.pcurve {
+                        Curve2::Spline { points, .. } => points.clone(),
+                        Curve2::RationalSpline { homogeneous, .. } => homogeneous
+                            .iter()
+                            .map(|h| [h[0] / h[2], h[1] / h[2]])
+                            .collect(),
+                    };
+                    for p in points {
+                        for i in 0..2 {
+                            lo[i] = lo[i].min(p[i]);
+                            hi[i] = hi[i].max(p[i]);
+                        }
+                    }
+                }
+            }
+            face.domain = [[lo[0], hi[0]], [lo[1], hi[1]]];
+        }
+        let (tight, order) = Body::from_record(&record, true).unwrap();
+        let round: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(round.len(), 1, "edge {edge}: {round:?}");
+        let removed = blend::delete_fillet_chain(&tight, &order, &round)
+            .unwrap_or_else(|e| panic!("edge {edge}: {e}"))
+            .unwrap_or_else(|| panic!("edge {edge}: no removable round"));
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "edge {edge}: {}", report.text);
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, 8000.0) < 1e-9, "edge {edge}: {v}");
+    }
+}
+
 /// The area between a round of radius `r` and the two faces of its 90 degree edge, and how far
 /// its centroid lies from each face: `(1 - pi/4) r^2` and `(10 - 3 pi) / (3 (4 - pi)) r`.
 fn spandrel(r: f64) -> (f64, f64) {
