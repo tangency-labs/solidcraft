@@ -646,6 +646,150 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
 
+/// The open design in tab `tab`.
+fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
+    h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
+}
+
+/// The desktop app, an agent's design change running here, with a 10 mm box in a tab that went
+/// to the background with its SMLib checks running. Its document id, tab and revision, the closure
+/// that ends the checks, and the channel the agent's requests come on. Only the test ends the
+/// checks: a frame that waits for them on the window thread hangs, and the test runner's timeout
+/// fails the test.
+fn a_background_design_being_checked()
+-> (Harness, String, u64, serde_json::Value, Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let doc_a = h.app.session.document_id.clone();
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc_a);
+    let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    // Boxed: the closure is `'static`, but it comes from a borrow of the harness, which an
+    // `impl FnOnce` returned from here could not name.
+    let end: Box<dyn FnOnce() + Send> = Box::new(slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    (h, doc_a, tab_a, before, end, tx)
+}
+
+/// An agent's design change on the background design `doc`: a second, separate 5 mm box.
+fn second_box(doc: &str) -> (crate::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::ControlRequest::new(
+        "engine.execute",
+        json!({
+            "document": doc,
+            "command": "solid.box",
+            "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
+        }),
+    )
+}
+
+/// Frames until `reply` comes.
+fn frames_until_answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.frames(1);
+        if let Ok(got) = reply.try_recv() {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not answered once the check ended")
+}
+
+/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
+/// while that design's SMLib checks run (it went to the background with them running) wait for
+/// them held in its tab's queue, not on the window thread. Frames return with the check still
+/// running and nothing answered; once it ends, the requests run in the order they came, with the
+/// answers they got when the window waited, every feature checked.
+#[test]
+fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
+    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
+    let (change, change_reply) = second_box(&doc_a);
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", revision());
+    for req in [first_read, change, read] {
+        tx.send(req).unwrap();
+    }
+    h.frames(2);
+    assert!(slot(&mut h, tab_a).session.model.checking_features(), "no frame waited for the background design's check");
+    assert!(
+        first_reply.try_recv().is_err() && change_reply.try_recv().is_err() && read_reply.try_recv().is_err(),
+        "nothing answered before the check ends"
+    );
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
+    end();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let first_got = first_reply.try_recv().expect("the first read was answered");
+    let change_got = change_reply.try_recv().expect("the design change was answered");
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert!(slot(&mut h, tab_a).jobs.chat_jobs.held.is_empty());
+    assert_eq!(first_got["ok"], true, "{first_got}");
+    assert_eq!(first_got["result"], before, "the first read came before the change");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2);
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+    assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
+}
+
+/// A design change held for a background design's checks, the checks ended before a frame has run
+/// it, then the agent's read `command` on that design. The app, the design's tab, its revision
+/// before the change and the read's answer, the change answered before it.
+fn a_read_after_a_change_held_for_the_checks(command: &str, params: serde_json::Value) -> (Harness, u64, serde_json::Value, serde_json::Value) {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let (change, change_reply) = second_box(&doc_a);
+    tx.send(change).unwrap();
+    h.frames(2);
+    assert!(change_reply.try_recv().is_err(), "the design change waits for the check");
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1);
+    // The checks end, as a frame finds them, before the read comes.
+    end();
+    slot(&mut h, tab_a).session.settle_feature_checks(true);
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1, "no frame has run the design change yet");
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": command, "params": params}));
+    tx.send(read).unwrap();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let change_got = change_reply.try_recv().expect("the design change was answered before the read");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2, "the second box is in");
+    (h, tab_a, before, read_got)
+}
+
+/// A design change held for a background design's checks keeps its place once they end: a read
+/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
+/// changed, as when the window waited for the checks.
+#[test]
+fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (mut h, tab_a, before, read_got) = a_read_after_a_change_held_for_the_checks("document.revision", json!({}));
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+}
+
+/// The same for a read answered on a copy of the design (`model.faces`): it waits behind the held
+/// change too, so the copy it reads has the second box.
+#[test]
+fn a_read_on_a_copy_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (_h, _tab_a, _before, read_got) = a_read_after_a_change_held_for_the_checks("model.faces", json!({"body": "Body2"}));
+    assert_eq!(read_got["ok"], true, "the read found the second box's body: {read_got}");
+    assert_eq!(read_got["result"]["body"], "Body2", "{read_got}");
+    let areas: Vec<f64> = read_got["result"]["faces"].as_array().expect("its faces").iter().filter_map(|f| f["area"].as_f64()).collect();
+    assert!(areas.len() == 6 && areas.iter().all(|a| (a - 25.0).abs() < 1e-6), "the six 5 x 5 faces of the second box: {areas:?}");
+}
+
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
 /// computes it beside the window though the dialog has no live preview, and adopts it as one
 /// undo step.
@@ -1346,4 +1490,156 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(untimed(&acted["result"]), untimed(&at_once["result"]));
     assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
+}
+
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
+/// design in a background tab: the desktop app draws it beside the window. The frames that take
+/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
+/// window gave drawing it itself, and so is its picture.
+#[test]
+fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    // The reply without the file it names.
+    let unnamed = |mut v: Value| {
+        if let Some(r) = v.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("path");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("path");
+        }
+        v
+    };
+    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
+    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
+    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+        if case == "background" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let ask = |name: &str| {
+            let mut p = json!({"path": dir.join(format!("{case}-{name}.png")).to_string_lossy(), "width": 32, "height": 32});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            p
+        };
+        for attempt in 0.. {
+            let drawn_by = renderer();
+            // Drawn on the window's thread, in the frame that takes it, as before.
+            h.app.apply_off_thread = None;
+            h.app.apply_gate = None;
+            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+            tx.send(req).unwrap();
+            h.frames(1);
+            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+            // The desktop app, the render held beside the window until the test lets it go on.
+            h.app.apply_off_thread = Some(Duration::ZERO);
+            let (go_on, gate) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+            tx.send(req).unwrap();
+            h.frames(2);
+            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+            go_on.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let beside = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            h.app.apply_gate = None;
+            if renderer() != drawn_by && attempt < 5 {
+                continue;
+            }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
+            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
 }
