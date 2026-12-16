@@ -839,7 +839,7 @@ stitch:
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
 
-**An inside round below the fillet limit** (#30027). In an open inward shell, a convex
+**An inside round below the fillet limit.** In an open inward shell, a convex
 round of radius r between two walls inset by t leaves an inside radius r − t. When this
 is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
