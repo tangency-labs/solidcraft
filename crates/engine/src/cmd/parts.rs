@@ -57,9 +57,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
-            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | hex_bolt | hex_nut | washer | set_screw | dowel_pin | bearing | \
+            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | washer | set_screw | dowel_pin | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size? (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, else the largest that fits it, \"parts.hole_size\" asks the same); length? (mm, inch parts too; screws, bolts, set screws, pins; default a standard length near 2.5 d); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
          shank into the hole, whichever way the face points; a countersunk screw picked anywhere on a countersink, its rim or its cone, \
@@ -107,6 +107,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("socket_head_cap_screw", "Socket head cap screw", "ISO 4762"),
     ("button_head_cap_screw", "Button head cap screw", "ISO 7380-1"),
     ("countersunk_socket_screw", "Countersunk socket screw", "ISO 10642"),
+    ("pan_head_screw", "Pan head screw, cross recess", "ISO 7045"),
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
     ("washer", "Plain washer", "ISO 7089"),
@@ -117,7 +118,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("set_screw_dog", "Hex socket set screw, dog point", "ISO 4028"),
     ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
-    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (6000/6200/600 series)"),
+    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68/69 series)"),
     ("hex_bolt_gost", "Hex head bolt", "GOST 7798-70"),
     ("socket_head_cap_screw_gost", "Socket head cap screw", "GOST 11738-84"),
     ("set_screw_gost", "Hex socket set screw, flat point", "GOST 11074-93"),
@@ -255,6 +256,30 @@ const CSK: &[(&str, f64, f64, f64, f64)] = &[
     ("M16", 33.6, 8.8, 10.0, 4.8),
     ("M20", 40.32, 10.16, 12.0, 5.6),
 ];
+
+/// ISO 7045 pan head screws with a type H cross recess: (size, head diameter dk, head height k,
+/// the crown's radius rf, the recess's width across m, its penetration depth). dk and k are the
+/// standard's maxima (its nominal sizes), rf its approximate radius, m its reference size and the
+/// depth its type H minimum, as ISO 10642's key engagement is taken. M3.5 is the size the standard
+/// asks to avoid. The standard runs M1.6 to M10.
+const PAN: &[(&str, f64, f64, f64, f64, f64)] = &[
+    ("M1.6", 3.2, 1.3, 2.5, 1.7, 0.7),
+    ("M2", 4.0, 1.6, 3.2, 1.9, 0.9),
+    ("M2.5", 5.0, 2.1, 4.0, 2.7, 1.15),
+    ("M3", 5.6, 2.4, 5.0, 3.0, 1.4),
+    ("M3.5", 7.0, 2.6, 6.0, 3.9, 1.4),
+    ("M4", 8.0, 3.1, 6.5, 4.4, 1.9),
+    ("M5", 9.5, 3.7, 8.0, 4.9, 2.4),
+    ("M6", 12.0, 4.6, 10.0, 6.9, 3.1),
+    ("M8", 16.0, 6.0, 13.0, 9.0, 4.0),
+    ("M10", 20.0, 7.5, 16.0, 10.1, 5.2),
+];
+
+/// A pan head's cross recess, simplified as the hex sockets are: a plus of straight walls, m
+/// across and `depth` deep, each arm this share of m wide. The standard gauges the recess rather
+/// than drawing its tapered wings; a third of m is about as wide as a cross recess's slot is at
+/// each of these sizes.
+const CROSS_ARM: f64 = 1.0 / 3.0;
 
 /// ISO 4014/4017 hex head: (size, across flats s, head height k).
 const HEX_BOLT: [(&str, f64, f64); 14] = [
@@ -568,7 +593,16 @@ const BEARING_RECESS: f64 = 0.2;
 
 /// Bearings, ISO 15's envelope of the rings: (designation, bore, outside diameter, width, the
 /// chamfer on each face, and how wide the land around the bore and the outside is).
-const BEARINGS: [(&str, f64, f64, f64, f64, f64, f64); 13] = [
+///
+/// The 600, 6000 and 6200 series come first, as they always have (Insert Part opens on the first
+/// row). The thin-section 68 and 69 series follow: bore, outside diameter and width are ISO 15's
+/// dimension series 18 and 19 (its tables 2 and 3), the chamfer its smallest permissible r_s min,
+/// and the land 0.22 of the ring section, the share the older rows have. A shielded (`ZZ`) 68
+/// bearing below a 10 mm bore is wider than the open one, so it has its own row: its width is
+/// ISO 15's wider dimension series of the same bore and outside diameter, 38 up to 685ZZ and 28
+/// from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
+/// envelope.
+const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("625", 5.0, 16.0, 5.0, 0.3, 0.3, 1.39),
     ("626", 6.0, 19.0, 6.0, 0.3, 0.3, 1.25),
     ("608", 8.0, 22.0, 7.0, 0.3, 0.3, 1.4),
@@ -582,6 +616,54 @@ const BEARINGS: [(&str, f64, f64, f64, f64, f64, f64); 13] = [
     ("6202", 15.0, 35.0, 11.0, 0.6, 0.6, 2.25),
     ("6203", 17.0, 40.0, 12.0, 0.6, 0.6, 2.51),
     ("6204", 20.0, 47.0, 14.0, 1.0, 1.0, 3.21),
+    ("681", 1.0, 3.0, 1.0, 0.05, 0.05, 0.22),
+    ("682", 2.0, 5.0, 1.5, 0.08, 0.08, 0.33),
+    ("683", 3.0, 7.0, 2.0, 0.1, 0.1, 0.44),
+    ("684", 4.0, 9.0, 2.5, 0.1, 0.1, 0.55),
+    ("685", 5.0, 11.0, 3.0, 0.15, 0.15, 0.66),
+    ("686", 6.0, 13.0, 3.5, 0.15, 0.15, 0.77),
+    ("687", 7.0, 14.0, 3.5, 0.15, 0.15, 0.77),
+    ("688", 8.0, 16.0, 4.0, 0.2, 0.2, 0.88),
+    ("689", 9.0, 17.0, 4.0, 0.2, 0.2, 0.88),
+    ("6800", 10.0, 19.0, 5.0, 0.3, 0.3, 0.99),
+    ("6801", 12.0, 21.0, 5.0, 0.3, 0.3, 0.99),
+    ("6802", 15.0, 24.0, 5.0, 0.3, 0.3, 0.99),
+    ("6803", 17.0, 26.0, 5.0, 0.3, 0.3, 0.99),
+    ("6804", 20.0, 32.0, 7.0, 0.3, 0.3, 1.32),
+    ("6805", 25.0, 37.0, 7.0, 0.3, 0.3, 1.32),
+    ("6806", 30.0, 42.0, 7.0, 0.3, 0.3, 1.32),
+    ("6807", 35.0, 47.0, 7.0, 0.3, 0.3, 1.32),
+    ("6808", 40.0, 52.0, 7.0, 0.3, 0.3, 1.32),
+    ("6809", 45.0, 58.0, 7.0, 0.3, 0.3, 1.43),
+    ("6810", 50.0, 65.0, 7.0, 0.3, 0.3, 1.65),
+    ("682ZZ", 2.0, 5.0, 2.3, 0.08, 0.08, 0.33),
+    ("683ZZ", 3.0, 7.0, 3.0, 0.1, 0.1, 0.44),
+    ("684ZZ", 4.0, 9.0, 4.0, 0.1, 0.1, 0.55),
+    ("685ZZ", 5.0, 11.0, 5.0, 0.15, 0.15, 0.66),
+    ("686ZZ", 6.0, 13.0, 5.0, 0.15, 0.15, 0.77),
+    ("687ZZ", 7.0, 14.0, 5.0, 0.15, 0.15, 0.77),
+    ("688ZZ", 8.0, 16.0, 5.0, 0.2, 0.2, 0.88),
+    ("689ZZ", 9.0, 17.0, 5.0, 0.2, 0.2, 0.88),
+    ("691", 1.0, 4.0, 1.6, 0.1, 0.1, 0.33),
+    ("692", 2.0, 6.0, 2.3, 0.15, 0.15, 0.44),
+    ("693", 3.0, 8.0, 3.0, 0.15, 0.15, 0.55),
+    ("694", 4.0, 11.0, 4.0, 0.15, 0.15, 0.77),
+    ("695", 5.0, 13.0, 4.0, 0.2, 0.2, 0.88),
+    ("696", 6.0, 15.0, 5.0, 0.2, 0.2, 0.99),
+    ("697", 7.0, 17.0, 5.0, 0.3, 0.3, 1.1),
+    ("698", 8.0, 19.0, 6.0, 0.3, 0.3, 1.21),
+    ("699", 9.0, 20.0, 6.0, 0.3, 0.3, 1.21),
+    ("6900", 10.0, 22.0, 6.0, 0.3, 0.3, 1.32),
+    ("6901", 12.0, 24.0, 6.0, 0.3, 0.3, 1.32),
+    ("6902", 15.0, 28.0, 7.0, 0.3, 0.3, 1.43),
+    ("6903", 17.0, 30.0, 7.0, 0.3, 0.3, 1.43),
+    ("6904", 20.0, 37.0, 9.0, 0.3, 0.3, 1.87),
+    ("6905", 25.0, 42.0, 9.0, 0.3, 0.3, 1.87),
+    ("6906", 30.0, 47.0, 9.0, 0.3, 0.3, 1.87),
+    ("6907", 35.0, 55.0, 10.0, 0.6, 0.6, 2.2),
+    ("6908", 40.0, 62.0, 12.0, 0.6, 0.6, 2.42),
+    ("6909", 45.0, 68.0, 12.0, 0.6, 0.6, 2.53),
+    ("6910", 50.0, 72.0, 12.0, 0.6, 0.6, 2.42),
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
@@ -1002,6 +1084,7 @@ fn metric_listed(size: &str) -> Option<String> {
 fn canonical_size(family: &str, size: &str) -> String {
     let listed = match family {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
+        "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
         _ => metric_listed(size),
     };
     listed.unwrap_or_else(|| size.trim().to_string())
@@ -1171,6 +1254,15 @@ enum Head {
         k: f64,
         flat: f64,
     },
+    /// A pan head: a cylindrical flank up to where a crown of radius `rf`, centred on the axis,
+    /// meets it, and that crown up to z = k on the axis, with a cross recess `cross` (across,
+    /// depth) in its top.
+    Pan {
+        dk: f64,
+        k: f64,
+        rf: f64,
+        cross: (f64, f64),
+    },
     /// A countersunk head: a 90° cone from the shank, k deep, opening to dk at the top plane
     /// z = 0. The screw's length is measured from that plane, head included.
     Countersunk {
@@ -1222,6 +1314,18 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 return Err(format!("a {size} countersunk screw's length counts its head, so it must be over {k} mm (it is {len} mm)"));
             }
             Shape::Screw { d, pitch: Some(pitch), len, head: Head::Countersunk { dk, k }, socket: Some((s, t)), tip: thread_chamfer(pitch) }
+        }
+        "pan_head_screw" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let (_, dk, k, rf, m, depth) = PAN.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7045"))?;
+            Shape::Screw {
+                d,
+                pitch: Some(pitch),
+                len: len(d),
+                head: Head::Pan { dk, k, rf, cross: (m, depth) },
+                socket: None,
+                tip: thread_chamfer(pitch),
+            }
         }
         "hex_bolt" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
@@ -1386,7 +1490,8 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None, foot: Foot::Crowned { crown } }
         }
         "bearing" => {
-            let (_, bore, outer, width, co, ci, land) = BEARINGS.iter().find(|r| r.0 == size.trim()).copied().ok_or_else(|| need("bearing"))?;
+            let (_, bore, outer, width, co, ci, land) =
+                BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).copied().ok_or_else(|| need("bearing"))?;
             Shape::Bearing { bore, outer, width, od_chamfer: co, id_chamfer: ci, boundary: land }
         }
         o => return Err(format!("unknown part family `{o}` (parts.library lists them)")),
@@ -1558,6 +1663,32 @@ fn crown(a: f64, c: f64, b: f64, k: f64) -> (f64, f64) {
     if n.is_finite() && n > 0.0 { (r * x / n, zc + r * z / n) } else { ((a + b) / 2.0, (c + k) / 2.0) }
 }
 
+/// A point halfway along a pan head's crown: on the circle of radius `rf` centred on the axis
+/// under the top (0, k), between the top of the flank (a, c) and the top.
+fn pan_crown(a: f64, c: f64, k: f64, rf: f64) -> (f64, f64) {
+    let zc = k - rf;
+    // Halfway between the directions from the centre to the two ends: the sum of the two radii.
+    let (x, z) = (a, c - zc + rf);
+    let n = x.det_hypot(z);
+    if n.is_finite() && n > 0.0 { (rf * x / n, zc + rf * z / n) } else { (a / 2.0, (c + k) / 2.0) }
+}
+
+/// Cut a cross recess into a head's top: a plus `across` wide over its arms, each arm `arm` wide,
+/// from z0 (the top) down to z1.
+fn cross_recess(s: &mut Session, across: f64, arm: f64, z0: f64, z1: f64) -> Result<()> {
+    let (e, w) = (across / 2.0, arm / 2.0);
+    if !(e > w && w > 0.0 && z0 > z1) {
+        return Ok(());
+    }
+    run(s, "sketch.create", json!({"plane": "XY", "offset": format!("{z0} mm")}))?;
+    let plus = [[e, -w], [e, w], [w, w], [w, e], [-w, e], [-w, w], [-e, w], [-e, -w], [-w, -w], [-w, -e], [w, -e], [w, -w]];
+    run(s, "sketch.line", json!({"points": plus, "closed": true}))?;
+    fix_all(s)?;
+    run(s, "sketch.finish", json!({}))?;
+    run(s, "solid.extrude", json!({"distance": format!("{} mm", z0 - z1), "direction": "negative", "operation": "cut"}))?;
+    Ok(())
+}
+
 /// Fix every point and curve of the sketch being drawn: a standard part's outline is its size, so
 /// its sketches are fully defined and a check of the design finds nothing left free in them.
 fn fix_all(s: &mut Session) -> Result<()> {
@@ -1613,6 +1744,7 @@ fn threaded(family: &str) -> bool {
         "socket_head_cap_screw"
             | "button_head_cap_screw"
             | "countersunk_socket_screw"
+            | "pan_head_screw"
             | "hex_bolt"
             | "hex_nut"
             | "set_screw"
@@ -1780,6 +1912,24 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
                     let (a, c, r) = (dk / 2.0, BUTTON_FLANK * k, d / 2.0);
                     let outline = [(flat, k), (0.0, k), (0.0, -len), (r - tip, -len), (r, -len + tip), (r, 0.0), (a, 0.0), (a, c)];
                     revolve_domed(s, &outline, crown(a, c, flat, k), "new", body_name)?;
+                    k
+                }
+                // The same outline up to the head's rim, the flank up to where the crown meets it,
+                // and the crown's arc closing it back to the top on the axis. A crown no wider
+                // than the head (no table has one) is left a flat top.
+                Head::Pan { dk, k, rf, cross: (m, depth) } => {
+                    let (a, r) = (dk / 2.0, d / 2.0);
+                    let rise = rf * rf - a * a;
+                    let mut pts = vec![(0.0, k), (0.0, -len), (r - tip, -len), (r, -len + tip), (r, 0.0), (a, 0.0)];
+                    if rf > a && rise > 0.0 {
+                        let c = k - rf + rise.sqrt();
+                        pts.push((a, c));
+                        revolve_domed(s, &pts, pan_crown(a, c, k, rf), "new", body_name)?;
+                    } else {
+                        pts.push((a, k));
+                        revolve(s, &pts, "new", body_name)?;
+                    }
+                    cross_recess(s, m, CROSS_ARM * m, k, k - depth)?;
                     k
                 }
                 // One revolved outline again, but the head hangs below z = 0: the shank, the cone
@@ -1987,6 +2137,7 @@ fn family_lengths(id: &str) -> Option<Vec<f64>> {
         "socket_head_cap_screw"
         | "button_head_cap_screw"
         | "countersunk_socket_screw"
+        | "pan_head_screw"
         | "hex_bolt"
         | "set_screw"
         | "dowel_pin"
@@ -2020,6 +2171,10 @@ fn family_sizes(id: &str) -> Vec<Value> {
             })
             .collect(),
         "countersunk_socket_screw" => CSK.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "head_diameter": r.1, "head_height": r.2, "socket": r.3, "socket_depth": r.4})).collect(),
+        "pan_head_screw" => PAN
+            .iter()
+            .map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "head_diameter": r.1, "head_height": r.2, "crown_radius": r.3, "recess": r.4, "recess_depth": r.5}))
+            .collect(),
         "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
         "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
@@ -2156,6 +2311,7 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "socket_head_cap_screw" => "ISO 4762",
         "button_head_cap_screw" => "ISO 7380-1",
         "countersunk_socket_screw" => "ISO 10642",
+        "pan_head_screw" => "ISO 7045",
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
         "washer" => "ISO 7089",
@@ -2213,6 +2369,7 @@ fn label(family: &str) -> &'static str {
         "socket_head_cap_screw" | "socket_head_cap_screw_gost" => "SHCS",
         "button_head_cap_screw" => "BHCS",
         "countersunk_socket_screw" => "CSK",
+        "pan_head_screw" => "Pan Head",
         "hex_bolt" | "hex_bolt_gost" => "Hex Bolt",
         "hex_nut" | "hex_nut_gost" => "Hex Nut",
         "washer" | "washer_gost" => "Washer",
@@ -4610,6 +4767,58 @@ mod tests {
         // The envelope the standard tables, unchanged by the chamfers.
         let (lo, hi) = bbox(&s, "Bearing");
         assert!((hi.x - 11.0).abs() < 1e-6 && (lo.z).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// ISO 7045 pan head screws and the thin-section 68 and 69 series bearings. The volumes are
+    /// worked out from the standards' dimensions, not from this code: a pan head is its shank with
+    /// the tip chamfer, the flank up to where the crown of radius rf meets it and the crown's
+    /// spherical cap up to k, less the plus-shaped recess (m across, arms m / 3 wide, the type H
+    /// penetration deep) under the crown, integrated numerically; a bearing is its profile turned
+    /// about the axis (Pappus), as the 608 above.
+    #[test]
+    fn pan_head_screws_and_thin_section_bearings_build_at_their_standard_sizes() {
+        let part_number = |s: &Session, out: &Value| {
+            let comp = out["component"].as_u64().unwrap_or(0);
+            s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
+        };
+        // Every pan head builds, dk across and the length below the seating plane. The recess takes
+        // the top of the crown off: the highest point left is on the crown at the recess's inner
+        // corners, m / 6 out along both axes.
+        for &(size, dk, k, rf, m, _) in super::PAN {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": size}));
+            let name = out["name"].as_str().unwrap_or_default().to_string();
+            assert!(name.starts_with(&format!("Pan Head {size}x")), "{name}");
+            let len: f64 = name.rsplit('x').next().and_then(|l| l.parse().ok()).unwrap_or(f64::NAN);
+            let (lo, hi) = bbox(&s, &name);
+            let top = k - rf + (rf * rf - 2.0 * (m / 6.0) * (m / 6.0)).sqrt();
+            assert!((hi.x - lo.x - dk).abs() < 1e-6 && (lo.z + len).abs() < 1e-6 && (hi.z - top).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+        }
+        for (size, len, expected) in [("M2", 6.0, 32.8644), ("M3", 10.0, 112.6364)] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": size, "length": len}));
+            assert_eq!(part_number(&s, &out).as_deref(), Some(format!("ISO 7045 {size}x{len}").as_str()));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "pan head {size}x{len}: {got} against {expected}");
+        }
+        // Every bearing builds at its envelope: the outside diameter across, the width high.
+        for &(size, _, outer, width, ..) in super::BEARINGS {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            let (lo, hi) = bbox(&s, "Bearing");
+            assert!((hi.x - lo.x - outer).abs() < 1e-6 && lo.z.abs() < 1e-6 && (hi.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+        }
+        // 683 is 3 x 7 x 2 open and 3 x 7 x 3 shielded, asked for in any case.
+        for (size, name, width, expected) in [("683", "Bearing 683", 2.0, 55.4805), ("683zz", "Bearing 683ZZ", 3.0, 86.8965)] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            assert_eq!(out["name"], name);
+            assert_eq!(part_number(&s, &out).as_deref(), name.strip_prefix("Bearing "));
+            let (lo, hi) = bbox(&s, name);
+            assert!((hi.x - lo.x - 7.0).abs() < 1e-6 && (hi.z - lo.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
+        }
     }
 
     /// The chamfers the standards draw: where a screw's thread dies out at the tip (0.6134 of the
