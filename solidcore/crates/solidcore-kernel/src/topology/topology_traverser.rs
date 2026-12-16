@@ -524,18 +524,246 @@ pub fn faceuse_shell_replacement(
     Ok(())
 }
 
-/// `sm_ShellConnectivity`: marks, depth first, every vertex use, vertex, face use and
-/// face that `shell` joins to `start`. Not upstream: each vertex of `asked` is taken
-/// out as it is marked, and the walk ends when that takes out the last of them. With
-/// none asked it covers everything joined to `start`.
+/// Not upstream (#6478): which of `asked` the shell joins to the vertex use `start`, taken out
+/// of `asked` and marked (with the vertex uses, vertices and faces joined to `start` that the
+/// walk reached). The walk grows from `start` and from each asked vertex at once, a step of
+/// each in turn, along the links [`shell_connectivity`] follows, and joins two walks
+/// (union-find) where one reaches what the other holds. It ends when every asked vertex is in
+/// `start`'s walk, or when `start`'s walk has nothing left to reach: the vertices left asked
+/// are then the ones the shell no longer joins to `start`, as a walk from `start` alone finds.
 ///
-/// Not upstream: with vertices asked, the walk goes breadth first, so the vertices near
-/// `start` are marked before the far side of the shell. Which of `asked` the walk
-/// reaches does not depend on the order, and nothing else is read from such a walk, but
-/// depth first it often crossed most of a large shell to reach a vertex one face away:
-/// deleting the faces inside a union of a body of 10,000 faces walked it again for each
-/// face. With none asked the order is upstream's, which the lists of edge and face
-/// uses it fills keep.
+/// A walk from `start` alone reaches a vertex across the shell only after everything nearer:
+/// after a blend deletes a face beside a hole of a plate, the hole's wall is joined to the
+/// plate's top only through its far side, so each face delete walked the plate's other holes
+/// first, and a blend around many holes was quadratic in them. Growing from both sides, the
+/// walks meet near the deleted face. A face's loop uses are taken one at a time, the next
+/// when its walk has nothing else, so a face with many loops is crossed only as far as
+/// needed.
+///
+/// A link the walk from an asked vertex cannot read stops that walk only (the walk from
+/// `start` reaches whatever it held, or reports the broken link as before).
+///
+/// # Errors
+/// Those of [`shell_connectivity`], on the walk from `start`.
+fn shell_meeting_walk(
+    k: &Kernel,
+    b: &Brep,
+    marks: &mut (impl FaceTraversalMarks + ?Sized),
+    start: VertexuseId,
+    shell: ShellId,
+    mark: MarkType,
+    asked: &mut BTreeSet<VertexId>,
+) -> Result<()> {
+    let mut meet = Meeting::default();
+    meet.add_walk();
+    meet.reach_vertexuse(0, start);
+    // the start's own use first, so a start asked about is answered by its first face
+    meet.step(k, b, shell, 0)?;
+    for &v in asked.iter() {
+        if meet.vertices.contains_key(&v) {
+            continue;
+        }
+        let w = meet.add_walk();
+        if meet.reach_vertex(b, shell, w, v).is_err() {
+            if let Some(walk) = meet.walks.get_mut(w) {
+                walk.stop();
+            }
+        }
+    }
+    let mut turns: VecDeque<usize> = (0..meet.walks.len()).collect();
+    while !meet.all_joined(asked) {
+        let Some(w) = turns.pop_front() else { break };
+        if let Err(e) = meet.step(k, b, shell, w) {
+            if w == 0 {
+                return Err(e);
+            }
+            if let Some(walk) = meet.walks.get_mut(w) {
+                walk.stop();
+            }
+        }
+        if meet.walks.get(w).is_some_and(|x| !x.done()) {
+            turns.push_back(w);
+        } else if !turns.iter().any(|&t| meet.root(t) == meet.root(0)) {
+            // `start`'s walk has reached everything joined to it
+            break;
+        }
+    }
+    let joined = meet.root(0);
+    for (&vu, &w) in &meet.vertexuses {
+        if meet.root(w) == joined {
+            marks.mark(k, Entity::Vertexuse(vu), mark);
+        }
+    }
+    for (&v, &w) in &meet.vertices {
+        if meet.root(w) == joined {
+            marks.mark(k, Entity::Vertex(v), mark);
+            asked.remove(&v);
+        }
+    }
+    for (&f, &w) in &meet.faces {
+        if meet.root(w) == joined {
+            marks.mark(k, Entity::Face(f), mark);
+        }
+    }
+    Ok(())
+}
+
+/// One walk of [`shell_meeting_walk`]: the vertex uses it has to take, then the loop uses
+/// still to take of the faces it reached (a face use and the index of its next loop use).
+#[derive(Default)]
+struct Walk {
+    vertexuses: VecDeque<VertexuseId>,
+    loops: VecDeque<(FaceuseId, usize)>,
+}
+
+impl Walk {
+    fn done(&self) -> bool {
+        self.vertexuses.is_empty() && self.loops.is_empty()
+    }
+
+    fn stop(&mut self) {
+        self.vertexuses.clear();
+        self.loops.clear();
+    }
+}
+
+/// The walks of [`shell_meeting_walk`], which walk holds each vertex use, vertex and face it
+/// reached, and the union-find of the walks that met.
+#[derive(Default)]
+struct Meeting {
+    walks: Vec<Walk>,
+    parent: Vec<usize>,
+    vertexuses: BTreeMap<VertexuseId, usize>,
+    vertices: BTreeMap<VertexId, usize>,
+    faces: BTreeMap<FaceId, usize>,
+}
+
+impl Meeting {
+    fn add_walk(&mut self) -> usize {
+        let w = self.walks.len();
+        self.walks.push(Walk::default());
+        self.parent.push(w);
+        w
+    }
+
+    fn root(&self, mut w: usize) -> usize {
+        while let Some(&p) = self.parent.get(w) {
+            if p == w {
+                break;
+            }
+            w = p;
+        }
+        w
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.root(a), self.root(b));
+        // the lower walk stays the root, so `start`'s walk (0) roots every walk it met
+        let (keep, moved) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        if let Some(p) = self.parent.get_mut(moved) {
+            *p = keep;
+        }
+    }
+
+    fn all_joined(&self, asked: &BTreeSet<VertexId>) -> bool {
+        let joined = self.root(0);
+        asked.iter().all(|v| {
+            self.vertices
+                .get(v)
+                .is_some_and(|&w| self.root(w) == joined)
+        })
+    }
+
+    fn reach_vertexuse(&mut self, w: usize, vu: VertexuseId) {
+        if let Some(&held) = self.vertexuses.get(&vu) {
+            self.join(held, w);
+            return;
+        }
+        self.vertexuses.insert(vu, w);
+        if let Some(walk) = self.walks.get_mut(w) {
+            walk.vertexuses.push_back(vu);
+        }
+    }
+
+    fn reach_vertex(&mut self, b: &Brep, shell: ShellId, w: usize, v: VertexId) -> Result<()> {
+        if let Some(&held) = self.vertices.get(&v) {
+            self.join(held, w);
+            return Ok(());
+        }
+        self.vertices.insert(v, w);
+        for next in vertex::vertexuses(b, v)? {
+            if vertexuse::shell(b, next)? == Some(shell) {
+                self.reach_vertexuse(w, next);
+            }
+        }
+        Ok(())
+    }
+
+    fn reach_face(&mut self, k: &Kernel, w: usize, f: FaceId, fu: FaceuseId) {
+        if let Some(&held) = self.faces.get(&f) {
+            self.join(held, w);
+            return;
+        }
+        self.faces.insert(f, w);
+        k.work_counters.add_shell_traversal_face();
+        if let Some(walk) = self.walks.get_mut(w) {
+            walk.loops.push_back((fu, 0));
+        }
+    }
+
+    /// One step of walk `w`: its next vertex use (its mate across its edge, its face, its
+    /// vertex's other uses), or else the next loop use of a face it reached.
+    fn step(&mut self, k: &Kernel, b: &Brep, shell: ShellId, w: usize) -> Result<()> {
+        let Some(walk) = self.walks.get_mut(w) else {
+            return Ok(());
+        };
+        let Some(vu) = walk.vertexuses.pop_front() else {
+            let Some((fu, i)) = walk.loops.pop_front() else {
+                return Ok(());
+            };
+            let loops = &b.faceuse(fu)?.loopuses;
+            let Some(&lu) = loops.get(i) else {
+                return Ok(());
+            };
+            if i + 1 < loops.len() {
+                walk.loops.push_front((fu, i + 1));
+            }
+            for next in face::loopuse_vertexuses(b, lu)? {
+                let next = link(next, NO_LOOP_VERTEXUSE)?;
+                if vertexuse::shell(b, next)? == Some(shell) {
+                    self.reach_vertexuse(w, next);
+                }
+            }
+            return Ok(());
+        };
+        let fu = if vertexuse::is_edge_vertexuse(b, vu)? {
+            let e = link(vertexuse::edgeuse(b, vu)?, NO_EDGEUSE)?;
+            let mate = link(eu::mate(b, e)?, NO_EDGEUSE_MATE)?;
+            if eu::shell(b, mate)? == Some(shell) {
+                let mate_vu = link(b.edgeuse(mate)?.vertexuse, NO_START)?;
+                self.reach_vertexuse(w, mate_vu);
+            }
+            if eu::is_loop_edgeuse(b, e)? {
+                vertexuse::faceuse(b, vu)?
+            } else {
+                None
+            }
+        } else if vertexuse::is_loop_vertexuse(b, vu)? {
+            vertexuse::faceuse(b, vu)?
+        } else {
+            None
+        };
+        if let Some(fu) = fu {
+            let f = link(b.faceuse(fu)?.face, NO_FACE)?;
+            self.reach_face(k, w, f, fu);
+        }
+        let v = link(b.vertexuse(vu)?.vertex, NO_VERTEX)?;
+        self.reach_vertex(b, shell, w, v)
+    }
+}
+
+/// `sm_ShellConnectivity`: marks, depth first, every vertex use, vertex, face use and
+/// face that `shell` joins to `start`.
 fn shell_connectivity(
     k: &Kernel,
     b: &Brep,
@@ -545,16 +773,10 @@ fn shell_connectivity(
     mark: MarkType,
     edgeuses: &mut Option<&mut Vec<EdgeuseId>>,
     faceuses: &mut Option<&mut Vec<FaceuseId>>,
-    asked: &mut BTreeSet<VertexId>,
 ) -> Result<()> {
     marks.mark(k, Entity::Vertexuse(start), mark);
-    let breadth_first = !asked.is_empty();
-    let mut stack = VecDeque::from([start]);
-    while let Some(vu) = if breadth_first {
-        stack.pop_front()
-    } else {
-        stack.pop_back()
-    } {
+    let mut stack = vec![start];
+    while let Some(vu) = stack.pop() {
         let mut propagate = Vec::new();
         let fu = if vertexuse::is_edge_vertexuse(b, vu)? {
             let e = link(vertexuse::edgeuse(b, vu)?, NO_EDGEUSE)?;
@@ -566,7 +788,7 @@ fn shell_connectivity(
                 let mate_vu = link(b.edgeuse(mate)?.vertexuse, NO_START)?;
                 if !marks.is_marked(k, Entity::Vertexuse(mate_vu), mark) {
                     marks.mark(k, Entity::Vertexuse(mate_vu), mark);
-                    stack.push_back(mate_vu);
+                    stack.push(mate_vu);
                 }
             }
             if eu::is_loop_edgeuse(b, e)? {
@@ -596,15 +818,12 @@ fn shell_connectivity(
         let v = link(b.vertexuse(vu)?.vertex, NO_VERTEX)?;
         if !marks.is_marked(k, Entity::Vertex(v), mark) {
             marks.mark(k, Entity::Vertex(v), mark);
-            if asked.remove(&v) && asked.is_empty() {
-                return Ok(());
-            }
             for next in vertex::vertexuses(b, v)? {
                 if !marks.is_marked(k, Entity::Vertexuse(next), mark)
                     && vertexuse::shell(b, next)? == Some(shell)
                 {
                     marks.mark(k, Entity::Vertexuse(next), mark);
-                    stack.push_back(next);
+                    stack.push(next);
                 }
             }
         }
@@ -616,7 +835,7 @@ fn shell_connectivity(
                         && vertexuse::shell(b, next)? == Some(shell)
                     {
                         marks.mark(k, Entity::Vertexuse(next), mark);
-                        stack.push_back(next);
+                        stack.push(next);
                     }
                 }
             }
@@ -862,17 +1081,20 @@ fn shell_walk(
     check_mark(lock.mark_type())?;
     for vu in vertex::vertexuses(b, start)? {
         if vertexuse::shell(b, vu)? == Some(shell) {
-            shell_connectivity(
-                k,
-                b,
-                marks,
-                vu,
-                shell,
-                lock.mark_type(),
-                &mut edgeuses,
-                &mut faceuses,
-                asked,
-            )?;
+            if asked.is_empty() {
+                shell_connectivity(
+                    k,
+                    b,
+                    marks,
+                    vu,
+                    shell,
+                    lock.mark_type(),
+                    &mut edgeuses,
+                    &mut faceuses,
+                )?;
+            } else {
+                shell_meeting_walk(k, b, marks, vu, shell, lock.mark_type(), asked)?;
+            }
             break;
         }
     }

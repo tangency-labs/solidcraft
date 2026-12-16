@@ -7210,6 +7210,8 @@ mod tests {
             assert_ne!(legacy_key, body.key);
             let face = b.face_list()[0];
             let face_ref = key_of(EntityRef::Face(face));
+            let face_vertices =
+                crate::topology::face::p4::vertices(&b, face, None, false, None).unwrap();
             if fail_after_notifications {
                 // Defined NER after the actual public-edit notification prefix.
                 b.face_mut(face).unwrap().faceuse = None;
@@ -7267,9 +7269,13 @@ mod tests {
                 assert!(records
                     .values()
                     .any(|record| record.get_mark(MarkType::Mark2) > 0));
-                // the records keep the whole walk: every face left in the shell
-                assert!(b.face_list().iter().all(|&f| {
-                    records[&key_of(EntityRef::Face(f)).key].is_marked(&k.context, MarkType::Mark2)
+                // the records keep the walk's answer: the deleted face's vertices, all still
+                // joined to the shell, are marked (#6478: the walk ends once they are, so it
+                // need not mark every face left in the shell)
+                assert_eq!(face_vertices.len(), 4);
+                assert!(face_vertices.iter().all(|&v| {
+                    records[&key_of(EntityRef::Vertex(v)).key]
+                        .is_marked(&k.context, MarkType::Mark2)
                 }));
             }
             outer
