@@ -72,8 +72,15 @@ pub fn buffer_planar_path(segments: &[Seg2], radius: f64) -> Result<Vec<Region2>
     for segment in segments {
         pieces.extend(cad_geom::buffer::segment(segment, radius).map_err(|_| Error::Argument)?);
     }
-    let Some((first, rest)) = pieces.split_first() else { return Ok(Vec::new()) };
-    planar_regions_boolean(std::slice::from_ref(first), rest, BooleanOp::Union, EXTRUDE_TOLERANCE)
+    let Some((first, rest)) = pieces.split_first() else {
+        return Ok(Vec::new());
+    };
+    planar_regions_boolean(
+        std::slice::from_ref(first),
+        rest,
+        BooleanOp::Union,
+        EXTRUDE_TOLERANCE,
+    )
 }
 
 /// Round offset of planar regions bounded by lines and circular arcs. Positive distances add
@@ -86,18 +93,231 @@ pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<R
     if distance == 0.0 {
         return Ok(regions.to_vec());
     }
-    let Some((first, rest)) = regions.split_first() else { return Ok(Vec::new()) };
-    let regions = planar_regions_boolean(std::slice::from_ref(first), rest, BooleanOp::Union, EXTRUDE_TOLERANCE)?;
+    let Some((first, rest)) = regions.split_first() else {
+        return Ok(Vec::new());
+    };
+    let regions = planar_regions_boolean(
+        std::slice::from_ref(first),
+        rest,
+        BooleanOp::Union,
+        EXTRUDE_TOLERANCE,
+    )?;
     let mut segments = Vec::new();
-    for segment in regions.iter().flat_map(|region| region.loops()).flat_map(|loop_| &loop_.segs) {
+    for segment in regions
+        .iter()
+        .flat_map(|region| region.loops())
+        .flat_map(|loop_| &loop_.segs)
+    {
         if segments.len() >= kp::MAX_SEGMENTS {
             return Err(Error::Argument);
         }
         segments.push(*segment);
     }
     let boundary = buffer_planar_path(&segments, distance.abs())?;
-    let operation = if distance > 0.0 { BooleanOp::Union } else { BooleanOp::Subtract };
+    let operation = if distance > 0.0 {
+        BooleanOp::Union
+    } else {
+        BooleanOp::Subtract
+    };
     planar_regions_boolean(&regions, &boundary, operation, EXTRUDE_TOLERANCE)
+}
+
+/// Subtract many planar openings without sending independent holes through a boolean.
+/// Bounding boxes group touching openings, including the base's existing holes. Only each
+/// group is united; groups clear inside material become holes directly. Groups reaching an
+/// outer edge are cut before independent holes are attached. The second result counts groups
+/// that could not be built within the planar boolean's profile limits; existing base holes
+/// from such groups are retained. No partial cut from a refused group is applied.
+pub fn subtract_planar_openings(
+    base: &[Region2],
+    openings: &[Region2],
+) -> Result<(Vec<Region2>, usize)> {
+    use cad_geom::prelude::*;
+    use cad_geom::Aabb2;
+    let bounds = |lp: &Loop2| {
+        lp.segs
+            .iter()
+            .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()))
+    };
+    let mut result = Vec::new();
+    let mut skipped = 0usize;
+    for region in base {
+        let extent = bounds(&region.outer).inflated(EXTRUDE_TOLERANCE);
+        let local: Vec<Region2> = openings
+            .iter()
+            .filter(|opening| extent.meets(&bounds(&opening.outer)))
+            .cloned()
+            .collect();
+        // Each base region owns its holes. A material island inside another region's cutout
+        // must receive its own openings, independently of that enclosing cutout's union.
+        let (regions, count) =
+            subtract_planar_openings_in_region(std::slice::from_ref(region), &local)?;
+        result.extend(regions);
+        skipped = skipped.saturating_add(count);
+    }
+    Ok((result, skipped))
+}
+
+fn subtract_planar_openings_in_region(
+    base: &[Region2],
+    openings: &[Region2],
+) -> Result<(Vec<Region2>, usize)> {
+    use cad_geom::prelude::*;
+    use cad_geom::{Aabb2, Aabb3};
+
+    let bounds = |lp: &Loop2| {
+        lp.segs
+            .iter()
+            .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()))
+    };
+    let mut material = Vec::new();
+    let mut tools = openings.to_vec();
+    let mut originals = vec![false; tools.len()];
+    for region in base {
+        let outer = Region2 {
+            outer: region.outer.clone(),
+            holes: Vec::new(),
+        };
+        checked(
+            std::iter::once(&convert::region2(&outer)),
+            EXTRUDE_TOLERANCE,
+        )?;
+        material.push(outer);
+        for hole in &region.holes {
+            tools.push(Region2 {
+                outer: hole.ccw(),
+                holes: Vec::new(),
+            });
+            originals.push(true);
+        }
+    }
+    // Reuse the same sweep and union-find as separated blend groups. All boxes lie in Z=0;
+    // line and arc bounds are analytic, never bounds of their display chords.
+    let boxes: Vec<Aabb3> = tools
+        .iter()
+        .map(|r| {
+            let b = bounds(&r.outer).inflated(EXTRUDE_TOLERANCE);
+            Aabb3 {
+                min: Vec3::new(b.min.x, b.min.y, 0.0),
+                max: Vec3::new(b.max.x, b.max.y, 0.0),
+            }
+        })
+        .collect();
+    let labels = cad_geom::blend_groups::groups_of_meeting(&boxes);
+    let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (i, label) in labels.into_iter().enumerate() {
+        groups.entry(label).or_default().push(i);
+    }
+    let mut deferred = Vec::new();
+    let mut skipped = 0;
+    for indices in groups.values() {
+        let group: Vec<Region2> = indices
+            .iter()
+            .filter_map(|i| tools.get(*i).cloned())
+            .collect();
+        let attempt = || -> Result<(Vec<Region2>, Vec<Region2>)> {
+            let Some((first, rest)) = group.split_first() else {
+                return Ok((material.clone(), Vec::new()));
+            };
+            checked(
+                group
+                    .iter()
+                    .map(convert::region2)
+                    .collect::<Vec<_>>()
+                    .iter(),
+                EXTRUDE_TOLERANCE,
+            )?;
+            let joined = if rest.is_empty() {
+                vec![first.clone()]
+            } else {
+                planar_regions_boolean(
+                    std::slice::from_ref(first),
+                    rest,
+                    BooleanOp::Union,
+                    EXTRUDE_TOLERANCE,
+                )?
+            };
+            let interior = joined.iter().all(|opening| {
+                material.iter().any(|r| {
+                    loop_placement(&opening.outer, &r.outer, EXTRUDE_TOLERANCE)
+                        == Some(LoopPlacement::Inside)
+                })
+            });
+            if interior {
+                return Ok((material.clone(), joined));
+            }
+            let mut cut = Vec::new();
+            for region in &material {
+                let touching: Vec<Region2> = joined
+                    .iter()
+                    .filter(|opening| {
+                        bounds(&opening.outer)
+                            .inflated(EXTRUDE_TOLERANCE)
+                            .meets(&bounds(&region.outer))
+                    })
+                    .cloned()
+                    .collect();
+                if touching.is_empty() {
+                    cut.push(region.clone());
+                } else {
+                    cut.extend(planar_regions_boolean(
+                        std::slice::from_ref(region),
+                        &touching,
+                        BooleanOp::Subtract,
+                        EXTRUDE_TOLERANCE,
+                    )?);
+                }
+            }
+            Ok((cut, Vec::new()))
+        };
+        match attempt() {
+            Ok((cut, holes)) => {
+                material = cut;
+                deferred.extend(holes);
+            }
+            Err(_) => {
+                skipped += 1;
+                deferred.extend(
+                    indices
+                        .iter()
+                        .filter(|i| originals.get(**i) == Some(&true))
+                        .filter_map(|i| tools.get(*i).cloned()),
+                );
+            }
+        }
+    }
+    // An opening's inner loops retain islands of material. Place all those islands first,
+    // so another opening inside one attaches to that island rather than becoming a nested
+    // hole of the surrounding board region.
+    material.extend(
+        deferred
+            .iter()
+            .flat_map(|opening| opening.holes.iter())
+            .map(|hole| Region2 {
+                outer: hole.ccw(),
+                holes: Vec::new(),
+            }),
+    );
+    for opening in deferred {
+        let owner = material
+            .iter()
+            .enumerate()
+            .filter(|(_, region)| {
+                loop_placement(&opening.outer, &region.outer, EXTRUDE_TOLERANCE)
+                    == Some(LoopPlacement::Inside)
+            })
+            .min_by(|(_, a), (_, b)| {
+                a.outer
+                    .signed_area()
+                    .abs()
+                    .total_cmp(&b.outer.signed_area().abs())
+            })
+            .map(|(i, _)| i);
+        if let Some(region) = owner.and_then(|i| material.get_mut(i)) {
+            region.holes.push(opening.outer.ccw().reversed());
+        }
+    }
+    Ok((material, skipped))
 }
 
 /// A call's own refusal, else its value, as a kernel call answers inside [`run`].

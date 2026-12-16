@@ -3952,27 +3952,48 @@ fn round_planar_offsets_match_parallel_body_area_and_erosion() {
     let grown = offset_planar_regions(std::slice::from_ref(&source), 0.1).unwrap();
     // Steiner's formula: A + perimeter*r + pi*r^2 = 2 + 6*0.1 + pi*0.01.
     let measured: f64 = grown.iter().map(area).sum();
-    assert!((measured - (2.0 + 0.6 + PI * 0.01)).abs() < 1e-8, "{measured}");
+    assert!(
+        (measured - (2.0 + 0.6 + PI * 0.01)).abs() < 1e-8,
+        "{measured}"
+    );
     let shrunk = offset_planar_regions(std::slice::from_ref(&source), -0.1).unwrap();
     // Inward parallel edges leave the 0.8 by 1.8 rectangle.
     assert!((shrunk.iter().map(area).sum::<f64>() - 1.44).abs() < 1e-8);
-    assert!(offset_planar_regions(std::slice::from_ref(&source), -0.6).unwrap().is_empty());
-    assert_eq!(offset_planar_regions(std::slice::from_ref(&source), 0.0).unwrap(), vec![source]);
+    assert!(offset_planar_regions(std::slice::from_ref(&source), -0.6)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        offset_planar_regions(std::slice::from_ref(&source), 0.0).unwrap(),
+        vec![source]
+    );
 }
 
 #[test]
 fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
     all_fixes();
     use solidcore_ops::prism::buffer_planar_path;
-    let line = [Seg2::Line { a: v(0.0, 0.0), b: v(2.0, 0.0) }];
+    let line = [Seg2::Line {
+        a: v(0.0, 0.0),
+        b: v(2.0, 0.0),
+    }];
     let capsule = buffer_planar_path(&line, 0.1).unwrap();
     // A 2 by 0.2 strip, with two half-discs of radius 0.1.
     assert!((capsule.iter().map(area).sum::<f64>() - (0.4 + PI * 0.01)).abs() < 1e-8);
-    let arc = [Seg2::Arc { center: v(0.0, 0.0), radius: 2.0, start: 0.0, sweep: PI }];
+    let arc = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: PI,
+    }];
     let bent = buffer_planar_path(&arc, 0.1).unwrap();
     // A semicircular band: pi*(2.1^2-1.9^2)/2, plus one complete end disc.
     assert!((bent.iter().map(area).sum::<f64>() - (0.4 * PI + PI * 0.01)).abs() < 1e-8);
-    let circle = [Seg2::Arc { center: v(0.0, 0.0), radius: 2.0, start: 0.0, sweep: TAU }];
+    let circle = [Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: TAU,
+    }];
     let ring = buffer_planar_path(&circle, 0.1).unwrap();
     assert!((ring.iter().map(area).sum::<f64>() - 0.8 * PI).abs() < 1e-8);
     assert!(buffer_planar_path(&line, f64::NAN).is_err());
@@ -3985,14 +4006,25 @@ fn inward_round_offset_normalizes_overlap_and_expands_holes() {
     use solidcore_ops::prism::offset_planar_regions;
     let ring = Region2 {
         outer: Loop2::circle(v(0.0, 0.0), 3.0),
-        holes: vec![Loop2 { segs: vec![Seg2::Arc {
-            center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: -TAU,
-        }] }],
+        holes: vec![Loop2 {
+            segs: vec![Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 1.0,
+                start: 0.0,
+                sweep: -TAU,
+            }],
+        }],
     };
     let eroded = offset_planar_regions(&[ring], -0.2).unwrap();
     // The outer radius becomes 2.8, and the hole radius becomes 1.2.
-    assert!((eroded.iter().map(area).sum::<f64>() - PI * (2.8_f64.powi(2) - 1.2_f64.powi(2))).abs() < 1e-8);
-    let joined = [rectangle(v(0.0, 0.0), v(2.0, 2.0)), rectangle(v(1.0, 0.0), v(3.0, 2.0))];
+    assert!(
+        (eroded.iter().map(area).sum::<f64>() - PI * (2.8_f64.powi(2) - 1.2_f64.powi(2))).abs()
+            < 1e-8
+    );
+    let joined = [
+        rectangle(v(0.0, 0.0), v(2.0, 2.0)),
+        rectangle(v(1.0, 0.0), v(3.0, 2.0)),
+    ];
     let eroded = offset_planar_regions(&joined, -0.1).unwrap();
     // Normalize the union first: it is one 3 by 2 rectangle, so erosion leaves 2.8 by 1.8.
     assert!((eroded.iter().map(area).sum::<f64>() - 2.8 * 1.8).abs() < 1e-8);
@@ -4024,4 +4056,22 @@ fn rounded_rectangle_profiles_keep_exact_corner_and_stadium_areas() {
     assert!((loop_area(&circle) - PI * 0.25).abs() < 1e-9);
     assert_eq!(circle.segs.len(), 1);
     assert!(cad_geom::buffer::rounded_rectangle(1.0, 2.0, 0.6).is_err());
+}
+
+#[test]
+fn grouped_planar_openings_union_only_the_overlapping_row() {
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    let openings = [
+        rectangle(v(1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+        rectangle(v(3.0, 1.0), v(5.0, 3.0)),
+    ];
+    let (result, skipped) =
+        solidcore_ops::prism::subtract_planar_openings(&[base], &openings).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].holes.len(), 1);
+    // Three overlapping 2 by 2 squares make one 4 by 2 opening.
+    assert!((area(&result[0]) - 92.0).abs() < 1e-8);
 }

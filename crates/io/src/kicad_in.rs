@@ -157,7 +157,10 @@ impl KicadSolderMask {
 
     /// The option's parameter value.
     pub fn as_str(self) -> &'static str {
-        match self { Self::None => "none", Self::Mesh => "mesh" }
+        match self {
+            Self::None => "none",
+            Self::Mesh => "mesh",
+        }
     }
 }
 
@@ -614,9 +617,12 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         inner_layers: Vec::new(),
         mask_margin: field(&root, "setup").and_then(|e| scalar(e, "pad_to_mask_clearance")).unwrap_or(0.0),
         mask_thickness: ["F.Mask", "B.Mask"].map(|name| {
-            field(&root, "setup").and_then(|e| field(e, "stackup"))
+            field(&root, "setup")
+                .and_then(|e| field(e, "stackup"))
                 .and_then(|stack| children(stack).iter().find(|e| head(e) == Some("layer") && children(e).get(1).and_then(atom) == Some(name)))
-                .and_then(|e| scalar(e, "thickness")).filter(|v| *v > 0.0 && *v <= BOARD_THICKNESS_MAX_MM).unwrap_or(0.01)
+                .and_then(|e| scalar(e, "thickness"))
+                .filter(|v| *v > 0.0 && *v <= BOARD_THICKNESS_MAX_MM)
+                .unwrap_or(0.01)
         }),
         mask_min_width: field(&root, "setup").and_then(|e| scalar(e, "solder_mask_min_width")).is_some_and(|v| v != 0.0),
         color,
@@ -1288,7 +1294,8 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
     let width =
         field(expr, "width").and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied()).filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
     let width = if is_mask(&layer) { field(expr, "stroke").and_then(|e| scalar(e, "width")).unwrap_or(width) } else { width };
-    let filled = field(expr, "fill").and_then(|e| children(e).get(1)).and_then(atom) == Some("yes");
+    let fill = field(expr, "fill").and_then(|e| children(e).get(1)).and_then(atom);
+    let filled = fill == Some("yes") || (is_mask(&layer) && fill == Some("solid"));
     let points = match kind {
         "gr_line" => match (point_of(expr, "start"), point_of(expr, "end")) {
             (Some(a), Some(b)) => vec![a, b],
@@ -4076,7 +4083,7 @@ fn pad_outlines(board: &KicadBoard) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) 
             if !on_front && !on_back {
                 continue;
             }
-            for loop_ in pad_loops(pad, false) {
+            for loop_ in pad_loops(pad) {
                 let moved: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 if moved.len() < 3 {
                     continue;
@@ -4313,7 +4320,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             if !on_front && !on_back && on_inner.is_empty() {
                 continue;
             }
-            let loops = pad_loops(pad, false);
+            let loops = pad_loops(pad);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
@@ -4439,7 +4446,7 @@ fn inner_pad_outlines(board: &KicadBoard, n: u32) -> Vec<Vec<[f64; 2]>> {
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in footprint.pads.iter().filter(|pad| pad_on_inner(pad, n)) {
-            for loop_ in pad_loops(pad, false) {
+            for loop_ in pad_loops(pad) {
                 let moved: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 if moved.len() >= 3 {
                     outlines.push(moved);
@@ -4479,6 +4486,7 @@ fn mask_open(pad: &KicadPad, layer: &str) -> bool {
 /// the file's mask thickness sets the depth of the closed coat toward the board.
 fn solder_mask_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<String>) -> Vec<(Plate, &'static str)> {
     let mut out = Vec::new();
+    let mut skipped_groups = 0usize;
     if board.mask_min_width {
         warnings.push("solder_mask_min_width is not applied: its effect has not been established by our measurements".into());
     }
@@ -4491,7 +4499,8 @@ fn solder_mask_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Str
     };
     for (side, layer) in ["F.Mask", "B.Mask"].into_iter().enumerate() {
         match solder_mask_regions(board, &base, side, layer) {
-            Ok(regions) => {
+            Ok((regions, skipped)) => {
+                skipped_groups = skipped_groups.saturating_add(skipped);
                 // KiCad's measured face is 0.015 mm beyond the copper. A depth equal to
                 // that gap must not leave a differently coloured face on the copper face.
                 let depth = board.mask_thickness.get(side).copied().unwrap_or(0.01);
@@ -4500,12 +4509,11 @@ fn solder_mask_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Str
                 let (z0, z1) = if side == 0 { (outer - depth, outer) } else { (outer, outer + depth) };
                 let mut plate = Plate::default();
                 for mut region in regions {
-                    // Mask openings are small: sample their remaining analytic arcs more
-                    // finely than the general copper display chord. Already-faceted graphics
-                    // keep the export's measured angular sampling.
-                    region.outer = Loop2::polygon(&region.outer.polyline(0.0001).to_vec());
+                    // Boolean operands stay analytic. Only the final display mesh uses the
+                    // same curve tolerance as the copper outline path.
+                    region.outer = Loop2::polygon(&region.outer.polyline(CURVE_TOLERANCE));
                     for hole in &mut region.holes {
-                        *hole = Loop2::polygon(&hole.polyline(0.0001).to_vec());
+                        *hole = Loop2::polygon(&hole.polyline(CURVE_TOLERANCE));
                     }
                     plate.add_region(&region, z0, z1);
                 }
@@ -4514,47 +4522,55 @@ fn solder_mask_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Str
             Err(error) => warnings.push(format!("solder mask {layer} could not be built: {error}")),
         }
     }
+    if skipped_groups > 0 {
+        warnings.push(format!("solder mask: {skipped_groups} opening groups could not be built and were omitted"));
+    }
     out
 }
 
-fn solder_mask_regions(board: &KicadBoard, base: &[Region2], side: usize, layer: &str) -> Result<Vec<Region2>> {
+fn solder_mask_regions(board: &KicadBoard, base: &[Region2], side: usize, layer: &str) -> Result<(Vec<Region2>, usize)> {
     let mut openings = Vec::new();
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in &footprint.pads {
-            if openings.len() >= MAX_COPPER_ITEMS { return Err(IoError::Invalid("too many solder-mask openings".into())); }
-            if !mask_open(pad, layer) { continue; }
-            for points in pad_loops(pad, true) {
-                let points: Vec<[f64; 2]> = points.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
-                if let Some(outer) = clean_loop(&points) {
-                    let region = Region2 { outer, holes: Vec::new() };
-                    openings.extend(solidcraft_kernel::offset_planar_regions(&[region], pad.solder_mask_margin.unwrap_or(board.mask_margin))
-                        .map_err(|e| IoError::Invalid(e.to_string()))?);
-                }
+            if openings.len() >= MAX_COPPER_ITEMS {
+                return Err(IoError::Invalid("too many solder-mask openings".into()));
+            }
+            if !mask_open(pad, layer) {
+                continue;
+            }
+            if let Some(outer) = mask_pad_loop(pad, &transform) {
+                let region = Region2 { outer, holes: Vec::new() };
+                openings.extend(
+                    solidcraft_kernel::offset_planar_regions(&[region], pad.solder_mask_margin.unwrap_or(board.mask_margin))
+                        .map_err(|e| IoError::Invalid(e.to_string()))?,
+                );
             }
         }
     }
     for via in &board.vias {
-        if via.faces().get(side).copied().unwrap_or(false) && !via.tented.get(side).copied().unwrap_or(true) {
-            if let Some(region) = via_region(apply2(&board_to_world(), via.at[0], via.at[1]), via.size * 0.5, 0.0) {
-                openings.extend(solidcraft_kernel::offset_planar_regions(&[region], board.mask_margin)
-                    .map_err(|e| IoError::Invalid(e.to_string()))?);
-            }
+        if via.faces().get(side).copied().unwrap_or(false)
+            && !via.tented.get(side).copied().unwrap_or(true)
+            && let Some(region) = via_region(apply2(&board_to_world(), via.at[0], via.at[1]), via.size * 0.5, 0.0)
+        {
+            openings.extend(solidcraft_kernel::offset_planar_regions(&[region], board.mask_margin).map_err(|e| IoError::Invalid(e.to_string()))?);
         }
     }
     let mut graphics = |strokes: &[KicadStroke], transform: &Mat| -> Result<()> {
         for stroke in strokes.iter().filter(|s| s.layer == layer || s.layer == "*.Mask") {
-            if openings.len() >= MAX_COPPER_ITEMS { return Err(IoError::Invalid("too many solder-mask openings".into())); }
+            if openings.len() >= MAX_COPPER_ITEMS {
+                return Err(IoError::Invalid("too many solder-mask openings".into()));
+            }
             let mut segments = Vec::new();
             push_stroke_segments(stroke, transform, &mut segments)?;
             let mut regions = if stroke.filled && stroke.closed {
-                solidcraft_kernel::offset_planar_regions(
-                    &[Region2 { outer: Loop2 { segs: segments }.ccw(), holes: Vec::new() }], stroke.width * 0.5)
+                solidcraft_kernel::offset_planar_regions(&[Region2 { outer: Loop2 { segs: segments }.ccw(), holes: Vec::new() }], stroke.width * 0.5)
                     .map_err(|e| IoError::Invalid(e.to_string()))?
             } else if stroke.width > 0.0 {
-                solidcraft_kernel::buffer_planar_path(&segments, stroke.width * 0.5)
-                    .map_err(|e| IoError::Invalid(e.to_string()))?
-            } else { Vec::new() };
+                solidcraft_kernel::buffer_planar_path(&segments, stroke.width * 0.5).map_err(|e| IoError::Invalid(e.to_string()))?
+            } else {
+                Vec::new()
+            };
             // These are mesh bodies. The reference export uses 64 sides for drawn rings
             // and 35 steps per semicircle for stroked arcs; preserve that display sampling.
             let sides = match stroke.circular.as_deref() {
@@ -4580,17 +4596,10 @@ fn solder_mask_regions(board: &KicadBoard, base: &[Region2], side: usize, layer:
     for footprint in &board.footprints {
         graphics(&footprint.graphics, &footprint_world(footprint))?;
     }
-    // The existing planar boolean keeps overlapping openings, cutouts and edge breaks as
-    // one region. Never interpret an overlapping opening as an island of mask material.
-    let mut regions = base.to_vec();
     if openings.len() > MAX_COPPER_ITEMS {
         return Err(IoError::Invalid("too many solder-mask openings".into()));
     }
-    for opening in openings {
-        regions = solidcraft_kernel::planar_regions_boolean(&regions, &[opening], solidcraft_kernel::BoolOp::Cut, 1e-7)
-            .map_err(|e| IoError::Invalid(e.to_string()))?;
-    }
-    Ok(regions)
+    solidcraft_kernel::subtract_planar_openings(base, &openings).map_err(|e| IoError::Invalid(e.to_string()))
 }
 
 /// Front and back silkscreen plates.
@@ -4679,24 +4688,41 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, mask: bool, warnings: &
     out
 }
 
+/// Mask outlines retain circular arcs through placement, margins and booleans. Copper keeps
+/// its existing outline path; the plate samples mask curves only when making the final mesh.
+fn mask_pad_loop(pad: &KicadPad, transform: &Mat) -> Option<Loop2> {
+    use cad_geom::profile::ArcMap;
+    use cad_geom::rigid::Rigid2;
+
+    let shape = pad.shape.to_ascii_lowercase();
+    let height = if shape == "circle" { pad.size[0] } else { pad.size[1] };
+    let ratio = match shape.as_str() {
+        "circle" | "oval" => 0.5,
+        "roundrect" => pad.roundrect_ratio,
+        _ => 0.0,
+    };
+    let local = cad_geom::buffer::rounded_rectangle_relative(pad.size[0], height, ratio).ok()?;
+    let placement = Rigid2::shifted(Vec2::new(pad.offset[0], pad.offset[1]))
+        .then(&Rigid2::turn(-pad.at[2].to_radians()))
+        .then_shift(Vec2::new(pad.at[0], pad.at[1]));
+    let placed = placement.loop2(&local);
+    let world = |p: Vec2| {
+        let [x, y] = apply2(transform, p.x, p.y);
+        Vec2::new(x, y)
+    };
+    let arc = ArcMap::rigid(world);
+    Some(Loop2 { segs: placed.segs.iter().map(|s| s.mapped(world, arc)).collect() }.ccw())
+}
+
 /// The outline(s) of a pad, in its footprint frame.
-fn pad_loops(pad: &KicadPad, mask: bool) -> Vec<Vec<[f64; 2]>> {
+fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
     let sx = pad.size[0].abs();
     let sy = pad.size[1].abs();
     if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
         return Vec::new();
     }
     let shape = pad.shape.to_ascii_lowercase();
-    let mut points: Vec<[f64; 2]> = if mask {
-        let height = if shape == "circle" { sx } else { sy };
-        let ratio = match shape.as_str() {
-            "circle" | "oval" => 0.5,
-            "roundrect" => pad.roundrect_ratio,
-            _ => 0.0,
-        };
-        let Ok(local) = cad_geom::buffer::rounded_rectangle_relative(sx, height, ratio) else { return Vec::new() };
-        local.polyline(0.0001).iter().map(|p| [p.x, p.y]).collect()
-    } else { match shape.as_str() {
+    let mut points: Vec<[f64; 2]> = match shape.as_str() {
         "circle" => {
             let r = sx * 0.5;
             let n = ((std::f64::consts::TAU * r / CURVE_TOLERANCE).ceil() as usize).clamp(8, 128);
@@ -4710,7 +4736,7 @@ fn pad_loops(pad: &KicadPad, mask: bool) -> Vec<Vec<[f64; 2]>> {
         "oval" => oval_points(sx, sy),
         "roundrect" => rounded_rect_points(sx, sy, (pad.roundrect_ratio.clamp(0.0, 0.5)) * sx.min(sy)),
         _ => vec![[-sx * 0.5, -sy * 0.5], [sx * 0.5, -sy * 0.5], [sx * 0.5, sy * 0.5], [-sx * 0.5, sy * 0.5]],
-    } };
+    };
     for p in &mut points {
         // The copper's offset from the hole is in the pad's frame, so it turns with the pad.
         let [x, y] = turn_in_pad(pad, p[0] + pad.offset[0], p[1] + pad.offset[1]);
@@ -5045,7 +5071,17 @@ fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
         .and_then(|n| n.first().copied())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.5)
         .unwrap_or(0.0);
-    Ok(KicadPad { at: [x, y, angle], size: [sx, sy], kind, shape, layers, drill, offset, roundrect_ratio, solder_mask_margin: scalar(expr, "solder_mask_margin") })
+    Ok(KicadPad {
+        at: [x, y, angle],
+        size: [sx, sy],
+        kind,
+        shape,
+        layers,
+        drill,
+        offset,
+        roundrect_ratio,
+        solder_mask_margin: scalar(expr, "solder_mask_margin"),
+    })
 }
 
 fn numeric_atoms(expr: &Expr<'_>) -> Option<Vec<f64>> {

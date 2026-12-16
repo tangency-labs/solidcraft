@@ -1010,6 +1010,11 @@ pub fn offset_planar_regions(_regions: &[Region2], _distance: f64) -> Result<Vec
     refused("planar round offset")
 }
 
+/// Grouped planar openings. Always refused in the stub build.
+pub fn subtract_planar_openings(_base: &[Region2], _openings: &[Region2]) -> Result<(Vec<Region2>, usize)> {
+    refused("grouped planar openings")
+}
+
 /// Circular buffer of a planar path. Always refused in the stub build.
 pub fn buffer_planar_path(_segments: &[Seg2], _radius: f64) -> Result<Vec<Region2>> {
     refused("planar path buffer")

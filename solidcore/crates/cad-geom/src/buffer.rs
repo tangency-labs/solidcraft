@@ -3,12 +3,15 @@
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
+use crate::Refused;
 use crate::det::DetMath;
 use crate::profile::Seg2Geom;
-use crate::Refused;
 
 fn filled(outer: Loop2) -> Region2 {
-    Region2 { outer, holes: Vec::new() }
+    Region2 {
+        outer,
+        holes: Vec::new(),
+    }
 }
 
 fn disc(center: Vec2, radius: f64) -> Region2 {
@@ -23,15 +26,23 @@ fn point(center: Vec2, radius: f64, angle: f64) -> Vec2 {
 /// A rectangle centred at the origin, with exact circular corner rounds. A zero radius gives
 /// sharp corners; a radius of half the smaller side gives a stadium (or a circle).
 pub fn rounded_rectangle(width: f64, height: f64, radius: f64) -> Result<Loop2, Refused> {
-    if ![width, height, radius].iter().all(|value| value.is_finite())
-        || width <= 0.0 || height <= 0.0 || radius < 0.0 || radius > width.min(height) * 0.5
+    if ![width, height, radius]
+        .iter()
+        .all(|value| value.is_finite())
+        || width <= 0.0
+        || height <= 0.0
+        || radius < 0.0
+        || radius > width.min(height) * 0.5
     {
         return Err(Refused);
     }
     let (x, y) = (width * 0.5, height * 0.5);
     if radius == 0.0 {
         return Ok(Loop2::polygon(&[
-            Vec2::new(-x, -y), Vec2::new(x, -y), Vec2::new(x, y), Vec2::new(-x, y),
+            Vec2::new(-x, -y),
+            Vec2::new(x, -y),
+            Vec2::new(x, y),
+            Vec2::new(-x, y),
         ]));
     }
     if x == radius && y == radius {
@@ -39,18 +50,46 @@ pub fn rounded_rectangle(width: f64, height: f64, radius: f64) -> Result<Loop2, 
     }
     let half_pi = std::f64::consts::FRAC_PI_2;
     let corners = [
-        (Vec2::new(x - radius, -y + radius), -half_pi, Vec2::new(x - radius, -y), Vec2::new(x, -y + radius)),
-        (Vec2::new(x - radius, y - radius), 0.0, Vec2::new(x, y - radius), Vec2::new(x - radius, y)),
-        (Vec2::new(-x + radius, y - radius), half_pi, Vec2::new(-x + radius, y), Vec2::new(-x, y - radius)),
-        (Vec2::new(-x + radius, -y + radius), std::f64::consts::PI, Vec2::new(-x, -y + radius), Vec2::new(-x + radius, -y)),
+        (
+            Vec2::new(x - radius, -y + radius),
+            -half_pi,
+            Vec2::new(x - radius, -y),
+            Vec2::new(x, -y + radius),
+        ),
+        (
+            Vec2::new(x - radius, y - radius),
+            0.0,
+            Vec2::new(x, y - radius),
+            Vec2::new(x - radius, y),
+        ),
+        (
+            Vec2::new(-x + radius, y - radius),
+            half_pi,
+            Vec2::new(-x + radius, y),
+            Vec2::new(-x, y - radius),
+        ),
+        (
+            Vec2::new(-x + radius, -y + radius),
+            std::f64::consts::PI,
+            Vec2::new(-x, -y + radius),
+            Vec2::new(-x + radius, -y),
+        ),
     ];
     let mut segs = Vec::new();
     let mut previous = Vec2::new(-x + radius, -y);
     for (center, start, arc_start, arc_end) in corners {
         if previous != arc_start {
-            segs.push(Seg2::Line { a: previous, b: arc_start });
+            segs.push(Seg2::Line {
+                a: previous,
+                b: arc_start,
+            });
         }
-        segs.push(Seg2::Arc { center, radius, start, sweep: half_pi });
+        segs.push(Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep: half_pi,
+        });
         previous = arc_end;
     }
     Ok(Loop2 { segs })
@@ -77,8 +116,11 @@ pub fn faceted_loop(loop_: &Loop2, segments_per_turn: usize) -> Result<Loop2, Re
     for segment in &loop_.segs {
         let count = match segment {
             Seg2::Line { .. } => 1,
-            Seg2::Arc { sweep, .. } if sweep.is_finite() && sweep.abs() <= std::f64::consts::TAU + 1e-12 => {
-                ((sweep.abs() / std::f64::consts::TAU * segments_per_turn as f64).ceil() as usize).max(1)
+            Seg2::Arc { sweep, .. }
+                if sweep.is_finite() && sweep.abs() <= std::f64::consts::TAU + 1e-12 =>
+            {
+                ((sweep.abs() / std::f64::consts::TAU * segments_per_turn as f64).ceil() as usize)
+                    .max(1)
             }
             _ => return Err(Refused),
         };
@@ -120,20 +162,50 @@ pub fn segment(segment: &Seg2, radius: f64) -> Result<Vec<Region2>, Refused> {
             let angle = dy.det_atan2(dx);
             let right = angle - std::f64::consts::FRAC_PI_2;
             let left = angle + std::f64::consts::FRAC_PI_2;
-            vec![filled(Loop2 { segs: vec![
-                Seg2::Line { a: point(a, radius, right), b: point(b, radius, right) },
-                Seg2::Arc { center: b, radius, start: right, sweep: std::f64::consts::PI },
-                Seg2::Line { a: point(b, radius, left), b: point(a, radius, left) },
-                Seg2::Arc { center: a, radius, start: left, sweep: std::f64::consts::PI },
-            ] })]
+            vec![filled(Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: point(a, radius, right),
+                        b: point(b, radius, right),
+                    },
+                    Seg2::Arc {
+                        center: b,
+                        radius,
+                        start: right,
+                        sweep: std::f64::consts::PI,
+                    },
+                    Seg2::Line {
+                        a: point(b, radius, left),
+                        b: point(a, radius, left),
+                    },
+                    Seg2::Arc {
+                        center: a,
+                        radius,
+                        start: left,
+                        sweep: std::f64::consts::PI,
+                    },
+                ],
+            })]
         }
-        Seg2::Arc { center, radius: source_radius, start, sweep } => {
-            if ![center.x, center.y, source_radius, start, sweep].iter().all(|v| v.is_finite())
-                || source_radius <= 0.0 || sweep.abs() > std::f64::consts::TAU + 1e-12
+        Seg2::Arc {
+            center,
+            radius: source_radius,
+            start,
+            sweep,
+        } => {
+            if ![center.x, center.y, source_radius, start, sweep]
+                .iter()
+                .all(|v| v.is_finite())
+                || source_radius <= 0.0
+                || sweep.abs() > std::f64::consts::TAU + 1e-12
             {
                 return Err(Refused);
             }
-            let (start, sweep) = if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) };
+            let (start, sweep) = if sweep < 0.0 {
+                (start + sweep, -sweep)
+            } else {
+                (start, sweep)
+            };
             let outer = source_radius + radius;
             let inner = source_radius - radius;
             if !outer.is_finite() {
@@ -141,25 +213,59 @@ pub fn segment(segment: &Seg2, radius: f64) -> Result<Vec<Region2>, Refused> {
             }
             if sweep >= std::f64::consts::TAU - 1e-12 {
                 let holes = if inner > 0.0 {
-                    vec![Loop2 { segs: vec![Seg2::Arc { center, radius: inner, start: 0.0, sweep: -std::f64::consts::TAU }] }]
-                } else { Vec::new() };
-                return Ok(vec![Region2 { outer: Loop2::circle(center, outer), holes }]);
+                    vec![Loop2 {
+                        segs: vec![Seg2::Arc {
+                            center,
+                            radius: inner,
+                            start: 0.0,
+                            sweep: -std::f64::consts::TAU,
+                        }],
+                    }]
+                } else {
+                    Vec::new()
+                };
+                return Ok(vec![Region2 {
+                    outer: Loop2::circle(center, outer),
+                    holes,
+                }]);
             }
             let end = start + sweep;
             if sweep == 0.0 {
                 return Ok(vec![disc(point(center, source_radius, start), radius)]);
             }
-            let mut segs = vec![Seg2::Arc { center, radius: outer, start, sweep }];
+            let mut segs = vec![Seg2::Arc {
+                center,
+                radius: outer,
+                start,
+                sweep,
+            }];
             if inner > 0.0 {
                 segs.extend([
-                    Seg2::Line { a: point(center, outer, end), b: point(center, inner, end) },
-                    Seg2::Arc { center, radius: inner, start: end, sweep: -sweep },
-                    Seg2::Line { a: point(center, inner, start), b: point(center, outer, start) },
+                    Seg2::Line {
+                        a: point(center, outer, end),
+                        b: point(center, inner, end),
+                    },
+                    Seg2::Arc {
+                        center,
+                        radius: inner,
+                        start: end,
+                        sweep: -sweep,
+                    },
+                    Seg2::Line {
+                        a: point(center, inner, start),
+                        b: point(center, outer, start),
+                    },
                 ]);
             } else {
                 segs.extend([
-                    Seg2::Line { a: point(center, outer, end), b: center },
-                    Seg2::Line { a: center, b: point(center, outer, start) },
+                    Seg2::Line {
+                        a: point(center, outer, end),
+                        b: center,
+                    },
+                    Seg2::Line {
+                        a: center,
+                        b: point(center, outer, start),
+                    },
                 ]);
             }
             let mut pieces = vec![filled(Loop2 { segs })];
