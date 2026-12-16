@@ -148,7 +148,7 @@ pub use query::{
     WallRelation, WallSide,
 };
 pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
-pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};

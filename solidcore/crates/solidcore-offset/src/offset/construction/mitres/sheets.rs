@@ -323,8 +323,14 @@ fn offset_surf_of_revolution(
                             None,
                         )?
                     };
-                    return match offset_torus(k, face, &tor_aligned, signed_surf_d, requested_d, tol)?
-                    {
+                    return match offset_torus(
+                        k,
+                        face,
+                        &tor_aligned,
+                        signed_surf_d,
+                        requested_d,
+                        tol,
+                    )? {
                         Some((surface, class)) => Ok(RevolvedOffset::Exact {
                             surface: Box::new(surface),
                             class,

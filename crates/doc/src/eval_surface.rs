@@ -251,17 +251,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut tools = Vec::new();
             for (index, n) in bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-                // A slab that cuts or joins is a drawn tool: it is built in the feature's component
-                // frame, as the targets are then moved to meet it, so a sheet kept in another
+                // The slab is made in the feature's component frame (a new body is kept there, and
+                // the targets of a cut or join are moved to meet it), so a sheet kept in another
                 // component's frame is brought into it first.
-                let b = if *operation == crate::Operation::NewBody {
-                    b
-                } else {
+                let b = {
                     let frame = doc.component_transform(f.component);
                     let inverse = crate::mat_inverse(&frame)
                         .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
                     let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
-                    st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?
+                    let mut framed =
+                        st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?;
+                    // A closed surface is a sheet only by this flag, which a move keeps. It is kept
+                    // here and not in `body_in_frame`, which other features read bodies through.
+                    framed.sheet = b.sheet;
+                    framed
                 };
                 let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
                     FeatureKind::Form { definition, .. } => Some(definition),

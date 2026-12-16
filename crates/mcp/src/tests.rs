@@ -7989,6 +7989,60 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
 }
 
+/// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
+/// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
+/// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
+/// app that does not know the field ran it on the design, which the checkpoint restores as before.
+/// With `expect` or `report` the batch is sent without `discard`.
+#[test]
+fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
+    solidcraft_engine_app::install();
+    let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3, "forget": true}});
+    let restore = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}});
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+
+    let copied = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0, "discarded": true});
+    let (b, body, is_error) = recorded_batch(Ok(copied), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["dry_run"], &body["rolled_back"], &body["completed"]),
+        (&json!(true), &json!(true), &json!(true), &json!(2)),
+        "{body}"
+    );
+    assert!(body.get("discarded").is_none(), "{body}");
+    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, forget);
+
+    let failed = json!({
+        "completed": 1, "results": [{"feature": 1}], "undone": 1, "rolled_back": true, "discarded": true,
+        "failed": {"index": 1, "command": "inspect.measure", "error": "no body"},
+    });
+    let (b, body, is_error) = recorded_batch(Ok(failed), json!({"dry_run": true, "commands": steps}));
+    assert!(is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"], &body["applied"]), (&json!(true), &json!(true), &json!([])), "{body}");
+    assert_eq!(b.calls[2].1, forget);
+
+    // An app from before `discard`: no `discarded`, the checkpoint is restored.
+    let plain = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
+    let (b, body, is_error) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, restore);
+
+    // `expect` and `report` read the simulated design after the batch: no `discard`.
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "expect": {"bodies": 0}}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    assert_eq!(b.calls.last().unwrap().1, restore);
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "report": true}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    // Nor a batch that is no dry run.
+    let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+}
+
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
 /// `_meta.progressToken`, and zero progress notifications when `_meta.progressToken` is absent.
 #[test]
