@@ -3,14 +3,15 @@
 //!
 //! The face must be a B-spline face that is its surface's whole box: an analytic face (a plane, a
 //! cylinder, a torus) is never turned into a spline to be edited. The field is added to the face's
-//! surface exactly, on its own parameter box. A side whose field row is zero does not move, so its
-//! edge and the faces across it stay as they are (the field's locks keep continuity there as
-//! well). A side the field moves is followed by the faces across it as a control-point move is
+//! surface exactly, on its own parameter box. A side the field leaves where it was (its boundary
+//! curve read on the displaced face against the face's) does not move, so its edge and the faces
+//! across it stay as they are (the field's locks keep continuity there as well). A side the field
+//! moves is followed by the faces across it as a control-point move is
 //! ([`super::move_face_cvs`]); it needs the field made on the face's own net as it is now, since
 //! the points that move are named by the net.
 
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
-use solidcore::nurbs::offset_field::OffsetField;
+use solidcore::nurbs::offset_field::{moved_sides, OffsetField};
 use solidcore_record::brep::Brep;
 
 use super::{
@@ -21,11 +22,6 @@ use crate::error::status;
 use crate::session::run;
 use crate::surface::{record, sheet_starting};
 use crate::{Error, Result};
-
-/// Whether a field row or column of displacements is all zero.
-fn still<'a>(mut vectors: impl Iterator<Item = &'a solidcore::Vec3>) -> bool {
-    vectors.all(|d| d.x == 0.0 && d.y == 0.0 && d.z == 0.0)
-}
 
 /// The body record `body` with spline face `face` displaced by `field`, every other face as it
 /// was, unless a side the field moves carries an edge into it (that face then follows, as a
@@ -54,15 +50,10 @@ pub fn field_face(body: &Brep, face: usize, field: &OffsetField) -> Result<Brep>
     let made = record(run("surface_cvs::field_face", |k| {
         sheet_starting(k, BSplineSurface::from_gw_nurb(&displaced), first)
     }))?;
-    // The sides the field moves, and the boundary points of the displaced net on them.
-    let rows = field.vectors.len();
-    let cols = field.vectors.first().map_or(0, Vec::len);
-    let row = |i: usize| field.vectors.get(i).map(|r| r.iter());
-    let column = |j: usize| field.vectors.iter().filter_map(move |r| r.get(j));
-    let moves_u_min = row(0).is_some_and(|r| !still(r));
-    let moves_u_max = row(rows.saturating_sub(1)).is_some_and(|r| !still(r));
-    let moves_v_min = !still(column(0));
-    let moves_v_max = !still(column(cols.saturating_sub(1)));
+    // The sides the field moved, read off the displaced face against the face, and the
+    // boundary points of the displaced net on them.
+    let [moves_u_min, moves_u_max, moves_v_min, moves_v_max] =
+        moved_sides(&original, &displaced).map_err(status)?;
     let mut picked = Vec::new();
     if moves_u_min || moves_u_max || moves_v_min || moves_v_max {
         let before = control_net(&sheet)?;
