@@ -2740,6 +2740,7 @@ mod tests {
 
     /// The two sections and the loft of [`an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does`]:
     /// one bicubic spline face, "Skin".
+    #[cfg(feature = "solidcore")]
     fn lofted_skin(s: &mut Session) {
         run(s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
         run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, -4], [30, 3]]}));
@@ -2755,6 +2756,7 @@ mod tests {
     /// distance (on the face's side; 5 folds it, its smallest radius on that side being 2.57), and gives the net's bound off the exact offset, within the
     /// body's tolerance. With Certify geometry on the bound is proved; off (a new design's
     /// default, followed) it is sampled, and says so.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_lofted_face_offset_keeps_its_definition_and_says_how_sure_its_bound_is() {
         let info = |s: &mut Session, body: &str| run(s, "inspect.face_kernel_info", json!({"body": body, "face": 0}));
@@ -2788,6 +2790,7 @@ mod tests {
     /// parameters inside the base's domain, lands on the face, whose normal there is `n` up to
     /// sign; `S - d n` does not. At `S` itself the base's normal is the loft face's outward
     /// normal: a positive distance moves the face along it.
+    #[cfg(feature = "solidcore")]
     fn offset_definition_lands_on_its_face(s: &Session, off: &str, skin: &str) {
         use cad_values::Vec3;
         use cad_values::blend::BlendDefinition;
