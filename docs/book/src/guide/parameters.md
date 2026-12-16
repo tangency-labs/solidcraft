@@ -3,7 +3,10 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+uses them. Called from a script or an agent, the command's reply lists the features that now fail
+(`errors`) and the features whose warning the change gave, changed or ended (`warnings`, each with
+its warning now, or `null` when it ended), such as an extrude whose sketch outline comes to cross
+itself. Rest the pointer on a parameter's name to read its comment, even while the table is too
 narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
