@@ -197,7 +197,7 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::body::make_box;
+    use crate::body::{make_box, make_cylinder};
 
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
@@ -221,6 +221,61 @@ mod tests {
         let b = make_box([5.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
         let pts = flush_contact_points(&a, &b).unwrap();
         assert!(pts.is_empty(), "{pts:?}");
+    }
+
+    /// SCX catalogue 96: back-to-back faces in one plane are a contact only where they share
+    /// area. The target's top is z = 10 over x 0..10; the tool's bottom, z = 10 over
+    /// x dx..dx+10, shares the strip x dx..10 for dx < 10 (its centroid (dx + 5, 5, 10) is
+    /// the contact), meets it along a side for dx = 10, and is apart beyond.
+    #[test]
+    fn flush_faces_are_a_contact_only_where_they_overlap() {
+        let target = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        for (dx, contact) in [
+            (0.0, true),
+            (5.0, true),
+            (9.5, true),
+            (10.0, false),
+            (20.0, false),
+            (100.0, false),
+        ] {
+            let tool = make_box([dx, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+            let pts = flush_contact_points(&target, &tool).unwrap();
+            if contact {
+                assert_eq!(pts.len(), 1, "dx {dx}: {pts:?}");
+                let [x, y, z] = *pts.first().unwrap();
+                assert!(
+                    (x - (dx + 5.0)).abs() < 1e-6
+                        && (y - 5.0).abs() < 1e-6
+                        && (z - 10.0).abs() < 1e-6,
+                    "dx {dx}: {pts:?}"
+                );
+            } else {
+                assert!(pts.is_empty(), "dx {dx}: {pts:?}");
+            }
+        }
+    }
+
+    /// A round face on a square one: a cylinder of radius 3 standing on the box's top
+    /// (z = 10, x 0..10) with its axis at x = c covers x c-3..c+3 there. At c = 12 the disc
+    /// reaches 1 past the box's side (contact at the disc's centre (12, 5, 10)); at c = 13
+    /// it touches the side at one point, at c = 14 it is 1 clear: no contact.
+    #[test]
+    fn a_round_face_is_a_contact_only_where_it_overlaps() {
+        let target = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        for (c, contact) in [(5.0, true), (12.0, true), (13.0, false), (14.0, false)] {
+            let tool = make_cylinder([c, 5.0, 10.0], 3.0, 4.0).unwrap();
+            let pts = flush_contact_points(&target, &tool).unwrap();
+            if contact {
+                assert_eq!(pts.len(), 1, "c {c}: {pts:?}");
+                let [x, y, z] = *pts.first().unwrap();
+                assert!(
+                    (x - c).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+                    "c {c}: {pts:?}"
+                );
+            } else {
+                assert!(pts.is_empty(), "c {c}: {pts:?}");
+            }
+        }
     }
 
     /// Certified non-boolean interior disjointness accepts flush contact and rejects overlap.

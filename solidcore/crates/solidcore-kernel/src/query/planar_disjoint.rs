@@ -1281,7 +1281,7 @@ fn face_interior_point_3d(k: &Kernel, face: &PlanarFace, eps: f64) -> Result<Opt
 /// and horizontal bands were checked without finding overlap, `Ok(None)` when the work budget
 /// ([`MAX_SEG_PAIRS`] / [`MAX_Y_EVENTS`]) is exceeded (never returning a verdict from partial
 /// events), or `Err` on cooperative cancellation.
-fn polygons_2d_interiors_overlap(
+pub(crate) fn polygons_2d_interiors_overlap(
     k: &Kernel,
     a: &[Vec<[f64; 2]>],
     b: &[Vec<[f64; 2]>],
