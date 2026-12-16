@@ -2170,8 +2170,16 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
 /// design read it. Update Links takes such a design as it was saved, without going through its
 /// links, so the design that links it says what it is behind on. One level: the nested design
 /// says the same of its own links when it is updated. A nested file is read again only when its
-/// time or size changed since it was last looked at ([`file_sha256_against`]).
-fn stale_nested_links(file: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+/// time or size changed since it was last looked at ([`file_sha256_against`]). Nested importer
+/// links follow the same consent rule as top-level ones ([`importer_file_refusal_for`]), judged
+/// against the open design (`own`), and are neither read nor hashed until their folder is allowed.
+fn stale_nested_links(
+    file: &Path,
+    bytes: &[u8],
+    own: Option<&str>,
+    link_folders: &[PathBuf],
+    linked_files: &std::collections::BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
     let Ok(kept) = solidcraft_io::read_design_kept_links_bytes(bytes) else {
         return Vec::new();
     };
@@ -2179,11 +2187,17 @@ fn stale_nested_links(file: &Path, bytes: &[u8]) -> Vec<PathBuf> {
     let from = Some(from.as_str());
     let mut stale: Vec<PathBuf> = Vec::new();
     for link in kept {
+        if is_cancelled() {
+            break;
+        }
         let Some(read) = link.file_sha256 else { continue };
         if link_refusal(from, &link.path).is_some() {
             continue;
         }
         let nested = resolve(from, &link.path);
+        if link.importer && importer_file_refusal_for(own, link_folders, linked_files, &nested).is_some() {
+            continue;
+        }
         // A file that cannot be read now is not said to be newer.
         let now = file_sha256_against(&nested, from, link.importer, &read);
         if now.is_some_and(|now| now != read) && !stale.contains(&nested) {
@@ -2747,14 +2761,22 @@ fn update_kicad_link(
 /// unless the caller explicitly chose the file in this session. A received design can name
 /// arbitrary files, so check before reading the file or running a plugin.
 fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
+    importer_file_refusal_for(s.path.as_deref(), &s.plugin_state.link_folders, &s.plugin_state.linked_files, file)
+}
+
+fn importer_file_refusal_for(
+    own: Option<&str>,
+    link_folders: &[PathBuf],
+    linked_files: &std::collections::BTreeSet<PathBuf>,
+    file: &Path,
+) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());
     let consented = |p: &Path| {
-        inside_design_folder(s.path.as_deref(), p)
-            || s.plugin_state.link_folders.iter().any(|folder| p.starts_with(real_file(folder).unwrap_or_else(|| absolute(folder))))
+        inside_design_folder(own, p) || link_folders.iter().any(|folder| p.starts_with(real_file(folder).unwrap_or_else(|| absolute(folder))))
     };
-    let allowed = s.plugin_state.linked_files.contains(&target) || (consented(&target) && consented(&real));
+    let allowed = linked_files.contains(&target) || (consented(&target) && consented(&real));
     (!allowed).then(|| {
         format!(
             "{}: this file is outside the design's folder and its folder is not allowed yet. \
@@ -5663,7 +5685,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             _ => None,
         })
         .collect();
-    let nested_found = map_link_work(&nested, |(_, file, bytes)| stale_nested_links(file, bytes));
+    let link_folders = &s.plugin_state.link_folders;
+    let linked_files = &s.plugin_state.linked_files;
+    let nested_found = map_link_work(&nested, |(_, file, bytes)| stale_nested_links(file, bytes, own.as_deref(), link_folders, linked_files));
     let stale_nested: std::collections::HashMap<FileReadKey, (PathBuf, Vec<PathBuf>)> = nested
         .into_iter()
         .zip(nested_found)
@@ -14761,6 +14785,115 @@ mod tests {
         assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A nested importer link outside the open design's folder is neither read nor hashed until
+    /// its folder is allowed, judged against the open design (not the subassembly's folder).
+    #[test]
+    fn stale_nested_importer_outside_open_design_is_not_hashed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_dir = dir.join("sub");
+        let host_dir = dir.join("host");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        // Put the importer file inside the subassembly's own folder (outside the open host's
+        // folder) to prove consent is judged against the open design, not the subassembly.
+        let imp_file = sub_dir.join("board.smp");
+        std::fs::write(&imp_file, b"updated-importer-bytes").unwrap();
+        let sub_path = sub_dir.join("sub.sc");
+        let mut sub = Session::default();
+        run(&mut sub, "component.create", json!({"name": "Board"}));
+        let comp = sub.doc.components.iter().find(|c| c.name == "Board").unwrap().id;
+        run(&mut sub, "solid.box", json!({"length": 10, "width": 10, "height": 5, "operation": "new", "body_name": "Pcb"}));
+        let feat = sub.doc.features.last().unwrap().id;
+        sub.doc_mut().links.insert(
+            comp,
+            DesignLink {
+                path: imp_file.to_string_lossy().into_owned(),
+                feature: feat,
+                configuration: None,
+                configuration_identity: None,
+                parameters: std::collections::BTreeMap::new(),
+                inherited: Vec::new(),
+                source_names: vec!["Pcb".into()],
+                inherited_metadata: solidcraft_doc::Metadata::default(),
+                file_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+                step_names: None,
+                importer: Some(solidcraft_doc::LinkImporter {
+                    format: "smp.import".into(),
+                    plugin: Some("smp".into()),
+                    version: Some("0.1.0".into()),
+                    options: Value::Null,
+                }),
+                canvases: None,
+                tree: None,
+            },
+        );
+        run(&mut sub, "file.save", json!({"path": &sub_path}));
+
+        let mut host = Session { path: Some(host_dir.join("host.sc").to_string_lossy().into_owned()), ..Session::default() };
+        run(&mut host, "component.insert_design", json!({"path": &sub_path}));
+        host.plugin_state.linked_files.clear();
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let refused = run(&mut host, "component.update_links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "unconsented nested importer file must neither be read nor hashed: {refused}");
+        let warnings: Vec<&str> = refused["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("holds older bodies")), "{refused}");
+
+        // Once the open design allows the folder, the nested importer link is hashed and reported.
+        host.plugin_state.link_folders.push(sub_dir.clone());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let allowed = run(&mut host, "component.update_links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 1, "consented nested importer file must be hashed once: {allowed}");
+        let warnings: Vec<&str> = allowed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.contains("holds older bodies") && w.contains("board.smp")), "{allowed}");
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the operation is already cancelled, the nested stale-link loop exits before hashing
+    /// any nested files.
+    #[test]
+    fn stale_nested_links_stops_before_hashing_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part1 = dir.join("part1.sc");
+        let part2 = dir.join("part2.sc");
+        let sub_path = dir.join("sub.sc");
+        save_box(&part1, 10.0);
+        save_box(&part2, 12.0);
+
+        let mut sub = Session::default();
+        run(&mut sub, "component.insert_design", json!({"path": &part1, "name": "P1"}));
+        run(&mut sub, "component.insert_design", json!({"path": &part2, "name": "P2"}));
+        run(&mut sub, "file.save", json!({"path": &sub_path}));
+
+        save_box(&part1, 20.0);
+        save_box(&part2, 24.0);
+        let bytes = std::fs::read(&sub_path).unwrap();
+        let scan = || stale_nested_links(&sub_path, &bytes, None, &[], &std::collections::BTreeSet::new());
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let stale = solidcraft_doc::progress::watch(progress, scan);
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "a cancelled scan must not hash nested links");
+        assert!(stale.is_empty(), "{stale:?}");
+        // Not cancelled, the same scan reads both parts and finds them newer.
+        assert_eq!(scan().len(), 2);
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 2);
+        drop(_digest_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
