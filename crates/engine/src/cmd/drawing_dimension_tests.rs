@@ -490,6 +490,83 @@ fn a_default_dimension_stands_clear_of_the_dimensions_already_on_its_side() {
     assert_eq!(above["record"]["offset_mm"], json!(10.0), "nothing above the block: the usual offset");
 }
 
+/// A tester's case on #29387, a stand-in for a general arrangement's 3500 mm beam at 1:20 with
+/// 2.5 mm texts: two lugs on top, their holes' centres 4 mm above its top edge on paper. With no
+/// offset given, a chain along the top (y 164.25), the overall width (169.25) and then a baseline set
+/// from the same end to the hole centres. The set's nearest line starts from the hole centres, so its
+/// default place (168.25) is 1 mm under the overall's line, which runs along the foot of its text,
+/// though no line of one lies along the other's. It steps out to 173.25. Given that default place as
+/// its offset, Check Drawing lists the text the overall's line runs on.
+#[test]
+fn a_default_baseline_set_keeps_its_distance_from_an_overall_dimensions_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 3500, "width": 100, "height": 300, "body_name": "Beam"}));
+    for x in [400, 2900] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 200, "width": 20, "height": 160, "corner": [x, 40, 300], "operation": "join", "targets": ["Beam"]}),
+        );
+    }
+    for x in [500, 3000] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 30, "height": 20, "base": [x, 40, 380], "axis": "Y", "operation": "cut", "targets": ["Beam"]}),
+        );
+    }
+    run(&mut s, "drawing.create", json!({"text_height": 2.5}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:20", "position_mm": [210, 150.75]}))["view"].clone();
+    let add = |s: &mut Session, kind: Value, more: Value| {
+        let mut p = json!({"view": view, "kind": kind});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(s, ADD, p)
+    };
+    // The heights of a dimension's level dimension lines on the sheet, lowest first.
+    let heights = |added: &Value| {
+        let lines = added["layout"]["dimension_lines"].as_array().unwrap().iter();
+        let mut heights: Vec<f64> = lines.map(|line| (line[0][1].as_f64().unwrap() * 100.0).round() / 100.0).collect();
+        heights.sort_by(f64::total_cmp);
+        heights.dedup();
+        heights
+    };
+    let chain = add(
+        &mut s,
+        json!({"chain": {"points": [[0, 0, 300], [400, 40, 300], [3100, 40, 300], [3500, 0, 300]], "direction": "horizontal"}}),
+        json!({}),
+    );
+    let overall = add(&mut s, json!({"overall": {"body": "Beam"}}), json!({}));
+    let set =
+        json!({"baseline": {"origin": [0, 0, 300], "targets": [{"centre": [530, 40, 380]}, {"centre": [3030, 40, 380]}], "direction": "horizontal"}});
+    let baseline = add(&mut s, set.clone(), json!({}));
+    assert_eq!((heights(&chain), heights(&overall)), (vec![164.25], vec![169.25]), "{chain} {overall}");
+    assert_eq!(heights(&baseline), [173.25, 178.25], "{baseline}");
+    let listed = |s: &mut Session| {
+        let reply = run_check(s);
+        let findings = reply["findings"].as_array().unwrap().iter();
+        findings.filter(|f| f["kind"] == "overlapping_annotations").map(|f| (f["object"]["id"].clone(), f["why"].clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&mut s), [], "the placed set is clear");
+    // An ordinate set added after them steps its numbers past their lines too.
+    let ordinate =
+        json!({"ordinate": {"origin": [0, 0, 300], "targets": [{"centre": [530, 40, 380]}, {"centre": [3030, 40, 380]}], "direction": "horizontal"}});
+    let ordinate = add(&mut s, ordinate, json!({}));
+    assert!(ordinate["record"]["offset_mm"].as_f64().unwrap() > 10.0, "{ordinate}");
+    assert_eq!(listed(&mut s), [], "the ordinate set is clear");
+    run(&mut s, "edit.undo", json!({}));
+    // The set where it would stand by default, under the overall's line.
+    run(&mut s, "edit.undo", json!({}));
+    let tight = add(&mut s, set, json!({"offset_mm": 10}));
+    assert_eq!(heights(&tight), [168.25, 173.25], "{tight}");
+    let why = format!("a dimension line of dimensions: {} runs over its text", overall["dimension"].as_str().unwrap());
+    assert_eq!(listed(&mut s), [(tight["dimension"].clone(), json!(why))]);
+}
+
+fn run_check(s: &mut Session) -> Value {
+    s.execute("drawing.check", &json!({})).unwrap()
+}
+
 /// At the upper-right sheet edge the unbroken 80 mm span extends 20 mm past the drawing space.
 /// The 20..60 mm break with a 5 mm gap removes 35 mm, so the shortened span fits horizontally.
 /// Only its inward (negative) offset fits vertically; the fit check must use those same anchors.

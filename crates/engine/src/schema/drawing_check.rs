@@ -44,7 +44,8 @@ pub enum FindingKind {
     OutsideSheet,
     /// A view whose boundary shares paper area with another view on its sheet.
     OverlappingViews,
-    /// A dimension whose text shares paper area with another dimension's text on its sheet.
+    /// A dimension whose text shares paper area with another dimension's text, or has another's
+    /// dimension line on it, on its sheet.
     OverlappingAnnotations,
     /// A feature control frame naming a datum letter no datum feature on the drawing has.
     MissingDatum,

@@ -540,6 +540,33 @@ fn stacked_dimensions_on_a_slant_are_not_listed_as_overlapping() {
     assert!(of_kind(&reply, "overlapping_annotations").is_empty(), "{reply}");
 }
 
+/// A dimension line run along another's text is listed on the dimension whose text it is. An
+/// extension line crossing another's text, and a dimension's own lines by its text, aren't: a stepped
+/// block's overall width, then its step's length with its line farther out, whose extension line runs
+/// up through the width's text, list nothing; a second length, its line 1 mm above the width's, at
+/// the foot of the width's text, does.
+#[test]
+fn a_dimension_line_over_anothers_text_is_listed_and_an_extension_line_over_it_is_not() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Block"]}));
+    let (_, view) = drawn(&mut s);
+    let level = |s: &mut Session, a: [f64; 3], b: [f64; 3], offset: f64| {
+        let kind = json!({"linear": {"a": a, "b": b, "direction": "horizontal"}});
+        run(s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}))["dimension"].clone()
+    };
+    // The width's line is 25 above the middle of its corners, z = 15; the others stand above z = 20.
+    let width = level(&mut s, [0.0, 0.0, 20.0], [100.0, 0.0, 10.0], 25.0);
+    level(&mut s, [0.0, 0.0, 20.0], [50.0, 0.0, 20.0], 40.0);
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_annotations").is_empty(), "{reply}");
+    let along = level(&mut s, [0.0, 0.0, 20.0], [50.0, 0.0, 20.0], 21.0);
+    let reply = checked(&mut s, json!({}));
+    let why = format!("a dimension line of dimensions: {} runs over its text", along.as_str().unwrap());
+    let expected = ("dimension".to_string(), width.as_str().unwrap().to_string(), why);
+    assert_eq!(whys(&reply, "overlapping_annotations"), [expected], "{reply}");
+}
+
 /// A held drawing still shows the separated views until Update draws the larger plate.
 #[test]
 fn overlapping_views_are_checked_as_the_deferred_sheet_shows_them() {

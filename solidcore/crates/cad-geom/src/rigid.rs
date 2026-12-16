@@ -246,7 +246,9 @@ const POINT_LEN: f64 = 1e-9;
 /// Whether the convex outlines `a` and `b` (corners in order) reach more than `tol` into each
 /// other across every one of their sides' lines: seen from each side, laid along the x axis by
 /// [`Rigid2::onto`], the two outlines' spans across it overlap by more than `tol`. Touching
-/// outlines, two points and an empty outline never do.
+/// outlines, two points and an empty outline never do at a `tol` of zero or more. A negative `tol`
+/// also takes outlines that stay less than `-tol` apart across every side's line; a segment is an
+/// outline of its two ends.
 #[must_use]
 pub fn convex_overlap(a: &[Vec2], b: &[Vec2], tol: f64) -> bool {
     // Each side's line as the x axis, its start at the origin.
@@ -436,6 +438,16 @@ mod tests {
         let (a, b) = (thin(0.0), thin(4.5));
         assert!(!convex_overlap(&a, &b, 1e-3));
         assert!(convex_overlap(&a, &thin(3.0), 1e-3));
+    }
+
+    #[test]
+    fn a_negative_tolerance_takes_a_segment_that_near_an_outline() {
+        let (text, foot) = (square(0.0, 0.0, 2.0), seg(-1.0, 0.0, 3.0, 0.0));
+        assert!(!convex_overlap(&foot, &text, 1e-3));
+        assert!(convex_overlap(&foot, &text, -0.25));
+        assert!(convex_overlap(&seg(-1.0, -0.2, 3.0, -0.2), &text, -0.25));
+        assert!(!convex_overlap(&seg(-1.0, -0.3, 3.0, -0.3), &text, -0.25));
+        assert!(!convex_overlap(&seg(2.5, -1.0, 2.5, 3.0), &text, -0.25));
     }
 
     #[test]

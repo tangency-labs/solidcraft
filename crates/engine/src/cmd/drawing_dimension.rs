@@ -505,10 +505,11 @@ const CLEAR_STEPS: u32 = 16;
 /// A new dimension's offset clear of the dimensions already on its view (#29387), or none when it is
 /// clear where it is, or when it finds no clear place (it stays where it is then). Only a dimension
 /// whose offset is its line's distance from what it measures moves: a linear, length, chain,
-/// baseline, cylinder, silhouettes or faces one. It steps out a set's line spacing at its text height
+/// baseline, ordinate, cylinder, silhouettes or faces one. It steps out a set's line spacing at its text height
 /// ([`crate::drawing_dimension_paper::stack_mm_for`]) at a time, as a baseline set's lines stand,
-/// until no text of it shares area with another's text and no line of it lies along another's
-/// ([`clash`]). One that fits in its sheet's room must still fit there; one that keeps to it by
+/// until no text of it shares area with another's text, no dimension line of one runs along a text of
+/// the other, and none of its dimension lines runs nearer a parallel one of another's than its text
+/// height and a gap ([`clash`]). One that fits in its sheet's room must still fit there; one that keeps to it by
 /// default (`fit_sheet`) tries the other side when its own has no clear place that fits.
 fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, fit_sheet: bool, cmd: &str) -> Option<f64> {
     if !matches!(
@@ -517,6 +518,7 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
             | DimensionKind::Length { .. }
             | DimensionKind::Chain { .. }
             | DimensionKind::Baseline { .. }
+            | DimensionKind::Ordinate { .. }
             | DimensionKind::Cylinder { .. }
             | DimensionKind::Silhouettes { .. }
             | DimensionKind::Faces { .. }
@@ -533,20 +535,24 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
         return None;
     }
     // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
-    let ordinate = d.dimensions.iter().any(|o| o.view == dimension.view && matches!(o.kind, DimensionKind::Ordinate { .. }));
+    let is_ordinate = |o: &Dimension| matches!(o.kind, DimensionKind::Ordinate { .. });
+    let ordinate = is_ordinate(dimension) || d.dimensions.iter().any(|o| o.view == dimension.view && is_ordinate(o));
     let drawn = if ordinate { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
+    let shape_of = |o: &Dimension| if is_ordinate(o) { shape } else { Default::default() };
     let taken: Vec<Layout> = others
         .iter()
         .zip(&read)
         .filter_map(|((id, _), r)| {
             let other = d.dimension(*id)?;
-            Some(on_view.paper(other, r, if matches!(other.kind, DimensionKind::Ordinate { .. }) { shape } else { Default::default() })?.layout)
+            Some(on_view.paper(other, r, shape_of(other))?.layout)
         })
         .collect();
+    // Two parallel lines stand at least a text set above the lower one apart.
+    let apart = crate::drawing_dimension_paper::text_height_mm(d, dimension) + crate::drawing_dimension_paper::GAP_MM;
     let clear = |dimension: &Dimension| {
-        let laid = on_view.paper(dimension, resolved, Default::default())?.layout;
-        Some(!taken.iter().any(|other| clash(&laid, other)))
+        let laid = on_view.paper(dimension, resolved, shape_of(dimension))?.layout;
+        Some(!taken.iter().any(|other| clash(&laid, other, apart)))
     };
     if clear(dimension)? {
         return None;
@@ -578,28 +584,41 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
 
 /// How far into one another two parts of a layout must reach to clash, in paper mm: less is contact.
 pub(super) const CLASH_MM: f64 = 1e-3;
-/// How near two parallel dimension lines are when they lie along each other, in paper mm.
-const ALONG_MM: f64 = 0.05;
+/// How near a dimension line passes a text it runs on, in paper mm: nearer is on it, as a line along
+/// the foot of a text is.
+pub(super) const TOUCH_MM: f64 = 0.25;
 
-/// Whether layout `a` clashes with layout `b`, both on one view: a text of one shares area with a
-/// text of the other, or a dimension line of one lies along one of the other's for more than a
-/// point. A line that only crosses another's, or another's text, is left to whoever placed them.
-fn clash(a: &Layout, b: &Layout) -> bool {
+/// Whether layout `a`, a new dimension's, clashes with layout `b`, both on one view: a text of one shares area with a
+/// text of the other, a dimension line of one runs along a text of the other on it or touching it, or
+/// parallel dimension lines of the two run nearer than `apart` beside each other for more than a
+/// point. An ordinate set, which has no dimension line, also clashes where a line of the other runs
+/// over one of its numbers: they all step out past it together. Any other crossing of a line or a
+/// text, and extension lines, are left to whoever placed them: stepping out seldom clears one.
+fn clash(a: &Layout, b: &Layout, apart: f64) -> bool {
     let dimension_lines = |l: &Layout| -> Vec<[Vec2; 2]> {
-        l.lines
-            .iter()
-            .filter(|(role, _)| *role == LineRole::Dimension)
-            .flat_map(|(_, line)| {
-                line.windows(2).filter_map(|w| match w {
-                    [p, q] => Some([*p, *q]),
-                    _ => None,
-                })
-            })
-            .collect()
+        l.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).flat_map(|(_, line)| segments(line)).collect()
     };
     let (a_lines, b_lines) = (dimension_lines(a), dimension_lines(b));
     let texts_meet = a.text_boxes.iter().any(|t| b.text_boxes.iter().any(|o| convex_overlap(t, o, CLASH_MM)));
-    texts_meet || a_lines.iter().any(|l| b_lines.iter().any(|o| segments_along(*l, *o, ALONG_MM, CLASH_MM)))
+    // A text box's first side is its foot, along its text.
+    let along = |l: &[Vec2; 2], t: &[Vec2; 4]| runs_on(l, t) && segments_along([t[0], t[1]], *l, apart, CLASH_MM);
+    let on_texts = |lines: &[[Vec2; 2]], texts: &[[Vec2; 4]]| lines.iter().any(|l| texts.iter().any(|t| along(l, t)));
+    let beside = a_lines.iter().any(|l| b_lines.iter().any(|o| segments_along(*l, *o, apart - CLASH_MM, CLASH_MM)));
+    let on_numbers = a_lines.is_empty() && b_lines.iter().any(|l| a.text_boxes.iter().any(|t| runs_on(l, t)));
+    texts_meet || on_texts(&a_lines, &b.text_boxes) || on_texts(&b_lines, &a.text_boxes) || beside || on_numbers
+}
+
+/// The straight pieces of `line`, each by its ends.
+pub(super) fn segments(line: &[Vec2]) -> impl Iterator<Item = [Vec2; 2]> + '_ {
+    line.windows(2).filter_map(|w| match w {
+        [p, q] => Some([*p, *q]),
+        _ => None,
+    })
+}
+
+/// Whether the piece of line `line` passes over the text box `text` or within [`TOUCH_MM`] of it.
+pub(super) fn runs_on(line: &[Vec2; 2], text: &[Vec2; 4]) -> bool {
+    convex_overlap(line, text, -TOUCH_MM)
 }
 
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {
