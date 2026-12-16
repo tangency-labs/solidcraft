@@ -8121,6 +8121,7 @@ impl Document {
             named_selections,
             home_view,
             saved_sections,
+            manufacturing_intent,
             plane_extents,
             view_frame,
             notes,
@@ -8150,6 +8151,7 @@ impl Document {
             && *named_views == other.named_views
             && *named_selections == other.named_selections
             && *saved_sections == other.saved_sections
+            && *manufacturing_intent == other.manufacturing_intent
             && *plane_extents == other.plane_extents
             && *notes == other.notes
             && *annotations == other.annotations
