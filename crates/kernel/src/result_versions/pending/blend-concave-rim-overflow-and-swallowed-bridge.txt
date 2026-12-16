@@ -1,0 +1,1 @@
+blend: concave open-rail rounds that overflow a convex rim clip their round and adjacent end-cap sheets flush to the continued wall without wrapping periodic cylinder faces, and equal-radius rounds whose ends swallow a short tangent corner-blend bridge retry with the swallowed bridge included (#33398)

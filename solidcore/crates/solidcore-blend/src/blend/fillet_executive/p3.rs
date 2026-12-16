@@ -3589,9 +3589,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if concave_crash && takes_overflow {
             concave = true;
         }
-        // whether the other blends add material (concave), when one overflows
+        // whether another blend adds material (concave) when a blend that takes material off
+        // overflows (or during a roll-over second pass, where only the cliff rim overflow at V is
+        // taken as the event's, not a keep-surface concave trim beside another concave blend)
         let mut index = 0;
-        while overflow && !concave_overflow && !rolled_overflow && !concave_crash && !concave {
+        while overflow
+            && (takes_overflow || self.roll_over_pass)
+            && !concave_overflow
+            && !rolled_overflow
+            && !concave_crash
+            && !concave
+        {
             let Some(solver) = self.solvers.get(index).copied() else {
                 break;
             };

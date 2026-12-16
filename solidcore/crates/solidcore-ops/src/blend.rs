@@ -53,8 +53,8 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, law_corner_where_it_closes, BlendRefusal, NotBlendable,
-    SetbackTooShortWhy,
+    chain_continuation, chains_among, law_corner_where_it_closes, swallowed_tangent_bridges,
+    BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -5357,6 +5357,111 @@ fn blend_on_body_inner(
                     }
                     Err(e) if e.is_cancelled() => return Err(e),
                     Ok(Err(_)) | Err(_) => {}
+                }
+            }
+            k.blend_face_log = log;
+            crate::session::note_back(note);
+        }
+    }
+    // #33398: when two picked edges of equal round radius run out tangentially into the same
+    // unpicked short bridge edge (such as a prior corner blend's bottom arc) whose chord is
+    // swallowed by the two rounds, and the first call refuses without it, retry on a copy of
+    // the untouched input with those swallowed bridge edges included at the matching radius.
+    if kind == Blend::Round
+        && corners == Corners::Filled
+        && made.is_err()
+        && !matches!(
+            made,
+            Err(Refused::Error(Error::Cancelled | Error::OutOfFuel { .. }))
+        )
+        && stopped.overflow.is_none()
+        && stopped.crossing.is_empty()
+        && back.is_empty()
+    {
+        if let Some(input) = fresh.as_ref() {
+            let log = k.blend_face_log.clone();
+            let note = crate::session::note();
+            let mut copy = brep_copy(k, input)?;
+            let copy_list = copy.edge_list().to_vec();
+            let mapped: Option<Vec<EdgeId>> = picked
+                .iter()
+                .map(|e| {
+                    input_order
+                        .iter()
+                        .position(|x| x == e)
+                        .and_then(|i| copy_list.get(i).copied())
+                })
+                .collect();
+            if let Some(mapped) = mapped {
+                let bridges =
+                    swallowed_tangent_bridges(k, &mut copy, &mapped, each, BAND_CHAIN_TANGENCY)?;
+                if !bridges.is_empty() {
+                    let mut bridged_edges = mapped;
+                    let mut bridged_sizes = each.to_vec();
+                    let mut bridged_turns: Vec<(EdgeId, EdgeEndTurns)> = bridged_edges
+                        .iter()
+                        .copied()
+                        .zip(edge_turns.iter().copied())
+                        .collect();
+                    let group = edge_turns
+                        .iter()
+                        .map(|t| t.max_turn().group)
+                        .max()
+                        .unwrap_or(0);
+                    let bridge_turn = EdgeEndTurns::uniform(EdgeTurn { turn, group });
+                    for (be, br) in bridges {
+                        bridged_edges.push(be);
+                        bridged_sizes.push(br);
+                        bridged_turns.push((be, bridge_turn));
+                    }
+                    let bridged_pass = Pass {
+                        edges: &bridged_edges,
+                        section: section(&bridged_sizes),
+                        laws: Vec::new(),
+                        setbacks: &[],
+                        earlier: &[],
+                        patches: false,
+                        overflow: None,
+                        turn,
+                        edge_turns: &bridged_turns,
+                        chamfer_corner: ChamferCorner::Mitre,
+                        roll_over: RollOverStep::No,
+                        contract,
+                        trim,
+                    };
+                    let mut bridged_stopped = Stopped::default();
+                    let retried = match pass(k, &mut copy, bridged_pass, &mut bridged_stopped) {
+                        Ok(Ok(_)) => {
+                            let proved = proved_as_given(k, input, expect, contract)?;
+                            finish(k, copy, proved)
+                        }
+                        Ok(Err(Refused::Error(
+                            e @ (Error::Cancelled | Error::OutOfFuel { .. }),
+                        ))) => Ok(Err(e)),
+                        Ok(Err(_)) => Ok(Err(Error::Exception)),
+                        Err(e) => Err(e),
+                    };
+                    match retried {
+                        Ok(Ok(built)) => {
+                            *b = built;
+                            return Ok(Ok(Blended {
+                                dropped,
+                                holes: Vec::new(),
+                                made: Vec::new(),
+                            }));
+                        }
+                        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => {
+                            k.blend_face_log = log;
+                            crate::session::note_back(note);
+                            return Ok(Err(e));
+                        }
+                        Err(e) if e.is_cancelled() => {
+                            k.blend_face_log = log;
+                            crate::session::note_back(note);
+                            return Err(e);
+                        }
+                        Ok(Err(_)) | Err(_) => {}
+                    }
                 }
             }
             k.blend_face_log = log;

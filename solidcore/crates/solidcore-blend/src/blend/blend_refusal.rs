@@ -242,6 +242,109 @@ pub fn chain_continuation(
     Ok(None)
 }
 
+/// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
+/// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
+/// (`run_on_leaves_the_part`) and the bridge's chord is no longer than `2 * r` so the two
+/// rounds swallow it (#33398).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)`; those of
+/// [`edge::blend_edgeuse`], [`runs_on_into`], and endpoint lookups.
+pub fn swallowed_tangent_bridges(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    tangency: f64,
+) -> Result<Vec<(EdgeId, f64)>> {
+    struct Arrival {
+        vertex: VertexId,
+        edge: EdgeId,
+        radius: f64,
+    }
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
+    if edges.len() != radii.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "one radius for each picked edge",
+        ));
+    }
+    let tol = b.tolerance();
+    let mut arrivals: Vec<(EdgeId, Vec<Arrival>)> = Vec::new();
+    for (&e, &r) in edges.iter().zip(radii.iter()) {
+        if !(r > 0.0 && r.is_finite()) {
+            continue;
+        }
+        let all = runs_on_into(k, b, e, tangency, false)?;
+        if all.is_empty() {
+            continue;
+        }
+        let capped = runs_on_into(k, b, e, tangency, true)?;
+        for (v, cand) in all {
+            if edges.contains(&cand) || capped.iter().any(|&(cv, cf)| cv == v && cf == cand) {
+                continue;
+            }
+            if edge::blend_edgeuse(k, b, cand)?.is_none() {
+                continue;
+            }
+            if let Some((_, list)) = arrivals.iter_mut().find(|(id, _)| *id == cand) {
+                if !list.iter().any(|a| a.vertex == v && a.edge == e) {
+                    list.push(Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    });
+                }
+            } else {
+                arrivals.push((
+                    cand,
+                    vec![Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    }],
+                ));
+            }
+        }
+    }
+    let mut bridges = Vec::new();
+    for (cand, list) in arrivals {
+        let (Some(sv), Some(ev)) = (edge::start_vertex(b, cand)?, edge::end_vertex(b, cand)?)
+        else {
+            continue;
+        };
+        if sv == ev {
+            continue;
+        }
+        let a0 = list.iter().find(|a| a.vertex == sv);
+        let a1 = list.iter().find(|a| a.vertex == ev);
+        let (Some(a0), Some(a1)) = (a0, a1) else {
+            continue;
+        };
+        if a0.edge == a1.edge || (a0.radius - a1.radius).abs() > tol {
+            continue;
+        }
+        let p0 = vertex::point(b, sv)?;
+        let p1 = vertex::point(b, ev)?;
+        let span = if let Some(curve) = edge::curve(b, cand)?.cloned() {
+            let ivl = edge::interval(b, cand)?;
+            let pm = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+            p0.distance(pm) + pm.distance(p1)
+        } else {
+            p0.distance(p1)
+        };
+        if span <= 2.0 * a0.radius + tol {
+            bridges.push((cand, a0.radius));
+        }
+    }
+    Ok(bridges)
+}
+
 /// [`BlendRefusal::RoundTooSmall`] for a circular round of `radius` on `e`, or `None` where
 /// it changes the part and the kernel builds it. Across an edge whose faces' normals turn
 /// by `turn`, a round of radius r lies `r (sec(turn / 2) - 1)` inside the sharp edge at its

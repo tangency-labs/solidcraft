@@ -1961,6 +1961,73 @@ fn takes_off(
     Ok(belongs)
 }
 
+/// Whether a single closed loop `lp` wraps a full period around a periodic direction of `surface`
+/// (winding number != 0 on a cylinder, cone, or torus). A single non-contractible loop on a
+/// periodic surface does not bound a compact face on `surface` (#33398).
+fn loop_wraps_periodic(
+    k: &Kernel,
+    surface: &Surface,
+    natural: &Extent2d,
+    lp: &[LoopCurve],
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    const SAMPLES: u32 = 16;
+    let per_u = surface.is_periodic(k, natural, SurfParamType::U)?;
+    let per_v = surface.is_periodic(k, natural, SurfParamType::V)?;
+    if !per_u && !per_v {
+        return Ok(false);
+    }
+    let u_period = natural.u_max() - natural.u_min();
+    let v_period = natural.v_max() - natural.v_min();
+    let wrap = |mut d: f64, period: f64| -> f64 {
+        if period > 0.0 && period.is_finite() {
+            d -= (d / period).round() * period;
+        }
+        d
+    };
+    let mut total_u = 0.0_f64;
+    let mut total_v = 0.0_f64;
+    let mut prev_uv: Option<Point2> = None;
+    let mut first_uv: Option<Point2> = None;
+    for lc in lp {
+        let ivl = lc.curve.natural_interval();
+        let rev = lc.orient != OrientType::Same;
+        for s in 0..=SAMPLES {
+            let frac = f64::from(s) / f64::from(SAMPLES);
+            let t = ivl.evaluate(if rev { 1.0 - frac } else { frac });
+            let pt = lc.curve.evaluate_point(k, t)?;
+            let dropped =
+                surface.drop_point::<NoObject>(k, pt, natural, &DropPointOptions::default())?;
+            if !dropped.success {
+                return Ok(false);
+            }
+            let uv = dropped.result_uv;
+            if let Some(p_uv) = prev_uv {
+                if per_u {
+                    total_u += wrap(uv.x - p_uv.x, u_period);
+                }
+                if per_v {
+                    total_v += wrap(uv.y - p_uv.y, v_period);
+                }
+            } else {
+                first_uv = Some(uv);
+            }
+            prev_uv = Some(uv);
+        }
+    }
+    if let (Some(f_uv), Some(l_uv)) = (first_uv, prev_uv) {
+        if per_u {
+            total_u += wrap(f_uv.x - l_uv.x, u_period);
+        }
+        if per_v {
+            total_v += wrap(f_uv.y - l_uv.y, v_period);
+        }
+    }
+    let wraps_u = per_u && u_period > 0.0 && total_u.abs() > 0.5 * u_period;
+    let wraps_v = per_v && v_period > 0.0 && total_v.abs() > 0.5 * v_period;
+    Ok(wraps_u || wraps_v)
+}
+
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
 /// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
@@ -1982,10 +2049,25 @@ fn takes_off_on_surface(
     blended: &[EdgeId],
     fills_void: bool,
 ) -> Result<Option<bool>> {
+    if loop_wraps_periodic(k, surface, natural, &ext.lp)? {
+        return Ok(None);
+    }
     let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
         return Ok(None);
     };
-    let &(r, rev) = chain.first().ok_or_else(|| null_defect(CHAIN_RUNS))?;
+    // Probe the chain's longest run so a short end-cap closing edge does not mask the main
+    // fillet crease when judging which side of the chain faces the blended edge (#33398).
+    let mut best: Option<(f64, usize, bool)> = None;
+    for &(idx, rv) in chain {
+        let run = runs.get(idx).ok_or_else(|| null_defect(CHAIN_RUNS))?;
+        let chord = run.ends[0].distance(run.ends[1]);
+        if best.is_none_or(|(len, _, _)| chord > len) {
+            best = Some((chord, idx, rv));
+        }
+    }
+    let Some((_, r, rev)) = best else {
+        return Err(null_defect(CHAIN_RUNS));
+    };
     let mid_run = runs.get(r).ok_or_else(|| null_defect(CHAIN_RUNS))?;
     let ivl = mid_run.curve.natural_interval();
     let d = mid_run
