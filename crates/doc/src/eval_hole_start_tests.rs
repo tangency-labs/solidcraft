@@ -590,8 +590,10 @@ fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
         // normals, whereas the exact closest point (5, 0, 10) always has normal X.
         let near = faces_near(&state, p, 5.0, &[]);
         assert_eq!(near.len(), 1);
-        assert_eq!(near[0].0, 5.0);
-        assert_eq!(near[0].3, Vec3::X);
+        // Both are worked out in floating point at sizes of about 20: 1e-12 is far above their
+        // rounding and far below the tilt of a display facet (about 0.6 rad at chord 1).
+        assert!((near[0].0 - 5.0).abs() < 1e-12, "{}", near[0].0);
+        assert!(near[0].3.dist(Vec3::X) < 1e-12, "{:?}", near[0].3);
         let b = &state.bodies[0];
         // Analytically sqrt(5² + 0²) - 5 = 0. The closest-point surface
         // evaluation and subtraction are floating point, so bit-exact zero is
@@ -603,6 +605,6 @@ fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
         // Starting on the top cap, the ray passes that cap and reaches the bottom
         // exactly 20 below it, even when solid ray firing refuses the boundary start.
         let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
-        assert_eq!(hit.0, 20.0);
+        assert!((hit.0 - 20.0).abs() < 1e-12, "{}", hit.0);
     }
 }
