@@ -1673,6 +1673,12 @@ impl SolveApp {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
             }
+            if !is_read_only_call(&job.req.method, &job.req.params)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, self.docs.current_tab(), job.req.chat_turn.as_ref())
+            {
+                let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
+                return;
+            }
             let mut stale_revision = None;
             let mut plugin_refusal = None;
             let result = if self.file_load_holds()
