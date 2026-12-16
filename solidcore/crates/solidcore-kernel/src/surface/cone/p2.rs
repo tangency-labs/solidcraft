@@ -166,12 +166,22 @@ fn linear_iso_param(s: &BSplineSurface) -> SurfParamType {
 
 /// `pIsoCrv->IsArc(5, dScaledZero, ..)` of a plain B-spline iso curve.
 fn iso_arc(k: &Kernel, curve: &BSplineCurve, scaled_zero: f64) -> Result<Option<IsoArc>> {
+    iso_arc_within(k, curve, scaled_zero, scaled_zero)
+}
+
+/// Like [`iso_arc`], checking degeneracy at `degen_tol` while fitting the arc within `fit_tol`.
+fn iso_arc_within(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    degen_tol: f64,
+    fit_tol: f64,
+) -> Result<Option<IsoArc>> {
     let arc = crate::curve::curve::p5::is_arc_base(
         k,
         curve,
-        |c, tol| c.is_degenerate(k, tol, None),
+        |c, _| c.is_degenerate(k, degen_tol, None),
         5,
-        scaled_zero,
+        fit_tol,
     )?;
     Ok(arc.map(|(frame, radius, start_ang, end_ang)| IsoArc {
         frame,
@@ -565,19 +575,32 @@ fn end_circles(
         Err(e) => return Ok(EndCircles::IsoFailed(e)),
     };
 
-    // classify IsoparamCurves
-    let top_degenerate = top_iso.is_degenerate(k, scaled_zero, None)?;
-    let bot_degenerate = bot_iso.is_degenerate(k, scaled_zero, None)?;
+    // Classify IsoparamCurves. Use the unscaled `EFF_ZERO` floor (`scaled_zero /
+    // ANALYTIC_TOL_SCALE`) for degeneracy so a real small-radius end circle far from the
+    // origin is not collapsed into a zero-radius cone apex while keeping `scaled_zero` as the
+    // arc fit tolerance.
+    let degen_tol = scaled_zero / ANALYTIC_TOL_SCALE;
+    let mut top_degenerate = top_iso.is_degenerate(k, degen_tol, None)?;
+    let mut bot_degenerate = bot_iso.is_degenerate(k, degen_tol, None)?;
     let top_arc = if top_degenerate {
         None
     } else {
-        iso_arc(k, &top_iso, scaled_zero)?
+        iso_arc_within(k, &top_iso, degen_tol, scaled_zero)?
     };
     let bot_arc = if bot_degenerate {
         None
     } else {
-        iso_arc(k, &bot_iso, scaled_zero)?
+        iso_arc_within(k, &bot_iso, degen_tol, scaled_zero)?
     };
+    // If an end iso curve sits in the narrow window between `degen_tol` and `scaled_zero`
+    // and is too small to fit as an arc, keep treating it as a degenerate apex as before so
+    // the tighter floor only adds tiny-circle recognitions and loses none.
+    if !top_degenerate && top_arc.is_none() {
+        top_degenerate = top_iso.is_degenerate(k, scaled_zero, None)?;
+    }
+    if !bot_degenerate && bot_arc.is_none() {
+        bot_degenerate = bot_iso.is_degenerate(k, scaled_zero, None)?;
+    }
 
     //  2 Arcs                       = were good, continue
     //  1 Arc and a degenerate curve = cone has a vertex, set zero radius arc parameters
@@ -4613,5 +4636,53 @@ mod tests {
             valid && failed.is_empty(),
             "cone assert_valid failed: {failed:?}"
         );
+    }
+
+    /// A near-apex cone whose end radius sits in the window between `scaled_zero / 100`
+    /// and `scaled_zero` (too small to fit as an arc, yet longer than the tighter
+    /// degeneracy tolerance) must still be recognised as an apex cone, while a real tiny
+    /// end circle far from the origin keeps its nonzero radius.
+    #[test]
+    fn near_apex_cone_within_scaled_zero_stays_recognised() {
+        let k = Kernel::default();
+        let pos = Axis2Placement::IDENTITY;
+        for t in [0.0, 3e-13, 3e-12, 3e-11] {
+            let top_tiny = Cone::create_canonical(&k, &pos, 2.0, t, 3.0, false, false).unwrap();
+            let got = Cone::is_nurb_surface_cone(&k, top_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with top radius {t:e} must be recognised"));
+            assert!(
+                (got.bot_radius() - 2.0).abs() < 1e-6 && got.top_radius() <= 1e-9,
+                "top t={t:e}: bot={} top={}",
+                got.bot_radius(),
+                got.top_radius()
+            );
+
+            let bot_tiny = Cone::create_canonical(&k, &pos, t, 2.0, 3.0, false, false).unwrap();
+            let got_bot = Cone::is_nurb_surface_cone(&k, bot_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with bot radius {t:e} must be recognised"));
+            assert!(
+                (got_bot.top_radius() - 2.0).abs() < 1e-6 && got_bot.bot_radius() <= 1e-9,
+                "bot t={t:e}: bot={} top={}",
+                got_bot.bot_radius(),
+                got_bot.top_radius()
+            );
+        }
+
+        // A real tiny-tip cone far from the origin whose tip radius sits below `scaled_zero`
+        // (|y| = 400_000 -> scaled_zero ~ 8e-5, r_top = 2e-5) must never be collapsed into a
+        // zero-radius apex cone.
+        let far_pos = Axis2Placement::new(Point3::new(0.0, 400_000.0, 0.0), Vec3::X, Vec3::Y);
+        let far = Cone::create_canonical(&k, &far_pos, 15.0, 2e-5, 20.0, false, false).unwrap();
+        if let Some(got_far) = Cone::is_nurb_surface_cone(&k, far.rev().base(), 1.0).unwrap() {
+            assert!(
+                (got_far.bot_radius() - 15.0).abs() < 1e-6
+                    && (got_far.top_radius() - 2e-5).abs() < 1e-9,
+                "far cone must keep its tip radius, not collapse to an apex: bot={} top={}",
+                got_far.bot_radius(),
+                got_far.top_radius()
+            );
+        }
     }
 }
