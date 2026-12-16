@@ -11967,7 +11967,9 @@ fn invalid_component_pattern_reports_transform_reason() {
     let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
     let id = pattern["feature"].as_u64().unwrap();
     let feature = Arc::make_mut(&mut s.doc).features.iter_mut().find(|f| f.id == id).unwrap();
-    if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } = &mut feature.kind {
+    if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } =
+        &mut feature.kind
+    {
         *distance1 = solidcraft_doc::PatternDistance::CountExtent;
         *extent1 = Some("0 mm".into());
     } else {
