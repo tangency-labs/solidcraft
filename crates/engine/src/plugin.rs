@@ -1341,8 +1341,10 @@ impl PluginHost for SolidCraftHost {
             }
             _ => (Default::default(), None),
         };
-        // A file or design command may bring in links, and the folders of each are remembered.
-        let brings_links = matches!(group, Some("file" | "doc"));
+        // Only retained designs need scopes for later app reads. Preview links live in the
+        // disposable scratch design; remembering them would consume the permanent table
+        // and could replace the scope of a link already present in a live design.
+        let brings_links = !self.session.plugin_state.preview && matches!(group, Some("file" | "doc"));
         if brings_links && link_scopes_full() {
             return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
         }

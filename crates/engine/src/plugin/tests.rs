@@ -8981,7 +8981,9 @@ fn preview_imports_catalogue_parts_without_file_write_authority() {
     let bytes = std::fs::read(&part).unwrap();
     host.begin_transaction().unwrap();
     let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
-    assert!(inserted["component"].as_u64().is_some());
+    let component = inserted["component"].as_u64().unwrap();
+    let link = host.transaction.as_ref().unwrap().doc.links[&component].path.clone();
+    assert!(link_read_scope(&link).is_none(), "a disposable preview does not consume a permanent link scope");
     assert!(host.run_command("component.insert_design", &json!({"path":outside})).is_err());
     for command in ["file.save", "doc.open", "file.export_step", "file.new"] {
         let error = host.run_command(command, &json!({"path":library.join("written.sc")})).unwrap_err();
@@ -8994,6 +8996,19 @@ fn preview_imports_catalogue_parts_without_file_write_authority() {
     assert!(live.undo.is_empty());
     assert!(!library.join("written.sc").exists());
     assert_eq!(std::fs::read(&part).unwrap(), bytes);
+
+    // Acceptance records the scope; a later preview of the same path must not replace it
+    // with its read-only scope. The accepted grant here allows both reading and writing.
+    host.session.plugin_state.preview = false;
+    host.begin_transaction().unwrap();
+    host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.commit_transaction().unwrap();
+    assert!(link_read_scope(&link).unwrap().check_write(&link).is_ok());
+    host.session.plugin_state.preview = true;
+    host.begin_transaction().unwrap();
+    host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.rollback_transaction().unwrap();
+    assert!(link_read_scope(&link).unwrap().check_write(&link).is_ok(), "preview preserves the retained scope");
 
     // Approval remains mandatory even for an input reader in preview.
     host.groups.clear();
