@@ -8,11 +8,19 @@ use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fi
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::{Model, ModelBody, ModelState};
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The record face of `b` that is a plane square to `n` through `p`.
+fn face_at(b: &solidcraft_kernel::Body, n: [f64; 3], p: [f64; 3]) -> usize {
+    (0..b.face_count())
+        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
 
 /// The design of `features`, evaluated.
 fn evaluated(features: Vec<Value>) -> Model {
@@ -893,4 +901,59 @@ fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
     assert!(model.rename_feature(&renamed, 4), "followed without evaluating");
     assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
     assert!(gap_told(&model), "after the rename");
+}
+
+/// CodeRabbit on #29090: a spot picked on its lower sheet alone finds the tilted upper sheet
+/// itself, and tells its tilt by that sheet's name. Renamed, the sheet is no part the weld picks,
+/// so its beads are kept; its notices name the sheet by its new name, not the old.
+#[test]
+fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
+    use crate::weld_build::WeldNotice;
+    use cad_values::Vec3;
+    use std::sync::Arc;
+    let sheet = |z: f64, t: f64| solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, z), Vec3::new(20.0, 20.0, z + t)).unwrap();
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let pick = WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0; 3]),
+        body: Some("lower".into()),
+        index: Some(under),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let s = saved(WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".into(), 5.0)].into_iter().collect(),
+        picks: [("point".into(), vec![pick])].into_iter().collect(),
+        spot_look: "marks_pin".into(),
+        ..WeldSettings::default()
+    });
+    let doc = crate::Document {
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        ..crate::Document::default()
+    };
+    let state = |upper: &str| {
+        let mut st = ModelState::default();
+        st.bodies = vec![ModelBody::new("lower".into(), lower.clone(), 1), ModelBody::new(upper.into(), tilted.clone(), 2)];
+        Arc::new(st)
+    };
+    let named = |beads: &crate::weld_beads::Beads, base: &Arc<ModelState>| -> Vec<String> {
+        let notices = beads.notices_on(base, 7).unwrap_or_default();
+        notices.iter().filter_map(|n| if let WeldNotice::FitUp { part, .. } = n { Some(part.clone()) } else { None }).collect()
+    };
+    let mut beads = crate::weld_beads::Beads::default();
+    let first = state("upper");
+    beads.lay(&doc, &first);
+    assert_eq!(named(&beads, &first), ["upper", "upper"]);
+    let renamed = state("top");
+    beads.lay(&doc, &renamed);
+    assert_eq!(named(&beads, &renamed), ["top", "top"]);
 }
