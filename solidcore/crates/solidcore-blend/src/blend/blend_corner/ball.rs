@@ -554,14 +554,26 @@ fn spherical_offsets_meet(
     if !proved {
         return Ok(false);
     }
+    Ok(rest
+        .iter()
+        .all(|offset| sphere_offset_contains_root(offset, vertex, root, half, tol)))
+}
+
+/// Bound the gap using the local position of the sphere centre, so translating the part
+/// does not widen the root box in world coordinates before subtracting the centre.
+fn sphere_offset_contains_root(
+    sphere: &BlendQuadric,
+    origin: Point3,
+    root: [f64; 3],
+    half: f64,
+    tol: f64,
+) -> bool {
     let [x, y, z] = root.map(|value| Ivl::from(value) + Ivl::new(-half, half));
-    Ok(rest.iter().all(|offset| {
-        let dx = x + Ivl::from(vertex.x) - Ivl::from(offset.point.x);
-        let dy = y + Ivl::from(vertex.y) - Ivl::from(offset.point.y);
-        let dz = z + Ivl::from(vertex.z) - Ivl::from(offset.point.z);
-        let gap = (dx.square() + dy.square() + dz.square()).sqrt() - Ivl::from(offset.radius);
-        gap.lo >= -tol && gap.hi <= tol
-    }))
+    let dx = Ivl::from(origin.x) - Ivl::from(sphere.point.x) + x;
+    let dy = Ivl::from(origin.y) - Ivl::from(sphere.point.y) + y;
+    let dz = Ivl::from(origin.z) - Ivl::from(sphere.point.z) + z;
+    let gap = (dx.square() + dy.square() + dz.square()).sqrt() - Ivl::from(sphere.radius);
+    gap.lo >= -tol && gap.hi <= tol
 }
 
 /// `SmBlendCorner::ClassifyBall` (the fork's 79d4763, a6243fa, 7048946, 278bf77): whether
@@ -1853,6 +1865,33 @@ mod tests {
         assert!(fan_centre(&equal_sides(116.0_f64.to_radians())).is_some());
         let turned = equal_sides(116.0_f64.to_radians());
         assert!(fan_centre(&[turned[2], turned[1], turned[0]]).is_some());
+    }
+
+    #[test]
+    fn sphere_offset_gap_is_bounded_in_local_coordinates() {
+        for translation in [0.0, 1e12] {
+            let sphere = BlendQuadric {
+                kind: QuadricKind::Sphere,
+                point: Point3::new(translation, translation, 0.0),
+                radius: 5.0,
+                ..BlendQuadric::default()
+            };
+            let origin = Point3::new(translation + 2.75, translation + 3.75, 0.0);
+            assert!(sphere_offset_contains_root(
+                &sphere,
+                origin,
+                [0.25, 0.25, 0.0],
+                1e-10,
+                1e-8,
+            ));
+            assert!(!sphere_offset_contains_root(
+                &sphere,
+                origin,
+                [0.25, 0.25, f64::NAN],
+                1e-10,
+                1e-8,
+            ));
+        }
     }
 
     /// The octant of the unit sphere (contacts +x, +y, +z, pole at +x): every net point's
