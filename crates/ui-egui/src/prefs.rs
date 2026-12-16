@@ -2063,6 +2063,8 @@ pub struct Snapshot {
     toolbar: serde_json::Value,
     favourites: Vec<String>,
     profile: Option<String>,
+    /// Active design `(uid, doc.units)` when the dialog opened or last applied, even while blank.
+    design_units: (u64, String),
 }
 
 impl Snapshot {
@@ -2092,6 +2094,7 @@ impl Snapshot {
             toolbar: app.toolbar_custom.prefs(),
             favourites: app.sbox.pinned.clone(),
             profile: app.settings_profiles.active.clone(),
+            design_units: (app.session.uid, app.session.doc.units.clone()),
         }
     }
     /// Restore ordinary preferences after the panel transaction has succeeded.
@@ -2100,7 +2103,8 @@ impl Snapshot {
             save_graphics_backend(app, &self.prefs.graphics_backend)?;
         }
         let graphics = (app.preferences.msaa, app.preferences.window_system.clone(), app.preferences.graphics_adapter.clone());
-        let units_changed = app.preferences.default_units != self.prefs.default_units;
+        let picked_units = app.preferences.default_units.clone();
+        let units_changed = picked_units != self.prefs.default_units;
         // Update bookkeeping isn't a setting: a check that finished while the dialog was open stays.
         let update = std::mem::take(&mut app.preferences.update);
         let stand_up_answers = std::mem::take(&mut app.preferences.stand_up_answers);
@@ -2148,7 +2152,19 @@ impl Snapshot {
                 }
             }
         } else if units_changed && crate::documents::active_is_blank(app) {
-            apply_new_design(app);
+            if app.session.uid == self.design_units.0 {
+                apply_new_design_units(app, &self.design_units.1);
+            } else {
+                apply_new_design(app);
+            }
+        } else if units_changed
+            && app.session.uid == self.design_units.0
+            && app.session.doc.units == picked_units
+            && app.session.doc.units != self.design_units.1
+        {
+            // The design was blank when it took the units picked here, and has content since. Units
+            // set elsewhere meanwhile (Manage > Design > Units) stay.
+            let _ = app.run("document.units", serde_json::json!({ "units": self.design_units.1 }));
         }
         app.ui.dark = self.dark;
         app.ui.layout = self.layout;
@@ -2200,6 +2216,7 @@ impl Snapshot {
             toolbar,
             favourites,
             profile,
+            design_units: _,
         } = self;
         // Update bookkeeping isn't a setting and Cancel keeps it (`restore_other_preferences`), so it isn't a change.
         let same_prefs = {
@@ -2739,7 +2756,9 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
         return;
     }
     let uid = app.session.uid;
-    let before_units = app.session.doc.units.clone();
+    let current_units = app.session.doc.units.clone();
+    let opening_units = app.prefs_window.shell.snapshot().filter(|s| s.design_units.0 == uid).map(|s| s.design_units.1.clone());
+    let before_units = opening_units.unwrap_or_else(|| current_units.clone());
     let undo_before = app.session.undo.len();
     let dialog_open = app.prefs_window.shell.open;
     let coalesce = dialog_open
@@ -2755,7 +2774,13 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
             }
             let same_visit = app.prefs_window.units_visit.as_ref().is_some_and(|visit| visit.uid == uid);
             if !same_visit {
-                app.prefs_window.units_visit = Some(UnitsVisit { uid, original_units: before_units, last_step: None, can_undo_revert: true });
+                app.prefs_window.units_visit = Some(UnitsVisit {
+                    uid,
+                    original_units: before_units.clone(),
+                    last_step: None,
+                    // Only safe to revert via undo if no silent blank-design change preceded this visit.
+                    can_undo_revert: current_units == before_units,
+                });
             } else if !coalesce && let Some(visit) = app.prefs_window.units_visit.as_mut() {
                 visit.can_undo_revert = false;
             }
@@ -7179,6 +7204,39 @@ mod tests {
         super::control(&mut app, &json!({"button": "cancel"})).unwrap();
         assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("cm", "cm"));
         assert_eq!(app.session.doc.features.len(), features_with_box, "unrelated edit stays intact on Cancel");
+    }
+
+    #[test]
+    fn blank_design_unit_change_then_content_restores_opening_units_on_cancel() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "mm"));
+
+        // Blank design: selecting "in" applies silently, then adding content + selecting "cm" + Cancel
+        // must restore the opening "mm" units while preserving the added content.
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "in"})).unwrap();
+        assert_eq!(app.session.doc.units, "in");
+        assert!(app.session.undo.is_empty(), "blank pick adds no undo entry");
+        assert!(!app.session.is_dirty(), "blank pick sets no dirty flag");
+
+        app.run("solid.box", json!({"length": 10, "width": 5, "height": 2})).unwrap();
+        let features_with_box = app.session.doc.features.len();
+        super::set(&mut app, &json!({"default_units": "cm"})).unwrap();
+        assert_eq!(app.session.doc.units, "cm");
+
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "mm"));
+        assert_eq!(app.session.doc.features.len(), features_with_box, "added content stays intact on Cancel");
+
+        // Same opening blank change followed by content and immediate Cancel (no second unit pick).
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "in"})).unwrap();
+        app.run("solid.box", json!({"length": 6, "width": 4, "height": 2})).unwrap();
+        let features_second = app.session.doc.features.len();
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "mm"));
+        assert_eq!(app.session.doc.features.len(), features_second);
     }
 
     /// What Preferences says of the 3D mouse before one is confirmed: a reachable reader that has sent
