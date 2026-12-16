@@ -363,8 +363,8 @@ const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitr
 /// A failure `e` of the step `stage` of the joined construction as
 /// [`OffsetFailure::SheetNotJoined`]: the step, the kind of `e`, what it found (a defect's own
 /// words, else the operation `e` came from) and, given the `source` its entities name (S2's),
-/// where, best-effort. `e` is kept as its cause, so its class (a defect stays one) and its
-/// status are `e`'s. Work given up (a cancellation, a spent work budget, an unported call:
+/// where, best-effort. `e` is kept as its cause, so its class is `e`'s (a defect stays one);
+/// its status is the reason's own (offset routines read no status, RFC 0024). Work given up (a cancellation, a spent work budget, an unported call:
 /// [`SolidError::is_unported_or_cancelled`]) stays as it is, as every fallback leaves it. So
 /// does a refusal of the input: from S2 (`source` given) any offset failure that is not a
 /// defect (a face that folds, ...); after it, whose entities are the arrangement's, only the
@@ -396,7 +396,6 @@ fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> Soli
         Some(OffsetFailure::Defect { why }) => *why,
         _ => e.operation(),
     };
-    let status = e.sm_status().unwrap_or(SM_ERR);
     Failure::new(
         OP,
         OffsetFailure::SheetNotJoined {
@@ -408,7 +407,7 @@ fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> Soli
             unextended: None,
         },
     )
-    .with_status(status)
+    .with_status(SM_ERR)
     .caused_by(e)
     .into_error()
 }

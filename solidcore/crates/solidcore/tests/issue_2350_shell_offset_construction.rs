@@ -7632,8 +7632,8 @@ fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
 }
 
 /// A step of the joined construction that fails as the kernel's fault is not joined with that
-/// failure kept as its cause, whose class and status it takes: the block 100 × 60 × 20 moved
-/// in by 10, where a mitre line collapses in S2 (a defect).
+/// failure kept as its cause, whose class it takes: the block 100 × 60 × 20 moved in by 10,
+/// where a mitre line collapses in S2 (a defect).
 #[test]
 fn s6_sheet_not_joined_keeps_the_failed_steps_error_as_its_cause() {
     use solidcore::math::Point3;
@@ -7657,7 +7657,6 @@ fn s6_sheet_not_joined_keeps_the_failed_steps_error_as_its_cause() {
     );
     assert_eq!(*kind, inner.kind(), "{e:?}");
     assert!(e.is_defect(), "{e:?}");
-    assert_eq!(e.sm_status(), inner.sm_status(), "{e:?}");
 }
 
 /// A face whose neighbours' mitres meet past every edge of it is trimmed away whole, though
