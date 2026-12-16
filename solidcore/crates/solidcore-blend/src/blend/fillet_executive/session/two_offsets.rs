@@ -1220,6 +1220,10 @@ impl FilletSession<'_> {
                 let tol = 0.5 * target.tolerance();
                 let mut low = f64::INFINITY;
                 let mut high = f64::NEG_INFINITY;
+                // a wedge the size has no offsets at (the faces tangent, or folded flat): the
+                // chain runs out into a tangent end, where no setback can be held (its offsets
+                // grow without bound there), so it keeps its one offset and runs out as before
+                let mut runs_out = false;
                 for &other in &on_chain {
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
@@ -1229,6 +1233,8 @@ impl FilletSession<'_> {
                             {
                                 low = low.min(r);
                                 high = high.max(r);
+                            } else {
+                                runs_out = true;
                             }
                         }
                         continue;
@@ -1242,10 +1248,12 @@ impl FilletSession<'_> {
                         {
                             low = low.min(r);
                             high = high.max(r);
+                        } else {
+                            runs_out = true;
                         }
                     }
                 }
-                if low.is_finite() && high.is_finite() && high - low > tol {
+                if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
                     varying_chain = true;
                     wedge = wedges
                         .get(index)
