@@ -1182,8 +1182,8 @@ impl Cone {
                 // planar line (a record read with `planar_generator` off), for which the
                 // closed form answers `None`: each surface on its own, as upstream. The
                 // sweep and the face domains below still decide whether a line is kept.
-                let zero = EFF_ZERO * (1.0 + line_point.max_dimension())
-                    + crate::nurbs::math::gamma(64) * k.origin_shift_scale();
+                let zero =
+                    EFF_ZERO * (1.0 + line_point.max_dimension()) + shifted_origin_rounding(k);
                 let invert = |cone: &Self, point: Point3| -> Result<Option<ConeStepInversion>> {
                     let built_on = if on_both {
                         cone.step_parameters_built_on(k, point, zero)?
@@ -1310,6 +1310,20 @@ impl Cone {
         }
         Ok(false)
     }
+}
+
+/// World-coordinate rounding allowance when a boolean shifted far-from-origin operands back
+/// near the origin (`TemporaryBrepTransform::shift_scale`):
+///
+/// Each cylinder carries world-scale quantization from rigid placement (`3` mul + `2` add +
+/// `1` translate = `6` flops per coordinate) and the boolean's origin shift (`1` sub per
+/// coordinate, `7` flops per coordinate; rounded to `8` including projection onto the common
+/// plane). Both the axis origin and the generator endpoint carry this error (`2` points per
+/// cylinder, Euclidean norm factor `sqrt(3) < 2`), and the tangent contact midpoint combines
+/// two cylinders (`0.5 * (e_1 + e_2) + e_r`, at most `2 * sqrt(3) * gamma(8) * S < gamma(32) * S`
+/// for `S = k.origin_shift_scale()`). Zero when no origin shift is active.
+fn shifted_origin_rounding(k: &Kernel) -> f64 {
+    crate::nurbs::math::gamma(32) * k.origin_shift_scale()
 }
 
 /// Not upstream: the walls of two cones with parallel axes, one of them not a cylinder, that
@@ -1455,8 +1469,7 @@ fn parallel_walls_in_contact(
     };
     // Both walls must hold the touch: its heights are the faces' own, so only where it lies
     // round each axis is left to decide, to the tolerance the heights were matched with.
-    let zero = EFF_ZERO * (1.0 + test_point.max_dimension())
-        + crate::nurbs::math::gamma(64) * k.origin_shift_scale();
+    let zero = EFF_ZERO * (1.0 + test_point.max_dimension()) + shifted_origin_rounding(k);
     let (Some(inv), Some(other_inv)) = (
         intersection_inversion(cone, k, test_point, zero)?,
         intersection_inversion(other, k, test_point, zero)?,
