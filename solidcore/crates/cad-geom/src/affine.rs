@@ -171,6 +171,26 @@ pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     vector::length_and_unit(axis).map(|(_, v)| v)
 }
 
+/// The cosine of the angle between directions `a` and `b` ([`vector::direction_cosine`]), each
+/// longer than 1e-9.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vector::direction_cosine(a, b, 1e-9)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`].
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
+/// direction of no length, or one with numbers that are not finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
+}
+
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
 #[must_use]
 pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
