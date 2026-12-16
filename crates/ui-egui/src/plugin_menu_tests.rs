@@ -6157,17 +6157,19 @@ fn entry_number_slider_commits_only_on_release() {
     let ctx = crate::fonts::test_context();
     let (field, _) =
         field("randomness", &json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}), true).unwrap();
-    let mut value = 20.0;
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    let mut input = Input::Number(20.0);
     let mut commits = 0;
     let mut frame = |events: Vec<egui::Event>| {
         let mut rect = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
-            let (response, changed) = form_fields::number_slider(ui, &field.key, &field.label, &field.kind, &mut value, 0.0, 100.0);
-            rect = response.rect;
+            let (_, changed, _) = form_fields::field_row(&app, ui, &plugin, &field, &mut input);
+            rect = crate::scenario::rect_of("dialog:committed_slider").expect("shared slider renderer");
             commits += usize::from(changed);
         });
         output.textures_delta.clear();
-        (rect, value, commits)
+        (rect, match input { Input::Number(value) => value, _ => panic!("slider input") }, commits)
     };
     let (rect, _, _) = frame(vec![]);
     let start = egui::pos2(rect.left() + 20.0, rect.center().y);

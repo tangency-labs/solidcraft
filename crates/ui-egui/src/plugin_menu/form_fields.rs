@@ -2,7 +2,7 @@
 use super::{Field, Input, Kind, Listed, stored_input};
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, desktop_fields};
-use crate::tool_form::{Accessory, Field as Row, Numeric, register_choice_image};
+use crate::tool_form::{Accessory, Control, Field as Row, Numeric, register_choice_image};
 
 /// Register decoded package artwork on the desktop before presenting its semantic resource IDs.
 fn images(ui: &egui::Ui, plugin: &Listed, field: &Field) -> Vec<Option<String>> {
@@ -45,26 +45,6 @@ pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, fiel
     if !field.visible {
         return (false, false, None);
     }
-    if let Some((lo, hi)) = field.slider {
-        let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
-        let changed = ui
-            .add_enabled_ui(field.enabled, |ui| match &mut *input {
-                Input::Number(value) => Some(number_slider(ui, &field.key, &label, &field.kind, value, lo, hi).1),
-                Input::Typed(text) if text.trim().is_empty() => {
-                    let mut value = lo;
-                    let (_, changed) = number_slider(ui, &field.key, &label, &field.kind, &mut value, lo, hi);
-                    if changed {
-                        *input = Input::Number(value);
-                    }
-                    Some(changed)
-                }
-                _ => None,
-            })
-            .inner;
-        if let Some(changed) = changed {
-            return (false, changed, None);
-        }
-    }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
 }
@@ -94,6 +74,38 @@ pub(super) fn describe_field(
             *input = parsed;
         }
         return (false, changed, None);
+    }
+    if let Some((lo, hi)) = field.slider {
+        let mut changed = false;
+        let step = match &field.kind {
+            Kind::Number { step, .. } => *step,
+            _ => None,
+        };
+        match input {
+            Input::Number(value) => {
+                show(
+                    host,
+                    &target,
+                    field,
+                    Row::control(&id, Control::CommittedSlider { label: &label, value, range: lo..=hi, step, changed: &mut changed }),
+                );
+                return (false, changed, None);
+            }
+            Input::Typed(text) if text.trim().is_empty() => {
+                let mut value = lo;
+                show(
+                    host,
+                    &target,
+                    field,
+                    Row::control(&id, Control::CommittedSlider { label: &label, value: &mut value, range: lo..=hi, step, changed: &mut changed }),
+                );
+                if changed {
+                    *input = Input::Number(value);
+                }
+                return (false, changed, None);
+            }
+            _ => {}
+        }
     }
     let mut browse = false;
     let mut highlighted = None;
@@ -278,25 +290,4 @@ pub(super) fn describe_field(
         _ => false,
     };
     (browse, edited, highlighted)
-}
-
-/// Retain an uncommitted drag while the entry preview continues to see the old input.
-pub(super) fn number_slider(ui: &mut egui::Ui, key: &str, label: &str, kind: &Kind, value: &mut f64, lo: f64, hi: f64) -> (egui::Response, bool) {
-    let id = ui.scope_id().with(("plugin_slider", key));
-    let mut draft = ui.ctx().data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(*value);
-    ui.label(label);
-    let step = match kind {
-        Kind::Number { step, .. } => *step,
-        _ => None,
-    };
-    let response = crate::ui_kit::slider(ui, &mut draft, lo..=hi, crate::ui_kit::Slider { step, ..Default::default() });
-    let mut changed = false;
-    if response.dragged() || response.is_pointer_button_down_on() {
-        ui.ctx().data_mut(|data| data.insert_temp(id, draft));
-    } else if response.drag_stopped() || response.changed() {
-        ui.ctx().data_mut(|data| data.remove::<f64>(id));
-        changed = *value != draft;
-        *value = draft;
-    }
-    (response, changed)
 }

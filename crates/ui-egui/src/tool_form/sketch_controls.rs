@@ -154,6 +154,23 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             });
         }
+        Control::CommittedSlider { label, value, range, step, changed } => {
+            let id = ui.scope_id().with("committed_slider");
+            let mut draft = ui.ctx().data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(*value);
+            ui_kit::row(ui, label, |ui| {
+                let response = ui_kit::slider(ui, &mut draft, range, ui_kit::Slider { step, ..Default::default() });
+                crate::scenario::publish_rect("dialog:committed_slider", response.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                *changed = false;
+                if response.dragged() || response.is_pointer_button_down_on() {
+                    ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                } else if response.drag_stopped() || response.changed() {
+                    ui.ctx().data_mut(|data| data.remove::<f64>(id));
+                    *changed = *value != draft;
+                    *value = draft;
+                }
+            });
+        }
         Control::Slider { label, value, range, logarithmic, format, changed } => {
             ui_kit::row(ui, label, |ui| {
                 let response = ui_kit::slider(ui, value, range, ui_kit::Slider { format, logarithmic, ..Default::default() });
