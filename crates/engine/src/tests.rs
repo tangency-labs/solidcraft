@@ -11536,7 +11536,9 @@ fn deferred_mixed_param_edit_delete_evaluates_once_and_matches_step_by_step() {
         r.unwrap_or_else(|e| panic!("coalesced step {i} ({cmd}) failed: {e}"));
     }
     let coalesced_evals = coalesced.evaluation_count() - evals_before;
-    assert_eq!(coalesced_evals, 1, "12 mixed edits must evaluate once, got {coalesced_evals}");
+    // The 3 mid-run `timeline.delete` steps flush pending edits before pinning body names, plus
+    // the final evaluation: 4 rebuilds instead of 12.
+    assert_eq!(coalesced_evals, 4, "12 mixed edits with 3 mid-run deletes must evaluate 4 times, got {coalesced_evals}");
 
     let ref_evals_before = reference.evaluation_count();
     for (cmd, params) in &steps {
@@ -11552,6 +11554,22 @@ fn deferred_mixed_param_edit_delete_evaluates_once_and_matches_step_by_step() {
     let m_r = run(&mut reference, "inspect.measure", json!({}));
     assert_eq!(m_c, m_r, "measured bodies and volumes must match bit-for-bit");
 
+    // A pure param + edit + terminal delete run evaluates once.
+    let single_steps =
+        [("parameters.change", json!({"name": "p1", "expression": "28 mm"})), ("timeline.edit", json!({"feature": b3, "set": {"height": "14"}}))];
+    let evals_before = coalesced.evaluation_count();
+    for (i, (cmd, params)) in single_steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < single_steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap();
+    }
+    assert_eq!(coalesced.evaluation_count() - evals_before, 1);
+    for (cmd, params) in &single_steps {
+        run(&mut reference, cmd, params.clone());
+    }
+    assert_eq!(*coalesced.doc, *reference.doc);
+
     // A non-deferrable reading (`inspect.measure`) flushes deferred edits immediately so it never
     // returns stale values.
     coalesced.set_defer_edit_refreshes(true);
@@ -11561,6 +11579,386 @@ fn deferred_mixed_param_edit_delete_evaluates_once_and_matches_step_by_step() {
     run(&mut reference, "parameters.change", json!({"name": "p1", "expression": "30 mm"}));
     let ref_read = run(&mut reference, "inspect.measure", json!({}));
     assert_eq!(after_read, ref_read, "reading after deferred parameter change must not be stale");
+}
+
+fn assert_state_matches(label: &str, coalesced: &mut Session, reference: &mut Session) {
+    assert_eq!(*coalesced.doc, *reference.doc, "{label}: doc mismatch");
+    assert_eq!(coalesced.doc.occurrences, reference.doc.occurrences, "{label}: occurrences mismatch");
+    let errs = |s: &Session| -> Vec<(u64, String)> { s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.clone()))).collect() };
+    assert_eq!(errs(coalesced), errs(reference), "{label}: model errors mismatch");
+    assert_eq!(
+        run(coalesced, "inspect.measure", json!({})),
+        run(reference, "inspect.measure", json!({})),
+        "{label}: measured bodies/volumes mismatch"
+    );
+    assert_eq!(coalesced.undo.len(), reference.undo.len(), "{label}: undo len mismatch");
+    assert_eq!(coalesced.redo.len(), reference.redo.len(), "{label}: redo len mismatch");
+}
+
+fn assert_coalesced_matches_step_by_step_with_undo_redo(label: &str, coalesced: &mut Session, reference: &mut Session, steps: &[(&str, Value)]) {
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap_or_else(|e| panic!("{label}: coalesced step {i} ({cmd}) failed: {e}"));
+    }
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        reference.execute(cmd, params).unwrap_or_else(|e| panic!("{label}: reference step {i} ({cmd}) failed: {e}"));
+    }
+    assert_state_matches(&format!("{label} (after batch)"), coalesced, reference);
+
+    for step in 1..=steps.len() {
+        run(coalesced, "edit.undo", json!({}));
+        run(reference, "edit.undo", json!({}));
+        assert_state_matches(&format!("{label} (undo #{step})"), coalesced, reference);
+    }
+    for redo_step in 1..=steps.len() {
+        run(coalesced, "edit.redo", json!({}));
+        run(reference, "edit.redo", json!({}));
+        assert_state_matches(&format!("{label} (redo #{redo_step})"), coalesced, reference);
+    }
+}
+
+/// #33320 (4946634002 / 4946634031): coalesced `parameters.change` followed by `timeline.edit`
+/// (or another `parameters.change` + `timeline.edit` + `edit.undo`/`edit.redo`) on a thin extrude
+/// with a parametric sketch pattern keeps all added rows, never corrupts `thin.curves` on shrink,
+/// handles round-trips (`4 -> 2 -> 4`), and matches step-by-step at every undo and redo.
+#[test]
+fn coalesced_edit_of_a_thin_extrude_keeps_the_rows_its_parameter_added() {
+    let build = |s: &mut Session, initial_rows: &str| {
+        run(s, "parameters.add", json!({"name": "rows", "expression": initial_rows, "unit": ""}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        let extrude =
+            run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}))["feature"].as_u64().unwrap();
+        let other = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        (extrude, other)
+    };
+
+    // Grow rows 2 -> 3, then edit thin wall thickness to 3 -> must yield 3 walls (1800 mm^3).
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let (ext_id, _) = build(&mut c1, "2");
+    assert_eq!(build(&mut r1, "2").0, ext_id);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_grow_and_edit",
+        &mut c1,
+        &mut r1,
+        &[
+            ("parameters.change", json!({"name": "rows", "expression": "3"})),
+            ("timeline.edit", json!({"feature": ext_id, "set": {"thin": {"thickness": "3"}}})),
+        ],
+    );
+    // Each wall is a body of its own.
+    let measured = run(&mut c1, "inspect.measure", json!({}));
+    let walls: Vec<f64> =
+        measured["bodies"].as_array().unwrap().iter().filter(|b| b["name"] != "Other").map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+    assert_eq!(walls.len(), 3, "{measured}");
+    assert!((walls.iter().sum::<f64>() - 3.0 * 20.0 * 3.0 * 10.0).abs() < 1e-3, "{walls:?}");
+
+    // Round-trip `rows` 4 -> 2 -> 4 on a thin wall using a subset of curves.
+    let mut c3 = Session::default();
+    let mut r3 = Session::default();
+    for s in [&mut c3, &mut r3] {
+        run(s, "parameters.add", json!({"name": "rows", "expression": "4", "unit": ""}));
+        let sk_id = run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [&seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        let fourth = s.doc.sketch(sk_id).unwrap().curves.last().unwrap().id.clone();
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "curves": [seed, fourth], "thickness": 2, "distance": 10}));
+    }
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_roundtrip_4_2_4",
+        &mut c3,
+        &mut r3,
+        &[("parameters.change", json!({"name": "rows", "expression": "2"})), ("parameters.change", json!({"name": "rows", "expression": "4"}))],
+    );
+}
+
+/// #33320 (C): shrinking a parametric sketch pattern (`4 -> 2`) followed by `timeline.edit` on
+/// another feature settles the sketch pattern immediately so undoing never restores removed curves
+/// in `thin.curves`.
+#[test]
+fn coalesced_shrink_of_a_thin_extrude_drops_removed_rows() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "rows", "expression": "4", "unit": ""}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}));
+        run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}),
+        )["feature"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let other_id = build(&mut c2);
+    assert_eq!(build(&mut r2), other_id);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_shrink_and_other_edit",
+        &mut c2,
+        &mut r2,
+        &[
+            ("parameters.change", json!({"name": "rows", "expression": "2"})),
+            ("timeline.edit", json!({"feature": other_id, "set": {"height": "15"}})),
+        ],
+    );
+}
+
+/// #33320 (4946634002): coalesced `parameters.change` raising a component pattern's count followed
+/// by `timeline.edit` on the pattern leaves zero orphan copies and matches step-by-step across
+/// every `edit.undo` / `edit.redo`.
+#[test]
+fn coalesced_edit_of_a_component_pattern_leaves_no_orphan_copies() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(s, "component.create", json!({"name": "Unit"}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Block"}));
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "solid.pattern.rectangular", json!({"components": ["Unit"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30}))["feature"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut coalesced = Session::default();
+    let mut reference = Session::default();
+    let pat_id = build(&mut coalesced);
+    assert_eq!(build(&mut reference), pat_id);
+
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "component_pattern_grow_and_edit",
+        &mut coalesced,
+        &mut reference,
+        &[
+            ("parameters.change", json!({"name": "n", "expression": "4"})),
+            ("timeline.edit", json!({"feature": pat_id, "set": {"pattern": {"spacing1": "40"}}})),
+        ],
+    );
+    let non_root: Vec<u64> = coalesced.doc.occurrences.iter().filter(|o| o.component != 0).map(|o| o.id).collect();
+    assert_eq!(non_root.len(), 4, "must have 4 Unit occurrences (no orphan copies): {:?}", coalesced.doc.occurrences);
+    if let solidcraft_doc::FeatureKind::Pattern { occurrences, .. } = &coalesced.doc.feature(pat_id).unwrap().kind {
+        assert_eq!(non_root.iter().filter(|occ| occurrences.contains(occ)).count(), 3, "the seed and the pattern's own 3 copies: {non_root:?}");
+    } else {
+        panic!("expected Pattern feature");
+    }
+}
+
+/// #33320 (H): a `timeline.edit` on a box whose dimension parameter drives a sketch pattern,
+/// followed by an unrelated `parameters.change`, still settles the sketch pattern instead of
+/// leaving the thin extrude stale.
+#[test]
+fn a_parameter_change_after_an_edit_that_moves_a_pattern_settles_the_thin_wall() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "q", "expression": "5 mm"}));
+        let driver = run(s, "solid.box", json!({"length": 30, "width": 7, "height": 8, "corner": [0, 100, 0], "body_name": "Driver"}))["feature"]
+            .as_u64()
+            .unwrap();
+        let other =
+            run(s, "solid.box", json!({"length": "q", "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let length = s.doc.param_defs().into_iter().find(|d| d.expr.starts_with("30")).unwrap().name;
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        let rows = format!("{length} / 10 mm");
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": rows, "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "operation": "new_body"}));
+        (driver, other)
+    };
+    let mut coalesced = Session::default();
+    let mut reference = Session::default();
+    let (driver, other) = build(&mut coalesced);
+    assert_eq!(build(&mut reference), (driver, other));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "edit_moves_a_pattern_then_a_parameter",
+        &mut coalesced,
+        &mut reference,
+        &[
+            ("timeline.edit", json!({"feature": driver, "set": {"length": "40"}})),
+            ("parameters.change", json!({"name": "q", "expression": "6 mm"})),
+            ("timeline.edit", json!({"feature": other, "set": {"height": "9"}})),
+        ],
+    );
+}
+
+/// #33320 (4946634015): `timeline.delete` flushes pending edits before pinning surviving body names
+/// so a cut (from `parameters.change` or `timeline.edit`) or fillet edit before a delete keeps the
+/// exact disambiguated piece names (`Base (2)` instead of sliding into freed `Base (1)`).
+#[test]
+fn coalesced_delete_after_split_cut_and_fillet_pins_right_body_names() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        let base = run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}))["feature"]
+            .as_u64()
+            .unwrap();
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Base (1)"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let cut = run(s, "solid.box", json!({"length": 2, "width": 30, "height": "h", "corner": [9, -5, 0], "operation": "cut"}))["feature"]
+            .as_u64()
+            .unwrap();
+        (base, drop, cut)
+    };
+
+    // Variant 1: cut deepened via `parameters.change`, then Base (1) deleted.
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let (_, drop1, _) = build(&mut c1);
+    assert_eq!(build(&mut r1).1, drop1);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "split_cut_param_then_delete",
+        &mut c1,
+        &mut r1,
+        &[("parameters.change", json!({"name": "h", "expression": "12 mm"})), ("timeline.delete", json!({"feature": drop1}))],
+    );
+    let body_names: Vec<String> = c1.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(body_names.contains(&"Base (2)".to_string()), "split piece must keep pinned name `Base (2)`: {body_names:?}");
+    assert!(!body_names.contains(&"Base (1)".to_string()), "deleted `Base (1)` must not be reused: {body_names:?}");
+
+    // Variant 2: cut deepened via `timeline.edit`, then Base (1) deleted.
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let (_, drop2, cut2) = build(&mut c2);
+    assert_eq!((build(&mut r2).1, build_cut_check(&r2)), (drop2, cut2));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "split_cut_edit_then_delete",
+        &mut c2,
+        &mut r2,
+        &[("timeline.edit", json!({"feature": cut2, "set": {"height": "12"}})), ("timeline.delete", json!({"feature": drop2}))],
+    );
+
+    // Variant 3: `parameters.change` + fillet `timeline.edit` + `timeline.delete`.
+    let build_fillet = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "len", "expression": "20 mm"}));
+        run(s, "solid.box", json!({"length": "len", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Plate (1)"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let fillet = run(s, "solid.fillet", json!({"body": "Plate", "edges": [[20, 10, 10]], "radius": 2}))["feature"].as_u64().unwrap();
+        (drop, fillet)
+    };
+    let mut c3 = Session::default();
+    let mut r3 = Session::default();
+    let (drop3, fillet3) = build_fillet(&mut c3);
+    assert_eq!(build_fillet(&mut r3), (drop3, fillet3));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "fillet_edit_and_delete",
+        &mut c3,
+        &mut r3,
+        &[
+            ("parameters.change", json!({"name": "len", "expression": "30 mm"})),
+            ("timeline.edit", json!({"feature": fillet3, "set": {"edges": [[30.0, 10.0, 10.0]], "radius": "3"}})),
+            ("timeline.delete", json!({"feature": drop3})),
+        ],
+    );
+}
+
+fn build_cut_check(s: &Session) -> u64 {
+    s.doc.features.last().unwrap().id
+}
+
+/// #33320 (Fault A): a failing deferred edit on feature `F` followed immediately by
+/// `timeline.delete { feature: F }` must flush first and return the failure instead of letting
+/// `delete` remove `F` and erase the error.
+#[test]
+fn coalesced_error_erased_by_delete_surfaces_at_delete() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    let bad = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Bad"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    s.set_defer_edit_refreshes(true);
+    s.execute("timeline.edit", &json!({"feature": bad, "set": {"height": "0"}})).unwrap();
+    s.set_defer_edit_refreshes(false);
+    let err = s.execute("timeline.delete", &json!({"feature": bad})).unwrap_err();
+    assert!(!err.to_string().is_empty(), "deferred error must surface instead of being erased by delete");
+}
+
+/// #33320 (Fault D): path-dependent sketches (underconstrained geometry and angle-dimension
+/// continuation across 10 -> 100 -> 190 deg) match step-by-step execution bit-for-bit across
+/// every `edit.undo` and `edit.redo`.
+#[test]
+fn coalesced_underconstrained_and_angle_sketches_match_every_undo_redo() {
+    // 1. Underconstrained L-chain sketch + trailing box edit.
+    let build_under = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Free"}));
+        let l1 = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 15]]}));
+        let curves: Vec<String> = l1["created"]["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        run(s, "sketch.dimension", json!({"entities": [curves[0]], "value": "w"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Ref"}))["feature"].as_u64().unwrap()
+    };
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let b1 = build_under(&mut c1);
+    assert_eq!(build_under(&mut r1), b1);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "underconstrained_sketch",
+        &mut c1,
+        &mut r1,
+        &[
+            ("parameters.change", json!({"name": "w", "expression": "28 mm"})),
+            ("parameters.change", json!({"name": "w", "expression": "42 mm"})),
+            ("timeline.edit", json!({"feature": b1, "set": {"height": "14"}})),
+        ],
+    );
+
+    // 2. Angle dimension stepped across quadrants (10 -> 100 -> 190 deg).
+    let build_angle = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "ang", "expression": "10 deg"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Arm"}));
+        let l = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let line = l["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.dimension", json!({"entities": [line], "type": "angle", "value": "=ang"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}))["feature"].as_u64().unwrap()
+    };
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let b2 = build_angle(&mut c2);
+    assert_eq!(build_angle(&mut r2), b2);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "angle_quadrants_10_100_190",
+        &mut c2,
+        &mut r2,
+        &[
+            ("parameters.change", json!({"name": "ang", "expression": "100 deg"})),
+            ("parameters.change", json!({"name": "ang", "expression": "190 deg"})),
+            ("timeline.edit", json!({"feature": b2, "set": {"height": "16"}})),
+        ],
+    );
 }
 
 #[test]

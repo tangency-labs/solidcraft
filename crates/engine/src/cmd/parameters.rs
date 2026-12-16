@@ -304,12 +304,40 @@ fn has_driven_params(s: &Session) -> bool {
     !s.model.state().driven_params().is_empty() || !s.doc.driven_params().is_empty()
 }
 
-/// Whether changing any parameter in `names` drives a body-copying feature (`Pattern`/`Mirror`/`Move`)
-/// whose body count or names may change before a later `timeline.delete` pins body names.
-fn drives_body_copy_feature(doc: &solidcraft_doc::Document, names: &[&str]) -> bool {
-    names.iter().any(|name| {
+/// Whether changing any parameter in `names` leaves work for [`Session::settle_value_edit`]
+/// (rewriting thin-wall curves, component patterns, sketch solve history, or linked/projected
+/// sketch points): when true, `parameters.change` evaluates and settles immediately instead of
+/// deferring across a batch run.
+fn param_change_needs_settle(s: &Session, names: &[&str]) -> bool {
+    // A sketch an earlier edit moved and nothing stored yet: settling stores it, whatever changes now.
+    if s.model.edited_sketches(&s.doc).next().is_some() {
+        return true;
+    }
+    let doc = &s.doc;
+    let has_linked_sketch = doc.features.iter().any(|f| {
+        matches!(
+            &f.kind,
+            FeatureKind::Sketch { sketch, .. }
+                if !sketch.links.is_empty() || sketch.points.iter().any(|p| p.link.is_some())
+        )
+    });
+    if has_linked_sketch {
+        return true;
+    }
+    // So does one that reads an input of a feature edited earlier in the run.
+    let edited = s.deferred_edits.iter().filter_map(|id| doc.feature(*id)).flat_map(|f| f.param_names.iter().map(String::as_str));
+    names.iter().copied().chain(edited).any(|name| {
         doc.features_using_param(name).into_iter().any(|fid| {
-            doc.feature(fid).is_some_and(|f| matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Move { .. }))
+            doc.feature(fid).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. }
+                        | FeatureKind::Pattern { .. }
+                        | FeatureKind::Mirror { .. }
+                        | FeatureKind::Move { .. }
+                        | FeatureKind::CapturePosition { .. }
+                )
+            })
         })
     })
 }
@@ -328,11 +356,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
-        if defer {
-            s.defer_value_edit(solved);
-        } else {
-            s.finish_deferred_edits(Some(&solved))?;
-        }
+        s.finish_deferred_edits(Some(&solved))?;
         return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
     }
     let mut name = param_name(cmd, p)?.to_string();
@@ -416,16 +440,14 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if e.is_some() {
         keep_dimension_start(s, &name);
     }
-    if !switched.is_empty() || drives_body_copy_feature(&s.doc, &[name.as_str()]) {
-        s.note_deferred_body_names_may_change();
-    }
-    if defer {
+    let plain_value = e.is_some() && renamed.is_none() && unit.is_none() && comment.is_none() && bool_(p, "favorite").is_none();
+    if defer && plain_value && switched.is_empty() && !param_change_needs_settle(s, &[name.as_str()]) {
         let (vals, _) = s.doc.param_values();
         let text = match text_now(s, cmd, &name, &vals) {
             Err(why) if e.is_some() => return Err(why),
             r => r.ok().flatten().or_else(|| s.doc.text_param(&name).map(|t| t.text.clone())),
         };
-        s.defer_value_edit(solved);
+        s.defer_param_edit();
         let one = ParamChangedOne {
             renamed,
             changed_through,
@@ -685,13 +707,10 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, d
         keep_dimension_start(s, name);
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
-    if !switched.is_empty() || drives_body_copy_feature(&s.doc, &names) {
-        s.note_deferred_body_names_may_change();
-    }
-    if defer {
+    if defer && switched.is_empty() && !param_change_needs_settle(s, &names) {
         let (vals, _) = s.doc.param_values();
         let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
-        s.defer_value_edit(solved.clone());
+        s.defer_param_edit();
         let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), switched };
         return reply(cmd, ParamChanged { body, param_warnings: Vec::new() });
     }

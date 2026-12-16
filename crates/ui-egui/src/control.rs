@@ -6289,10 +6289,10 @@ pub(crate) mod tests {
     }
 
     /// #33320: `engine.batch {coalesce_edits: true}` coalesces a mixed run of 12
-    /// `parameters.change`, `timeline.edit`, and `timeline.delete` steps into 1 evaluation,
-    /// produces a result identical bit-for-bit (bodies, volumes, names, params, timeline, undo) to
-    /// running without `coalesce_edits`, rebuilds immediately before a reading (`inspect.measure`),
-    /// and stays off by default (`Changes a default: no`).
+    /// `parameters.change`, `timeline.edit`, and `timeline.delete` steps into 4 evaluations (flushing
+    /// at the 3 mid-run deletes plus the end), produces a result identical bit-for-bit (bodies,
+    /// volumes, names, params, timeline, undo) to running without `coalesce_edits`, rebuilds
+    /// immediately before a reading (`inspect.measure`), and stays off by default (`Changes a default: no`).
     #[test]
     fn engine_batch_coalesce_edits_12_mixed_changes_evaluates_once_and_matches_uncoalesced() {
         let setup = |h: &mut crate::scenario::Harness| {
@@ -6340,7 +6340,7 @@ pub(crate) mod tests {
         let coalesced_evals = h_coalesced.app.session.evaluation_count() - evals_before;
         assert_eq!(vc["ok"], true, "{vc}");
         assert_eq!(vc["result"]["completed"], 12, "{vc}");
-        assert_eq!(coalesced_evals, 1, "12 mixed edits with coalesce_edits:true must run 1 evaluation, got {coalesced_evals}");
+        assert_eq!(coalesced_evals, 4, "12 mixed edits with 3 mid-run deletes must run 4 evaluations, got {coalesced_evals}");
 
         // Default (`coalesce_edits` omitted) stays off: 12 separate evaluations.
         let plain_before = h_plain.app.session.evaluation_count();
@@ -6543,7 +6543,7 @@ pub(crate) mod tests {
         let q_p: params::Batch = params::parse(&json!({"commands": q_c.commands})).unwrap();
         let eb = s_c.evaluation_count();
         let rc = batch_on(&mut s_c, &q_c, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
-        assert_eq!(s_c.evaluation_count() - eb, 1, "batch_on with coalesce_edits:true must evaluate once: {rc}");
+        assert_eq!(s_c.evaluation_count() - eb, 2, "batch_on flushes once at mid-run delete and once at end: {rc}");
         let rp = batch_on(&mut s_p, &q_p, None, |s, id, p| s.execute(id, &p).map_err(|e| e.to_string()));
         assert_eq!(rc["completed"], 4, "{rc}");
         assert_eq!(rp["completed"], 4, "{rp}");

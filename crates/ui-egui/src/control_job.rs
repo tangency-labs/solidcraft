@@ -890,7 +890,8 @@ fn evaluate_ahead_for(
         session.ahead()
     } else {
         let coalesce_edits = request.get("coalesce_edits").and_then(Value::as_bool).unwrap_or(false);
-        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands)).with_coalesce_edits(coalesce_edits)
+        let deferred = deferred_ahead_steps(method, request, &commands, reads.len(), coalesce_edits);
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands)).with_deferred_steps(deferred)
     };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
@@ -1491,6 +1492,28 @@ fn batch_ahead(p: &Value) -> Vec<(usize, (String, Value))> {
 /// the default): it takes that checkpoint before its first step (`control::batch_steps`).
 fn rolls_back(method: &str, request: &Value) -> bool {
     method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
+}
+
+/// Whether each step in `commands` (the design-changing tail of `batch_ahead`) defers its
+/// rebuild to the next step on the copy, matching `control::batch_steps`: two steps defer only when
+/// both are deferrable edit commands AND their indices in the batch plan are consecutive (never
+/// coalescing across a skipped read-only step such as `parameters.list` or `select.clear`).
+fn deferred_ahead_steps(method: &str, request: &Value, commands: &[(String, Value)], reads: usize, coalesce_edits: bool) -> Vec<bool> {
+    if commands.len() <= 1 || method != "engine.batch" || (!coalesce_edits && !(rolls_back(method, request) && crate::control::defer_edit_runs())) {
+        return vec![false; commands.len()];
+    }
+    let indices: Vec<usize> = batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads).take(commands.len()).collect();
+    if indices.len() != commands.len() {
+        return vec![false; commands.len()];
+    }
+    let is_deferrable = |cmd: &str| {
+        spec_id(cmd).is_some_and(|id| {
+            if coalesce_edits { matches!(id, "parameters.change" | "timeline.edit" | "timeline.delete") } else { id == "timeline.edit" }
+        })
+    };
+    (0..commands.len())
+        .map(|k| indices.get(k + 1) == Some(&(indices[k] + 1)) && is_deferrable(&commands[k].0) && is_deferrable(&commands[k + 1].0))
+        .collect()
 }
 
 /// How many of a batch's `edit.checkpoint` steps come before `commands`, the last of the steps it
@@ -4462,5 +4485,64 @@ mod tests {
             discarded_batch(&h.app.session, &req_no_run).is_some(),
             "coalesce_edits:true with no consecutive deferrable edits still runs on a copy"
         );
+    }
+
+    /// #33320 (4946634048): `Ahead` keeps each step's original position from `batch_ahead` so
+    /// skipping a read-only step (`parameters.list` or `select.clear`) never coalesces edits
+    /// across it; when the window runs the batch it reuses every intermediate state (`recomputed: 0`).
+    #[test]
+    fn ahead_evaluation_does_not_coalesce_across_skipped_steps() {
+        for use_coalesce_edits in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            h.app.run("parameters.add", json!({"name": "w", "expression": "10 mm"})).unwrap();
+            h.app.run("solid.box", json!({"length": "w", "width": 10, "height": 10, "body_name": "B1"})).unwrap();
+            let b2 = h
+                .app
+                .run("solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}))
+                .unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            let b1 = h.app.session.doc.features[0].id;
+
+            let request = if use_coalesce_edits {
+                json!({
+                    "coalesce_edits": true,
+                    "commands": [
+                        {"command": "parameters.change", "params": {"name": "w", "expression": "24 mm"}},
+                        {"command": "parameters.list", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b2, "set": {"height": "14"}}},
+                    ]
+                })
+            } else {
+                json!({
+                    "commands": [
+                        {"command": "timeline.edit", "params": {"feature": b1, "set": {"height": "14"}}},
+                        {"command": "select.clear", "params": {}},
+                        {"command": "timeline.edit", "params": {"feature": b2, "set": {"height": "14"}}},
+                    ]
+                })
+            };
+
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "coalesce_edits={use_coalesce_edits}: batch leaves the window thread");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once evaluation ahead finishes");
+            assert_eq!(beside["result"]["completed"], 3, "coalesce_edits={use_coalesce_edits}: {beside}");
+            for idx in [0usize, 2usize] {
+                let res = &beside["result"]["results"][idx];
+                assert_eq!(
+                    res["recomputed"], 0,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must be satisfied from Ahead cache without recomputing on window: {res}"
+                );
+                assert!(
+                    res["restored"].as_u64().unwrap_or(0) >= 1,
+                    "coalesce_edits={use_coalesce_edits}: step {idx} must restore cached features: {res}"
+                );
+            }
+        }
     }
 }

@@ -778,8 +778,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     ids.extend(s.doc.features.iter().filter(|f| contents.contains(&f.id)).map(|f| f.id));
     // With the history rolled back, the features after the marker are not built, so they are
-    // checked on the whole history (#3471, as `selection.delete` checks them).
-    if s.doc.marker.is_some() || s.deferred_body_names_may_change() {
+    // checked on the whole history (#3471, as `selection.delete` checks them). Also flush any
+    // pending deferred edits before pinning surviving body names.
+    if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
     }
     let defer = s.defers_edit_refresh() && s.doc.marker.is_none();
@@ -788,12 +789,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
-    // (e.g. `VIS (3)`) do not slide down into freed suffixes. When an earlier deferred edit
-    // left `s.model` older than `s.doc` (without altering body names), surviving features are
-    // already pinned from before the deferred run.
-    if !s.deferred_dirty() {
-        s.pin_body_names();
-    }
+    // (e.g. `VIS (3)`) do not slide down into freed suffixes.
+    s.pin_body_names();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
@@ -2162,36 +2159,39 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let set = p.get("set").filter(|v| v.is_object()).ok_or_else(|| bad(cmd, "`set` must be an object of fields"))?;
-    let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
-    // A feature's name, its suppression and the component that holds it are not its definition:
-    // their own commands change them, with their checks (a name taken, a feature others read).
-    // One given at the value it has is no change.
-    for (field, now, command) in [
-        ("name", Value::from(f.name.as_str()), "timeline.rename"),
-        ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
-        ("component", Value::from(f.component), "component.move_features"),
-    ] {
-        if set.get(field).is_some_and(|given| *given != now) {
-            return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
+    let reads_model_throughout = {
+        let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
+        // A feature's name, its suppression and the component that holds it are not its definition:
+        // their own commands change them, with their checks (a name taken, a feature others read).
+        // One given at the value it has is no change.
+        for (field, now, command) in [
+            ("name", Value::from(f.name.as_str()), "timeline.rename"),
+            ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
+            ("component", Value::from(f.component), "component.move_features"),
+        ] {
+            if set.get(field).is_some_and(|given| *given != now) {
+                return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
+            }
         }
-    }
-    let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
-    // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
-    // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
-    // extrudes, frame members, captured positions and copies read it throughout, so they do.
-    let reads_model_throughout = matches!(
-        f.kind,
-        FeatureKind::Extrude { .. }
-            | FeatureKind::FrameMember { .. }
-            | FeatureKind::CapturePosition { .. }
-            | FeatureKind::Pattern { .. }
-            | FeatureKind::Mirror { .. }
-            | FeatureKind::Move { .. }
-    );
+        // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
+        // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
+        // extrudes, frame members, captured positions and copies read it throughout, so they do.
+        matches!(
+            f.kind,
+            FeatureKind::Extrude { .. }
+                | FeatureKind::FrameMember { .. }
+                | FeatureKind::CapturePosition { .. }
+                | FeatureKind::Pattern { .. }
+                | FeatureKind::Mirror { .. }
+                | FeatureKind::Move { .. }
+        )
+    };
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
     if reads_model_throughout {
         s.flush_deferred_edits_checked()?;
     }
+    let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
@@ -2743,10 +2743,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.pending_joint_bases.remove(&jid);
         }
         s.doc_mut().name_feature_inputs(id);
-    }
-    let body_names_changed = set.get("body_names").is_some() || sets_path(set, "operation");
-    if body_names_changed {
-        s.note_deferred_body_names_may_change();
     }
     if defer && copy_sources.is_none() && set.get("body_names").is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
