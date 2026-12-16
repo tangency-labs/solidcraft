@@ -5361,15 +5361,20 @@ fn prepare_preferences(
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
+    // `migrate` rewrites an unknown saved grid unit, and drawing falls back when the step is
+    // outside 2…1000. A unit or step asked for is refused before that rewrite.
+    if p.get("grid_units").is_some() && !UNITS.contains(&new.grid_units.as_str()) {
+        return Err(format!("`grid_units` must be one of {}", UNITS.join(", ")));
+    }
+    if p.get("grid_subdivisions").is_some() && !accepted::grid_subdivisions(&new) {
+        return Err("`grid_subdivisions` must be 2…1000".into());
+    }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
         .validate()
         .map_err(|e| format!("plugin_max_fuel / plugin_max_memory_mib / plugin_max_host_calls / plugin_max_deadline_ms: {e}"))?;
     if !UNITS.contains(&new.default_units.as_str()) {
         return Err(format!("units must be one of {}", UNITS.join(", ")));
-    }
-    if p.get("grid_units").is_some() && !UNITS.contains(&new.grid_units.as_str()) {
-        return Err(format!("`grid_units` must be one of {}", UNITS.join(", ")));
     }
     if !WINDOW_SYSTEMS.contains(&new.window_system.as_str()) {
         return Err(format!("`window_system` must be one of {}", WINDOW_SYSTEMS.join(", ")));
@@ -5644,6 +5649,21 @@ pub(crate) fn reveal_preference(h: &mut crate::scenario::Harness, handle: &str) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_requested_grid_unit_or_subdivision_is_refused() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let base = super::Prefs::default();
+        let units = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "bogus"}));
+        assert!(units.as_ref().is_err_and(|e| e.contains("`grid_units` must be one of")), "{units:?}");
+        let fine = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1}));
+        assert!(fine.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{fine:?}");
+        let coarse = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1001}));
+        assert!(coarse.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{coarse:?}");
+        let ok = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "cm", "grid_subdivisions": 2})).unwrap();
+        assert_eq!(ok.grid_units, "cm");
+        assert_eq!(ok.grid_subdivisions, 2);
+    }
+
     fn host_page(page: &prefs_window::Page<SolveApp>) -> &prefs_window::HostPage<SolveApp> {
         match page {
             prefs_window::Page::Host(page) => page,
