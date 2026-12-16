@@ -13419,17 +13419,11 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
-        ProfileSel::DrawnMaterial => match crate::profile_refs::default_pick(ss) {
-            crate::profile_refs::DefaultPick::Every => return select_profiles(ss, &ProfileSel::All),
-            // Material no curve list names (a projected edge across the outline), or of more
-            // profiles than are named: its regions as they are, so the hole stays open.
-            crate::profile_refs::DefaultPick::TooMany(material) | crate::profile_refs::DefaultPick::Unnamed(material) => {
-                material.into_iter().map(|p| p.region).collect()
-            }
-            crate::profile_refs::DefaultPick::Named(ProfileSel::DrawnMaterial) => {
-                return Err(DocError::Invalid("the default profile selection named itself".into()));
-            }
-            crate::profile_refs::DefaultPick::Named(sel) => return select_profiles(ss, &sel),
+        ProfileSel::DrawnMaterial => match crate::profile_refs::drawn_pick(ss) {
+            crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
+            // The drawn material as it is: projected references neither add to it nor cut it, and
+            // its holes stay open whether or not curve ids name its pieces.
+            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(|p| p.region).collect(),
         },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.

@@ -196,66 +196,32 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
 /// drawn, so a loop inside an outline is its hole and a loop inside that hole is material again
 /// (#5172), and a gap that crossing loops close off without holding it stays out (#19963).
-/// Without nesting or gaps this is `All`. When the pick cannot be named so that it finds the
-/// same profiles again (two profiles share their curves), it is `All` too. Otherwise the
-/// material profiles, by index where they are the solved sketch's own profiles and by their
-/// outer curves where projected references cut the drawn profiles into more.
+/// Projected reference geometry neither adds to it nor cuts it, as for `All` (#15521), unless
+/// the drawn curves make no profile. Without nesting or gaps this is `All`, and so it is for a
+/// sketch past the limits the nesting is worked out within, as before. Otherwise the material
+/// profiles, by index where they are the solved sketch's own profiles and by their outer curves
+/// where projected references cut the drawn profiles into more; [`ProfileSel::DrawnMaterial`]
+/// where no such name finds them again.
 ///
 /// A feature saves [`ProfileSel::DrawnMaterial`] for this, so the pick is worked out again from
 /// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
 pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
-    match default_pick(ss) {
-        DefaultPick::Every | DefaultPick::Unnamed(_) | DefaultPick::TooMany(_) => ProfileSel::All,
-        DefaultPick::Named(sel) => sel,
-    }
+    default_profile_selection_within(ss, MAX_DEFAULT_PROFILES, true)
 }
 
-/// What a feature left without `profiles` takes ([`default_profile_selection`]), as a rebuild of a
-/// saved [`ProfileSel::DrawnMaterial`] needs it.
-pub(crate) enum DefaultPick {
-    /// Every profile: no loop inside another and no gap.
-    Every,
-    /// More profiles than a feature made takes the material of (it takes every profile, as
-    /// before): the material a saved default pick keeps, worked out without looking for the gaps
-    /// of drawn loops crossing each other, so its holes stay open.
-    TooMany(Vec<solidcraft_sketch::Profile>),
-    /// The material profiles, named so that the selection finds them among the solved ones.
-    Named(ProfileSel),
-    /// The material profiles, where no such name finds them (a projected edge across the drawn
-    /// outline cuts it into pieces no curve list names): taken as they are, so a hole is never
-    /// filled.
-    Unnamed(Vec<solidcraft_sketch::Profile>),
-}
-
-/// The most profiles whose nesting the default pick works out.
+/// The most profiles whose nesting a feature made without `profiles` works out.
 const MAX_DEFAULT_PROFILES: usize = 10_000;
 
-pub(crate) fn default_pick(ss: &SolvedSketch) -> DefaultPick {
-    default_pick_within(ss, MAX_DEFAULT_PROFILES)
-}
-
-/// [`default_pick`] for a sketch of at most `limit` profiles.
-fn default_pick_within(ss: &SolvedSketch, limit: usize) -> DefaultPick {
+/// [`default_profile_selection`] for a sketch of at most `max_profiles` drawn profiles, with the
+/// gap search's own curve limit (`gap_limit`) or none.
+fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_limit: bool) -> ProfileSel {
     let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
     let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
-    if ps.len() > limit {
-        if ps.iter().all(|p| p.region.holes.is_empty()) {
-            return DefaultPick::Every;
-        }
-        let material = material_profiles(&ps, &[]).into_iter().cloned().collect();
-        return DefaultPick::TooMany(material);
+    if ps.len() > max_profiles {
+        return ProfileSel::All;
     }
-    // Regions that drawn loops crossing each other shut off, inside none of them, were not drawn:
-    // the middle of four strips laid out as a # (#19963).
-    let gaps = solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps);
-    if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
-        return DefaultPick::Every;
-    }
-    let material = material_profiles(&ps, &gaps);
-    let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.clone());
-    if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
-        return DefaultPick::Every;
-    }
+    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(&ss.sketch, &ps) };
+    let Some(material) = material_of(ss, &ps, &gaps) else { return ProfileSel::All };
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
     let same = ps.len() == ss.profiles.len() && ps.iter().zip(&ss.profiles).all(|(a, b)| a.outer_curves == b.outer_curves);
@@ -266,8 +232,44 @@ fn default_pick_within(ss: &SolvedSketch, limit: usize) -> DefaultPick {
         ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new() }
     };
     match profile_selection_indices(ss, &sel) {
-        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => DefaultPick::Named(sel),
-        _ => DefaultPick::Unnamed(material.into_iter().cloned().collect()),
+        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
+        _ => ProfileSel::DrawnMaterial,
+    }
+}
+
+/// The material of `ps` (the drawn profiles, `gaps` theirs): `None` where that is every profile
+/// "every profile" takes (no loop inside another and no gap, or text, whose counters `All` keeps
+/// as holes too).
+fn material_of<'a>(ss: &SolvedSketch, ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Option<Vec<&'a solidcraft_sketch::Profile>> {
+    if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
+        return None;
+    }
+    let material = material_profiles(ps, gaps);
+    let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.to_vec());
+    if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
+        return None;
+    }
+    Some(material)
+}
+
+/// What a saved [`ProfileSel::DrawnMaterial`] takes on a rebuild: the rule of
+/// [`default_profile_selection`] with no limit, so that a sketch growing past one never changes
+/// which regions are holes, and with no naming, so that the regions are the same whether or not
+/// curve ids find them (#33362).
+pub(crate) enum DrawnPick {
+    /// Every profile, as [`ProfileSel::All`] takes it.
+    Every,
+    /// The drawn material profiles, as they are.
+    Material(Vec<solidcraft_sketch::Profile>),
+}
+
+pub(crate) fn drawn_pick(ss: &SolvedSketch) -> DrawnPick {
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
+    let gaps = solidcraft_sketch::every_enclosed_gap(&ss.sketch, &ps);
+    match material_of(ss, &ps, &gaps) {
+        None => DrawnPick::Every,
+        Some(material) => DrawnPick::Material(material.into_iter().cloned().collect()),
     }
 }
 
@@ -300,8 +302,24 @@ pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::P
 /// The profiles of `ps` that are material: inside an even number of the others' holes, and not
 /// a gap (`gaps`, by index; none when empty).
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
-    // Only a profile with holes has others inside it.
-    let holed: Vec<&solidcraft_sketch::Profile> = ps.iter().filter(|other| !other.region.holes.is_empty()).collect();
+    // Only a profile with holes has others inside it: each hole's polyline (as `Loop2::contains`
+    // builds it) and box once, by the profile it is a hole of.
+    let holes: Vec<Vec<(solidcraft_geom::Ring<cad_values::Vec2>, solidcraft_geom::Aabb2)>> = ps
+        .iter()
+        .filter(|other| !other.region.holes.is_empty())
+        .map(|other| {
+            other
+                .region
+                .holes
+                .iter()
+                .map(|hole| {
+                    let ring = hole.polyline(1e-3);
+                    let bounds = ring.bounds();
+                    (ring, bounds)
+                })
+                .collect()
+        })
+        .collect();
     ps.iter()
         .enumerate()
         .filter(|(i, p)| {
@@ -309,7 +327,7 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
                 return false;
             }
             let probe = p.region.interior_point();
-            holed.iter().filter(|other| other.region.holes.iter().any(|hole| hole.contains(probe))).count() % 2 == 0
+            holes.iter().filter(|of| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe))).count() % 2 == 0
         })
         .map(|(_, p)| p)
         .collect()
@@ -325,7 +343,7 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     // The default pick takes every profile too while the sketch has no loop inside another.
     let every = match selection {
         ProfileSel::All => true,
-        ProfileSel::DrawnMaterial => matches!(default_pick(ss), DefaultPick::Every),
+        ProfileSel::DrawnMaterial => matches!(drawn_pick(ss), DrawnPick::Every),
         _ => false,
     };
     if !every {
@@ -621,14 +639,9 @@ fn selection_indices_in(
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
         // Never itself: `default_profile_selection` gives All, Indices or Curves.
-        ProfileSel::DrawnMaterial => match default_pick(ss) {
-            DefaultPick::Every => drawn_profile_indices(ss),
-            DefaultPick::TooMany(material) | DefaultPick::Unnamed(material) => profiles_inside(ss, &material),
-            // Never itself: a named default is All, Indices or Curves.
-            DefaultPick::Named(ProfileSel::DrawnMaterial) => {
-                return Err(DocError::Invalid("the default profile selection named itself".into()));
-            }
-            DefaultPick::Named(sel) => selection_indices_in(ss, &sel, notes.as_deref_mut(), gone)?,
+        ProfileSel::DrawnMaterial => match drawn_pick(ss) {
+            DrawnPick::Every => drawn_profile_indices(ss),
+            DrawnPick::Material(material) => profiles_inside(ss, &material),
         },
         ProfileSel::Curves { loops, sides } => {
             let boundaries = reserved_boundaries(ss)?;
@@ -1794,22 +1807,77 @@ mod tests {
         SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
     }
 
-    /// Past the profile limit a feature made takes every profile, as before, but a saved default
-    /// pick (#33362) keeps the material it worked out: the hole stays open.
+    /// A sketch of closed loops through shared corners, solved, then `construction` construction
+    /// lines and `circles` drawn circles r1 far away added, as a sketch grows after a feature saved
+    /// its default pick.
+    fn solved_loops(loops: &[&[[f64; 2]]], construction: usize, circles: usize) -> SolvedSketch {
+        let mut sketch = Sketch::new();
+        for corners in loops {
+            let points: Vec<_> = corners.iter().map(|[x, y]| sketch.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+            for index in 0..points.len() {
+                sketch.add_line_pts(points[index], points[(index + 1) % points.len()], None).unwrap();
+            }
+        }
+        let report = solve(&mut sketch);
+        for k in 0..construction {
+            let y = 1000. + k as f64;
+            let p = sketch.add_point(Vec2::new(0., y), None).unwrap();
+            let q = sketch.add_point(Vec2::new(1., y), None).unwrap();
+            let line = sketch.add_line_pts(p, q, None).unwrap();
+            sketch.curves[line].construction = true;
+        }
+        for k in 0..circles {
+            sketch.add_circle(Vec2::new(-1000. - 3. * (k % 100) as f64, 3. * (k / 100) as f64), 1., None, None).unwrap();
+        }
+        let profiles = find_profiles(&sketch);
+        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    fn built_area(ss: &SolvedSketch, sel: &ProfileSel) -> f64 {
+        crate::select_profiles(ss, sel).unwrap().iter().map(|r| r.area()).sum()
+    }
+
+    fn named_area(ss: &SolvedSketch, sel: &ProfileSel) -> f64 {
+        profile_selection_indices(ss, sel).unwrap().iter().map(|i| ss.profiles[*i].region.area()).sum()
+    }
+
+    /// Four strips 12 x 1 laid out as a #, which close off a 6 x 6 gap (#19963), and a 10 x 10
+    /// square with a 4 x 4 hole.
+    const STRIPS: [&[[f64; 2]]; 4] = [
+        &[[-6., 3.], [6., 3.], [6., 4.], [-6., 4.]],
+        &[[-6., -4.], [6., -4.], [6., -3.], [-6., -3.]],
+        &[[-4., -6.], [-3., -6.], [-3., 6.], [-4., 6.]],
+        &[[3., -6.], [4., -6.], [4., 6.], [3., 6.]],
+    ];
+    const HOLED: [&[[f64; 2]]; 2] = [&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]], &[[3., 3.], [7., 3.], [7., 7.], [3., 7.]]];
+
+    /// A saved default pick (#33362) means the same regions however large the sketch grows: the
+    /// gap of the # stays out (44, not 80 with it filled) and the hole stays open (84, not 100),
+    /// past the gap search's curve limit and past the profile limit a feature is made within,
+    /// where a feature made now takes every profile, as before. The regions an editor names are
+    /// the ones built.
     #[test]
-    fn the_default_pick_keeps_its_holes_past_the_profile_limit() {
-        let holed = solved_square(&[("h1", [3., 3., 7., 3.]), ("h2", [7., 3., 7., 7.]), ("h3", [7., 7., 3., 7.]), ("h4", [3., 7., 3., 3.])]);
-        let area = |pick: DefaultPick| match pick {
-            DefaultPick::TooMany(material) => Some(material.iter().map(|p| p.region.area()).sum::<f64>()),
-            _ => None,
-        };
-        let within = default_pick_within(&holed, 1);
-        assert!(matches!(within, DefaultPick::TooMany(_)));
-        assert!(area(within).is_some_and(|a| (a - 84.).abs() < 1e-9));
-        let DefaultPick::Named(sel) = default_pick_within(&holed, MAX_DEFAULT_PROFILES) else { panic!("named under the limit") };
-        let named: f64 = crate::select_profiles(&holed, &sel).unwrap().iter().map(|r| r.area()).sum();
-        assert!((named - 84.).abs() < 1e-9, "{named}");
-        assert!(matches!(default_pick_within(&solved_square(&[]), 0), DefaultPick::Every));
+    fn the_default_pick_means_the_same_regions_however_large_the_sketch_grows() {
+        for (loops, material) in [(&STRIPS[..], 44.), (&HOLED[..], 84.)] {
+            for (construction, circles) in [(0, 0), (0, 1), (20_001, 0), (0, 10_001)] {
+                let ss = solved_loops(loops, construction, circles);
+                let extra = circles as f64 * std::f64::consts::PI;
+                let built = built_area(&ss, &ProfileSel::DrawnMaterial);
+                let named = named_area(&ss, &ProfileSel::DrawnMaterial);
+                let case = format!("{material} with {construction} construction lines, {circles} circles");
+                assert!((built - material - extra).abs() < 1e-6 * (1. + extra), "{case}: built {built}");
+                assert!((named - built).abs() < 1e-6 * (1. + extra), "{case}: named {named}, built {built}");
+            }
+        }
+        // Past the limits, a feature made now takes every profile, as before: the limits were crossed.
+        assert_eq!(default_profile_selection(&solved_loops(&STRIPS, 20_001, 0)), ProfileSel::All);
+        assert_eq!(default_profile_selection(&solved_loops(&HOLED, 0, 10_001)), ProfileSel::All);
+        assert_ne!(default_profile_selection(&solved_loops(&STRIPS, 0, 0)), ProfileSel::All);
+        for loops in [&STRIPS[..], &HOLED[..]] {
+            let ss = solved_loops(loops, 0, 0);
+            assert_eq!(default_profile_selection_within(&ss, 0, true), ProfileSel::All);
+            assert_ne!(default_profile_selection_within(&ss, usize::MAX, false), ProfileSel::All);
+        }
     }
 
     #[test]

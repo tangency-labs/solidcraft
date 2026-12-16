@@ -1338,10 +1338,16 @@ const MAX_GAP_CURVES: usize = 20_000;
 /// A profile bounded in part by any other curve (a line that crosses the drawing, a branch) is
 /// never a gap, so regions that open curves close off stay as they are.
 pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
-    let none = vec![false; profiles.len()];
     if sk.curves.len() > MAX_GAP_CURVES {
-        return none;
+        return vec![false; profiles.len()];
     }
+    every_enclosed_gap(sk, profiles)
+}
+
+/// [`enclosed_gaps`] for a sketch of any size: what a feature that saved a default pick needs on
+/// every rebuild, so that a sketch growing past the limit never fills a gap it kept (#33362).
+pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
+    let none = vec![false; profiles.len()];
     let loops = drawn_loops(sk);
     if loops.is_empty() {
         return none;

@@ -11918,6 +11918,38 @@ fn a_pick_bounded_by_a_projected_rim_takes_only_that_region() {
     assert!(rel(v, want) < 5e-3, "{v} vs {want}");
 }
 
+/// With `profiles` left out, the hole's projected rim inside the drawn square neither adds to nor
+/// cuts what an extrude takes, as for `"all"` (#15521): the square builds solid over it, and a
+/// drawn hole in the square stays open, whether or not the square's curves name its region
+/// (#33362). A pick of the region around the rim still takes only that region (above).
+#[test]
+fn the_default_pick_is_what_was_drawn_around_a_projected_rim() {
+    for drawn_hole in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 10}));
+        let id = run(&mut s, "sketch.create", json!({"plane": {"face": [20, 5, 20]}}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [30, 25]}));
+        if drawn_hole {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [11, 6], "p1": [14, 9]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "new", "body_name": "Pad", "name": "Pad"}));
+        let material = if drawn_hole { 400.0 - 9.0 } else { 400.0 };
+        let saved = saved_profiles(&s, "Pad");
+        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterial } else { solidcraft_doc::ProfileSel::All };
+        assert_eq!(saved, expected);
+        let state = s.model.state();
+        let ss = state.sketch(id).unwrap();
+        let built: f64 = solidcraft_doc::select_profiles(ss, &saved).unwrap().iter().map(|r| r.area()).sum();
+        let named: f64 = solidcraft_doc::profile_selection_indices(ss, &saved).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+        assert!((built - material).abs() < 1e-6 && (named - material).abs() < 1e-6, "drawn hole {drawn_hole}: built {built}, named {named}");
+        let pad = state.bodies.iter().find(|b| b.name == "Pad").unwrap();
+        let v = solidcraft_kernel::measure(&pad.body).unwrap().volume;
+        assert!(rel(v, material * 5.0) < 1e-6, "drawn hole {drawn_hole}: {v}");
+    }
+}
+
 /// A circle drawn partly past the edge of the top face its sketch is on: the face's projected
 /// outline cuts it into a lens on the face and a crescent past it. A pick that asks for exactly
 /// its region, as the dialogs do, builds that region alone (#6724); a plain pick still takes the

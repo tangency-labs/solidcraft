@@ -262,7 +262,8 @@ pub enum ProfileSel {
     All,
     /// What a solid feature takes when `profiles` is left out and the sketch has a loop inside
     /// another or a gap that crossing loops close off (`profile_refs::default_profile_selection`):
-    /// every drawn profile, a loop inside another its hole. Worked out again from the sketch on
+    /// every drawn profile, a loop inside another its hole, projected references neither adding
+    /// to it nor cutting it (as for `All`). Worked out again from the sketch on
     /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
     /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
     DrawnMaterial,
