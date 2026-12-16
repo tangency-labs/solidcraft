@@ -136,6 +136,7 @@ impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
+impl Walk for crate::document::SolidSweepMotion {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}

@@ -8903,6 +8903,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 reads.placed_body(st, &body.0);
             }
         }
+        FeatureKind::SolidSweep { path_sketch, tool, .. } => {
+            if let Some(sketch) = path_sketch {
+                read_mapped_sketch(&mut reads, sketch.0);
+            }
+            reads.placed_body(st, &tool.0);
+        }
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
         }
@@ -13690,6 +13696,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
@@ -13906,6 +13913,7 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
         _ => false,
@@ -13925,6 +13933,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
@@ -22494,6 +22503,7 @@ fn feature_tools_with_constructor(
             let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
             Ok(vec![tool(kernel::sweep(&plane, &region, &segs)?)])
         }
+        FeatureKind::SolidSweep { .. } => Ok(unnamed(vec![solid_sweep::tool(doc, vals, f, st)?])),
         FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
             let pivot = point(vals, corner)?;
@@ -23509,7 +23519,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
-        FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
+        FeatureKind::Pipe { operation, targets, .. } | FeatureKind::SolidSweep { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Coil { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::CellGrid { targets, mode, .. } => (
@@ -29810,6 +29820,8 @@ pub(crate) mod loft_shape;
 mod release;
 #[path = "eval_shaft_spline.rs"]
 mod shaft_spline;
+#[path = "eval_solid_sweep.rs"]
+pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
@@ -32360,6 +32372,7 @@ fn eval_feature_kind(
         FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Pipe { operation, targets, .. }
+        | FeatureKind::SolidSweep { operation, targets, .. }
         | FeatureKind::Revolve { operation, targets, .. }
         | FeatureKind::Loft { operation, targets, .. }
         | FeatureKind::Coil { operation, targets, .. }
@@ -35326,6 +35339,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. } => *operation != Operation::NewBody,

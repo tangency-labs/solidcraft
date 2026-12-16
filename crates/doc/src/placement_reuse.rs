@@ -1040,6 +1040,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
         | FeatureKind::LivingHinge { .. }
+        | FeatureKind::SolidSweep { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }

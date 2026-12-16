@@ -333,6 +333,22 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// Everything a body passes through as a slide, a turn or a screw carries it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
+/// Everything a body passes through as it is carried along a path without turning.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
 /// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
 /// attitude to the axis as a screw motion does.
