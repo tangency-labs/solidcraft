@@ -38,8 +38,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments); components and assemblies \
-         are not supported yet",
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments). \
+         Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
+         occurrence path; bodies moved between components; a model parameter outside a sketch dimension; a timeline reordered \
+         relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
+         a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
+         the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
+         coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
+         features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
+         design does not have",
     ),
 ];
 
