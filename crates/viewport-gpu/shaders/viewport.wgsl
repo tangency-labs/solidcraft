@@ -742,6 +742,9 @@ fn ao_tap(coord: vec2<i32>, bilinear: f32, frag_d: f32, depth_scale: f32, flip: 
     let d = select(raw_d, 1.0 - raw_d, flip);
     if (d >= 1.0) { return vec2<f32>(0.0, 0.0); }
     let delta = abs(d - frag_d) / depth_scale;
+    // Reject taps more than 8 * depth_scale (2 AO radii) away so all-foreground taps over a
+    // background gap do not cancel out their depth penalty during normalization and darken it.
+    if (delta > 8.0) { return vec2<f32>(0.0, 0.0); }
     let w = bilinear / (1.0 + delta * delta);
     let ao = textureLoad(ao_map, coord, 0).x;
     return vec2<f32>(ao * w, w);
