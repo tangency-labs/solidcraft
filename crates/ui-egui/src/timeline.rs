@@ -424,6 +424,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "surface_boundary",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
+        FeatureKind::SurfaceMoveControlPoints { .. } => "surface_fair",
         FeatureKind::SurfaceRebuild { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
@@ -2408,6 +2409,11 @@ mod tests {
             ("surface.boundary", json!({"type":"surface_network", "u":[]})),
             ("surface.match", json!({"type":"surface_match", "body":"A", "target":"B", "edges":[]})),
             ("surface.fair", json!({"type":"surface_fair", "body":"A", "tolerance":"0.001"})),
+            (
+                "surface.move_control_points",
+                json!({"type":"surface_move_control_points", "body":"A", "face":[0,0,0], "net":{"u":4,"v":2}, "degree":{"u":3,"v":1},
+                    "knots":{"u":[0,0,0,0,1,1,1,1], "v":[0,0,1,1]}, "points":{"kind":"rows", "rows":[1]}, "offset":["0","0","5"]}),
+            ),
             (
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),

@@ -1445,6 +1445,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
+                control_point_moves: Default::default(),
                 // Older saved models have none: no release made a Rebuild Surface.
                 net_edits: match s.get("net_edits") {
                     Some(v) => {
@@ -2507,6 +2508,7 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMoveControlPoints { .. }
         | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),

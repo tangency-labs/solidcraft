@@ -1,13 +1,14 @@
 //! The router's control nets ([`solidcraft_kernel_api::ControlNets`]), as
 //! `solidcraft_kernel::nets`: the control net of the B-spline surface a face lies on, for a client
 //! to show, the findings on it for a client's hints, and the edits of nets that keep a body's
-//! topology (a face refitted within a certified bound).
+//! topology (points moved or a face refitted within a certified bound).
 
 use solidcraft_kernel_api::{ControlNets, OpKind};
 
 pub use solidcraft_kernel_api::nets::{
     Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip,
-    MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape, RemovedKnot, RunGap,
+    MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetFalloff, NetFalloffShape, NetMove, NetMoveRefused,
+    NetMoved, NetPicks, NetRefused, NetShape, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -34,6 +35,20 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
 pub fn check_net(body: &crate::Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
     match which(OpKind::ControlNets) {
         Which::Solidcore => Solidcore.check_net(body, face, max_points, tolerance),
+    }
+}
+
+/// `body` with the control points `mv` picks on one of its faces moved by its offset (and the
+/// points around them by their falloff weight), the body's faces and edges kept, each in its place,
+/// and what the move did ([`ControlNets::move_net`]).
+///
+/// # Errors
+/// [`NetMoveRefused`]: a face whose net cannot be edited, picks past the net, an offset not
+/// finite, a neighbour that cannot follow the move.
+pub fn move_net(body: &crate::Body, mv: &NetMove) -> Result<(crate::Body, NetMoved), NetMoveRefused> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    match which(OpKind::ControlNets) {
+        Which::Solidcore => Solidcore.move_net(body, mv),
     }
 }
 

@@ -1,0 +1,37 @@
+{
+  "en": {
+    "cmd.surface_move_control_points": "Move Control Points",
+    "feature_name.MoveControlPoints": "Move Control Points"
+  },
+  "ar": {
+    "cmd.surface_move_control_points": "تحريك نقاط التحكم",
+    "feature_name.MoveControlPoints": "تحريك نقاط التحكم"
+  },
+  "de": {
+    "cmd.surface_move_control_points": "Kontrollpunkte verschieben",
+    "feature_name.MoveControlPoints": "Kontrollpunkte verschieben"
+  },
+  "fr": {
+    "cmd.surface_move_control_points": "Déplacer les points de contrôle"
+  },
+  "he": {
+    "cmd.surface_move_control_points": "הזזת נקודות בקרה",
+    "feature_name.MoveControlPoints": "הזזת נקודות בקרה"
+  },
+  "ja": {
+    "cmd.surface_move_control_points": "制御点を移動",
+    "feature_name.MoveControlPoints": "制御点を移動"
+  },
+  "ko": {
+    "cmd.surface_move_control_points": "제어점 이동",
+    "feature_name.MoveControlPoints": "제어점 이동"
+  },
+  "vi": {
+    "cmd.surface_move_control_points": "Di chuyển điểm điều khiển",
+    "feature_name.MoveControlPoints": "Di chuyển điểm điều khiển"
+  },
+  "zh": {
+    "cmd.surface_move_control_points": "移动控制点",
+    "feature_name.MoveControlPoints": "移动控制点"
+  }
+}

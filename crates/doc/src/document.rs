@@ -4063,6 +4063,27 @@ pub enum FeatureKind {
         #[serde(default = "match_order")]
         order: Continuity,
     },
+    /// Control points of the B-spline face at `face` of `body` moved
+    /// (`surface.move_control_points`): the points `points` picks (single points, whole rows or
+    /// columns, or a rectangular region of the net) move by `offset` in the body's frame, and with
+    /// a `falloff` the points around them by a weight that falls with their index distance. The
+    /// points tied to a moved one (a closed surface's seam, a pole) move with it, and the edges and
+    /// neighbouring faces a moved boundary row touches follow it, so the body stays closed. `net`,
+    /// `degree` and `knots` are the face's net when the feature was made: when an earlier step
+    /// gives the face another net (another size, degree or knots), the feature refuses rather than
+    /// move other points.
+    SurfaceMoveControlPoints {
+        body: BodyName,
+        face: FacePick,
+        net: NetCounts,
+        degree: NetCounts,
+        knots: NetKnots,
+        points: ControlPointPicks,
+        #[walk(length = ["X offset", "Y offset", "Z offset"])]
+        offset: [Expr; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        falloff: Option<ControlPointFalloff>,
+    },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,
     /// `strength` of the full least-squares step at a time, for at most `iterations` steps.
@@ -4480,11 +4501,67 @@ impl FilletTurn {
     }
 }
 
-/// A count in each direction of a surface's control net (a degree, a number of spans).
+/// A count in each direction of a surface's control net (points, degree or spans).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetCounts {
     pub u: u32,
     pub v: u32,
+}
+
+/// A surface's knot vectors along u and v, as Move Control Points saw them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+impl NetKnots {
+    /// Whether `other` is these knots: as many, each within a relative `1e-12` of the vector's
+    /// span, with a minimum scale of one (a design's numbers read back through text).
+    pub fn same(&self, other: &NetKnots) -> bool {
+        let close = |a: &[f64], b: &[f64]| {
+            // Knot vectors are nondecreasing. A translated parameter origin must not widen the tolerance.
+            let span = |v: &[f64]| v.first().zip(v.last()).map_or(0.0, |(lo, hi)| hi - lo);
+            let scale = span(a).max(span(b)).max(1.0);
+            scale.is_finite() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-12 * scale)
+        };
+        close(&self.u, &other.u) && close(&self.v, &other.v)
+    }
+}
+
+/// Which control points of a face's net Move Control Points takes, by index: `u` is the point's
+/// index along u (its row), `v` along v (its column), each from 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlPointPicks {
+    /// These points, each `[u, v]`.
+    Points { points: Vec<[u32; 2]> },
+    /// Every point of these rows (u indices).
+    Rows { rows: Vec<u32> },
+    /// Every point of these columns (v indices).
+    Columns { columns: Vec<u32> },
+    /// Every point from `u[0]` to `u[1]` and from `v[0]` to `v[1]`, both ends included.
+    Region { u: [u32; 2], v: [u32; 2] },
+}
+
+/// How the weight of a soft selection falls from 1 at the picked points to 0 past its radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FalloffShape {
+    /// Straight down.
+    Linear,
+    /// Flat at the picks and at the radius's edge.
+    #[default]
+    Smooth,
+}
+
+/// A soft selection: the points within `radius` index steps of the picked ones move too, by a
+/// weight that falls by `shape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPointFalloff {
+    pub radius: u32,
+    #[serde(default)]
+    pub shape: FalloffShape,
 }
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.
@@ -5817,6 +5894,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
+            FeatureKind::SurfaceMoveControlPoints { .. } => "MoveControlPointsFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
@@ -5937,6 +6015,7 @@ impl FeatureKind {
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
+            FeatureKind::SurfaceMoveControlPoints { .. } => "surface_move_control_points",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
@@ -6044,6 +6123,7 @@ impl FeatureKind {
             "BoundaryFeature" => "surface_boundary",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
+            "MoveControlPointsFeature" => "surface_move_control_points",
             "RebuildFeature" => "surface_rebuild",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
@@ -6171,6 +6251,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
+            FeatureKind::SurfaceMoveControlPoints { .. } => DefaultFeatureKind::MoveControlPoints,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
@@ -6328,6 +6409,7 @@ define_default_feature_kinds!(
     Boundary => ("Boundary", "feature_name.Boundary", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
+    MoveControlPoints => ("MoveControlPoints", "feature_name.MoveControlPoints", Some("cmd.surface_move_control_points")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),

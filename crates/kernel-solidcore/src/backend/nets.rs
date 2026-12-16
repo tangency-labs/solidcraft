@@ -9,9 +9,11 @@ use solidcore_ops::surface_cvs::{
     KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, edit_faces,
     face_net_check, face_surface_net,
 };
+use solidcore_ops::surface_cvs::{Falloff as OpsFalloff, Picks as OpsPicks, Shape as OpsFalloffShape, move_face_net};
 use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair,
-    NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
+    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS,
+    NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetFalloffShape, NetMove, NetMoveRefused, NetMoved, NetPicks, NetShape,
+    RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -130,6 +132,93 @@ fn net_check(c: OpsCheck) -> NetCheck {
         creases: f.creases.into_iter().map(crease).collect(),
         knots: knots(c.knots),
     }
+}
+
+/// The interface's picks as solidcore's.
+fn picks(p: &NetPicks) -> OpsPicks {
+    match p {
+        NetPicks::Points(v) => OpsPicks::Cvs(v.iter().map(|&[i, j]| (i, j)).collect()),
+        NetPicks::Rows(v) => OpsPicks::Rows(v.clone()),
+        NetPicks::Columns(v) => OpsPicks::Columns(v.clone()),
+    }
+}
+
+/// `body` with the control points `mv` picks moved (`surface_cvs::move_face_net` on its record) and what moved,
+/// taken back as a body whose faces and edges are the input's, each in its place: its history the
+/// identity, each face whose record the move changed (the moved face, a neighbour whose edge or
+/// pcurves followed it) modified.
+fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefused> {
+    if body.is_mesh() {
+        return Err(NetMoveRefused::Net(NetRefused::NoRecord));
+    }
+    // the face's own refusal first (not a spline, trimmed, periodic), in the interface's words
+    let read = crate::guard("control net", || Ok(face_surface_net(body.record(), mv.face, MAX_NET_POINTS)))
+        .map_err(|_| NetMoveRefused::Net(NetRefused::Unreadable))?;
+    let read = read.map_err(|r| NetMoveRefused::Net(refused(r)))?;
+    if let Some(why) = read.edit_refusal() {
+        return Err(NetMoveRefused::Net(refused(why)));
+    }
+    // net_weights scans every pick for each point. Regions expand to individual picks,
+    // and saved designs can bypass the command's list limit.
+    let picks_len = match &mv.picks {
+        NetPicks::Points(v) => v.len(),
+        NetPicks::Rows(v) | NetPicks::Columns(v) => v.len(),
+    };
+    if picks_len.saturating_mul(read.net.points.len()) > 1 << 24 {
+        return Err(NetMoveRefused::Refused("too many control points for this net; select a smaller region or use rows or columns".into()));
+    }
+    let falloff = mv.falloff.map(|f| OpsFalloff {
+        radius: f.radius,
+        shape: match f.shape {
+            NetFalloffShape::Linear => OpsFalloffShape::Linear,
+            NetFalloffShape::Smooth => OpsFalloffShape::Smooth,
+        },
+    });
+    let ops_picks = picks(&mv.picks);
+    let made = crate::guard("control point move", || Ok(move_face_net(body.record(), mv.face, &ops_picks, mv.offset, falloff)))
+        .map_err(|e| NetMoveRefused::Refused(e.to_string()))?;
+    let record = made.map_err(|e| match e {
+        solidcore_ops::Error::Argument => NetMoveRefused::Argument,
+        e => NetMoveRefused::Refused(e.to_string()),
+    })?;
+    let failed = |e: crate::KernelError| NetMoveRefused::Refused(e.to_string());
+    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("control point move: SMLib", e)))?;
+    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    // The topology is the body's own, so the order is the body's: anything else is a failure,
+    // not a result with no history.
+    let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(NetMoveRefused::Refused("the moved body's faces or edges are not the input's".into()));
+    }
+    let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    let mut changed_faces = Vec::new();
+    for (i, (before, after)) in body.record().faces.iter().zip(&record.faces).enumerate() {
+        if before != after
+            && let Some(f) = history.faces.get_mut(i)
+        {
+            f.change = crate::history::Change::Modified;
+            changed_faces.push(i);
+        }
+    }
+    // what moved: the face's net before and after, point by point
+    let after = crate::guard("moved control net", || Ok(face_surface_net(&record, mv.face, MAX_NET_POINTS)))
+        .map_err(failed)?
+        .map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
+    let (moved_points, largest_move) = movement(&read.net.points, &after.net.points)?;
+    let report = NetMoved { face: mv.face, moved_points, largest_move, changed_faces };
+    Ok((result.with_history(history, &[body]).map_err(failed)?, report))
+}
+
+fn movement(before: &[[f64; 3]], after: &[[f64; 3]]) -> Result<(usize, f64), NetMoveRefused> {
+    let (mut moved_points, mut largest_move) = (0usize, 0.0f64);
+    for (a, b) in before.iter().zip(after) {
+        let d = solidcore_ops::measure::point_distance(*a, *b).map_err(|e| NetMoveRefused::Refused(e.to_string()))?.value;
+        if d > 0.0 {
+            moved_points += 1;
+            largest_move = largest_move.max(d);
+        }
+    }
+    Ok((moved_points, largest_move))
 }
 
 /// solidcore's refusal of a net edit as the interface's.
@@ -251,6 +340,10 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
 }
 
 impl ControlNets for Solidcore {
+    fn move_net(&self, body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefused> {
+        move_body(body, mv)
+    }
+
     fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {
         edit_body(body, edits, limits)
     }
@@ -282,6 +375,12 @@ mod tests {
     use solidcraft_kernel_api::{ControlNets, NetRefused};
 
     use crate::backend::Solidcore;
+
+    #[test]
+    fn movement_refuses_non_finite_points() {
+        assert!(super::movement(&[[0.0; 3]], &[[f64::NAN; 3]]).is_err());
+        assert!(super::movement(&[[f64::INFINITY; 3]], &[[0.0; 3]]).is_err());
+    }
 
     /// A box's faces are planes: each is refused by its kind, and a face past the six by its
     /// index; a mesh body has no exact face to read.

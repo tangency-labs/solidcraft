@@ -54,6 +54,7 @@ mod component_clone_assembly;
 mod construct;
 mod construct_auto;
 mod control_net;
+mod control_points;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 mod dogbone;
@@ -927,6 +928,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
+    v.extend(control_points::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());

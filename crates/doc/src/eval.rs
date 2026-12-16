@@ -1745,6 +1745,12 @@ impl ModelState {
         self.member_ends.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What Move Control Points `feature` did in this evaluation: the face, how many points moved
+    /// and how far, and the faces the move changed.
+    pub fn control_points_report(&self, feature: u64) -> Option<&kernel::nets::NetMoved> {
+        self.control_point_moves.get(&feature)
+    }
+
     /// What Rebuild Surface `feature` did in this evaluation: each face's nets and certified
     /// bound, each edge's kind.
     pub fn net_edit_report(&self, feature: u64) -> Option<&kernel::nets::NetEdited> {
@@ -1959,6 +1965,9 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each Move Control Points did (by feature id): the face, how many points moved and how
+    /// far, and the faces the move changed, for its result.
+    pub(crate) control_point_moves: BTreeMap<u64, kernel::nets::NetMoved>,
     /// What each Rebuild Surface did (by feature id): each face's nets and certified bound, each
     /// edge's kind, for its result.
     pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
@@ -2177,6 +2186,7 @@ impl ModelState {
             cut_splits,
             slow_cuts,
             dogbones,
+            control_point_moves,
             net_edits,
             tab_slots,
             living_hinges,
@@ -2218,6 +2228,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             slow_cuts: slow_cuts.clone(),
             dogbones: dogbones.clone(),
+            control_point_moves: control_point_moves.clone(),
             net_edits: net_edits.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
@@ -30462,6 +30473,9 @@ pub use more::align_motion;
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_control_points.rs"]
+mod control_points;
+pub use control_points::picks_problem as control_point_picks_problem;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -33091,6 +33105,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
+        FeatureKind::SurfaceMoveControlPoints { .. } => control_points::eval(vals, f, st),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }

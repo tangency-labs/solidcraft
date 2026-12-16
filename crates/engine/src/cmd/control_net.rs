@@ -211,7 +211,7 @@ fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at
 }
 
 /// Face `face`'s name in `b`, when it has one.
-fn face_name(b: &solidcraft_doc::ModelBody, face: usize) -> Option<String> {
+pub(crate) fn face_name(b: &solidcraft_doc::ModelBody, face: usize) -> Option<String> {
     solidcraft_doc::naming::face_names(b).get(face).cloned()
 }
 
@@ -233,7 +233,12 @@ fn rows<T: Copy>(flat: &[T], cols: usize) -> Vec<Vec<T>> {
 }
 
 /// The body and face `face` names in `st` (narrowed to `body` when given).
-fn locate<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, body: Option<&str>, face: &NetFace) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
+pub(crate) fn locate<'a>(
+    cmd: &str,
+    st: &'a solidcraft_doc::ModelState,
+    body: Option<&str>,
+    face: &NetFace,
+) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
     if let Some(name) = body
         && st.body(name).is_none()
     {
@@ -255,6 +260,16 @@ fn locate<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, body: Option<&str>,
     })
 }
 
+/// The body shown as `b`, as its own component models it (in `model`): the same faces, in the same
+/// order, in the component's frame.
+pub(crate) fn in_component<'a>(
+    cmd: &str,
+    model: &'a solidcraft_doc::ModelState,
+    b: &solidcraft_doc::ModelBody,
+) -> Result<&'a solidcraft_doc::ModelBody> {
+    model.body(b.definition_name()).ok_or_else(|| bad(cmd, format!("`{}` has no body of its own to read in its component's frame", b.name)))
+}
+
 /// `model.control_net`: the control net of the B-spline surface a face lies on, as data.
 fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "model.control_net";
@@ -270,9 +285,7 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
         NetFrame::World => b,
         NetFrame::Component => {
             model = s.model.state();
-            model
-                .body(b.definition_name())
-                .ok_or_else(|| bad(cmd, format!("`{}` has no body of its own to read in its component's frame", b.name)))?
+            in_component(cmd, &model, b)?
         }
     };
     let net = crate::kernel::nets::face_net(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
