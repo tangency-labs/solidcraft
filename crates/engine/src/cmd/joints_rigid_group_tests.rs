@@ -81,7 +81,7 @@ fn assert_snap_bit_equal(got: &Snap, want: &Snap, ctx: &str) {
         (Snap::Frame { origin: o1, z: z1, x: x1 }, Snap::Frame { origin: o2, z: z2, x: x2 }) => {
             assert_eq!(vec3_bits(*o1), vec3_bits(*o2), "{ctx}: origin bits");
             assert_eq!(vec3_bits(*z1), vec3_bits(*z2), "{ctx}: z bits");
-            assert_eq!(vec3_bits(*x1), vec3_bits(*x2), "{ctx}: x bits");
+            assert_eq!(x1.map(vec3_bits), x2.map(vec3_bits), "{ctx}: x bits");
         }
         _ => assert_eq!(got, want, "{ctx}: snap"),
     }
