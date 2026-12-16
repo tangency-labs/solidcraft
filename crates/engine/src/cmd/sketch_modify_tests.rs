@@ -5601,6 +5601,34 @@ fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
     follows(&s, 86.0);
 }
 
+/// The same offset side dimension suppressed holds nothing, as if deleted (#26053): the offset's
+/// lines are held in place again, so the sketch solves like the one with the dimension deleted.
+#[test]
+fn a_suppressed_offset_side_dimension_is_as_deleted() {
+    let after = |suppress: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        let w = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        let d = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "value": 80}));
+        let id = d["created"]["dimensions"][0].clone();
+        let gone = if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}))
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [id]}))
+        };
+        // Then the source is widened by its own dimension, and the offset follows.
+        run(&mut s, "parameters.change", json!({"name": w["param"], "expression": "90 mm"}));
+        let sk = sketch(&s);
+        let points: Vec<(f64, f64)> = sk.points.iter().map(|p| (p.pos.x, p.pos.y)).collect();
+        (gone["sketch"]["dof"].clone(), points)
+    };
+    let ((dof, points), (deleted_dof, deleted_points)) = (after(true), after(false));
+    assert_eq!(dof, deleted_dof);
+    assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();

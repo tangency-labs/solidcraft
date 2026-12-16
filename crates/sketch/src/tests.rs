@@ -6992,3 +6992,24 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+/// A suppressed Coincident holds nothing (#26053): a self-crossing outline closed only by it is
+/// open, as with the constraint deleted, so it is no crossing loop.
+#[test]
+fn a_suppressed_coincident_closes_no_crossing_loop() {
+    let mut sk = Sketch::new();
+    let points: Vec<usize> = [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0), (0.0, 0.0)]
+        .into_iter()
+        .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+        .collect();
+    for pair in points.windows(2) {
+        sk.add_line_pts(pair[0], pair[1], None).unwrap();
+    }
+    sk.add_constraint(crate::ConstraintKind::Coincident { p: points[4], q: points[0] }, None).unwrap();
+    assert_eq!(crossing_loops(&sk).len(), 1, "held closed, the outline crosses itself");
+    let mut deleted = sk.clone();
+    deleted.constraints.clear();
+    assert_eq!(crossing_loops(&deleted), Vec::new());
+    sk.constraints[0].suppressed = true;
+    assert_eq!(crossing_loops(&sk), Vec::new());
+}

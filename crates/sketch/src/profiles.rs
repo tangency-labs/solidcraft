@@ -1151,13 +1151,13 @@ pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
         }
     }
     // The corners: the sketch's points, those a coincident constraint holds together as one.
-    let points = pieces.iter().flat_map(|&(_, _, a, b)| [a, b]).chain(sk.constraints.iter().flat_map(|c| match c.kind {
+    let points = pieces.iter().flat_map(|&(_, _, a, b)| [a, b]).chain(sk.constraints.iter().filter(|c| c.drives()).flat_map(|c| match c.kind {
         crate::ConstraintKind::Coincident { p, q } => vec![p, q],
         _ => Vec::new(),
     }));
     let size = points.max().map_or(0, |m| m + 1);
     let mut corner: Vec<usize> = (0..size).collect();
-    for c in &sk.constraints {
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let crate::ConstraintKind::Coincident { p, q } = c.kind {
             union(&mut corner, p, q);
         }
