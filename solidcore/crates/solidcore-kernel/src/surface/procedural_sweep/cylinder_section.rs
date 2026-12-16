@@ -335,8 +335,10 @@ pub(crate) fn intersect(
     let w_hi = to_w(p_ivl.min()).max(to_w(p_ivl.max()));
     let ws = if normal {
         monotone_crossing(profile, o, k_axis, radius, w_lo, w_hi)?
-    } else {
+    } else if profile.canonical()?.degree == 1 {
         line_crossings(profile, o, k_axis, radius, w_lo, w_hi, tolerance)?
+    } else {
+        curve_crossings(profile, o, k_axis, radius, w_lo, w_hi, tolerance)?
     };
     let Some(ws) = ws else {
         return Ok(None);
@@ -948,6 +950,198 @@ fn line_crossings(
     Ok(Some(roots))
 }
 
+/// Subdivisions of a Bézier piece's `[0, 1]` before a crossing that is not yet isolated is taken
+/// for a touch: a span `2^-48` of the piece, far below any profile the radius crosses at an angle.
+const ISOLATION_DEPTH: u32 = 48;
+
+/// [`line_crossings`] for a profile of any degree (a fitted flank, an arc): where its distance
+/// from the axis is `radius`, each crossing certified simple, or `None` where one is not (a
+/// touch, a crossing at a span's end or within `tolerance` of `[lo, hi]`'s ends, or one at a
+/// grazing angle), so the general intersection runs.
+///
+/// On each Bézier piece (homogeneous `X(s)`, weight `W(s)`, `s` in `[0, 1]`) the crossings are
+/// the roots of `f(s) = |X⊥(s) - W(s) o⊥|² - R² W(s)²`, a polynomial of twice the degree, formed
+/// in Bernstein form with rounded intervals. A stretch of `[0, 1]` whose coefficients hold one
+/// strict sign holds no root (Bernstein coefficients enclose the polynomial); one whose
+/// derivative's coefficients hold one strict sign and whose end values hold strictly opposite
+/// signs holds exactly one, a simple root. Anything else is halved, down to
+/// [`ISOLATION_DEPTH`]; a stretch still unresolved there is a touch, and the whole is `None`.
+/// Each isolated root is then found to the last bit on the profile's own distance by bisection.
+fn curve_crossings(
+    profile: &BSplineCurve,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    lo: f64,
+    hi: f64,
+    tolerance: f64,
+) -> Result<Option<Vec<f64>>> {
+    let c = profile.canonical()?;
+    if !(lo < hi) || c.knots.len() != c.knot_multiplicities.len() {
+        return Ok(None);
+    }
+    let mut knots = Vec::new();
+    for (&u, &m) in c.knots.iter().zip(&c.knot_multiplicities) {
+        knots.extend(std::iter::repeat_n(u, m));
+    }
+    let mut ctrl = Vec::new();
+    for (i, q) in c.control_points.iter().enumerate() {
+        let w = c.weights.get(i).copied().unwrap_or(1.0);
+        ctrl.push([q.x * w, q.y * w, q.z * w, w]);
+    }
+    let Some(spans) = crate::eval::query::bezier_spans(&knots, &ctrl, [lo, hi]) else {
+        return Ok(None);
+    };
+    let (ax, ox) = (
+        [Ivl::from(axis.x), Ivl::from(axis.y), Ivl::from(axis.z)],
+        [
+            Ivl::from(origin.x),
+            Ivl::from(origin.y),
+            Ivl::from(origin.z),
+        ],
+    );
+    let r2 = Ivl::from(radius) * Ivl::from(radius);
+    let gap = |w: f64| -> Result<f64> {
+        let q = profile.evaluate_point(w)? - origin;
+        Ok((q - axis * q.dot(axis)).length() - radius)
+    };
+    let mut roots = Vec::new();
+    for ([k0, k1], piece) in spans {
+        let degree = piece.len().saturating_sub(1);
+        if degree == 0 || !(k0 < k1) {
+            return Ok(None);
+        }
+        // each control point's radial part, relative to the axis, homogeneous: X - W o, less its
+        // part along the axis
+        let radial: Vec<([Ivl; 3], Ivl)> = piece
+            .iter()
+            .map(|h| {
+                let w = Ivl::from(h[3]);
+                let v = [
+                    Ivl::from(h[0]) - w * ox[0],
+                    Ivl::from(h[1]) - w * ox[1],
+                    Ivl::from(h[2]) - w * ox[2],
+                ];
+                let along = v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2];
+                (
+                    [
+                        v[0] - along * ax[0],
+                        v[1] - along * ax[1],
+                        v[2] - along * ax[2],
+                    ],
+                    w,
+                )
+            })
+            .collect();
+        // f's Bernstein coefficients, degree 2p: c_k = sum_{i+j=k} C(p,i) C(p,j) / C(2p,k) a_i.b_j
+        let binomial = |n: usize, k: usize| -> f64 {
+            (0..k).fold(1.0, |acc, j| acc * (n - j) as f64 / (j + 1) as f64)
+        };
+        let mut coefficients = vec![Ivl::from(0.0); 2 * degree + 1];
+        for (i, (vi, wi)) in radial.iter().enumerate() {
+            for (j, (vj, wj)) in radial.iter().enumerate() {
+                let scale = Ivl::from(binomial(degree, i)) * Ivl::from(binomial(degree, j))
+                    / Ivl::from(binomial(2 * degree, i + j));
+                let term = vi[0] * vj[0] + vi[1] * vj[1] + vi[2] * vj[2] - r2 * *wi * *wj;
+                if let Some(slot) = coefficients.get_mut(i + j) {
+                    *slot = *slot + scale * term;
+                }
+            }
+        }
+        let strict = |v: &[Ivl]| -> f64 {
+            if v.iter().all(|x| x.lo > 0.0) {
+                1.0
+            } else if v.iter().all(|x| x.hi < 0.0) {
+                -1.0
+            } else {
+                0.0
+            }
+        };
+        let halve = |v: &[Ivl]| -> (Vec<Ivl>, Vec<Ivl>) {
+            let mut row = v.to_vec();
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            let half = Ivl::from(0.5);
+            while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
+                left.push(first);
+                right.push(last);
+                row = row.windows(2).map(|p| (p[0] + p[1]) * half).collect();
+            }
+            right.reverse();
+            (left, right)
+        };
+        // the stretches of [0, 1], each with its coefficients and depth
+        let mut stack = vec![(0.0_f64, 1.0_f64, coefficients, 0_u32)];
+        let mut isolated: Vec<(f64, f64, f64)> = Vec::new();
+        while let Some((s0, s1, v, depth)) = stack.pop() {
+            if strict(&v) != 0.0 {
+                continue;
+            }
+            let derivative: Vec<Ivl> = v.windows(2).map(|p| p[1] - p[0]).collect();
+            let (Some(&f0), Some(&f1)) = (v.first(), v.last()) else {
+                return Ok(None);
+            };
+            let ends = (strict(&[f0]), strict(&[f1]));
+            if strict(&derivative) != 0.0 && ends.0 != 0.0 && ends.1 == -ends.0 {
+                isolated.push((s0, s1, ends.0));
+                continue;
+            }
+            let mid = 0.5 * (s0 + s1);
+            if depth >= ISOLATION_DEPTH || !(s0 < mid && mid < s1) {
+                return Ok(None);
+            }
+            let (left, right) = halve(&v);
+            stack.push((mid, s1, right, depth + 1));
+            stack.push((s0, mid, left, depth + 1));
+        }
+        for (s0, s1, sign) in isolated {
+            let (mut a, mut b) = (k0 + (k1 - k0) * s0, k0 + (k1 - k0) * s1);
+            if s0 == 0.0 {
+                a = k0;
+            }
+            if s1 == 1.0 {
+                b = k1;
+            }
+            // `sign` is f's sign at the stretch's start: the distance less the radius has it too
+            for _ in 0..BISECTIONS {
+                let mid = 0.5 * a + 0.5 * b;
+                if !(a < mid && mid < b) {
+                    break;
+                }
+                if sign * gap(mid)? > 0.0 {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            let w = 0.5 * a + 0.5 * b;
+            if w <= lo + tolerance || w >= hi - tolerance {
+                if w > lo - tolerance && w < hi + tolerance {
+                    return Ok(None);
+                }
+                continue;
+            }
+            // the profile's angle with the radius there: a grazing crossing goes the general way
+            let d = profile.evaluate(w, 1, true, false)?;
+            let (Some(&p), Some(&t)) = (d.first(), d.get(1)) else {
+                return Ok(None);
+            };
+            let at = (p - origin) - axis * (p - origin).dot(axis);
+            let along = t - axis * t.dot(axis);
+            let sine = (at.dot(along) / (at.length() * along.length())).abs();
+            if !(sine > 1e-3) {
+                return Ok(None);
+            }
+            roots.push(w);
+        }
+    }
+    if roots.len() > MAX_ROOTS {
+        return Ok(None);
+    }
+    roots.sort_by(f64::total_cmp);
+    roots.dedup();
+    Ok(Some(roots))
+}
+
 /// The parameters in `[lo, hi]` where `height` lies within `[h_lo, h_hi]`, when that is one
 /// interval and `height` runs one way over `[lo, hi]` (checked at [`SAMPLES`] samples); `None`
 /// when no stretch lies within or the height does not run one way.
@@ -1344,6 +1538,119 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::surface::plane::Plane;
+
+    /// A curved profile's crossings with a coaxial radius, against the crossings found apart
+    /// from [`curve_crossings`] (its distance sampled densely and each sign change bisected): a
+    /// quadratic flank in the plane `y = 0` and a rational quarter circle each crossing radius 5
+    /// once; a quarter circle of radius 2 about `x = 5` crossing radius 6 at 60°, where its
+    /// point is `(6, 0, √3)` in closed form; and the flank, wholly outside radius 3, crossing
+    /// none.
+    #[test]
+    fn a_curved_profile_crosses_the_radius_where_its_distance_does() {
+        use crate::nurbs::b_spline_curve::p1::CanonicalData;
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, KnotType};
+        let curve = |points: &[Point3], weights: Option<&[f64]>, knots: &[f64], mult: &[usize]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: mult,
+                knots,
+                knot_type: KnotType::Unspecified,
+                weights,
+                trim: None,
+            })
+            .unwrap()
+        };
+        // the distance from the z axis less `radius`, sampled, each sign change bisected
+        let apart = |c: &BSplineCurve, radius: f64| -> Vec<f64> {
+            let gap = |w: f64| {
+                let p = c.evaluate_point(w).unwrap();
+                p.x.hypot(p.y) - radius
+            };
+            let n = 20_000;
+            let mut found = Vec::new();
+            for i in 0..n {
+                let (mut a, mut b) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+                if gap(a).signum() == gap(b).signum() {
+                    continue;
+                }
+                let start = gap(a).signum();
+                for _ in 0..200 {
+                    let m = 0.5 * (a + b);
+                    if gap(m).signum() == start {
+                        a = m;
+                    } else {
+                        b = m;
+                    }
+                }
+                found.push(0.5 * (a + b));
+            }
+            found
+        };
+        let flank = curve(
+            &[
+                Point3::new(4.0, 0.0, 0.0),
+                Point3::new(6.0, 0.0, 0.3),
+                Point3::new(6.5, 0.0, 1.0),
+            ],
+            None,
+            &[0.0, 0.5, 1.0],
+            &[3, 1, 3],
+        );
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = curve(
+            &[
+                Point3::new(3.0, 0.0, 0.0),
+                Point3::new(7.0, 0.0, 0.0),
+                Point3::new(7.0, 0.0, 4.0),
+            ],
+            Some(&[1.0, w, 1.0]),
+            &[0.0, 1.0],
+            &[3, 3],
+        );
+        for (name, c, radius, count) in [("flank", &flank, 5.0, 1), ("arc", &arc, 5.0, 1)] {
+            let found = curve_crossings(c, Point3::ZERO, Vec3::Z, radius, 0.0, 1.0, 1e-9)
+                .unwrap()
+                .unwrap();
+            let expected = apart(c, radius);
+            assert_eq!(found.len(), count, "{name}: {found:?}");
+            assert_eq!(expected.len(), count, "{name}: {expected:?}");
+            for (f, e) in found.iter().zip(&expected) {
+                assert!((f - e).abs() <= 1e-12, "{name}: {f} against {e}");
+                let p = c.evaluate_point(*f).unwrap();
+                assert!((p.x.hypot(p.y) - radius).abs() <= 1e-12, "{name}: {p:?}");
+            }
+        }
+        // x = 5 + 2 cos θ = 6 at θ = 60°, where z = 2 sin θ = √3
+        let ring = curve(
+            &[
+                Point3::new(7.0, 0.0, 0.0),
+                Point3::new(7.0, 0.0, 2.0),
+                Point3::new(5.0, 0.0, 2.0),
+            ],
+            Some(&[1.0, w, 1.0]),
+            &[0.0, 1.0],
+            &[3, 3],
+        );
+        let found = curve_crossings(&ring, Point3::ZERO, Vec3::Z, 6.0, 0.0, 1.0, 1e-9)
+            .unwrap()
+            .unwrap();
+        let [one] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        let p = ring.evaluate_point(*one).unwrap();
+        assert!(
+            (p.x - 6.0).abs() <= 1e-12 && (p.z - 3f64.sqrt()).abs() <= 1e-12,
+            "{p:?}"
+        );
+        // the flank's nearest point to the axis is its start, x = 4: radius 3 is never reached
+        assert_eq!(
+            curve_crossings(&flank, Point3::ZERO, Vec3::Z, 3.0, 0.0, 1.0, 1e-9).unwrap(),
+            Some(Vec::new())
+        );
+    }
 
     #[test]
     fn reparameterized_wall_trim_is_certified_on_the_whole_section() {
