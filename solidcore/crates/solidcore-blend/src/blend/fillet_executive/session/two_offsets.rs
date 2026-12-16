@@ -531,6 +531,62 @@ fn narrowest_wedge(
     }
 }
 
+/// The wedges of edge `id` a chamfer of `size` is checked at for varying along it: its middle
+/// (`middle`, measured already), its two ends and its narrowest ([`narrowest_wedge`]). None for an
+/// edge whose section is the same all along it ([`exact_section`]: its wedge is constant).
+/// A wedge that cannot be read there is left out.
+///
+/// # Errors
+///
+/// Those of the topology reads and the narrowest wedge's search; a cancellation.
+fn wedge_samples(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+    middle: Option<f64>,
+) -> Result<Vec<f64>> {
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(Vec::new());
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(Vec::new());
+    };
+    // a section that is exactly a circle or a line on each face and the same all along the
+    // edge (`exact_section`, from the faces' kinds) has one wedge all along it
+    if let (Some(fa), Some(fb)) = (symmetry(b, u0)?, symmetry(b, u1)?) {
+        let interval = b.edge(id)?.interval;
+        let o = BinormalOptions::default();
+        let mut point =
+            |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, b, u0, t, false, &o)?.point) };
+        let (start, at, end) = (
+            point(interval.evaluate(0.0))?,
+            point(interval.evaluate(0.5))?,
+            point(interval.evaluate(1.0))?,
+        );
+        let span = (end - start)
+            .length()
+            .max((at - start).length())
+            .max((end - at).length());
+        if exact_section([fa, fb], at, span, b.tolerance()) {
+            return Ok(Vec::new());
+        }
+    }
+    let mut out: Vec<f64> = middle.into_iter().collect();
+    let interval = b.edge(id)?.interval;
+    for t in [interval.evaluate(0.0), interval.evaluate(1.0)] {
+        match wedge_at(k, b, u0, u1, t) {
+            Ok(w) => out.push(w),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if let Some((w, _)) = narrowest_wedge(k, b, id, size)? {
+        out.push(w);
+    }
+    Ok(out)
+}
+
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
 fn wedge_at(k: &Kernel, b: &mut crate::Brep, u0: EdgeuseId, u1: EdgeuseId, t: f64) -> Result<f64> {
     let o = BinormalOptions::default();
@@ -1146,6 +1202,46 @@ impl FilletSession<'_> {
                     .get(index)
                     .copied()
                     .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            }
+            // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
+            // offset for all of it, measured at one wedge: where the wedge varies along its
+            // curved edges, that offset holds the size asked only where the wedge is the measured
+            // one, and the setback changes with it elsewhere (T-7073: 0.55 to 4.2 for 3). Where
+            // the offsets the size asks for at the chain's edges' narrowest, middle and end
+            // wedges differ by more than half the tolerance, it is solved at every station too,
+            // as a closed chain is, so the setback holds everywhere; a chain whose wedge is
+            // constant keeps its one offset, as before.
+            if !conic
+                && equal_chamfer
+                && !varying_chain
+                && !closed_unanchored.get(index).copied().unwrap_or(false)
+            {
+                let tol = 0.5 * target.tolerance();
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
+                for &other in &on_chain {
+                    if planes(&other) {
+                        continue;
+                    }
+                    let id = edges.get(other).copied().ok_or_else(|| {
+                        defect(OP_ALONG, "the chain's members are indices of the edges")
+                    })?;
+                    for w in wedge_samples(k, target, id, size, wedges.get(other).copied())? {
+                        if let Ok([r, _]) =
+                            ChamferDefinition::new(size, w).and_then(|c| c.offsets())
+                        {
+                            low = low.min(r);
+                            high = high.max(r);
+                        }
+                    }
+                }
+                if low.is_finite() && high.is_finite() && high - low > tol {
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
             measured.push((wedge, stationwise));
