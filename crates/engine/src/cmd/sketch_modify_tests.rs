@@ -3713,10 +3713,7 @@ fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
             for segment in segments {
                 // Share the actual end point, rather than asking profile discovery to
                 // infer joints among several almost coincident ends at the sharp tip.
-                let start = previous.as_ref().map_or_else(
-                    || json!([segment.start().x, segment.start().y]),
-                    |id: &String| json!(format!("{id}.end")),
-                );
+                let start = previous.as_ref().map_or_else(|| json!([segment.start().x, segment.start().y]), |id: &String| json!(format!("{id}.end")));
                 let created = match segment {
                     Seg2::Line { b, .. } => run(&mut s, "sketch.line", json!({"points":[start,[b.x,b.y]],"connect":false})),
                     Seg2::Cubic { p1, p2, p3, .. } => run(
@@ -3730,11 +3727,7 @@ fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
                 first.get_or_insert_with(|| id.clone());
                 previous = Some(id);
             }
-            run(
-                &mut s,
-                "sketch.line",
-                json!({"points":[format!("{}.end",previous.unwrap()),format!("{}.start",first.unwrap())],"connect":false}),
-            );
+            run(&mut s, "sketch.line", json!({"points":[format!("{}.end",previous.unwrap()),format!("{}.start",first.unwrap())],"connect":false}));
             assert_eq!(profiles(&s).len(), 1, "the synthetic outline is a connected closed profile");
             run(&mut s, "sketch.finish", json!({}));
             s
