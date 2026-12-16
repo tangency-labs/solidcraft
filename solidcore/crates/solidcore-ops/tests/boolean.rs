@@ -8825,10 +8825,10 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
 }
 
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
-/// two full discs and top annulus make five faces. Moving the operands cannot detach the tube
-/// or collapse it onto the bore. A cut the kernel cannot resolve must report a refusal.
+/// two full discs and top annulus make five faces. Four circles and two cylinder seams make
+/// six edges and put one vertex on each circle.
 #[test]
-fn a_coaxial_cut_keeps_its_thin_tube_attached_or_is_refused() {
+fn a_coaxial_cut_keeps_its_thin_tube_attached() {
     all_fixes();
     let outer_radius = 10_000.0;
     let half_height = 15_000.0;
@@ -8854,23 +8854,48 @@ fn a_coaxial_cut_keeps_its_thin_tube_attached_or_is_refused() {
         .unwrap()
     };
     for [x, y, z] in [[100_000.0, -200_000.0, 50_000.0], [0.0; 3]] {
-        for wall in [0.0001, 0.00001] {
+        for wall in [0.0001, 0.00001, 0.000005, 0.000015] {
             let bore_radius = outer_radius - wall;
             let stock = cylinder([x, y, z], outer_radius, 2.0 * half_height);
             let tool = cylinder([x, y, z + half_height], bore_radius, half_height);
             let at = format!("wall {wall} at [{x}, {y}, {z}]");
-            let cut = match boolean(stock, tool, BooleanOp::Subtract) {
-                Ok(Some(cut)) => cut,
-                Err(Error::Refused { .. } | Error::LoopLeftOpen(_) | Error::NotSolid)
-                    if wall == 0.00001 =>
-                {
-                    continue;
-                }
-                other => panic!("{at}: expected one solid or a typed refusal, got {other:?}"),
-            };
+            let cut = boolean(stock, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|error| panic!("{at}: {error}"))
+                .unwrap_or_else(|| panic!("{at}: the cut left no solid"));
             assert_eq!(cut.solid_count().unwrap(), 1, "{at}");
-            assert_eq!(cut.counts().unwrap()[0], 5, "{at}");
+            assert_eq!(cut.counts().unwrap(), [5, 6, 4], "{at}");
             assert!(cut.is_manifold_solid().unwrap(), "{at}");
+            let (record, _) = cut
+                .to_record()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(record.shells.len(), 1, "{at}");
+            let slack = solidcore::nurbs::math::gamma(128)
+                * (x.abs().max(y.abs()).max(z.abs()) + outer_radius);
+            let mut radii = Vec::new();
+            let mut plane_loops = Vec::new();
+            for face in record.faces {
+                match face.surface {
+                    Surface::Cylinder { frame, radius } => {
+                        assert!((frame.origin[0] - x).abs() <= slack, "{at}");
+                        assert!((frame.origin[1] - y).abs() <= slack, "{at}");
+                        assert!(frame.x_axis[2].abs() * radius <= slack, "{at}");
+                        assert!(frame.y_axis[2].abs() * radius <= slack, "{at}");
+                        radii.push(radius);
+                    }
+                    Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+                        plane_loops.push(face.loops.len());
+                    }
+                    other => panic!("{at}: unexpected surface {other:?}"),
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            plane_loops.sort_unstable();
+            assert_eq!(plane_loops, [1, 1, 2], "{at}");
+            let [inner, outer] = radii.as_slice() else {
+                panic!("{at}: expected two cylindrical walls, got {radii:?}");
+            };
+            assert!((inner - bore_radius).abs() <= slack, "{at}");
+            assert!((outer - outer_radius).abs() <= slack, "{at}");
             let want_area = TAU
                 * (outer_radius * outer_radius + half_height * (2.0 * outer_radius + bore_radius));
             let want_volume = PI
