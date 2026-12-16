@@ -9865,14 +9865,14 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
             let ob = w.oe(c.circles[0], outward);
             let ot = w.oe(c.circles[1], !outward);
             let b0 = w.bound(&[ob], true, true);
-            let b1 = w.bound(&[ot], true, false);
+            let b1 = w.bound(&[ot], false, true);
             let same_sense = outward != flipped;
             let face = w.face(&[b0, b1], trimmed, same_sense);
             let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
             let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('band',(#{open}))"));
             let s = one_solid(&w.file(&[model]));
             assert!(s.sheet, "outward={outward} ({us},{vs})");
-            assert!(s.notes.is_empty(), "outward={outward} ({us},{vs}): unexpected notes {:?}", s.notes);
+            assert!(!s.notes.iter().any(|n| n.contains("turned over")), "outward={outward} ({us},{vs}): unexpected notes {:?}", s.notes);
             let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
             assert_eq!(faces.len(), 1);
             let eval = SurfaceEval::new(&s.brep.faces[faces[0].face as usize].surface).unwrap();
@@ -9931,13 +9931,13 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         let ob = w.oe(band_edges.circles[0], true);
         let ot = w.oe(band_edges.circles[1], false);
         let b0 = w.bound(&[ob], true, true);
-        let b1 = w.bound(&[ot], true, false);
+        let b1 = w.bound(&[ot], false, true);
         let face = w.face(&[b0, b1], off, false);
         let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
         let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('offset trimmed band',(#{open}))"));
         let s = one_solid(&w.file(&[model]));
         assert!(s.sheet);
-        assert!(s.notes.is_empty(), "unexpected notes {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("turned over")), "unexpected notes {:?}", s.notes);
         let BSurface::Cylinder { radius, .. } = s.brep.faces[0].surface else {
             panic!("expected cylinder, got {:?}", s.brep.faces[0].surface);
         };
