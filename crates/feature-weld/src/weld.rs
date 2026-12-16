@@ -346,16 +346,26 @@ pub const EXPRESSED: [&str; 6] = ["size.<key>", "spans.length_mm", "spans.pitch_
 /// The longest expression a weld keeps, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1000;
 
+/// What an expressed field's expression must evaluate to (#24180 W35); the design's expression
+/// evaluator maps it onto its own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpressedKind {
+    /// A length in millimetres.
+    Length,
+    /// A plain number: a count or a density.
+    Number,
+}
+
 /// What an expressed field's expression evaluates to: a count or a density are plain numbers,
 /// everything else a length. `None` for a field that keeps no expression.
-fn expressed_kind(field: &str) -> Option<crate::expr::Kind> {
-    use crate::expr::Kind;
+fn expressed_kind(field: &str) -> Option<ExpressedKind> {
+    use ExpressedKind::{Length, Number};
     match field.split_once('.') {
-        Some(("size", "n")) => Some(Kind::Unitless),
-        Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Kind::Length),
-        Some(("spans", "length_mm" | "pitch_mm")) => Some(Kind::Length),
-        None if field == "density" => Some(Kind::Unitless),
-        None if matches!(field, "overlap" | "root_gap") => Some(Kind::Length),
+        Some(("size", "n")) => Some(Number),
+        Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Length),
+        Some(("spans", "length_mm" | "pitch_mm")) => Some(Length),
+        None if field == "density" => Some(Number),
+        None if matches!(field, "overlap" | "root_gap") => Some(Length),
         _ => None,
     }
 }
@@ -647,7 +657,7 @@ impl WeldSettings {
     /// makes of its expression now (#24180 W35). `None` when nothing changes, or when an
     /// expression does not evaluate, names a field the weld does not have, or the new values are
     /// not valid settings: the weld then keeps the numbers it has.
-    pub fn followed(&self, eval: impl Fn(&str, crate::expr::Kind) -> Option<f64>) -> Option<WeldSettings> {
+    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Option<f64>) -> Option<WeldSettings> {
         if self.expressions.is_empty() {
             return None;
         }

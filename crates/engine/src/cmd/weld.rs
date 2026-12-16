@@ -319,7 +319,13 @@ impl Session {
             .iter()
             .enumerate()
             .filter_map(|(index, record)| {
-                let settings = record.settings.followed(|text, kind| doc.eval(text, kind).ok())?;
+                let settings = record.settings.followed(|text, kind| {
+                    let kind = match kind {
+                        solidcraft_doc::weld::ExpressedKind::Length => Kind::Length,
+                        solidcraft_doc::weld::ExpressedKind::Number => Kind::Unitless,
+                    };
+                    doc.eval(text, kind).ok()
+                })?;
                 let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
                 let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
                 Some((index, settings, symbol))
