@@ -5097,9 +5097,9 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
 /// can belong to another part of a long curve.
 const SPUR_NEAR: f64 = 1.0;
 
-/// The left normal of `curve` walked `forward`, at the point of it nearest `at`, and how far
-/// `at` is from that point. A positive offset steps along this normal.
-fn left_normal_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(Vec2, f64)> {
+/// The direction `curve` is walked, `forward`, at the point of it nearest `at`, and how far
+/// `at` is from that point. A positive offset steps to the left of this direction.
+fn walk_dir_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(Vec2, f64)> {
     let mut pieces = sk.exact_pieces(curve);
     if pieces.is_empty() {
         return None;
@@ -5115,10 +5115,14 @@ fn left_normal_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Optio
         if !d.is_finite() || best.as_ref().is_some_and(|(bd, _)| d >= *bd) {
             continue;
         }
-        let Some(dir) = piece.derivative(t).normalized() else { continue };
-        best = Some((d, dir.perp()));
+        let dir = piece.derivative(t);
+        let length = dir.len();
+        if !length.is_finite() || length <= 1e-9 {
+            continue;
+        }
+        best = Some((d, dir));
     }
-    best.map(|(gap, normal)| (normal, gap))
+    best.map(|(gap, dir)| (dir, gap))
 }
 
 /// Whether `host` is walked forward in the chain Offset builds for it from `selection`.
@@ -5198,12 +5202,14 @@ fn tangent_matched_distance(
     for (spur, spur_forward, contact, host) in hits {
         let Some(at) = sk.point(contact).filter(|p| p.x.is_finite() && p.y.is_finite()) else { continue };
         let Some(host_forward) = host_chain_forward(sk, host, selection, eligible, use_chain) else { continue };
-        let Some((host_left, host_gap)) = left_normal_near(sk, host, host_forward, at) else { continue };
+        let Some((host_dir, host_gap)) = walk_dir_near(sk, host, host_forward, at) else { continue };
         if host_gap > SPUR_NEAR {
             continue;
         }
-        let Some((spur_left, _)) = left_normal_near(sk, spur, spur_forward, at) else { continue };
-        let want = host_left.dot(spur_left) < 0.0;
+        let Some((spur_dir, _)) = walk_dir_near(sk, spur, spur_forward, at) else { continue };
+        // Left of a direction is that direction turned a quarter turn, so the left sides
+        // disagree exactly when the walks themselves are more than a right angle apart.
+        let want = host_dir.angle_between(spur_dir) > FRAC_PI_2;
         match negate {
             None => negate = Some(want),
             Some(already) if already != want => return d0,
