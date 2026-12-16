@@ -1705,6 +1705,39 @@ fn a_face_sketch_snaps_where_its_own_placement_is() {
     assert!((at_first[0] - at_other[0]).abs() < 1e-6 && (at_first[1] - at_other[1]).abs() < 1e-6, "{at_first:?} {at_other:?}");
 }
 
+/// A drawing tool in a root sketch snaps to a corner of a part's further placement, picked
+/// without a body, and the point stays on that placement's corner when it moves (#33715). A
+/// 50 x 50 x 90 box, placed again 200 mm up: its copy's corner (50, 50, 290) is (50, 290) on the
+/// YZ plane. The snap used to be refused ("vertex: the vertex no longer exists"), as only the
+/// first placement was searched for it.
+#[test]
+fn a_root_sketch_snaps_to_a_vertex_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pack"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 90}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    // A linked point at (y, z) on the plane, and with `corner` a rectangle's corner held there.
+    let linked_at = |s: &mut Session, y: f64, z: f64, corner: bool| {
+        let si = inspect(s);
+        let near = |p: &Value| (p["at"][0].as_f64().unwrap() - y).abs() < 1e-6 && (p["at"][1].as_f64().unwrap() - z).abs() < 1e-6;
+        let points = si["points"].as_array().unwrap();
+        assert!(points.iter().any(|p| p["link"].is_string() && near(p)), "no linked point at ({y}, {z}): {si}");
+        assert!(!corner || points.iter().any(|p| p["link"].is_null() && near(p)), "no corner at ({y}, {z}): {si}");
+    };
+    // The first placement's corner, as before, and the copy's.
+    run(&mut s, "sketch.line", json!({"points": [{"vertex": [50, 50, 90]}, [80, 130]]}));
+    linked_at(&mut s, 50.0, 90.0, false);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": {"vertex": [50, 50, 290]}, "p1": [80, 330]}));
+    linked_at(&mut s, 50.0, 290.0, true);
+    // The point follows the copy, not the first placement.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "translate": [0, 0, 10], "capture": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    linked_at(&mut s, 50.0, 300.0, true);
+}
+
 #[test]
 fn fit_curves_to_a_mesh_section() {
     let mut s = Session::default();

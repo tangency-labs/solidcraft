@@ -371,6 +371,38 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
         .map(|(_, own, component, path, frame)| WorldBody { own, component, path, frame })
 }
 
+/// The world name of the further placement ("Body1 (Pack:2)") whose body has a vertex at `at`,
+/// a point picked in sketch `id`'s frame without a body (#33715). `None` when a body as the
+/// sketch reads it without a name (a first placement, or the root's) has a vertex there, or
+/// none does: the pick then goes on as before.
+fn vertex_owner(s: &Session, doc: &Document, id: u64, at: Vec3) -> Option<String> {
+    if s.doc.occurrences.is_empty() {
+        return None;
+    }
+    let state = s.model.state();
+    let placed = s.placed_document();
+    let receiver = doc.sketch_component(id);
+    let world = if crate::frames::placed(s) {
+        let frame = if receiver == s.active_component { s.active_component_frame() } else { placed.component_transform(receiver) };
+        solidcraft_doc::apply_point(&frame, at)
+    } else {
+        at
+    };
+    let mut further = None;
+    for (name, own, component, _, frame) in placed.body_frames_with_source(&state) {
+        let Some(b) = state.bodies.iter().find(|b| b.definition_name() == own && placed.model_body_component(b) == component) else { continue };
+        let Some(inverse) = solidcraft_doc::mat_inverse(&frame) else { continue };
+        if solidcraft_doc::naming::vertex_index_at(b, solidcraft_doc::apply_point(&inverse, world)).is_none() {
+            continue;
+        }
+        if state.body(&name).is_some() {
+            return None;
+        }
+        further.get_or_insert(name);
+    }
+    further
+}
+
 /// An occurrence path parameter: 0..64 occurrence ids from the root.
 fn path_param(v: &Value, cmd: &str) -> Result<Vec<u64>> {
     let path: Vec<u64> = v
@@ -437,6 +469,14 @@ pub(super) fn pick(
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
     let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
+    // A vertex picked without a body is the one there, on whichever placement it is (#33715).
+    if explicit.is_none()
+        && let LinkSource::Vertex { body, at } = &mut src
+        && body.is_empty()
+        && let Some(owner) = vertex_owner(s, doc, id, *at)
+    {
+        *body = owner;
+    }
     let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
         let inside = path.iter().any(|o| doc.occurrences.iter().any(|x| x.id == *o && x.component == receiver));
@@ -1774,7 +1814,13 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = vertex {
-            let l = add_link(s, d, id, sk, LinkKind::Project, LinkSource::Vertex { body, at }, None).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
+            // A further placement's vertex follows that placement, as Project's does (#33715).
+            let mut picked = json!({"vertex": [at.x, at.y, at.z], "body": body});
+            if let (Some(path), Some(o)) = (v.get("path"), picked.as_object_mut()) {
+                o.insert("path".into(), path.clone());
+            }
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false)?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
             let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "vertex projects to nothing"))?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = edge {
