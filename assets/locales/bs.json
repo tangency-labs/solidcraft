@@ -4349,8 +4349,6 @@
   "ui.copy": "Kopiraj",
   "ui.corner": "Ugao",
   "ui.corners": "Uglovi",
-  "ui.cosmetic_thread_markings": "Kozmetičke oznake navoja",
-  "ui.cosmetic_thread_markings_help": "Prikazuj šematske oznake na zidovima cilindara s navojem. Mijenja samo prikaz, nikad dizajn ili izvoz.",
   "ui.counterbore": "Cilindrično upuštenje",
   "ui.countersink": "Konusno upuštenje",
   "ui.create": "Napravi",

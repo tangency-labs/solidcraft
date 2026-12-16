@@ -756,6 +756,53 @@ pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
     (d <= pick_tolerance(b)).then_some(f)
 }
 
+/// The one face of `b` a pick names where it must name exactly one (a face edited in place):
+/// `Ok` the face that holds `p` exactly on its surface and trim ([`faces_within`] at the body's
+/// tolerance), or, where no face holds it, the face it snaps to: the one whose exact surface
+/// and trim come nearest it within [`pick_tolerance`] (the kernel's minimum-distance solve, each
+/// face as trimmed), when no other face comes as near (within the body's tolerance). `Err` the
+/// faces that hold it, or are as near it, where there are several (a point on or off an edge or
+/// a corner names none of them), and no faces where it snaps to none. The display mesh never
+/// chooses between faces.
+pub fn one_face_at(b: &crate::ModelBody, p: Vec3) -> Result<usize, Vec<usize>> {
+    let tolerance = b.body.tolerance();
+    match faces_within(b, p, tolerance).as_slice() {
+        [] => {}
+        &[face] => return Ok(face),
+        several => return Err(several.to_vec()),
+    }
+    let reach = pick_tolerance(b);
+    let at = [p.x, p.y, p.z];
+    let mut near: Vec<(f64, usize)> = (0..b.body.face_count())
+        .filter_map(|face| b.body.closest_to_point(&[face], &[], at).ok().flatten().map(|c| (c.distance, face)))
+        .filter(|&(d, _)| d <= reach)
+        .collect();
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let Some(&(nearest, face)) = near.first() else { return Err(Vec::new()) };
+    let mut tied: Vec<usize> = near.iter().take_while(|(d, _)| *d - nearest <= tolerance).map(|&(_, f)| f).collect();
+    if tied.len() == 1 {
+        return Ok(face);
+    }
+    tied.sort_unstable();
+    Err(tied)
+}
+
+/// Why a pick at `at` on body `body` names no one face ([`one_face_at`]): `held` the faces that
+/// hold it (several: an edge or a corner), or none.
+pub fn one_face_problem(body: &str, at: Vec3, held: &[usize]) -> String {
+    if held.is_empty() {
+        format!("no face of `{body}` at [{}, {}, {}]", at.x, at.y, at.z)
+    } else {
+        format!(
+            "the pick at [{}, {}, {}] is on or as near {} faces of `{body}` (an edge or a corner): pick inside one face",
+            at.x,
+            at.y,
+            at.z,
+            held.len()
+        )
+    }
+}
+
 /// The faces of `b` that hold `p` within `tolerance`, in ascending order: one when `p` lies on a
 /// face, several when it lies on an edge or a vertex they share, none when it floats. Each face is
 /// decided exactly on its surface and trim, not on the display mesh.
@@ -866,6 +913,28 @@ mod tests {
         let mut want = vec![top, bottom, side];
         want.sort_unstable();
         assert_eq!(joined(&b, &[top, bottom, side], vec![top]), want, "the side joins both");
+    }
+
+    /// solidcraft#32569's review: a pick inside a face names it, one off the body near a face
+    /// snaps to it, and one on an edge, which two faces hold, or off it, as near both, names
+    /// neither, whatever order the display mesh lists them in.
+    #[test]
+    fn one_face_at_names_a_face_and_refuses_an_edge() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at = |c: Vec3| faces.iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        let (top, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(10., 5., 5.)));
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        assert_eq!(one_face_at(&b, Vec3::new(5., 5., 10.)), Ok(top));
+        assert_eq!(one_face_at(&b, Vec3::new(5., 5., 10.05)), Ok(top), "snapped from just above");
+        let mut both = vec![top, side];
+        both.sort_unstable();
+        assert_eq!(one_face_at(&b, Vec3::new(10., 5., 10.)), Err(both.clone()));
+        // off the edge, as near the top as the side (both nearest at the edge point (10, 5, 10)):
+        // neither, though the display mesh lists one first
+        assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 10.05)), Err(both), "off an edge");
+        assert_eq!(one_face_at(&b, Vec3::new(10.05, 5., 5.)), Ok(side), "snapped from just beside");
+        assert_eq!(one_face_at(&b, Vec3::new(50., 50., 50.)), Err(Vec::new()), "far from the body");
     }
 
     fn imported_box() -> crate::ModelBody {
@@ -1339,7 +1408,7 @@ mod tests {
         assert_eq!(face_count, 22);
         let measured = solid.faces(0.01).unwrap();
         let centroid_of = |fi: usize| measured.iter().find(|f| f.index == fi).unwrap().centroid;
-        let edges = &solid.record().edges;
+        let edges = &solid.try_record().unwrap().edges;
         let touches = |a: usize, b: usize| {
             a != b && edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == a) && e.uses.iter().any(|u| u.face as usize == b))
         };

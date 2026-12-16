@@ -35,6 +35,11 @@ pub struct DocumentListResult {
     pub documents: Vec<OpenDocument>,
     /// The `document_id` of the design every other command acts on now.
     pub active_document_id: String,
+    /// The `document_id` of the design the window shows, when it is not the active one: the
+    /// caller's commands run in a background tab (an Assistant turn working behind the shown
+    /// tab). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_document_id: Option<String>,
     /// Whether the window's File / Start page covers the designs, so the active design is not on
     /// screen whatever the view commands do; `document.activate` with its id shows it (#24254).
     /// Always false on the command line and headless servers, which have no window.

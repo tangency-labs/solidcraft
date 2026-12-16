@@ -75,7 +75,7 @@ impl Wrap {
             sign: if toward { 1.0 } else { -1.0 },
             sheet: if toward { bend.radius + thickness } else { bend.radius },
             setback: bend.setback(thickness),
-            neutral: bend.radius + k_factor * thickness,
+            neutral: bend.neutral(thickness, k_factor),
         }
     }
 
