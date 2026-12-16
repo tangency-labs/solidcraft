@@ -642,7 +642,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
 
 /// The reference of `kind` that `slot` names, as [`slot`] says, refused in `cmd`'s name for a slot
 /// `kind` hasn't got: one list for repair and attach.
-fn slot_as(kind: &mut DimensionKind, slot: SlotParam, cmd: &str) -> Result<Slot<'_>> {
+fn slot_as<'a>(kind: &'a mut DimensionKind, slot: SlotParam, cmd: &str) -> Result<Slot<'a>> {
     let fits = slots(kind);
     let found = match kind {
         DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
