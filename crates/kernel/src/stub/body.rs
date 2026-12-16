@@ -666,6 +666,23 @@ impl Body {
         refused("outline cuts")
     }
 
+    /// Two extreme points of the exact trim curves of the selected faces.
+    pub fn face_boundary_ends(&self, _faces: &[usize], _axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        refused("face boundary ends")
+    }
+
+    /// Whether a cylinder generator reaches the selected trims.
+    pub fn cylinder_generator_meets_faces(
+        &self,
+        _faces: &[usize],
+        _through: Vec3,
+        _axis: Vec3,
+        _plane_normal: Vec3,
+        _tolerance: f64,
+    ) -> Result<bool> {
+        refused("line on faces")
+    }
+
     /// The same body: the stub keeps no extrude cap certificates.
     ///
     /// # Errors
@@ -1057,6 +1074,11 @@ impl Body {
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
         unanswered("Body::face_edge_polylines", Vec::new())
+    }
+
+    /// Exact boundary queries require the geometry backend.
+    pub fn planar_boundary_openings(&self, _face: usize, _plane: &cad_values::Plane, _eps: f64) -> Result<Vec<(f64, bool)>> {
+        Err(KernelError::Invalid("pick the planar rim face".into()))
     }
 
     /// The face within `reach` of `p`.
