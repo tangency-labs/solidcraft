@@ -1415,7 +1415,9 @@ fn interactive_pick_tools_apply_on_plane_parallel_to_plane_and_perpendicular_in_
     h.settle();
     h.step(&json!({"key": "Escape"})).unwrap();
 
-    // Perpendicular pick tool: two 3D lines (query solved world midpoints after On Plane / Parallel moved `w1`).
+    // Perpendicular pick tool: two 3D lines (refit view after On Plane / Parallel moved `w1`).
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
     let (mid1, mid2) = {
         let st = crate::open_meshing::session_world(&h.app.session);
         let ss = st.sketch(sid).unwrap();

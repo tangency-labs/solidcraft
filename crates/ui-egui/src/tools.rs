@@ -1594,7 +1594,7 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
                 .or_else(|| sk.wires.iter().find(|w| w.id == wire && w.link.is_some() && w.pts.len() == 1).map(|w| (w.id.clone(), false)))
         }
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
-        Hit::SketchPoint3d { sketch, id, .. } if *sketch == active => {
+        Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && matches!(cmd, "sketch.constraint.on_plane" | "sketch.dimension") => {
             let st = crate::open_meshing::session_world(&app.session);
             st.sketch(*sketch)?.sketch.wire_point_operand_ref(Some(*sketch), id).map(|r| (r, false))
         }
