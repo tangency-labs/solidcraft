@@ -82,42 +82,13 @@ fn changed_boxes(old: &[Aabb3], new: &[Aabb3], tol: f64) -> Vec<Aabb3> {
 /// For each box of `boxes`, the group it falls in: boxes whose boxes meet, directly or through
 /// others, share one group (a union-find over a sweep along x). A group is named by one of its
 /// boxes' places.
-#[must_use]
-pub fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
+fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    let coordinates = |i: usize| {
-        boxes
-            .get(i)
-            .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
-    };
     order.sort_by(|&a, &b| {
-        coordinates(a)
-            .into_iter()
-            .flatten()
-            .zip(coordinates(b).into_iter().flatten())
-            .map(|(a, b)| a.total_cmp(&b))
-            .find(|o| !o.is_eq())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let x = |i: usize| boxes.get(i).map_or(f64::INFINITY, |b| b.min.x);
+        x(a).total_cmp(&x(b))
     });
     let mut parent: Vec<usize> = (0..boxes.len()).collect();
-    // Coincident boxes already belong to one component. Sweep one representative, avoiding
-    // a quadratic number of pair visits for repeated geometry before its group can be refused.
-    let mut unique = Vec::new();
-    let mut previous: Option<usize> = None;
-    for i in order {
-        match previous.filter(|p| coordinates(*p) == coordinates(i)) {
-            Some(p) => {
-                if let Some(slot) = parent.get_mut(i) {
-                    *slot = p;
-                }
-            }
-            None => {
-                unique.push(i);
-                previous = Some(i);
-            }
-        }
-    }
-    let order = unique;
     for (k, &i) in order.iter().enumerate() {
         let Some(a) = boxes.get(i) else { continue };
         for &j in order.iter().skip(k + 1) {
@@ -160,16 +131,6 @@ mod tests {
             min: Vec3::new(x, y, z),
             max: Vec3::new(x + size, y + size, z + size),
         }
-    }
-
-    #[test]
-    fn coincident_boxes_use_one_sweep_representative() {
-        let mut boxes = vec![cube(0.0, 0.0, 0.0, 1.0); 50_000];
-        boxes.push(cube(0.5, 0.0, 0.0, 1.0));
-        boxes.push(cube(10.0, 0.0, 0.0, 1.0));
-        let groups = groups_of_meeting(&boxes);
-        assert!(groups.iter().take(50_001).all(|g| *g == groups[0]));
-        assert_ne!(groups[50_001], groups[0]);
     }
 
     /// The plate's top, unchanged, and two copies' rounds (two faces each), each about its own

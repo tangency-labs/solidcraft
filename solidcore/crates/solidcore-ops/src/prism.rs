@@ -191,8 +191,8 @@ fn subtract_planar_openings_in_region(
             originals.push(true);
         }
     }
-    // Reuse the same sweep and union-find as separated blend groups. All boxes lie in Z=0;
-    // line and arc bounds are analytic, never bounds of their display chords.
+    // All boxes lie in Z=0; line and arc bounds are analytic, never bounds of their display
+    // chords.
     let boxes: Vec<Aabb3> = tools
         .iter()
         .map(|r| {
@@ -203,7 +203,7 @@ fn subtract_planar_openings_in_region(
             }
         })
         .collect();
-    let labels = cad_geom::blend_groups::groups_of_meeting(&boxes);
+    let labels = groups_of_meeting(&boxes);
     let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (i, label) in labels.into_iter().enumerate() {
         groups.entry(label).or_default().push(i);
@@ -1758,4 +1758,94 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
 #[must_use]
 pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
     kp::regions_overlap(&convert::region2(a), &convert::region2(b), eps)
+}
+
+/// For each box of `boxes`, the group it falls in: boxes that meet, directly or through others,
+/// share one group (a union-find over a sweep along x). Coincident boxes join the first of them
+/// before the sweep, so repeated pads cost one visit each rather than one per pair.
+fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
+    let key = |i: usize| {
+        boxes
+            .get(i)
+            .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
+    };
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        key(a)
+            .into_iter()
+            .flatten()
+            .zip(key(b).into_iter().flatten())
+            .map(|(a, b)| a.total_cmp(&b))
+            .find(|o| !o.is_eq())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut parent: Vec<usize> = (0..boxes.len()).collect();
+    let mut unique = Vec::new();
+    let mut previous: Option<usize> = None;
+    for i in order {
+        match previous.filter(|p| key(*p) == key(i)) {
+            Some(p) => {
+                if let Some(slot) = parent.get_mut(i) {
+                    *slot = p;
+                }
+            }
+            None => {
+                unique.push(i);
+                previous = Some(i);
+            }
+        }
+    }
+    for (k, &i) in unique.iter().enumerate() {
+        let Some(a) = boxes.get(i) else { continue };
+        for &j in unique.iter().skip(k + 1) {
+            let Some(b) = boxes.get(j) else { continue };
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.meets(b) {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if let Some(slot) = parent.get_mut(ri) {
+                    *slot = rj;
+                }
+            }
+        }
+    }
+    (0..boxes.len()).map(|i| root(&mut parent, i)).collect()
+}
+
+/// The root of `i` in the union-find `parent`, halving the path on the way.
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while let Some(&p) = parent.get(i) {
+        if p == i {
+            break;
+        }
+        let up = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = up;
+        }
+        i = p;
+    }
+    i
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    fn square(x: f64, size: f64) -> cad_geom::Aabb3 {
+        cad_geom::Aabb3 {
+            min: Vec3::new(x, 0.0, 0.0),
+            max: Vec3::new(x + size, size, 0.0),
+        }
+    }
+
+    #[test]
+    fn coincident_boxes_use_one_sweep_representative() {
+        let mut boxes = vec![square(0.0, 1.0); 50_000];
+        boxes.push(square(0.5, 1.0));
+        boxes.push(square(10.0, 1.0));
+        let groups = groups_of_meeting(&boxes);
+        assert!(groups.iter().take(50_001).all(|g| *g == groups[0]));
+        assert_ne!(groups[50_001], groups[0]);
+    }
 }
