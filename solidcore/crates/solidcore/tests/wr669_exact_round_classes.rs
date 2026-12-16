@@ -854,7 +854,10 @@ fn a_round_on_a_short_rib_s_cone_reads_back_from_its_record() {
 fn an_analytic_round_offsets_when_its_support_collapses() {
     use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     let (k, b) = plate_and_boss_body(true);
-    let (f, _) = exact_rounds(&b).into_iter().find(|(_, c)| *c == ExactClass::Circle).unwrap();
+    let (f, _) = exact_rounds(&b)
+        .into_iter()
+        .find(|(_, c)| *c == ExactClass::Circle)
+        .unwrap();
     let s = face::surface(&b, f).unwrap().unwrap();
     let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
     // The material's outward normal at a concave foot points towards its ball.
@@ -869,7 +872,10 @@ fn an_analytic_round_offsets_when_its_support_collapses() {
                 let n = e[1][0].cross(e[0][1]).unitize().unwrap();
                 let want = e[0][0] + n * d;
                 let got = off.evaluate_point(&k, uv).unwrap();
-                assert!(got.distance(want) < 1e-11, "wall {wall}: {got:?} != {want:?}");
+                assert!(
+                    got.distance(want) < 1e-11,
+                    "wall {wall}: {got:?} != {want:?}"
+                );
             }
         }
     }
