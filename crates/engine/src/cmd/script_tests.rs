@@ -226,6 +226,26 @@ fn nested_components_are_still_refused() {
     assert!(e.contains("nested components"), "{e}");
 }
 
+/// A surface change made from the root on a sheet of a moved part keeps the points it stored in the
+/// sheet's frame through an export and a replay: the replay does not map them again.
+#[test]
+fn a_surface_change_on_a_moved_sheet_replays_with_its_stored_points() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5}));
+    let mut t = replay(&script(&mut s));
+    same(&mut s, &mut t);
+    assert!(errors(&t).iter().all(|(_, e)| e.is_none()), "{:?}", errors(&t));
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"body": "Sheet"}))["total"]["area_mm2"].as_f64();
+    assert_eq!(area(&mut s), area(&mut t));
+}
+
 #[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
@@ -958,6 +978,22 @@ fn a_reordered_features_only_timeline_still_exports() {
     let script = script(&mut s);
     let mut t = replay(&script);
     same(&mut s, &mut t);
+}
+
+/// A design with a component walks its features in id order between the
+/// component steps, so a timeline reordered against creation order is
+/// refused, and the design is not changed.
+#[test]
+fn a_reordered_timeline_with_a_component_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "First", "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "name": "Second", "body_name": "Cube"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Second", "position": 0}));
+    let before = (*s.doc).clone();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a timeline reordered relative to creation order"), "{e}");
+    assert_eq!(*s.doc, before);
 }
 
 /// A linked file is named as the replay resolves it: a design saved beside its
