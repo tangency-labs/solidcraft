@@ -52,7 +52,7 @@ pub(crate) struct Nodes {
 /// exactly. A curve that does not evaluate somewhere on its interval is an error naming the
 /// edge.
 pub(crate) fn sample_edge(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> Result<Nodes> {
-    sample_edge_sized(b, ei, rules, h, None)
+    sample_edge_sized(b, ei, rules, h, None, true)
 }
 
 /// What a chord of an edge measures against the rules ([`excess`]): its length and sag (mm),
@@ -87,7 +87,11 @@ pub(crate) fn excess(turn: Option<super::size::Turn>, tol: f64, h: f64, c: Chord
 /// middle either (the mesh path's, [`super::Purpose::Mesh`]; `None`: `h` alone). A line is
 /// divided evenly by `h` as there, then its segments are halved, on the line, wherever the
 /// function asks for less; a curve is bisected to both.
-pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64, size_at: Option<SizeAt<'_>>) -> Result<Nodes> {
+///
+/// `directed`: whether a chord must also follow the curve's direction at its middle (see
+/// [`bisect_at`]), as the display's edges do (#33085); the mesh path (an export) samples by
+/// points alone, as before that rule, so its triangles are unchanged.
+pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64, size_at: Option<SizeAt<'_>>, directed: bool) -> Result<Nodes> {
     let fail = |why: String| TessError::Failed(format!("tessellation: edge {ei}: {why}"));
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let vertex = |k: usize| {
@@ -132,7 +136,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
-    let direction = |t: f64| curve.derivs(t).map(|d| d.1).filter(|d| d.is_finite());
+    let direction = |t: f64| if directed { curve.derivs(t).map(|d| d.1).filter(|d| d.is_finite()) } else { None };
     match size_at {
         None => bisect(&at, &direction, [t0, t1], [front, back], initial, rules, h),
         Some(f) => bisect_at(&at, &direction, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
@@ -611,6 +615,10 @@ mod tests {
         }
         assert!(worst <= tol * (1.0 + 1e-9), "a chord lies {worst} mm off the coil (tolerance {tol})");
         assert!(nodes.points.len() > 4 * 4, "{} nodes", nodes.points.len());
+        // With no direction (the mesh path's sampling, as before the rule) the four turns stay
+        // one chord: the rule alone splits it, so an export is left as it was.
+        let undirected = bisect(&at, &|_: f64| None, [0.0, turns], [point(0.0), point(turns)], 1, &rules, f64::INFINITY).unwrap();
+        assert_eq!(undirected.points.len(), 2, "points alone see no sag on whole turns");
         }
     }
 }

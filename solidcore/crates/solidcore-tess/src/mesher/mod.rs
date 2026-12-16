@@ -1030,7 +1030,7 @@ pub(crate) fn prepare(
         "edge nodes",
         &jobs,
         solved >= PARALLEL_CURVES || jobs.len() >= PARALLEL_EDGES,
-        |(e, h)| edges::sample_edge_sized(b, *e, &rules, *h, size_at),
+        |(e, h)| edges::sample_edge_sized(b, *e, &rules, *h, size_at, matches!(purpose, Purpose::Display)),
     )
     .into_iter()
     .enumerate()
@@ -2781,7 +2781,7 @@ fn keep_narrow_faces_open(
         // An edge whose finer sampling fails keeps the nodes it has (valid, only coarser than
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
-            match edges::sample_edge_sized(b, e, &tight, h, size_at) {
+            match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
                 Ok(n) if n.points.len() >= slot.points.len() => *slot = n,
                 Ok(_) => {}
                 Err(why) => kept.push(crate::RefusedEdge {
