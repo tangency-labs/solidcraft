@@ -91,8 +91,10 @@ impl AppearanceHost for SolveApp {
             self.prefs_window.theme_picker_night = night;
         }
     }
+    /// The theme's options, then the plugin effects that are on, each with an Off switch.
     fn theme_rows(&mut self, ui: &mut egui::Ui) {
         theme_options_row(self, ui);
+        crate::plugins::effects_on(self, ui);
     }
     /// The theme options row edits a theme's options, so the browser badges the themes with some.
     // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
@@ -738,7 +740,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in crate::workspace::choosable_tabs() {
-                    let label = crate::toolbar::ribbon_label(app, tab);
+                    let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);
                     if ui_kit::settings_tab_chip(ui, tab, &label, crate::workspace::tab_icon(tab), on) {
                         crate::workspace::set_tab_shown(app, tab, !on);

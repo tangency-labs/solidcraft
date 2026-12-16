@@ -130,7 +130,7 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         render(sink, [Field::toggle("symbol_other_own", "A weld of its own on this side", &mut own)]);
         if own != state.other.is_some() {
             // it starts as the arrow side's weld
-            state.other = own.then(|| Box::new(WeldPanelState { other: None, ..state.clone() }));
+            state.other = own.then(|| Box::new(WeldPanelState { other: None, different_halves: false, ..state.clone() }));
         }
         match state.other.as_deref_mut() {
             Some(other) => {

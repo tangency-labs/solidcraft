@@ -4,6 +4,7 @@ use super::*;
 use crate::history_rows::{HistoryFeature, HistoryRows};
 use crate::semantic_content::FeatureDrag;
 use solidcraft_engine::doc::TimelineGroup;
+use solidcraft_engine::doc::ids::ObjectId;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Reveal {
@@ -258,7 +259,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     // first row in each, its rows one level in, and nothing of a closed folder but its header.
     let folders = app.session.doc.timeline_groups.clone();
     // The folders around the previous row, outermost first; their headers are drawn.
-    let mut around: Vec<u64> = Vec::new();
+    let mut around: Vec<ObjectId> = Vec::new();
     // The last row drawn: the first slot after it may end its folders (#24336).
     let mut above: Option<u64> = None;
     for row in &plan.rows {
@@ -442,9 +443,17 @@ fn write_order_key(here: &Here, id: u64, key: &mut String) {
 /// Whether feature `id` made bodies in `placement` ([`solidcraft_engine::Session::feature_bodies`])
 /// and whether any of them is shown. With the model, their names are worked out once for each row
 /// drawn rather than from every body of the design on every frame (#14850).
-fn made_bodies_shown(app: &mut SolveApp, id: u64, placement: Option<(u64, &[u64])>) -> (bool, bool) {
-    let hidden = &app.session.visibility.hidden_bodies;
-    let shown = |names: &[String]| (!names.is_empty(), names.iter().any(|name| !hidden.contains(name)));
+///
+/// Last, the hidden folder or group that still keeps all those shown out of the view, by its key.
+fn made_bodies_shown(app: &mut SolveApp, id: u64, placement: Option<(u64, &[u64])>) -> (bool, bool, Option<String>) {
+    let session = &app.session;
+    let hidden = &session.visibility.hidden_bodies;
+    let shown = |names: &[String]| {
+        let mut on = names.iter().filter(|name| !hidden.contains(name)).peekable();
+        let visible = on.peek().is_some();
+        let folders: Option<Vec<String>> = on.map(|name| session.body_hiding_folder(name)).collect();
+        (!names.is_empty(), visible, folders.and_then(|keys| keys.into_iter().next()))
+    };
     match app.tree.model.as_mut().filter(|model| model.matches(&app.session)) {
         Some(model) => shown(model.feature_bodies(id, placement)),
         None => shown(&app.session.feature_bodies(&[id], placement)),
@@ -503,7 +512,7 @@ struct DropSlot {
     y: f32,
     position: usize,
     feature: Option<u64>,
-    folder: Option<u64>,
+    folder: Option<ObjectId>,
     /// The row above when this slot is the first after it: the folders it is in and the slot is
     /// not end here, and dragging right keeps the rows in them (#24336).
     above: Option<u64>,
@@ -514,7 +523,7 @@ struct DropSlot {
 /// one around a header). At the first slot after a folder's last row, each step of the tree's
 /// indent to the right keeps the rows in one more of the folders that end there, innermost last,
 /// so a row can be dropped last in a folder (#24336); a drag straight up or down lands as before.
-fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<u64>, usize) {
+fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<ObjectId>, usize) {
     let own = drop.feature.map_or(drop.folder, |feature| crate::timeline_left::group_for(folders, feature));
     let Some(above) = drop.above else { return (own, 0) };
     let chain = folder_chain(folders, above);
@@ -533,7 +542,7 @@ fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<
 }
 
 /// The timeline folders around `feature`, outermost first.
-fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<u64> {
+fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<ObjectId> {
     let mut chain = Vec::new();
     let mut current = folders.iter().find(|folder| folder.features.contains(&feature));
     while let Some(folder) = current {
@@ -616,7 +625,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
 }
 
 /// Pick a folder as the vertical History does: on its own, or added and taken away with Ctrl.
-fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: u64) {
+fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId) {
     let mods = ui.input(|i| i.modifiers);
     if mods.command || mods.ctrl {
         if let Some(at) = app.tree.picked_timeline_groups.iter().position(|id| *id == folder) {
@@ -766,14 +775,20 @@ fn feature_row(
     // its own visibility in the design Origin. A feature's eye shows and hides the bodies it made
     // (#5099); a component listed on its own stands for all of its placements.
     let placement = (component == 0 || !path.is_empty()).then_some((component, path));
-    let (has_bodies, visible) = if is_sketch {
-        (false, crate::browser::sketch_visible(app, id))
+    let item_folder = |folder: &str| {
+        let (component, path) = placement?;
+        app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path), component, folder, &id.to_string())
+    };
+    let (has_bodies, visible, hiding) = if is_sketch {
+        (false, crate::browser::sketch_visible(app, id), item_folder("sketches"))
     } else if is_construction {
-        (false, !app.session.visibility.hidden_origin.contains(&label))
+        (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
     } else {
         made_bodies_shown(app, id, placement)
     };
     let eye = (is_sketch || is_construction || has_bodies).then_some(visible);
+    // Its folder's eye is off: the row fades as the item's row in that folder does, and says why.
+    let eye_note = hiding.filter(|_| visible).map(|key| crate::browser::hidden_by_folder(app, &key));
     let status = match current_model(app) {
         Some(model) => model.status(app, id),
         None => crate::timeline::feature_status(app, id),
@@ -787,6 +802,14 @@ fn feature_row(
     // A body transfer says what it moves and from where to where (#26732).
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text).or(transfer_tip);
     let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    // Scripts and the rename box keep the name alone.
+    let marked = (is_sketch && app.preferences.sketch_state_marks)
+        .then(|| {
+            crate::sketch_state::SketchState::marked(app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of), true, &label)
+        })
+        .flatten();
+    let shift = marked.as_ref().map_or(0, |shown| shown.len().saturating_sub(label.len()));
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
@@ -796,15 +819,23 @@ fn feature_row(
             depth,
             fold,
             eye,
+            eye_note: eye_note.as_deref(),
             icon,
             icon_ink: ink,
             tip: state_tip.as_deref(),
-            label: &label,
+            label: marked.as_deref().unwrap_or(&label),
+            handle: marked.is_some().then_some(label.as_str()),
             name: true,
             rename: true,
             selected,
-            emphasis: app.tree.search.hits().filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id))).and_then(|h| h.span(&label)),
-            dim: dim || (!is_sketch && eye == Some(false)),
+            emphasis: app
+                .tree
+                .search
+                .hits()
+                .filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id)))
+                .and_then(|h| h.span(&label))
+                .map(|span| span.start + shift..span.end + shift),
+            dim: dim || eye_note.is_some() || (!is_sketch && eye == Some(false)),
             cut,
             action,
             mark,
@@ -816,7 +847,7 @@ fn feature_row(
     if r.eye && is_sketch {
         crate::browser::set_sketch_visible(app, id, !visible);
     } else if r.eye && is_construction {
-        let _ = app.run("browser.visibility", json!({ "items": [&label], "visible": !visible }));
+        let _ = app.run("browser.visibility", json!({ "items": [id], "visible": !visible }));
     } else if r.eye {
         let mut p = json!({"visible": !visible, "features": [id]});
         if !path.is_empty() {
@@ -899,7 +930,12 @@ fn drag_marker(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, slots: 
     if !resp.dragged() && !resp.drag_stopped() {
         return;
     }
-    let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    // Held near the rows' top or bottom edge, the drag scrolls them (#30727).
+    if resp.dragged() && crate::ui_kit::in_held_drag_reach(ui, pointer) {
+        crate::ui_kit::held_drag_scroll(ui, pointer, true);
+    }
+    let y = pointer.y;
     let Some(&(slot_y, position)) = slots.iter().min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs())) else { return };
     if resp.dragged() && position != marker {
         let accent = solidcraft_theme::TabAccent::current(ui.ctx()).color;
@@ -939,6 +975,14 @@ fn drag_rows(
         return;
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // Held near the rows' top or bottom edge, the drag scrolls them, so the rows can be dropped
+    // where they were out of view (#30727).
+    if !released
+        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && crate::ui_kit::in_held_drag_reach(ui, p)
+    {
+        crate::ui_kit::held_drag_scroll(ui, p, true);
+    }
     // Only over the History's rows: let go anywhere else, nothing moves.
     let reach = crate::ui_kit::TREE_ROW_HEIGHT;
     let (top, bottom) = drops.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), drop| (top.min(drop.y), bottom.max(drop.y)));
@@ -1087,6 +1131,20 @@ mod tests {
         h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
         assert_eq!(h.app.session.visibility.hidden_bodies, ["Plate"]);
         h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    }
+
+    /// #31675: V on a selected feature row hides and shows the bodies it made, as its eye does.
+    #[test]
+    fn v_on_a_selected_feature_row_hides_the_bodies_it_made() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+        h.app.tree.expanded.insert("c0/features".into());
+        h.settle();
+        h.step(&json!({"click":{"handle":"row:Box1"}})).unwrap();
+        h.step(&json!({"key":"V"})).unwrap();
+        assert_eq!(h.app.session.visibility.hidden_bodies, ["Plate"]);
+        h.step(&json!({"key":"V"})).unwrap();
         assert!(h.app.session.visibility.hidden_bodies.is_empty());
     }
 
@@ -1895,6 +1953,28 @@ mod tests {
         assert!(h.app.tree.reveal.is_none(), "the body row was drawn and scrolled to");
     }
 
+    /// With the default settings (rows start open), the History's Find in Browser also opens rows
+    /// the user closed, as the 3D view's Find in Browser does (#30594).
+    #[test]
+    fn history_find_in_browser_opens_collapsed_rows_with_the_default_settings() {
+        let mut h = Harness::new();
+        assert!(!h.app.preferences.browser_rows_start_closed);
+        let assembly = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        let feature = h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let path = [assembly, part];
+        let rows = [occurrence_key(&path[..1]), occurrence_key(&path), format!("{}/bodies", occurrence_key(&path))];
+        h.app.run("browser.collapse_all", json!({})).unwrap();
+        h.frames(2);
+        assert!(!row_open(&h.app, &rows[0]), "Collapse All closed the placement");
+        crate::timeline::find_in_browser(&mut h.app, &[feature]);
+        assert!(rows.iter().all(|key| row_open(&h.app, key)), "{rows:?}");
+        assert_eq!(h.app.session.selection, [Sel::Body { name: "Plate".into() }]);
+        h.frames(2);
+        assert!(h.app.tree.reveal.is_none(), "the body row was drawn and scrolled to");
+    }
+
     #[test]
     fn browser_find_reveals_a_placed_body_whose_row_is_off_screen() {
         let mut h = Harness::new();
@@ -2280,6 +2360,52 @@ mod tests {
         drawn_rows().into_iter().find(|(l, ..)| l == label).and_then(|(.., open)| open)
     }
 
+    /// With `sketch_state_marks` on, an under constrained sketch's row reads `(-) Name` in the
+    /// browser's history and in its Sketches folder, as the History's chip does; its handles,
+    /// search and rename keep the name. A fully constrained sketch keeps its name alone.
+    #[test]
+    fn sketch_state_marks_go_before_under_constrained_sketch_names() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Loose"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance":10,"name":"Pad","body_name":"Plate"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Empty"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
+        h.app.preferences.history_sketches = crate::prefs::HistorySketches::UnderFeature;
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "fold:Pad"}})).unwrap();
+        h.frames(2);
+        assert_eq!(count("Loose"), 1, "marks off: the name alone");
+        assert_eq!(count("(-) Loose"), 0);
+
+        assert!(h.call("ui.prefs", json!({"sketch_state_marks": true}))["error"].is_null());
+        h.frames(3);
+        assert_eq!(count("(-) Loose"), 1, "under constrained: (-) before the name");
+        assert_eq!(count("Loose"), 0);
+        assert_eq!(count("Empty"), 1, "nothing drawn: no mark");
+        assert!(crate::scenario::handle_at("row:Loose").is_some(), "the row's handle keeps the name");
+        let doc = &h.app.session.doc;
+        let state = h
+            .app
+            .session
+            .model
+            .state()
+            .sketches
+            .iter()
+            .find(|ss| doc.feature(ss.feature).is_some_and(|f| f.name == "Loose"))
+            .map(|ss| crate::sketch_state::SketchState::of(ss));
+        assert!(matches!(state, Some(crate::sketch_state::SketchState::Under(_))), "{state:?}");
+        assert_eq!(crate::sketch_state::SketchState::Full.mark(), None);
+        assert_eq!(crate::sketch_state::SketchState::Conflict.mark(), Some("(+)"));
+        assert_eq!(crate::sketch_state::SketchState::marked(state, false, "Loose"), None, "off: no mark");
+
+        h.app.preferences.sketch_state_icons = false;
+        h.frames(2);
+        assert_eq!(count("(-) Loose"), 1, "the marks don't need the state icons");
+    }
+
     /// History in the browser: no timeline; with Sketches: Under their feature a sketch sits
     /// under its extrusion, folded; dragging the marker above that extrusion rolls both back with
     /// the timeline's command.
@@ -2529,7 +2655,7 @@ mod tests {
             h.app.run("solid.box", json!({"length":6,"width":6,"height":6,"name":"Second","body_name":"B"})).unwrap()["feature"].as_u64().unwrap();
         let third =
             h.app.run("solid.box", json!({"length":7,"width":7,"height":7,"name":"Third","body_name":"C"})).unwrap()["feature"].as_u64().unwrap();
-        let folder = h.app.run("timeline.group", json!({"features":[second, third],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder = ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[second, third],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         h.frames(3);
         assert_eq!(fold_of("Holes"), Some(true), "the folder is a header row, open");
@@ -2565,7 +2691,7 @@ mod tests {
         h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"name":"First","body_name":"A"})).unwrap();
         let broken =
             h.app.run("solid.box", json!({"length":6,"width":6,"height":6,"name":"Broken","body_name":"B"})).unwrap()["feature"].as_u64().unwrap();
-        let folder = h.app.run("timeline.group", json!({"features":[broken],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder = ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[broken],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         h.app.session.model.results.iter_mut().find(|r| r.id == broken).unwrap().error = Some("the blend is too large".into());
@@ -2594,7 +2720,8 @@ mod tests {
             let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":name})).unwrap();
             ids.push(r["feature"].as_u64().unwrap());
         }
-        let folder = h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder =
+            ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
@@ -2625,7 +2752,8 @@ mod tests {
             let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":name})).unwrap();
             ids.push(r["feature"].as_u64().unwrap());
         }
-        let folder = h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder =
+            ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();

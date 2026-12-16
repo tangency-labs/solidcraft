@@ -42,7 +42,8 @@ pub fn selection_params(app: &SolveApp) -> Value {
     }
     let occurrences: Vec<u64> = app.tree.picked_components.iter().filter_map(|c| app.session.doc.occurrence_of(*c).map(|o| o.id)).collect();
     // Undo can remove a canvas while its Browser selection survives.
-    let canvases: Vec<u64> = app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
+    let canvases: Vec<solidcraft_engine::doc::ids::ObjectId> =
+        app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
     // A whole-body selection is a scope: name it, not the 56,100 bodies it covers.
     let mut params = json!({
         "items": items,

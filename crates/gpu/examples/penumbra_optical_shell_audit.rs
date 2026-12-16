@@ -1,4 +1,7 @@
 //! Audit retained, individually recentered optical meshes; never starts a render.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 use solidcraft_geom::Vec3Geom;
 use solidcraft_gpu::wavefront::{OpticalShellAudit, audit_optical_shell};
 use solidcraft_kernel_api::Vec3;

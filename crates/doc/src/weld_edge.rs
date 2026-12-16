@@ -51,6 +51,7 @@
 //! and a stack whose width changes along the path (each piece takes the width at its start) give a
 //! notice. Past the standard's own limit for a proud end the notice names it (Q135).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use solidcraft_kernel::bead::End;
@@ -409,10 +410,10 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<
         let corner = asked.of(b);
         told.push(EdgeNotice::Corner { at: b });
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
-        let r = wide * (1.0 + (angle.abs() / 2.0).tan()) + height + 1.0;
+        let r = wide * (1.0 + (angle.abs() / 2.0).det_tan()) + height + 1.0;
         let sec = section(joint - 1);
         let h = if angle > 0.0 { sec.hi } else { sec.lo };
-        let back = h * (angle / 2.0).tan();
+        let back = h * (angle / 2.0).det_tan();
         // shortcut: an arc piece is cut square to its end tangent, not at its own section there;
         // exact for lines, upgrade if rounded corners on arcs show a step
         let ends = if corner == EdgeCorner::Round {
@@ -535,7 +536,7 @@ pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corners: impl Int
         }
         let middle = affine::apply_point(&affine::rotation([0.0; 3], left_a, fold / 2.0)?, ta);
         let up = affine::apply_point(&affine::rotation([0.0; 3], left_a, FRAC_PI_2)?, middle);
-        let slope = (fold.abs() / 2.0).tan();
+        let slope = (fold.abs() / 2.0).det_tan();
         let r = lo.abs().max(hi.abs()) + height * (1.0 + slope) + 1.0;
         if fold < 0.0 {
             // in a fold each leg's cap stops at the mitre
@@ -790,7 +791,7 @@ fn mitre(secs: [Section; 2], b: [f64; 3], ways: [[f64; 3]; 2], angle: f64, quart
     let (part, outer): (Part, fn(&Section) -> f64) = if angle > 0.0 { (Part::Right, |s| -s.lo) } else { (Part::Left, |s| s.hi) };
     let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, ways[0]);
     let across = affine::apply_point(quarter, middle);
-    let slope = (angle.abs() / 2.0).tan();
+    let slope = (angle.abs() / 2.0).det_tan();
     let mut bodies = Vec::new();
     for (k, sec) in secs.iter().enumerate() {
         let reach = outer(sec);
@@ -941,7 +942,7 @@ fn edge_weld_laid(
         if cos <= 0.0 {
             return Err(EdgeRefusal::EndNotSquare { plate: i });
         }
-        tilt = tilt.max(cos.min(1.0).acos().to_degrees());
+        tilt = tilt.max(cos.min(1.0).det_acos().to_degrees());
     }
     let laid = lay(start, path, n, tol)?;
     let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;
@@ -1555,7 +1556,7 @@ fn end_face(cap: &Body, out: [f64; 3], at: [f64; 3]) -> Result<Option<usize>> {
 /// The outline of record face `face` of `body` as profile curves, in its loop's order. None: the
 /// face is not bounded by one loop of edges.
 fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
-    let record = body.record();
+    let record = body.try_record()?;
     let Some(f) = record.faces.get(face) else { return Ok(None) };
     let [solidcraft_kernel::api::record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
     let mut out = Vec::new();

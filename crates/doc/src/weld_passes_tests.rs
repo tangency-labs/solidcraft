@@ -3,6 +3,7 @@
 //! holding the whole weld; the same passes in a turned frame; layouts refused; passes kept to the
 //! weld; the standard's single-pass limits and the layouts laid by themselves.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::profiles::ProfileCurve;
 
@@ -27,7 +28,7 @@ fn prism(p: &[[f64; 2]]) -> Body {
 /// A single-V butt joint, t 12, 60 degrees, gap 2, along z: the two plates and the weld filling
 /// the groove flush.
 fn vee() -> (Body, Body, Body) {
-    let b = 30f64.to_radians().tan() * T;
+    let b = 30f64.to_radians().det_tan() * T;
     let left = prism(&[[-30.0, -T], [-GAP / 2.0, -T], [-GAP / 2.0 - b, 0.0], [-30.0, 0.0]]);
     let right = prism(&[[30.0, -T], [30.0, 0.0], [GAP / 2.0 + b, 0.0], [GAP / 2.0, -T]]);
     let weld = prism(&[[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]]);

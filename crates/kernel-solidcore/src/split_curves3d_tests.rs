@@ -2,6 +2,7 @@
 //! 40 mm wide with an 8 mm rise, radius 29 mm, extruded 30 mm) and on a box's top, each piece's
 //! area against its closed form.
 use crate::*;
+use cad_geom::det::DetMath;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::HPoint;
 use solidcraft_geom::prelude::*;
@@ -12,7 +13,7 @@ const LENGTH: f64 = 30.0;
 
 /// The half angle of the sheet's arc: asin(20 / 29).
 fn half() -> f64 {
-    (20.0 / R).asin()
+    (20.0 / R).det_asin()
 }
 
 /// The sheet's height above its chord at `x`: z = sqrt(29² − x²) − 21.
@@ -24,7 +25,7 @@ fn z(x: f64) -> f64 {
 fn sheet() -> Body {
     // Sketch x along X, sketch y along Z: the normal X × Z is -Y, so heights -30..0 are y 30..0.
     let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-    let start = (21.0f64).atan2(20.0);
+    let start = (21.0f64).det_atan2(20.0);
     let arc = Seg2::Arc { center: Vec2::new(0.0, -21.0), radius: R, start, sweep: PI - 2.0 * start };
     let s = extrude_sheet(&plane, &[vec![arc]], -LENGTH, 0.0).unwrap();
     assert_eq!(s.face_count(), 1);
@@ -74,7 +75,7 @@ fn a_straight_line_on_the_sheet_splits_along_itself() {
     let split = split_faces(&s, &[0], &tool).unwrap();
     assert_eq!(split.face_count(), 2);
     let a = areas(&split);
-    let side = R * (half() - (10.0 / R).asin()) * LENGTH;
+    let side = R * (half() - (10.0 / R).det_asin()) * LENGTH;
     assert!(rel(a[0], side) < 1e-6, "{} against {side}", a[0]);
     assert!(rel(a[1], whole() - side) < 1e-6, "{} against {}", a[1], whole() - side);
     assert!(rel(a[0] + a[1], whole()) < 1e-9);

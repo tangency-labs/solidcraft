@@ -89,7 +89,12 @@ fn groove_icon(groove: usize) -> &'static str {
     ICONS.get(groove).copied().unwrap_or("weld_symbol_v")
 }
 
-pub use solidcraft_panel_layout::form::weld::Face;
+pub use solidcraft_ui_intent::form::weld::Face;
+
+/// A face with a height to give: flat has none, nor has the standard one, which is built flat.
+pub(crate) fn curved(face: Face) -> bool {
+    matches!(face, Face::Convex | Face::Concave)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {
@@ -101,6 +106,10 @@ pub struct Picks {
     pub area: Vec<String>,
 }
 
+/// A half's face height when none is typed, with "Different shape per half" on (design owner,
+/// #29353).
+pub const HALF_HEIGHT: &str = "0.5";
+
 #[derive(Clone, Debug)]
 pub struct SizeValues {
     pub a: String,
@@ -108,6 +117,12 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
+    /// The first half's face height (fillet, "Different shape per half"), as typed in this panel:
+    /// empty is [`HALF_HEIGHT`].
+    pub h1: String,
+    /// The second half's face height (fillet, "Different shape per half"), as typed: empty takes
+    /// the first half's.
+    pub h2: String,
     pub s: String,
     pub d: String,
     pub n: String,
@@ -124,6 +139,8 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h1: String::new(),
+            h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
             n: "4".into(),
@@ -238,6 +255,8 @@ pub struct WeldPanelState {
     /// 0: arrow side, 1: other side. Both sides is `both_sides`, with the arrow side here.
     pub side: usize,
     pub face: Face,
+    /// The second half's face, with `different_halves` on a fillet.
+    pub face2: Face,
     /// A groove weld's convex cap running out smoothly over the plates (`face` is then convex).
     pub blend_toes: bool,
     /// A surfacing layer laid as separate rows of width w (else one smooth layer: no w, no overlap).
@@ -408,6 +427,7 @@ impl Default for WeldPanelState {
             unequal_legs: false,
             side: 0,
             face: Face::Standard,
+            face2: Face::Convex,
             blend_toes: false,
             // separate rows, as a surfacing job lays them (pg2 group 5, 12 Dec)
             surfacing_rows: true,
@@ -667,7 +687,7 @@ impl WeldPanelState {
     /// The sizes the Size section has a box for as the weld is set now, by letter, in the order
     /// they are listed. The sketch dimensions exactly these.
     pub fn size_letters(&self) -> Vec<&'static str> {
-        let curved = matches!(self.face, Face::Convex | Face::Concave);
+        let curved = curved(self.face);
         let mut letters = Vec::new();
         match self.weld_type {
             WeldType::Fillet => {
@@ -676,7 +696,8 @@ impl WeldPanelState {
                 } else {
                     letters.push(if self.size_by_leg { "z" } else { "a" });
                 }
-                if curved {
+                // a face set on each half has its heights under Advanced
+                if curved && !self.different_halves {
                     letters.push("h");
                 }
             }
@@ -736,6 +757,22 @@ impl WeldPanelState {
             }
         }
         letters
+    }
+
+    /// The first half's height: the one typed (the last used in this panel), else [`HALF_HEIGHT`].
+    pub fn first_height(&self) -> &str {
+        Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
+    }
+    /// The second half's height: the one typed (the last used in this panel), else
+    /// [`Self::second_height_default`].
+    pub fn second_height(&self) -> &str {
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
+    }
+    /// The second half's height before one is typed: the first half's where that half has a
+    /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
+    /// carried over.
+    pub fn second_height_default(&self) -> &str {
+        if curved(self.face) { self.first_height() } else { HALF_HEIGHT }
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {

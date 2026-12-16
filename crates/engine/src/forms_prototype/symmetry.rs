@@ -1,5 +1,7 @@
 //! Mirror selection is resolved through stable controls and logical face identities.
 use super::*;
+use cad_geom::symmetry::MirrorPlane;
+use solidcraft_feature_forms::make_symmetric::{self, MirrorKeep, Report};
 use solidcraft_feature_forms::{hierarchy::Hierarchy, symmetry::Symmetry};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +32,36 @@ pub(super) fn validate_layout(logical: &Cage, hierarchy: Option<&Hierarchy>, sym
     Ok(())
 }
 impl Form {
+    /// The mirror plane as shown: its point nearest the Form's origin and its unit normal.
+    pub fn symmetry_plane(&self) -> Option<(Vec3, Vec3)> {
+        let plane = self.symmetry.as_ref()?.plane().ok()?;
+        Some((self.placement.point(plane.normal() * plane.offset()), self.placement.vector(plane.normal())))
+    }
+    /// One of the Form's own axes through its origin as shown: 0 X, 1 Y, 2 Z.
+    pub fn own_axis(&self, axis: usize) -> Result<(Vec3, Vec3)> {
+        let local = [Vec3::X, Vec3::Y, Vec3::Z].get(axis).copied().ok_or_else(|| error("axis must be 0, 1 or 2"))?;
+        Ok((self.placement.point(Vec3::ZERO), self.placement.vector(local)))
+    }
+    /// Mirror the Form about a plane given as shown and keep it mirrored.
+    pub fn make_symmetric(&mut self, origin: Vec3, normal: Vec3, keep: MirrorKeep, tolerance: f64) -> Result<Report> {
+        if self.hierarchy.is_some() {
+            return Err(error("Make Symmetric works on an unrefined Form; use it before refining"));
+        }
+        if self.profile.is_some() {
+            return Err(error("Form Surface keeps its fixed source boundary"));
+        }
+        if self.matching.is_some() {
+            return Err(error("detach Match before Make Symmetric"));
+        }
+        if !(0.0..=10.0).contains(&tolerance) {
+            return Err(error("Make Symmetric tolerance must be 0..10 mm"));
+        }
+        let plane = MirrorPlane::through(self.placement.local_point(origin), self.placement.local_vector(normal))
+            .ok_or_else(|| error("the mirror plane needs a finite origin and a normal"))?;
+        let made = make_symmetric::mirror(&self.cage, plane, keep, tolerance).map_err(error)?;
+        self.install_base(made.cage, Some(made.symmetry))?;
+        Ok(made.report)
+    }
     pub fn mirror_face_selection(&self, selected: &[usize]) -> Result<Vec<usize>> {
         let Some(symmetry) = &self.symmetry else { return Ok(selected.to_vec()) };
         symmetry.mirror_face_selection(&self.logical.faces, selected).map_err(error)

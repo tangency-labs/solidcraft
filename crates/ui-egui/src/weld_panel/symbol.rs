@@ -99,13 +99,10 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
-        face: match state.face {
-            Face::Standard => "standard",
-            Face::Flat => "flat",
-            Face::Convex => "convex",
-            Face::Concave => "concave",
-        }
-        .into(),
+        face: face_name(state.face).into(),
+        // halves of different shapes show no contour (W23)
+        different_halves: state.different_halves,
+        face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
         staggered: state.staggered_shown() && state.staggered,
@@ -127,6 +124,15 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let record = settings(state, true)?.symbol()?;
     // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
     Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
+}
+/// A face's saved name.
+pub(crate) fn face_name(face: Face) -> &'static str {
+    match face {
+        Face::Standard => "standard",
+        Face::Flat => "flat",
+        Face::Convex => "convex",
+        Face::Concave => "concave",
+    }
 }
 /// Manufacturing side. A weld on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {

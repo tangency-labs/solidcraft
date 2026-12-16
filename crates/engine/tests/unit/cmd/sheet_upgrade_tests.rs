@@ -168,6 +168,39 @@ fn holes_main_saved_on_a_sheets_numbered_faces_open_on_those_faces() {
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
+/// Holes main saved on a face of a sheet by its number among the faces the sheet's feature made,
+/// with the faces around it (`F2:face:1#[F6:face:4,F6:face:5]`, as 0.42.0 to 0.44.1 saved a hole
+/// on a face that earlier holes had cut, #18807), open on the face their saved points lie on: the
+/// neighbours are named by numbers no face has now, so the point decides. Through the base's
+/// bottom (z = 0), 1 thick: two holes 5 across at (30, 30) and (60, 30), and one 3 across at
+/// (20, 45), left of both, as the issue's failing hole was: π · (2.5² + 2.5² + 1.5²) · 1. A name of
+/// the base's whose point lies on the flange is no face of the base's there, and asks for it again.
+#[test]
+fn holes_saved_on_a_sheets_numbered_face_with_its_neighbours_open_on_that_face() {
+    let mut design = saved_by_main();
+    let hole = |id: u64, name: &str, face: &str, position: [f64; 3], direction: [f64; 3], diameter: &str| {
+        json!({
+            "id": id, "name": name, "suppressed": false, "type": "hole", "param_names": [format!("d{id}")], "hole": {"type": "simple"},
+            "diameter": diameter, "direction": direction, "position": position, "face_names": [face],
+        })
+    };
+    if let Some(features) = design["features"].as_array_mut() {
+        features.extend([
+            hole(6, "Hole1", "F2:face:1", [30.0, 30.0, 0.0], [0.0, 0.0, 1.0], "5"),
+            hole(7, "Hole2", "F2:face:1#[F6:face:4,F6:face:5]", [60.0, 30.0, 0.0], [0.0, 0.0, 1.0], "5"),
+            hole(8, "Hole3", "F2:face:1#[F6:face:4,F6:face:5,F7:face:6,F7:face:7]", [20.0, 45.0, 0.0], [0.0, 0.0, 1.0], "3"),
+            hole(9, "Hole4", "F2:face:0#[F2:face:2,F2:face:3]", [70.0, 0.0, 8.0], [0.0, 1.0, 0.0], "4"),
+        ]);
+    }
+    design["next_id"] = json!(10);
+    let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
+    let mut s = crate::session_new(doc);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+    assert!(errors.len() == 1 && errors[0].0 == "Hole4" && errors[0].1.contains("no longer exists as it was picked"), "{errors:?}");
+    let want = mains_part() - PI * (2.5 * 2.5 + 2.5 * 2.5 + 1.5 * 1.5);
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+}
+
 /// A fillet main saved on edges between faces of a sheet feature, each by its number among the
 /// faces the feature made (#6974's `F3:face:7|F3:face:8`), rounds the edges its saved points lie
 /// on: a sheet feature names its faces after what made each now, and numbers none. `saved_by_main`

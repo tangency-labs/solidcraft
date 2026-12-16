@@ -20,13 +20,16 @@
 //!   them all; they stay out of the way while a sketch is edited.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::{Color32, FontFamily, FontId, Pos2, Shape, Stroke, vec2};
-use solidcraft_engine::doc::weld::WeldRecord;
+use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
 use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, float_tie, spot_ties, weld_tie};
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::kernel::Body;
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
 
@@ -79,8 +82,14 @@ struct Stand {
 }
 
 thread_local! {
-    /// The welds as last worked out, keyed by the design and the model they were worked out on.
-    static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// The welds as last worked out, keyed by the design and the model they were worked out on
+    /// (held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// Each weld's tie as last found, by weld id, with what it was found from.
+    static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
+    /// How many times the kernel was asked for a tie, for tests.
+    #[cfg(test)]
+    static TIE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Where each symbol was drawn last (screen), what a press picks.
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
@@ -101,6 +110,34 @@ struct Drawn {
     glow: bool,
 }
 
+/// A weld's tie and what it was found from: its settings and its parts by name. The parts are held
+/// so that their `solid_id`s (addresses) stay theirs.
+struct Tied {
+    settings: WeldSettings,
+    parts: Vec<(String, Body)>,
+    tie: Option<Tie>,
+}
+
+/// Where `record`'s joint is now between `parts`. Found again only when its settings or the parts
+/// it reads changed: each look copies a whole part in the kernel. A failure of the kernel is not
+/// kept: the next pass asks again.
+fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
+    let same = |t: &Tied| {
+        t.settings == record.settings
+            && t.parts.len() == parts.len()
+            && t.parts.iter().zip(parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id())
+    };
+    if let Some(tie) = TIES.with(|c| c.borrow().get(&record.id).filter(|t| same(t)).map(|t| t.tie)) {
+        return tie;
+    }
+    #[cfg(test)]
+    TIE_CALLS.with(|c| c.set(c.get() + 1));
+    let Ok(tie) = weld_tie(&record.settings, parts) else { return None };
+    let parts = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
+    TIES.with(|c| c.borrow_mut().insert(record.id, Tied { settings: record.settings.clone(), parts, tie }));
+    tie
+}
+
 /// The convention a weld's settings name, as the weld panel draws it: ISO 2553:2019 4.7.1 A's
 /// dashed identification line below the continuous line whichever side is welded, the side
 /// shown by the line the symbol sits on (Table 5, note 1).
@@ -116,8 +153,8 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc
@@ -127,8 +164,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
-            // The parts as they are placed now, every one as the bead build takes them: a groove
-            // picked on one plate finds the plate beside it among them (its broken arrow line).
+            // The parts as they are placed now, every one as the bead build takes them.
             let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
             // surface as the parts stand now
@@ -139,8 +175,13 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             };
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
+            // The tie is found from the parts its picks name, so a change to any other leaves it;
+            // where they name fewer than two, from every part: a groove picked on one plate finds
+            // the plate beside it among them (its broken arrow line).
+            let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
+            let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
             // a floating weld (T79) is drawn on its sketch path
-            let place = weld_tie(&record.settings, &parts).ok().flatten().or_else(|| float_tie(&record.settings, &state)).map(stand);
+            let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.unwrap_or_default();
@@ -158,9 +199,37 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             })
         })
         .collect();
+    // Only the welds still there with a symbol keep their tie.
+    let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
+    TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
     shown
+}
+
+#[cfg(test)]
+impl Shown {
+    /// Where it stands now.
+    pub(crate) fn place(&self) -> Option<Resolved> {
+        self.place.map(|stand| stand.at)
+    }
+}
+
+/// How many times the kernel was asked for a tie so far on this thread.
+#[cfg(test)]
+pub(crate) fn tie_calls() -> usize {
+    TIE_CALLS.with(std::cell::Cell::get)
+}
+
+/// The ids of the welds whose tie is kept.
+#[cfg(test)]
+pub(crate) fn kept_ties() -> Vec<u64> {
+    TIES.with(|c| c.borrow().keys().copied().collect())
+}
+
+/// Forgets every tie and lets go of the parts it was found from: the next pass finds them all again.
+pub(crate) fn forget_ties() {
+    TIES.with(|c| c.borrow_mut().clear());
 }
 
 /// Whether the view draws weld symbols: the root's Annotations folder and its Weld Symbols kind are
@@ -325,7 +394,12 @@ pub(crate) fn symbol_drag(proj: &Proj, at: Pos2) -> Option<(u64, cad_values::Pla
 /// weld panel's drawing of the symbol from the elbow along the screen's x.
 pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     DRAWN.with(|d| d.borrow_mut().clear());
-    if app.session.doc.welds.is_empty() || crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
+    if app.session.doc.welds.is_empty() {
+        // `worked` may not run for a design with no weld: the parts held for the last ones go here.
+        forget_ties();
+        return;
+    }
+    if crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
         return;
     }
     let t = Tokens::get();

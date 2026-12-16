@@ -12,7 +12,9 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 /// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
 /// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
-pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
+/// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
+/// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
+pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 /// `x`, `k`, `uu`, `jj`: double-V, double-bevel, double-U and double-J, plates prepared from both
 /// faces (ISO 9692-1:2004 Table 2 refs. 2.5, 2.9, 2.7, 2.11), each its own joint; a `u` or `j`
@@ -43,6 +45,42 @@ pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PJ", "PK"];
 /// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
 pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1", "ISO 13919-2"];
+
+/// A design's execution class to EN 1090-2 (#24180 W43): the class name only; the app derives no
+/// requirement from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionClass {
+    #[serde(rename = "EXC1")]
+    Exc1,
+    #[serde(rename = "EXC2")]
+    Exc2,
+    #[serde(rename = "EXC3")]
+    Exc3,
+    #[serde(rename = "EXC4")]
+    Exc4,
+}
+impl ExecutionClass {
+    pub const ALL: [ExecutionClass; 4] = [Self::Exc1, Self::Exc2, Self::Exc3, Self::Exc4];
+    /// Its name, `EXC1` to `EXC4`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exc1 => "EXC1",
+            Self::Exc2 => "EXC2",
+            Self::Exc3 => "EXC3",
+            Self::Exc4 => "EXC4",
+        }
+    }
+    /// The class named `name`, if it is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+/// A saved execution class, read leniently: a name this build does not know is dropped rather than
+/// refusing the design.
+pub fn deserialize_execution_class<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExecutionClass>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).and_then(ExecutionClass::named))
+}
 pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
 /// A label shown in place of W<n>.
 pub const MAX_LABEL_BYTES: usize = 16;
@@ -50,7 +88,7 @@ const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
-        "fillet" => &["a", "z", "z1", "z2", "h", "s"],
+        "fillet" => &["a", "z", "z1", "z2", "h", "h2", "s"],
         // t: a floating groove's plate thickness, its depth (it has no plates to read it from)
         "butt" => &["h", "s", "t"],
         "edge" => &["w", "h", "c"],
@@ -228,6 +266,21 @@ impl WeldPick {
         Ok(())
     }
 }
+/// A weld's treatment, in the user's words: what the WPS or drawing asks for, not values the app
+/// picks or checks (#24180 W39).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldTreatment {
+    /// Pre-heat, e.g. `min 100 °C, interpass max 250 °C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, e.g. `stress relief 580 °C 2 h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub low_hydrogen: bool,
+}
 /// Non-destructive testing: each method's extent in per cent of the weld, and a free note.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -282,6 +335,13 @@ pub struct WeldSettings {
     pub picks: BTreeMap<String, Vec<WeldPick>>,
     pub size: BTreeMap<String, f64>,
     pub face: String,
+    /// The second half's face (flat, convex or concave) of a fillet weld whose `different_halves`
+    /// is on, its height the size `h2` (W23); none: the first half's. The halves are built only
+    /// for a fillet with `different_halves` on and `face2` or `h2` saved (`h2` none: the first
+    /// half's `h`; neither saved: 0.5 mm each); `different_halves` alone builds the one arc. Left
+    /// out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face2: Option<String>,
     pub size_by_leg: bool,
     pub blend_toes: bool,
     pub sheet_picked: bool,
@@ -366,6 +426,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, post-weld heat treatment, low
+    /// hydrogen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<WeldTreatment>,
     /// This weld's process texture switched off (Q266); otherwise its process's look shows
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -437,6 +501,7 @@ impl Default for WeldSettings {
             picks: BTreeMap::new(),
             size: [("a".into(), 3.)].into_iter().collect(),
             face: "convex".into(),
+            face2: None,
             size_by_leg: false,
             blend_toes: false,
             sheet_picked: false,
@@ -474,6 +539,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            treatment: None,
             plain_texture: false,
             spots_grouped: false,
             symbol_look: None,
@@ -502,6 +568,9 @@ impl WeldSettings {
             face: o.face.clone(),
             size_by_leg: o.size_by_leg,
             size: o.size.clone(),
+            // a face set on each half (W23) is the arrow side's own
+            face2: None,
+            different_halves: false,
             both_sides: false,
             side: "other".into(),
             other_side: None,
@@ -718,9 +787,11 @@ impl WeldSettings {
             length_mm: spans.map(|s| s.length_mm),
             intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
             // "standard": no surface finish given, so the symbol shows no contour. A contour is
-            // a fillet's, a groove's, an edge weld's or a plug's.
+            // a fillet's, a groove's, an edge weld's or a plug's. ISO 2553 gives a weld face one
+            // contour: halves of different shapes show none
             contour: match self.face.as_str() {
                 _ if !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
+                _ if self.halves_differ() => None,
                 "standard" => None,
                 "flat" => Some(Contour::Flush),
                 "concave" => Some(Contour::Concave),
@@ -759,6 +830,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// A fillet weld whose two halves have faces of different shapes.
+    pub fn halves_differ(&self) -> bool {
+        self.weld_type == "fillet" && self.different_halves && self.face2.as_ref().is_some_and(|face2| *face2 != self.face)
+    }
+
     /// The source ids its points carry ([`WeldPick::source`]).
     pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
         self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
@@ -776,6 +852,13 @@ impl WeldSettings {
             || self.corners_at.iter().any(|c| !CORNERS.contains(&c.corners.as_str()) || !c.at.iter().all(|v| v.is_finite()))
         {
             return Err("unknown corner shape".into());
+        }
+        if self.face2.as_deref().is_some_and(|face2| !["flat", "convex", "concave"].contains(&face2)) {
+            return Err("unknown weld face".into());
+        }
+        // `different_halves` alone on another type is ignored, so older files open
+        if self.weld_type != "fillet" && (self.face2.is_some() || self.size.contains_key("h2")) {
+            return Err("the second half's face belongs to a fillet weld".into());
         }
         // an edge weld needs no size: its cap spans the stack at its default face
         if (self.size.is_empty() && self.weld_type != "edge")
@@ -884,6 +967,13 @@ impl WeldSettings {
         }
         for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128)] {
             plain(name, value.as_deref(), max)?;
+        }
+        if let Some(t) = &self.treatment {
+            plain("pre-heat", t.preheat.as_deref(), 64)?;
+            plain("post-weld heat treatment", t.pwht.as_deref(), 128)?;
+            if t.preheat.is_none() && t.pwht.is_none() && !t.low_hydrogen {
+                return Err("treatment needs a pre-heat, a post-weld heat treatment or low hydrogen".into());
+            }
         }
         if let Some(ndt) = &self.ndt {
             plain("ndt note", ndt.note.as_deref(), 256)?;

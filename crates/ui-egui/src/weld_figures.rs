@@ -8,8 +8,8 @@
 use egui::{Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-use solidcraft_panel_layout::form::weld::Face;
-pub(crate) use solidcraft_panel_layout::form::weld::{FigureState, SizeFigure};
+use solidcraft_ui_intent::form::weld::Face;
+pub(crate) use solidcraft_ui_intent::form::weld::{FigureState, SizeFigure};
 
 /// Outlines of parts and welds.
 const OUTLINE: f32 = 1.2;

@@ -66,8 +66,9 @@ struct Built {
 
 impl Beads {
     /// `base` with the beads of `doc`'s welds, when they are laid on it.
-    /// The notices of weld `id` as last built, when its beads are laid and it built.
-    pub(crate) fn notices(&self, id: u64) -> Option<&[WeldNotice]> {
+    /// The notices of weld `id` as last built, when its beads are laid on `base` and it built.
+    pub(crate) fn notices_on(&self, base: &Arc<ModelState>, id: u64) -> Option<&[WeldNotice]> {
+        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base))?;
         self.built.get(&id).and_then(|b| b.notices.as_deref())
     }
 
@@ -94,7 +95,16 @@ impl Beads {
         // a suppressed weld lays no bead (W87)
         for record in doc.welds.iter().filter(|w| !w.suppressed) {
             let read = parts_read(record, base);
-            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_float_path(&record.settings, &b.on, base));
+            // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
+            // while that part keeps its name (CodeRabbit on #29090)
+            let named = |b: &Built| {
+                b.notices.iter().flat_map(|n| n.iter()).all(|n| match n {
+                    WeldNotice::FitUp { part, .. } => base.bodies.iter().any(|x| &x.name == part),
+                    _ => true,
+                })
+            };
+            let kept =
+                self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_float_path(&record.settings, &b.on, base) && named(b));
             let (beads, notices) = match kept {
                 Some(b) if same_parts(&b.parts, &read) => (b.beads, b.notices),
                 Some(b) => match carried_motion(&record.settings, &b.on, base).and_then(|m| moved(&b.beads, &m)) {

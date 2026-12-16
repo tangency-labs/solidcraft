@@ -5,7 +5,7 @@ use crate::tool_form::{Content, Control, Field, Numeric, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
-use solidcraft_panel_layout::form::weld::{SizeRow, SizeSection};
+use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 
 #[path = "weld_panel/chrome.rs"]
 pub(super) mod chrome;
@@ -249,7 +249,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let mine: Vec<usize> = (0..selected.len()).filter(|&i| in_role.get(i).copied().unwrap_or(0).min(roles.len() - 1) == role).collect();
             let item_label = |index: usize| mine.get(index).and_then(|&i| selected.get(i)).cloned().unwrap_or_default();
             let count = mine.len();
-            let pick = solidcraft_panel_layout::form::GeometryPick {
+            let pick = solidcraft_ui_intent::form::GeometryPick {
                 label: solidcraft_ui_text::tr_label(name),
                 prompt: &prompt,
                 help,
@@ -259,10 +259,10 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 clearable: count > 0,
                 expanded: None,
                 chain: None,
-                listed: (count > 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0, turn: None }),
+                listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList { count, label: &item_label, missing: 0, lit: None, turn: None }),
                 colour: Some(crate::weld_panel::pick_colour(role).to_array()),
             };
-            let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+            let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
             let (id, target) = if role == 0 {
                 ("pick_geometry".to_owned(), "dialog:action:pick_geometry".to_owned())
             } else {
@@ -749,7 +749,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
             NoticeKind::Info => 3,
         });
         for (index, notice) in order {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let severity = match notice.kind {
                 NoticeKind::Warn | NoticeKind::Clash => ResultSeverity::Warning,
                 NoticeKind::Refusal | NoticeKind::Lost => ResultSeverity::Error,
@@ -815,7 +815,7 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
     // (a butt weld's passes have a section of their own: [`passes`])
     let inside = match state.weld_type {
-        WeldType::Fillet => "Penetration",
+        WeldType::Fillet => "Penetration, shape per half",
         WeldType::Butt
         | WeldType::Edge
         | WeldType::Plug
@@ -850,7 +850,64 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus: &mut state.focus_dimension, reveal: false }),
             )],
         );
+        second_half(sink, state);
     });
+}
+
+/// A fillet's halves set on their own (W23): each half's height and the second half's face, shown
+/// while the switch is on.
+fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let was_on = state.different_halves;
+    render(sink, [Field::toggle("different_halves", tr!("ui.weld.different_halves"), &mut state.different_halves)]);
+    if !state.different_halves {
+        return;
+    }
+    // the second half starts as the first, so switching on changes nothing until it is set
+    if !was_on {
+        // (a standard face is built flat, and a half is flat, convex or concave)
+        state.face2 = if curved(state.face) { state.face } else { Face::Flat };
+    }
+    // a flat half has no height: its field is greyed
+    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, HALF_HEIGHT, curved(state.face));
+    let faces = [Face::Flat, Face::Convex, Face::Concave];
+    // the standard face is not listed: it is built flat, the first one here
+    let before = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
+    let mut selected = before;
+    render(
+        sink,
+        [Field::control(
+            "face2_profile",
+            Control::Icons {
+                leading: None,
+                label: tr!("ui.weld.face_second"),
+                labels: &["ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"],
+                icons: &["weld_face_flat", "weld_face_convex", "weld_face_concave"],
+                selected: &mut selected,
+                off: None,
+            },
+        )],
+    );
+    if selected != before
+        && let Some(face) = faces.get(selected)
+    {
+        state.face2 = *face;
+    }
+    // an empty second half takes the first half's height (a flat first half's: the default)
+    let placeholder = state.second_height_default().to_owned();
+    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, curved(state.face2));
+}
+
+/// A half's face height, greyed out unless `enabled`; empty, it takes the height shown greyed in
+/// the field.
+fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool) {
+    render(
+        sink,
+        [Field::accessory(
+            key,
+            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false },
+        )
+        .enabled(enabled)],
+    );
 }
 
 /// One column of the symbol editor: `width` wide, its rows top down.

@@ -3,7 +3,7 @@ use crate::weld_panel::WeldType;
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, NoticeKind, Picks, WeldNotice, WeldPanelEvent, WeldPanelState},
+    weld_panel::{Face, NoticeKind, Picks, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -765,7 +765,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                     "z" => p.size_by_leg && !both,
                     "z1" | "z2" => legs,
                     "s" => true,
-                    "h" => matches!(p.face, Face::Convex | Face::Concave),
+                    "h" => curved(p.face),
                     _ => false,
                 }
             }
@@ -784,6 +784,18 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             size.insert(key.into(), json!(value));
         }
     }
+    // each half's height and the second half's face (W23): only while the switch is on, on a
+    // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
+    let halves = p.different_halves && p.weld_type == WeldType::Fillet;
+    if halves {
+        if curved(p.face) {
+            size.insert("h".into(), json!(p.first_height()));
+        }
+        if curved(p.face2) {
+            size.insert("h2".into(), json!(p.second_height()));
+        }
+    }
+    use crate::weld_panel::symbol::face_name;
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
     // the last end's shape saved only where it differs from the start's (6c)
     let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| p.last_end != p.ends);
@@ -821,7 +833,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match face {Face::Standard=>"standard",Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":face_name(face),
         "size_by_leg":p.size_by_leg,
         "blend_toes":blended && !no_overlap,
         "sheet_picked":p.sheet_picked,
@@ -853,7 +865,6 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // the corners clicked in the preview (pg2 W2), on the types whose corners turn
         "corners_at":(matches!(p.weld_type, WeldType::Fillet | WeldType::Edge) && !p.corners_at.is_empty()).then_some(&p.corners_at),
         "merge_crossing":p.merge_crossing,
-        "different_halves":p.different_halves,
         "field_weld":p.field_weld,
         "all_around":p.all_around,
         "passes_shown":p.passes_shown,
@@ -874,6 +885,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // a colour still being typed does not stop the preview: Done refuses it
         object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or(p.symbol_look)));
         object.insert("reference_plane".into(), json!("sketch"));
+        object.insert("different_halves".into(), json!(p.different_halves));
+        object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
         object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
         object.insert("overlap".into(), json!((overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap)));
         object.insert("symbol".into(), json!(crate::weld_panel::symbol::record(p).ok()));
@@ -1171,6 +1184,14 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
         shape_from(&mut panel, &other);
         Box::new(panel)
     });
+    // a face set on each half (W23); the switch saved alone builds the one arc, so it opens off
+    let h2 = s.size.get("h2");
+    p.different_halves = s.different_halves && (s.face2.is_some() || h2.is_some());
+    if p.different_halves {
+        p.face2 = s.face2.as_deref().map_or(if curved(p.face) { p.face } else { Face::Flat }, face_named);
+        p.size.h1 = s.size.get("h").map(f64::to_string).unwrap_or_default();
+        p.size.h2 = h2.map(f64::to_string).unwrap_or_default();
+    }
     // corners as saved; older designs by their wrap box (wrapped, else mitred)
     let corners = solidcraft_engine::doc::weld::CORNERS;
     p.corners = corners.iter().position(|c| *c == s.corners).unwrap_or(if s.wrap_corners { 2 } else { 0 });
@@ -1245,6 +1266,16 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     Some(d)
 }
 
+/// The face saved as `name` ([`crate::weld_panel::symbol::face_name`]).
+fn face_named(name: &str) -> Face {
+    match name {
+        "standard" => Face::Standard,
+        "flat" => Face::Flat,
+        "concave" => Face::Concave,
+        _ => Face::Convex,
+    }
+}
+
 /// The weld's type, sizes, face and groove from its settings `s` into the panel `p`.
 fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSettings) {
     use crate::weld_panel::TYPES;
@@ -1274,12 +1305,7 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
     p.surfacing_rows = s.size.contains_key("w");
-    p.face = match s.face.as_str() {
-        "standard" => Face::Standard,
-        "flat" => Face::Flat,
-        "concave" => Face::Concave,
-        _ => Face::Convex,
-    };
+    p.face = face_named(&s.face);
     p.blend_toes = s.blend_toes;
     p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
     p.partial_penetration = s.penetration == "partial";
@@ -1499,9 +1525,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                     // laid: shown in the panel kept open, or on the status line when it closes
                     let told = built_notices(app, created["id"].as_u64());
                     if event == WeldPanelEvent::Done {
-                        if let Some(text) = told.iter().find_map(|n| n.text.clone()) {
-                            app.set_localized_status(text, false);
-                        }
+                        tell_on_status(app, &told);
                         return false;
                     }
                     if let Kind::Weld(state) = &mut d.kind {
@@ -1553,6 +1577,30 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         _ => {}
     }
     true
+}
+
+/// After the shared tool host applied the dialog's weld (the production path, whose panel body
+/// emits no Done or New Bead): what the builder said of the weld just made, the design's newest,
+/// from the beads the evaluation laid. Kept open for the next bead (`again`), the panel shows
+/// every notice; closing, the status line tells them all.
+pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
+    // `weld.create` adds the new weld after the others
+    let newest = app.session.doc.welds.last().map(|w| w.id);
+    let told = built_notices(app, newest);
+    if !again {
+        tell_on_status(app, &told);
+    } else if let Kind::Weld(state) = &mut d.kind {
+        state.panel.notices = told;
+    }
+}
+
+/// Every notice of `told` on the status line, in the builder's order (a gap and a hole under the
+/// toe both); nothing when there is none.
+fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
+    let text = told.iter().filter_map(|n| n.text.as_deref()).collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        app.set_localized_status(text, false);
+    }
 }
 
 /// The shared tool host owns placement, keyboard routing, validation and actions.

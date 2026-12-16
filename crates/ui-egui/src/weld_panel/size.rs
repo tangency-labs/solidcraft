@@ -2,7 +2,7 @@
 use super::*;
 use crate::tool_form::Field;
 
-use solidcraft_panel_layout::form::weld::{SizeRow, SizeSection};
+use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 
 fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
     let source = crate::ui_kit::parse_number(source).filter(|v| *v > 0.0)?;
@@ -275,7 +275,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 // its own colour; the pick made while it is active is measured and taken out again
                 let active = state.size_target_active;
                 let help = "Pick the joint, click this box, then pick the edge, face or corner the weld should reach. The size is measured once and does not follow that pick.";
-                let pick = solidcraft_panel_layout::form::GeometryPick {
+                let pick = solidcraft_ui_intent::form::GeometryPick {
                     label: solidcraft_ui_text::tr_label("Size up to"),
                     prompt: if active { "Pick an edge, face or corner" } else { "Click, then pick what the weld reaches" },
                     help,
@@ -288,7 +288,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     listed: None,
                     colour: Some(crate::weld_panel::pick_colour(2).to_array()),
                 };
-                let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+                let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
                 render(
                     sink,
                     [Field::accessory("size_up_to", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:size_up_to")],

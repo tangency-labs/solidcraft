@@ -336,11 +336,12 @@ fn a_pick_with_an_analytic_offset_output_is_saved_span_by_span_as_before() {
     assert!(saved.iter().any(|id| !["s1", "base"].contains(&id.as_str())), "with the offset output: {saved:?}");
 }
 
-/// Two regions bounded by the same curves are told apart by their span counts only, so the pick
-/// keeps them. When the counts move, neither region is the saved one for sure, and the pick is an
-/// error, not a guess (as it was before picks were saved by their curves alone).
+/// Two regions bounded by the same curves are told apart by their span counts, so the pick keeps
+/// them. When the counts move, the order of the curves round each region still tells them apart:
+/// the left side runs conic, wall, chord and the right side conic, chord, wall. The pick follows
+/// the left side, no guess.
 #[test]
-fn a_span_pick_between_two_regions_of_the_same_curves_is_not_guessed() {
+fn a_span_pick_between_two_regions_of_the_same_curves_follows_their_order() {
     let mut s = parabola_chord_and_wall();
     run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [-1, 3]}], "distance": 3}));
     let saved = saved_loop(&s);
@@ -351,8 +352,10 @@ fn a_span_pick_between_two_regions_of_the_same_curves_is_not_guessed() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
     let now = spans(&s, "n1");
     assert!(!now.contains(&saved.iter().filter(|id| *id == "n1").count()), "no region has the saved spans: {now:?}");
-    let error = last_error(&s).expect("two regions share the curves, and neither has the saved spans");
-    assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
+    assert_eq!(last_error(&s), None, "the left side is the one region with the saved order");
+    // The integral of 25 - x² from -5 to 1 is 108.
+    let v = exact_volumes(&s);
+    assert!((v[0] - 324.0).abs() < 1e-3, "{v:?}");
 }
 
 /// Of two regions bounded by the same curves, the one picked is cut by a new line: the other is
@@ -718,4 +721,23 @@ fn a_curve_pick_in_a_mixed_list_is_not_grown_to_the_drawn_profile() {
     assert!((volume_of(json!([{"curves": piece}])) - 100.0 * 5.0).abs() < 1e-3);
     let mixed = volume_of(json!([{"curves": piece}, {"point": [65, 5]}]));
     assert!((mixed - 200.0 * 5.0).abs() < 1e-3, "{mixed}");
+}
+
+/// Refs #12767: the corner region of a rectangle bounded by a conic must extrude.
+/// At rho=1/2 the conic is the quadratic Bezier (10,0), (20,0), (20,10).
+/// Its area against the two rectangle sides is 10*10/6 mm²; height 10 gives 500/3 mm³.
+#[test]
+fn a_rectangle_corner_bounded_by_a_parabolic_conic_extrudes() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "end": [20, 10], "apex": [20, 0], "rho": 0.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": 1, "profiles": [1], "exact_regions": true, "distance": "10 mm", "operation": "new"}));
+    assert_eq!(last_error(&s), None);
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
+    let measured = solidcraft_kernel::measure(&bodies[0].body).unwrap();
+    assert!((measured.volume - 500.0 / 3.0).abs() < 1e-6, "{}", measured.volume);
 }

@@ -27,6 +27,8 @@ mod install;
 mod keep;
 #[cfg(target_arch = "wasm32")]
 mod linked;
+#[cfg(target_arch = "wasm32")]
+mod mesh_loader;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -53,6 +55,17 @@ const FONTS: &str = "fonts";
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
     ctrl && key == "Tab"
+}
+
+/// The keys the browser owns in its own window: its tab-switching keys
+/// ([browser_switches_tabs]) and F11, which toggles the browser's fullscreen. The page leaves
+/// them to the browser. Taken as well, one F11 press both went fullscreen and entered Clean
+/// Window, and the next press only left fullscreen, so the app stayed in Clean Window in a normal
+/// window (#26128). The desktop app keeps F11 for Clean Window; in the browser that is the View
+/// layout menu's item, and Escape still leaves it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn browser_owns_key(key: &str, ctrl: bool) -> bool {
+    browser_switches_tabs(key, ctrl) || key == "F11"
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -101,16 +114,6 @@ impl Launch {
         }
         url.to_string()
     }
-}
-
-/// A design just opened from a link is a clean copy under the link's name: its saved state is
-/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
-/// design is dirty) records nothing until the first edit (#17519).
-#[cfg(any(target_arch = "wasm32", test))]
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
-    session.path = None;
-    session.doc_mut().name = name;
-    session.mark_saved();
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -454,11 +457,12 @@ mod web {
     }
 
     /// eframe cancels the browser's action for every Tab it gets, so the browser couldn't switch
-    /// tabs while the app has the keyboard. Its tab-switching keys stop here, on the way down to
-    /// the canvas, before eframe sees them; the browser then acts on them as usual.
-    fn leave_tab_switching_to_browser(window: &web_sys::Window) {
+    /// tabs while the app has the keyboard. The keys the browser owns ([crate::browser_owns_key])
+    /// stop here, on the way down to the canvas, before eframe sees them; the browser then acts on
+    /// them as usual.
+    fn leave_browser_keys_to_the_browser(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
-            if crate::browser_switches_tabs(&e.key(), e.ctrl_key()) {
+            if crate::browser_owns_key(&e.key(), e.ctrl_key()) {
                 e.stop_propagation();
             }
         });
@@ -506,6 +510,7 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -763,6 +768,7 @@ mod web {
                 let (from, name, _) = self.rename_pending.remove(i);
                 if let Err(e) = result {
                     self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    files::rename_settled(&self.files, &from);
                     continue;
                 }
                 // Recent designs follow the new name.
@@ -782,6 +788,8 @@ mod web {
                 // An open tab of that file keeps its path and, when the name came from the file,
                 // the title that matches the file list (#11375).
                 solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+                // Only now, with the tabs on the new name, may the two names be saved again.
+                files::rename_settled(&self.files, &from);
             }
         }
 
@@ -1573,6 +1581,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.meshes.tick(&mut self.app, ui.ctx(), self.launch.persists());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1689,7 +1698,7 @@ mod web {
             if launch.persists() {
                 ask_before_unload(&window);
             }
-            leave_tab_switching_to_browser(&window);
+            leave_browser_keys_to_the_browser(&window);
             keep_ctrl_w_for_the_design(&window);
             let Some(document) = window.document() else { return };
             let Some(canvas) = document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else {
@@ -1723,6 +1732,7 @@ mod web {
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
+                        let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
                         let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
@@ -1741,6 +1751,22 @@ mod web {
                                     disk::OpenRoute::Panel => {
                                         panel.panel.set(true);
                                         Box::pin(std::future::ready(None))
+                                    }
+                                }
+                            })),
+                            // Insert Mesh: the same kinds of file, and the dialog allows several.
+                            pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => {
+                                        let opener = many_opener.clone();
+                                        Box::pin(async move { disk::pick_open(&opener).await.into_iter().collect() })
+                                    }
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_uploads(&many_opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        many_panel.panel.set(true);
+                                        Box::pin(std::future::ready(Vec::new()))
                                     }
                                 }
                             })),
@@ -1839,6 +1865,7 @@ mod web {
                             app,
                             launch,
                             linked,
+                            meshes: Default::default(),
                             full_url,
                             api,
                             form_check_worker,
@@ -1964,16 +1991,6 @@ mod tests {
     }
 
     #[test]
-    fn a_design_opened_from_a_link_is_clean_until_edited() {
-        let mut session = solidcraft_engine::Session::default();
-        adopt_linked_design(&mut session, "arm".into());
-        assert_eq!(session.doc.name, "arm");
-        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
-        session.doc_mut().name = "arm 2".into();
-        assert!(session.is_dirty(), "an edit makes it unsaved");
-    }
-
-    #[test]
     fn design_links_refuse_hostile_schemes_credentials_and_sizes() {
         assert!(design_url("https://example.org/arm.solidcraft?download=1", "http://solidcraft.io").is_ok());
         for value in [
@@ -2038,6 +2055,19 @@ mod tests {
         // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
         assert!(!browser_switches_tabs("Tab", false));
         assert!(!browser_switches_tabs("s", true));
+    }
+
+    #[test]
+    fn f11_is_left_to_the_browser_and_the_app_keeps_its_own_keys() {
+        // F11 is the browser's fullscreen key, so the page leaves it to the browser: taking it
+        // as well made one press both go fullscreen and enter Clean Window, and the next press
+        // only left fullscreen (#26128).
+        assert!(browser_owns_key("F11", false));
+        // Ctrl+Tab and Ctrl+Shift+Tab (the event's key is "Tab" either way) switch browser tabs.
+        assert!(browser_owns_key("Tab", true));
+        // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
+        assert!(!browser_owns_key("Tab", false));
+        assert!(!browser_owns_key("s", true));
     }
 
     #[test]

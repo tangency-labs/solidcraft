@@ -81,12 +81,15 @@ const FUSION_DEPTH: f64 = 0.5;
 /// A convex or concave face's height when the weld gives no `h`: 1 mm (decided for fillet and
 /// plug welds).
 const FACE_HEIGHT: f64 = 1.0;
+/// A half's face height when none is saved, on a fillet whose face is two halves (design owner,
+/// #29353).
+const HALF_FACE_HEIGHT: f64 = 0.5;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
 pub(crate) const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
-const STACK_REACH: f64 = 10.0;
+pub(crate) const STACK_REACH: f64 = 10.0;
 /// How far under a plug's hole, down the hole from its rim, the part below may be when it is not
 /// picked (mm).
 const BELOW_REACH: f64 = 2.0;
@@ -322,7 +325,8 @@ pub struct Told {
 
 impl WeldNotice {
     /// This notice as the user is told it, for the notices the weld panel words (#24180 W19);
-    /// `None` for the others, which `weld.status` gives in the builder's words only.
+    /// `None` for the others, which `weld.status` leaves out of its notes (they stay in the
+    /// weld's build result, in the builder's words).
     pub fn told(&self) -> Option<Told> {
         match self {
             WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => Some(Told {
@@ -2395,15 +2399,33 @@ fn fillet_size(s: &WeldSettings) -> Result<FilletSize> {
     })
 }
 
-/// A fillet's face, its height `h` (else [`FACE_HEIGHT`]).
+/// A fillet's face, its height `h` (else [`FACE_HEIGHT`]); the first half's where it has two
+/// ([`fillet_faces`]).
 fn fillet_face(s: &WeldSettings) -> FilletFace {
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    match s.face.as_str() {
+    fillet_faces(s).0
+}
+
+/// A fillet's face, and its second half's where each half has its own (W23), only when a second
+/// half is saved: the first at `h`, the second `face2` (else the first's shape) at `h2` (else the
+/// first's height), each [`HALF_FACE_HEIGHT`] when none is saved; `different_halves` alone builds
+/// the one arc, its height `h` (else [`FACE_HEIGHT`]).
+fn fillet_faces(s: &WeldSettings) -> (FilletFace, Option<FilletFace>) {
+    let face_of = |face: &str, h: f64| match face {
         "convex" => FilletFace::Convex { height: h },
         "concave" => FilletFace::Concave { depth: h },
         _ => FilletFace::Flat,
+    };
+    let h = s.size.get("h").copied();
+    if s.different_halves && (s.face2.is_some() || s.size.contains_key("h2")) {
+        let h = h.unwrap_or(HALF_FACE_HEIGHT);
+        (face_of(&s.face, h), Some(face_of(s.face2.as_deref().unwrap_or(&s.face), s.size.get("h2").copied().unwrap_or(h))))
+    } else {
+        (face_of(&s.face, h.unwrap_or(FACE_HEIGHT)), None)
     }
 }
+
+/// The refusal of a fillet with a face on each half where only the gap builder fits its joint.
+const HALVES_APART: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts");
 
 /// One side of a fillet, and the `start` pick its intermittent lengths chose afresh; its lengths
 /// `shift` mm on, the other side's row when `second` ([`row_of`]). `around`: the joints all
@@ -2463,7 +2485,7 @@ fn fillet_side(
     }
     let one_pick = picks.len() == 1;
     let size = fillet_size(s)?;
-    let face = fillet_face(s);
+    let (face, second_face) = fillet_faces(s);
     // a run closed round its joint (a ring round a stud, a rod or a tube) has no ends to shape
     let closed = picks.iter().all(|pick| closed_joint(pick, parts));
     // (nor one all around, 12 Dec: the Weld panel offers it none)
@@ -2479,6 +2501,9 @@ fn fillet_side(
         if matches!(size, FilletSize::Legs([z1, z2]) if z1 != z2) {
             return Err(WeldBuildRefusal::NotBuiltYet("unequal legs on a stretch of a joint"));
         }
+        if second_face.is_some() {
+            return Err(HALVES_APART);
+        }
         let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
         let legs = apart_legs(pair, &joint, size, face).ok_or(STRETCH_GONE)?;
         return fillet_apart(s, parts, &order, &joint, legs, level, row.as_ref(), start, second);
@@ -2490,8 +2515,9 @@ fn fillet_side(
     // are kept and given back with that builder's bead; intermittent lengths go to that builder)
     let mut quick_bodies: Vec<Body> = Vec::new();
     let mut picks = picks;
-    // (all around: the general builder, which wraps the corners the separate prisms leave open)
-    if ends == [End::Square; 2] && row.is_none() && !wrapped {
+    // (all around: the general builder, which wraps the corners the separate prisms leave open;
+    // a face on each half is that builder's too, the prisms have one arc)
+    if ends == [End::Square; 2] && row.is_none() && !wrapped && second_face.is_none() {
         let across = if far { picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() } else { Some(picks.clone()) };
         if let Some(quick_picks) = across {
             let largest = match size {
@@ -2567,6 +2593,8 @@ fn fillet_side(
             },
             family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
             level,
+            concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
+            second: second_face,
         })
     };
     let attempt_with = |picks: &[FilletPick], size: FilletSize, other_side: bool| attempt_face(picks, size, other_side, face);
@@ -2580,8 +2608,10 @@ fn fillet_side(
         // all around: the whole loop behind the wall, a box section's rounded inside corners too
         // (pg2: only the walls opposite the outside's sides were welded, the corners left open)
         if wrapped && let Some(inside) = across.first().and_then(|p| around_foot(p, parts)) {
-            // bends too tight for the bead to wrap: mitred ([`mitred_folds`])
-            if let Some(bead) = mitred_folds(&inside, parts, size, face) {
+            // bends too tight for the bead to wrap: mitred ([`mitred_folds`]), with one arc only
+            if second_face.is_none()
+                && let Some(bead) = mitred_folds(&inside, parts, size, face)
+            {
                 return Ok((BuiltWeld { bodies: vec![bead], notices: Vec::new() }, None));
             }
             across = inside;
@@ -2743,6 +2773,9 @@ fn fillet_side(
             let Some(joint) = corner else {
                 return Err(e.into());
             };
+            if second_face.is_some() {
+                return Err(HALVES_APART);
+            }
             let Some(legs) = apart_legs(pair, joint, size, face) else {
                 return Err(e.into());
             };

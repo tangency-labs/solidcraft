@@ -42,7 +42,7 @@ use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::Point3;
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::topology::api_files::write_brep_to_file;
 use solidcore::topology::brep::p1::tessellate_boundaries;
@@ -406,6 +406,42 @@ fn a_hole_under_the_strip_is_built_over() {
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
+/// The strip query refuses spans it cannot use before it answers for faces with no hole
+/// (`CodeRabbit` on #29090): on the whole tee, a span that is not a number, one turned round, one
+/// past the joint's ends and two that overlap are each invalid input; none (the whole joint) and
+/// spans in order are answered.
+#[test]
+fn the_strip_query_refuses_spans_it_cannot_use_on_faces_with_no_hole() {
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let mid = 0.5 * (lo + hi);
+    for within in [
+        vec![[f64::NAN, hi]],
+        vec![[hi, lo]],
+        vec![[lo, hi + (hi - lo)]],
+        vec![[lo, mid], [0.5 * (lo + mid), hi]],
+    ] {
+        let got = blend.strips_over_holes(&k, [&web, &base], [LEG, LEG], &within);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::InvalidInput),
+            "{within:?}: {got:?}"
+        );
+    }
+    for within in [vec![], vec![[lo, mid], [mid, hi]]] {
+        assert_eq!(
+            blend
+                .strips_over_holes(&k, [&web, &base], [LEG, LEG], &within)
+                .unwrap(),
+            [false, false],
+            "{within:?}"
+        );
+    }
+}
+
 /// Which toe lies over a hole (#24180 W19 item 2): the hole under the strip of the test above is
 /// under the base's toe (the second side), not the web's; a whole tee has none, so the bead built
 /// there tells of no hole.
@@ -525,8 +561,9 @@ fn a_toe_past_a_short_rod_s_end_is_still_refused() {
 }
 
 /// Which loops of a face are holes (#24180 W19 item 2): a hole through the base and a pocket in it
-/// are (inner loops, clockwise, every rim edge convex); a boss standing on the base is not (its
-/// rim is concave), nor is anything on a rod's side face. A toe over the hole is on the face once
+/// are (inner loops, clockwise, every rim edge proved convex all along); a boss standing on the
+/// base is not (its rim is concave), nor is anything on a rod's side face, nor a dimple in it
+/// whose rim's convexity is not proved (neither face planar). A toe over the hole is on the face once
 /// the face's holes are ignored, and not before; away from the hole the answer is the same.
 #[test]
 fn faces_tell_their_holes_from_bosses_and_ends() {
@@ -592,6 +629,17 @@ fn faces_tell_their_holes_from_bosses_and_ends() {
     assert!(
         hole_loops(&k, &mut rod, side).unwrap().is_empty(),
         "a rod's side has none"
+    );
+
+    // a dimple in the rod's side (a ball cut into it): neither face of its rim is planar, so the
+    // rim's convexity is not proved and the dimple stays in the face's normal check
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 50.0).unwrap();
+    let ball = create_sphere(&mut k, Point3::new(50.0, 66.0, 30.0), 4.0).unwrap();
+    let mut dimpled = boolean_difference(&mut k, rod, ball).unwrap();
+    let side = face_at(&k, &dimpled, [65.0, 50.0, 10.0], [65.0, 50.0, 60.0]);
+    assert!(
+        hole_loops(&k, &mut dimpled, side).unwrap().is_empty(),
+        "a dimple in a curved face is not proved a hole"
     );
 }
 

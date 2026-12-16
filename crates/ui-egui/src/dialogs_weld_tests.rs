@@ -900,6 +900,86 @@ fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     assert_eq!(app.preferences.weld_symbol_standard, "iso2553_2019_a");
 }
 
+/// The second half's face and height (#24180 W23) are sent only while "Different shape per half"
+/// is on for a fillet, with the first half's h; a flat half's height is not sent; an empty h2
+/// takes the first half's, an empty first half 0.5 mm (#29353).
+#[test]
+fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
+    use crate::weld_panel::{Face, WeldType};
+    let mut dialog = WeldDialog::default();
+    dialog.panel.face2 = Face::Flat;
+    dialog.panel.size.h2 = "0.5".into();
+    let p = params(&dialog).unwrap();
+    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none() && p["size"].get("h").is_none(), "{p}");
+    dialog.panel.different_halves = true;
+    dialog.panel.face = Face::Convex;
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["face2"], &p["different_halves"]), (&json!("flat"), &json!(true)));
+    assert!(p["size"].get("h2").is_none(), "a flat half has no height: {p}");
+    assert_eq!(p["size"]["h"], "0.5", "the first half's height, at its default");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    let saved = &app.session.doc.welds[0].settings;
+    assert_eq!((saved.face2.as_deref(), saved.size.get("h"), saved.size.get("h2")), (Some("flat"), Some(&0.5), None));
+    let contour = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).map(|side| side.contour);
+    assert_eq!(contour(&app.session.doc.welds[0]), Some(None), "convex and flat halves: no contour");
+    dialog.panel.face2 = Face::Convex;
+    dialog.panel.size.h2.clear();
+    dialog.panel.size.h1 = "2".into();
+    assert_eq!(params(&dialog).unwrap()["size"]["h2"], "2", "the first half's");
+    dialog.panel.size.h1.clear();
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["size"]["h"], &p["size"]["h2"]), (&json!("0.5"), &json!("0.5")), "else 0.5 mm");
+    dialog.panel.pick_type(WeldType::Butt);
+    let p = params(&dialog).unwrap();
+    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none(), "{p}");
+    app.run("weld.create", p).unwrap();
+    dialog.panel.pick_type(WeldType::Fillet);
+    dialog.panel.different_halves = false;
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["size"]["h"], p["size"].get("h2")), (&json!("1.0"), None), "off: the one arc's own height");
+}
+
+/// Edit Weld opens a weld with a face on each half as it was saved, and sends the same again.
+#[test]
+fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
+    use crate::weld_panel::Face;
+    let mut app = app();
+    let weld = json!({"weld_type":"fillet","size":{"a":4,"h":0.7,"h2":0.9},"face":"convex","face2":"concave","different_halves":true,
+        "picks":{"line":[{"point":[0,0,0]}]}});
+    let id = app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    edit(&mut app, id);
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel is open") };
+    assert!(state.panel.different_halves);
+    assert_eq!((state.panel.face, state.panel.face2), (Face::Convex, Face::Concave));
+    let p = params(state).unwrap();
+    assert_eq!((&p["face2"], &p["size"]["h"], &p["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
+}
+
+/// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then
+/// that half set flat, is not sent; and a flat first half's 0 is not carried into the second
+/// half's empty height, which starts at 0.5 mm instead.
+#[test]
+fn a_flat_halfs_leftover_height_is_not_sent() {
+    use crate::weld_panel::Face;
+    let mut dialog = WeldDialog::default();
+    dialog.panel.different_halves = true;
+    dialog.panel.size.h2 = "0".into();
+    dialog.panel.face2 = Face::Flat;
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("h2").is_none(), "{p}");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    dialog.panel.size.h2.clear();
+    dialog.panel.size.h1 = "0".into();
+    dialog.panel.face = Face::Flat;
+    dialog.panel.face2 = Face::Convex;
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("h").is_none(), "{p}");
+    assert_eq!(p["size"]["h2"], "0.5", "{p}");
+    app.run("weld.create", p).unwrap();
+}
+
 /// #24180 W19: the panel words a built weld's gap notice from the beads the evaluation laid. A
 /// slot through the base under the web's foot (y from -5 to 5) splits the fillet in two, 30 in
 /// all; a weld that does not build has nothing to tell.
@@ -953,8 +1033,41 @@ fn a_hole_under_the_toe_is_worded_for_the_panel() {
     assert!(text.contains("Base") && text.contains("built over it"), "{text}");
 }
 
+/// #24180 W19: after the shared host applies the dialog (`applied`, which its OK and New Bead
+/// reach, where the panel body emits no Done or New Bead), the weld just made tells every notice
+/// its builder gave: a slot through the base under the web's foot (y from -5 to 5, a gap in the
+/// joint) and a hole under the toe further along (x from 5 to 9, y from 8 to 14). Kept open for
+/// the next bead, the panel shows both; closing, the status line tells both.
+#[test]
+fn the_weld_just_applied_tells_all_its_notices() {
+    let mut app = app();
+    let s = &mut app.session;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":16,"width":10,"height":10,"corner":[-8,-5,-1],"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":4,"width":6,"height":10,"corner":[5,8,-1],"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([8.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    app.run("weld.create", weld).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.stops_at_gap", "ui.weld.notice.hole_under_toe"]);
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("2 stretches") && status.contains("Base"), "{status}");
+}
+
 /// #24180 W21: the panel words a concave face that takes the throat below the size as a warning:
-/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source.
+/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source; after the real apply
+/// it shows in the panel kept open and on the status line.
 #[test]
 fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     let mut app = app();
@@ -975,4 +1088,13 @@ fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     assert_eq!((notice.kind, notice.message), (NoticeKind::Warn, "ui.weld.notice.concavity_past_standard"));
     let text = notice.text.as_deref().unwrap_or_default();
     assert!(text.contains("2.7") && text.contains("3.2") && text.contains("ISO 5817"), "{text}");
+    // after the real apply (the host's `applied`): in the panel kept open, on the status line
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.concavity_past_standard"]);
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("ISO 5817"), "{status}");
 }
