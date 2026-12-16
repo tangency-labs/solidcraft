@@ -285,25 +285,50 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
     b
 }
 
-/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
-/// must be under, a true bound however loose, without searching the other faces for a smaller
-/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
-/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
-/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+/// T-5017: a fold refusal names the least largest wall over every face the offset offsets, not
+/// the first folding face's. Two strips fold at t11 towards their centres, the first found (apex
+/// radius 10, the `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5): the
+/// wall that works on both is under 2.5, and the refusal names that face. Under the bound it names
+/// the wall builds (2.4), and a wall under the first strip's 10 but over 2.5 (3) folds the
+/// second: naming 10 would send the user to a wall that is refused again.
 #[test]
-fn a_fold_names_the_first_folding_faces_bound() {
-    let mut k = Kernel::default();
-    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
-    let faces = sheet.face_list().to_vec();
-    assert_eq!(faces.len(), 2);
-    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
-    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
-        err.failure().map(|f| &f.reason)
-    else {
-        panic!("t11 towards the centres: {err:?}");
-    };
-    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
-    assert_eq!(face, faces[0]);
+fn a_fold_names_the_least_wall_over_every_face() {
+    for heights in [[5.0, 20.0], [20.0, 5.0]] {
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let faces = sheet.face_list().to_vec();
+        assert_eq!(faces.len(), 2);
+        let tight = if heights[0] > heights[1] {
+            faces[0]
+        } else {
+            faces[1]
+        };
+        let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+        let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+            err.failure().map(|f| &f.reason)
+        else {
+            panic!("t11 towards the centres: {err:?}");
+        };
+        // the second strip's apex radius, 50 / 20 = 2.5, as the sampled least radius finds it
+        assert!((largest - 2.5).abs() < 1e-9, "{heights:?}: {largest}");
+        assert_eq!(face, tight, "{heights:?}");
+        // a wall of 3, under the first strip's 10, still folds on the second
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let err = thicken(&mut k, sheet, 3.0).unwrap_err();
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (largest - 2.5).abs() < 1e-9
+            ),
+            "{heights:?}: t3 {err:?}"
+        );
+        // a wall under the bound named builds
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let thick = thicken(&mut k, sheet, 2.4);
+        assert!(thick.is_ok(), "{heights:?}: t2.4 {:?}", thick.err());
+    }
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
@@ -3331,7 +3356,27 @@ fn s2c_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
             assert_eq!(step_count, 4);
         }
 
-        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5).
+        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5);
+        // the opposite displacement moves away from curvature and must close cleanly.
+        let sheet_face = solidcore::topology::brep::p1::faces(&sheet, None).unwrap()[0];
+        let sheet_fu = sheet.face(sheet_face).unwrap().faceuse.unwrap();
+        let fu_orient = sheet.faceuse(sheet_fu).unwrap().orientation;
+        let surf = sheet.face(sheet_face).unwrap().surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut n_apex = surf
+            .evaluate_normal(
+                &k,
+                dom.evaluate(0.5, 0.5),
+                solidcore::nurbs::knots::Side::Right,
+                solidcore::nurbs::knots::Side::Right,
+            )
+            .unwrap();
+        if fu_orient == solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite {
+            n_apex = -n_apex;
+        }
+        // Centre of curvature of `parabola_sheet` lies in `-y`.
+        let toward_is_pos = n_apex.y < 0.0;
+
         let r_neg = build_raw_offset_surface(
             &k,
             &mut sheet,
@@ -3344,16 +3389,26 @@ fn s2c_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
             &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
             &MitreOptions::default(),
         );
-        let fold_err = r_neg
-            .err()
-            .or_else(|| r_pos.err())
-            .expect("one direction must fold");
+        let (r_toward, r_away) = if toward_is_pos {
+            (r_pos, r_neg)
+        } else {
+            (r_neg, r_pos)
+        };
+        let fold_err = r_toward.expect_err("toward-curvature direction must fold at t=11");
         let Some(&Reason::Offset(OffsetFailure::Folds { largest, .. })) =
             fold_err.failure().map(|f| &f.reason)
         else {
             panic!("expected OffsetFailure::Folds naming 10, got {fold_err:?}");
         };
         assert!((largest - 10.0).abs() < 1e-2, "largest={largest}");
+
+        let raw_away = r_away.expect("away-from-curvature direction must never fold");
+        let away_rep = raw_away.verify_closed(&k).unwrap();
+        assert!(
+            away_rep.is_closed(),
+            "two_spans={two_spans} away-from-curvature defects: {:?}",
+            away_rep.defects
+        );
     }
 }
 
@@ -3785,7 +3840,7 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
     };
 
     // 1. Parallel line and plane in `intersect_curve_with_sheet` returns `Ok(None)` (never falls
-    //    back to projecting onto the curve).
+    //    back to projecting onto the curve), and hits strictly outside `ivl` return `Ok(None)`.
     let z10 = make_plane_sheet(
         0,
         Point3::new(0.0, 0.0, 10.0),
@@ -3811,7 +3866,86 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         "parallel line and plane must return Ok(None)"
     );
 
-    // 2. Parallel-pencil 3 planes in `solve_vertex_mitre` returns `Err` (no orig_point fallback).
+    let x_seg = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        3,
+    ));
+    let plane_x2 = make_plane_sheet(
+        90,
+        Point3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    assert!(
+        intersect_curve_with_sheet(
+            &k,
+            &x_seg,
+            x_seg.natural_interval(),
+            &plane_x2,
+            Point3::new(1.0, 0.0, 0.0),
+            tol,
+        )
+        .unwrap()
+        .is_none(),
+        "out-of-interval line-plane hit (x=2 for [0,1]) must return Ok(None)"
+    );
+    let plane_x1 = make_plane_sheet(
+        91,
+        Point3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let hit_end = intersect_curve_with_sheet(
+        &k,
+        &x_seg,
+        x_seg.natural_interval(),
+        &plane_x1,
+        Point3::new(1.0, 0.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .expect("endpoint hit (x=1 for [0,1]) must succeed");
+    assert!(hit_end.distance(Point3::new(1.0, 0.0, 0.0)) < 1e-9);
+
+    let plane_x_mid = make_plane_sheet(
+        92,
+        Point3::new(0.5, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let hit_mid = intersect_curve_with_sheet(
+        &k,
+        &x_seg,
+        x_seg.natural_interval(),
+        &plane_x_mid,
+        Point3::new(0.5, 0.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .expect("interior hit (x=0.5 for [0,1]) must succeed");
+    assert!(hit_mid.distance(Point3::new(0.5, 0.0, 0.0)) < 1e-9);
+
+    // 2. Empty incident sheets keeps `VertexNotGiven`, whereas a parallel-pencil of 3 supplied
+    //    planes returns `FacesApart` (not `VertexNotGiven`).
+    let empty_err = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[],
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            empty_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::VertexNotGiven))
+        ),
+        "empty vertex input must return VertexNotGiven, got {empty_err:?}"
+    );
+
     let p_x = make_plane_sheet(
         1,
         Point3::new(1.0, 0.0, 0.0),
@@ -3830,18 +3964,22 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         Vec3::new(-1.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
     );
+    let pencil_err = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[&p_x, &p_y, &p_xy],
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
     assert!(
-        solve_vertex_mitre(
-            &k,
-            Point3::new(0.0, 0.0, 0.0),
-            &[&p_x, &p_y, &p_xy],
-            &BTreeSet::new(),
-            &[],
-            tol,
-            &MitreOptions::default(),
-        )
-        .is_err(),
-        "parallel pencil of 3 planes must refuse with Err"
+        matches!(
+            pencil_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
+        ),
+        "parallel pencil of 3 supplied planes must refuse with FacesApart, got {pencil_err:?}"
     );
 
     // 3. `VertexSolution::vertex_for_pair` returns `None` for unknown sheet pairs.
@@ -3960,4 +4098,2047 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         tol,
     )
     .unwrap());
+
+    // 5. High-valence corner budget: 40 concurring planes solve in O(k) via fast concurrence,
+    //    while 40 non-concurring planes exceed the bounded triple work budget with `NotCertified`.
+    let apex_pt = Point3::new(0.0, 0.0, 5.0);
+    let make_plane_with_normal = |id: usize, pt: Point3, n: Vec3| -> PreparedSheet {
+        let u = if n.z.abs() < 0.9 {
+            Vec3::new(-n.y, n.x, 0.0).unitize().unwrap()
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let v = n.cross(u).unitize().unwrap();
+        make_plane_sheet(id, pt, u, v)
+    };
+    let conc_sheets: Vec<PreparedSheet> = (0..40)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * (i as f64) / 40.0;
+            let n = Vec3::new(det::cos(th), det::sin(th), 0.7)
+                .unitize()
+                .unwrap();
+            make_plane_with_normal(200 + i, apex_pt, n)
+        })
+        .collect();
+    let conc_refs: Vec<&PreparedSheet> = conc_sheets.iter().collect();
+    let conc_sol = solve_vertex_mitre(
+        &k,
+        apex_pt,
+        &conc_refs,
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(conc_sol.vertices.len(), 1);
+    assert!(conc_sol.vertices[0].point.distance(apex_pt) < 1e-9);
+
+    let non_conc_sheets: Vec<PreparedSheet> = (0..40)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * (i as f64) / 40.0;
+            let n = Vec3::new(det::cos(th), det::sin(th), 0.7)
+                .unitize()
+                .unwrap();
+            let pt = apex_pt + Vec3::new(0.0, 0.0, (i as f64) * 0.05);
+            make_plane_with_normal(300 + i, pt, n)
+        })
+        .collect();
+    let non_conc_refs: Vec<&PreparedSheet> = non_conc_sheets.iter().collect();
+    let budget_err = solve_vertex_mitre(
+        &k,
+        apex_pt,
+        &non_conc_refs,
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            budget_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "non-concurring 40-plane arrangement must stop cleanly with NotCertified, got {budget_err:?}"
+    );
+}
+
+#[test]
+fn s2c_k5_pentagonal_pyramid_multi_edge_vertex_graph_splice() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::query::brep::BrepIdentity;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::brep::p2::caller_cache_key;
+    use solidcore::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use solidcore::topology::brep::p8::create_planar_face_with_3d_curves;
+    use std::collections::BTreeMap;
+
+    let mut k = Kernel::default();
+    let mut brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    let region = brep.infinite_region();
+
+    let mut state = ArenaNotifyState::new(&brep);
+    let mut env = state.env(None);
+    let mut marks = Marks::default();
+    let this_face = |f: FaceId| notify_ref(EntityRef::Face(f));
+    let mut fenv = FaceBuildEnv {
+        env: &mut env,
+        marks: &mut marks,
+        this_face: &this_face,
+    };
+
+    let base_pts: Vec<Point3> = (0..5)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * f64::from(i) / 5.0;
+            Point3::new(10.0 * det::cos(th), 10.0 * det::sin(th), 0.0)
+        })
+        .collect();
+    let apex = Point3::new(0.0, 0.0, 15.0);
+    let mut polygons: Vec<Vec<Point3>> = vec![base_pts.clone()];
+    for i in 0..5 {
+        polygons.push(vec![base_pts[i], base_pts[(i + 1) % 5], apex]);
+    }
+    for poly in &polygons {
+        let mut loop_curves = Vec::new();
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            loop_curves.push(Curve::from(
+                Line::create_line_segment(3, *a, *b, None).unwrap(),
+            ));
+        }
+        create_planar_face_with_3d_curves(&mut k, &mut brep, region, &loop_curves, 1e-5, &mut fenv)
+            .unwrap();
+    }
+
+    let keys = |object| caller_cache_key(env.key_of, object);
+    stitch_and_orient_with_identity(
+        &mut k,
+        &mut brep,
+        &StitchAndOrientOptions::default(),
+        Some(BrepIdentity {
+            keys: &keys,
+            ..BrepIdentity::default()
+        }),
+    )
+    .unwrap();
+    brep.refresh_cached_topology();
+
+    // Select side face A (the one whose outward normal has maximum +x) for a deeper inward
+    // offset (-2.5), keeping base and the other 4 sides B..E at -1.0. Because A slices across
+    // the 4-plane apex wedge, A's trimmed loop must splice 2 consecutive `VertexGraph` edges.
+    let mut max_nx_face = None;
+    let mut max_nx = f64::NEG_INFINITY;
+    let mut displacements = BTreeMap::new();
+    for f in bp1::faces(&brep, None).unwrap() {
+        let fu = brep.face(f).unwrap().faceuse.unwrap();
+        let orient = brep.faceuse(fu).unwrap().orientation;
+        let surf = brep.face(f).unwrap().surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut n = surf
+            .evaluate_normal(
+                &k,
+                dom.evaluate(0.5, 0.5),
+                solidcore::nurbs::knots::Side::Right,
+                solidcore::nurbs::knots::Side::Right,
+            )
+            .unwrap();
+        if orient == solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite {
+            n = -n;
+        }
+        displacements.insert(f, -1.0);
+        if n.z > -0.5 && n.x > max_nx {
+            max_nx = n.x;
+            max_nx_face = Some(f);
+        }
+    }
+    let deeper_face = max_nx_face.expect("pentagonal pyramid must have side faces");
+    displacements.insert(deeper_face, -2.5);
+
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut brep,
+        &OffsetSpec::PerFace { displacements },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "k=5 pentagonal pyramid defects: {:?}",
+        report.defects
+    );
+
+    let vg_edges: Vec<_> = raw
+        .edges
+        .iter()
+        .filter(|e| e.kind == MitreKind::VertexGraph)
+        .collect();
+    assert_eq!(
+        vg_edges.len(),
+        2,
+        "expected 2 minted VertexGraph edges on split k=5 apex"
+    );
+    assert_eq!(
+        raw.vertices.len(),
+        8,
+        "5 base corners + 3 split apex vertices"
+    );
+
+    let deeper_sheet = raw
+        .sheets
+        .iter()
+        .find(|s| matches!(s.role, SheetRole::OffsetFace { source, .. } if source == deeper_face))
+        .expect("deeper face sheet must exist");
+    let deeper_vg_count: usize = deeper_sheet
+        .loops
+        .iter()
+        .flat_map(|l| l.edges.iter())
+        .filter(|oe| raw.edges[oe.edge.0].kind == MitreKind::VertexGraph)
+        .count();
+    assert_eq!(
+        deeper_vg_count, 2,
+        "deeper face loop must splice both consecutive VertexGraph edges"
+    );
+}
+
+#[test]
+fn s2c_review_regressions_near_parallel_tilted_and_midpoint() {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::edges::expected_edge_midpoint;
+    use solidcore::offset::construction::mitres::sheets::PreparedSheet;
+    use solidcore::offset::construction::mitres::vertices::solve_vertex_mitre;
+    use solidcore::offset::construction::mitres::{MitreOptions, SheetId, SheetSide};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::offset::curve_on_surfaces::curve_on_surfaces;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::surface::plane::Plane;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
+    use solidcore::topology::{edge, FaceuseId};
+    use std::collections::BTreeSet;
+
+    let k = Kernel::default();
+    let domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
+    let make_plane_sheet_with_normal = |id: usize, pt: Point3, n: Vec3| -> PreparedSheet {
+        let seed = if n.z.abs() < 0.9 {
+            Vec3::new(-n.y, n.x, 0.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let u = (seed - n * n.dot(seed)).unitize().unwrap();
+        let v = n.cross(u).unitize().unwrap();
+        let mut pl = Plane::new(pt, u, v, Vec2::new(1.0, 1.0), &domain);
+        pl.make_nurb().unwrap();
+        let s = Surface::from(pl);
+        PreparedSheet {
+            id: SheetId(id),
+            source_face: FaceId::from_index(id as u32),
+            source_faceuse: FaceuseId::from_index(id as u32),
+            side: SheetSide::Forward,
+            displacement: 0.0,
+            class: SheetClass::Regular,
+            base_surface: s.clone(),
+            extended_surface: s.clone(),
+            tolerance: 0.0,
+            source_surface: s,
+            source_fu_opposite: false,
+            outward_reversed: false,
+            extension_margin: 0.0,
+        }
+    };
+
+    // 1. Third-plane parallel check must follow datum tolerance rather than cutting off at 1e-6:
+    //    exact +X, +Y, and normalized (0.6, 0.8, 5e-7) through the origin meet cleanly at tol=1e-9,
+    //    while a genuinely dependent triple +X, +Y, (0.6, 0.8, 0) refuses with FacesApart.
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let s_px = make_plane_sheet_with_normal(1, origin, Vec3::new(1.0, 0.0, 0.0));
+    let s_py = make_plane_sheet_with_normal(2, origin, Vec3::new(0.0, 1.0, 0.0));
+    let s_near =
+        make_plane_sheet_with_normal(3, origin, Vec3::new(0.6, 0.8, 5e-7).unitize().unwrap());
+    let near_sol = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&s_px, &s_py, &s_near],
+        &BTreeSet::new(),
+        &[],
+        1e-9,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(near_sol.vertices.len(), 1);
+    assert!(
+        near_sol.vertices[0].point.distance(origin) < 1e-9,
+        "near-parallel valid triple must solve at origin, got {:?}",
+        near_sol.vertices[0].point
+    );
+
+    let s_dep =
+        make_plane_sheet_with_normal(4, origin, Vec3::new(0.6, 0.8, 0.0).unitize().unwrap());
+    let dep_err = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&s_px, &s_py, &s_dep],
+        &BTreeSet::new(),
+        &[],
+        1e-9,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            dep_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
+        ),
+        "genuinely dependent triple must return FacesApart, got {dep_err:?}"
+    );
+
+    // 2. Tilted 4-plane corner (x=10, y=0, z=0, z=0.001x) at tol=1e-5 must preserve distinct
+    //    halfspace constraints and resolve both (0,0,0) and (10,0,0) connected along y=z=0.
+    let tol_tilt = 1e-5;
+    let p_x10 =
+        make_plane_sheet_with_normal(10, Point3::new(10.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let p_y0 = make_plane_sheet_with_normal(11, origin, Vec3::new(0.0, 1.0, 0.0));
+    let p_z0 = make_plane_sheet_with_normal(12, origin, Vec3::new(0.0, 0.0, 1.0));
+    let p_ztilt =
+        make_plane_sheet_with_normal(13, origin, Vec3::new(-0.001, 0.0, 1.0).unitize().unwrap());
+    let split4 = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&p_z0, &p_ztilt, &p_x10, &p_y0],
+        &BTreeSet::new(),
+        &[],
+        tol_tilt,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        split4.vertices.len(),
+        2,
+        "tilted 4-plane corner must produce 2 feasible vertices"
+    );
+    assert_eq!(split4.graph_edges.len(), 1);
+    let has_origin = split4
+        .vertices
+        .iter()
+        .any(|v| v.point.distance(origin) < 1e-6);
+    let has_x10 = split4
+        .vertices
+        .iter()
+        .any(|v| v.point.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-6);
+    assert!(
+        has_origin && has_x10,
+        "missing expected vertices in {split4:?}"
+    );
+    let ge4 = &split4.graph_edges[0];
+    assert!(curve_on_surfaces(
+        &k,
+        &ge4.curve_3d,
+        ge4.interval,
+        [&p_y0.extended_surface, &p_z0.extended_surface],
+        tol_tilt,
+    )
+    .unwrap());
+
+    // 3. Tilted 5-plane corner (x=0, x=10, y=0, z=0, z=0.001x) at tol=1e-5 must attach the
+    //    slanted sheet (SheetId(13)) ONLY at (0,0,0), never at (10,0,0).
+    let p_x0 = make_plane_sheet_with_normal(14, origin, Vec3::new(-1.0, 0.0, 0.0));
+    let split5 = solve_vertex_mitre(
+        &k,
+        origin,
+        &[&p_z0, &p_ztilt, &p_x0, &p_x10, &p_y0],
+        &BTreeSet::new(),
+        &[],
+        tol_tilt,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(split5.vertices.len(), 2);
+    assert_eq!(split5.graph_edges.len(), 1);
+    let v_origin = split5
+        .vertices
+        .iter()
+        .find(|v| v.point.distance(origin) < 1e-6)
+        .expect("vertex at (0,0,0)");
+    let v_x10 = split5
+        .vertices
+        .iter()
+        .find(|v| v.point.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-6)
+        .expect("vertex at (10,0,0)");
+    assert!(
+        v_origin.sheets.contains(&SheetId(13)),
+        "origin vertex must carry slanted sheet"
+    );
+    assert!(
+        !v_x10.sheets.contains(&SheetId(13)),
+        "(10,0,0) vertex must NOT carry slanted sheet"
+    );
+    let ge5 = &split5.graph_edges[0];
+    assert_eq!(
+        (ge5.sheet_a, ge5.sheet_b),
+        (SheetId(11), SheetId(12)),
+        "only (y=0, z=0) edge must be minted"
+    );
+
+    // 4. Direct regression test for `expected_edge_midpoint`: pick two edgeuses `eu_a` (line
+    //    seam [0, 1]) and `eu_b` (circular rim [0, 2*pi]) whose edge midpoint parameters differ.
+    let mut k_mut = Kernel::default();
+    let mut cyl = create_cylinder(&mut k_mut, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    cyl.refresh_cached_topology();
+    let mut seam_eu = None;
+    let mut rim_eu = None;
+    for e_id in bp1::edges(&cyl, None).unwrap() {
+        let Some(curve) = edge::curve(&cyl, e_id).unwrap() else {
+            continue;
+        };
+        let eus = edge::edgeuses(&cyl, e_id, None, None).unwrap();
+        let Some(&eu) = eus.first() else {
+            continue;
+        };
+        match curve.kind() {
+            CurveKind::Line(_) if seam_eu.is_none() => seam_eu = Some((e_id, eu)),
+            CurveKind::Ellipse(_) if rim_eu.is_none() => rim_eu = Some((e_id, eu)),
+            _ => {}
+        }
+    }
+    let (ea_id, eu_a) = seam_eu.expect("cylinder must have line seam edge");
+    let (eb_id, eu_b) = rim_eu.expect("cylinder must have circular rim edge");
+    let mid_a = edge::interval(&cyl, ea_id).unwrap().evaluate(0.5);
+    let mid_b = edge::interval(&cyl, eb_id).unwrap().evaluate(0.5);
+    assert!(
+        (mid_a - mid_b).abs() > 1.0,
+        "test requires distinct midpoint parameters: {mid_a} vs {mid_b}"
+    );
+    let d_a = -1.5;
+    let d_b = -2.5;
+    let opts = eu3::BinormalOptions::default();
+    let ba = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_a, mid_a, false, &opts).unwrap();
+    let bb = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_b, mid_b, false, &opts).unwrap();
+    let bb_buggy = eu3::evaluate_binormal(&k_mut, &mut cyl, eu_b, mid_a, false, &opts).unwrap();
+    let pa = ba.point + ba.face_normal.unitize().unwrap() * d_a;
+    let pb = bb.point + bb.face_normal.unitize().unwrap() * d_b;
+    let pb_buggy = bb_buggy.point + bb_buggy.face_normal.unitize().unwrap() * d_b;
+    let expected = Point3::new(
+        0.5 * (pa.x + pb.x),
+        0.5 * (pa.y + pb.y),
+        0.5 * (pa.z + pb.z),
+    );
+    let buggy = Point3::new(
+        0.5 * (pa.x + pb_buggy.x),
+        0.5 * (pa.y + pb_buggy.y),
+        0.5 * (pa.z + pb_buggy.z),
+    );
+    assert!(
+        expected.distance(buggy) > 1.0,
+        "reusing mid_param_a for eu_b must produce a distinct point"
+    );
+    let got = expected_edge_midpoint(&k_mut, &mut cyl, eu_a, d_a, eu_b, d_b).unwrap();
+    assert!(
+        got.distance(expected) < 1e-9,
+        "expected_edge_midpoint mismatch: got {got:?} vs expected {expected:?}"
+    );
+    assert!(
+        got.distance(buggy) > 1.0,
+        "expected_edge_midpoint must not reuse mid_param_a for eu_b"
+    );
+    let _ = eu1::edge(&cyl, eu_a).unwrap();
+}
+
+#[test]
+fn s3_box_shell_closed_and_open_top_arrangement_and_windings() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Closed box shell (40 x 30 x 20, t = -2): 3 cells -> (0,0), (1,0), (1,1).
+    let mut b_closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_closed.refresh_cached_topology();
+    let raw_closed = build_raw_offset_surface(
+        &k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_closed = build_arrangement(
+        &mut k,
+        Some(&b_closed),
+        &raw_closed,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_closed = arr_closed.verify_winding_consistency().unwrap();
+    w_closed.sort_unstable();
+    assert_eq!(w_closed, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 2. Open-top box shell (z = 20 open, t = -2): opening piece has (mult_b = +-1, mult_sigma = mult_b),
+    //    rim pieces have mult_sigma = 0.
+    let mut b_open = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_open.refresh_cached_topology();
+    let top_faces: BTreeSet<FaceId> = planar_faces_at(&k, &b_open, 2, 20.0).into_iter().collect();
+    assert_eq!(top_faces.len(), 1);
+    let raw_open = build_raw_offset_surface(
+        &k,
+        &mut b_open,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: top_faces,
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_open = build_arrangement(
+        &mut k,
+        Some(&b_open),
+        &raw_open,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_open = arr_open.verify_winding_consistency().unwrap();
+    w_open.sort_unstable();
+    assert_eq!(w_open, vec![(0, 0), (1, 0), (1, 1)]);
+
+    let opening_pieces: Vec<_> = arr_open
+        .pieces
+        .iter()
+        .filter(|p| p.mult_b.abs() == 1 && p.mult_sigma == p.mult_b)
+        .collect();
+    assert_eq!(
+        opening_pieces.len(),
+        1,
+        "open-top shell must have 1 opening piece where B and Sigma coincide"
+    );
+    let rim_pieces: Vec<_> = arr_open
+        .pieces
+        .iter()
+        .filter(|p| p.mult_b.abs() == 1 && p.mult_sigma == 0)
+        .collect();
+    assert_eq!(
+        rim_pieces.len(),
+        6,
+        "5 unmoved box walls + 1 outer z=20 rim piece must have mult_b=+-1, mult_sigma=0"
+    );
+}
+
+#[test]
+fn s3_thin_floor_coincident_planes_cancel_multiplicity() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+    let mut block = boolean_difference(&mut k, base, pocket).unwrap();
+    block.refresh_cached_topology();
+
+    // At thickness = -2 on a 4 mm floor (z=0 and z=4), both floor offsets land at z = 2
+    // with opposite outward orientations, so their overlapping patch cancels to mult_sigma = 0.
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut block,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr =
+        build_arrangement(&mut k, Some(&block), &raw, &ArrangementOptions::default()).unwrap();
+    let windings = arr.verify_winding_consistency().unwrap();
+
+    assert!(
+        arr.pieces
+            .iter()
+            .any(|p| p.sources_sigma.len() == 2 && p.mult_sigma == 0),
+        "coincident opposite floor offsets at z=2 must cancel to mult_sigma == 0"
+    );
+    assert!(windings.contains(&(1, 0)), "solid walls must have (1, 0)");
+    assert!(
+        windings.contains(&(1, 1)),
+        "thick-wall cavity ring must have (1, 1)"
+    );
+}
+
+#[test]
+fn s3_plate_with_hole_and_crossing_offsets_no_skip_list() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+    let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+    let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+    plate.refresh_cached_topology();
+
+    // Outer x=0 face moves to x=4 while hole (radius 4 at x=10) expands to radius 8 (x=2),
+    // forcing non-adjacent offset sheets to intersect globally with no skip list.
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut plate,
+        &OffsetSpec::Shell {
+            thickness: -4.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr =
+        build_arrangement(&mut k, Some(&plate), &raw, &ArrangementOptions::default()).unwrap();
+    let windings = arr.verify_winding_consistency().unwrap();
+
+    assert!(windings.contains(&(0, 0)), "windings={windings:?}");
+    assert!(windings.contains(&(1, 0)), "windings={windings:?}");
+    assert!(windings.contains(&(1, 1)), "windings={windings:?}");
+    assert!(
+        windings.contains(&(1, -1)),
+        "crossed crescent where expanded hole exceeds outer x=4 wall must yield (1, -1), got {windings:?}"
+    );
+    assert!(
+        arr.pieces
+            .iter()
+            .any(|p| p.sources_sigma.len() >= 2 && p.mult_sigma == 0),
+        "non-crossing hole interior of decomposed planar sheet must cancel (+1) + (-1) to mult_sigma == 0"
+    );
+}
+
+#[test]
+fn s3_thicken_parabolic_sheet_and_analytic_solids_arrangement() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_sphere, create_torus};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Parabolic sheet thicken (-1, 1): source_brep = None -> cells (0,0) and (0,1).
+    let mut sheet = parabola_sheet(&mut k, false);
+    let raw_thicken = build_raw_offset_surface(
+        &k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_thicken =
+        build_arrangement(&mut k, None, &raw_thicken, &ArrangementOptions::default()).unwrap();
+    let mut w_thicken = arr_thicken.verify_winding_consistency().unwrap();
+    w_thicken.sort_unstable();
+    assert_eq!(w_thicken, vec![(0, 0), (0, 1)]);
+
+    // 2. Closed sphere (R = 10, t = -2) -> (0,0), (1,0), (1,1).
+    let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+    sph.refresh_cached_topology();
+    let raw_sph = build_raw_offset_surface(
+        &k,
+        &mut sph,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_sph =
+        build_arrangement(&mut k, Some(&sph), &raw_sph, &ArrangementOptions::default()).unwrap();
+    let mut w_sph = arr_sph.verify_winding_consistency().unwrap();
+    w_sph.sort_unstable();
+    assert_eq!(w_sph, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 3. Regular torus (R = 20, r = 5, t = -1) -> (0,0), (1,0), (1,1).
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    tor.refresh_cached_topology();
+    let raw_tor_reg = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -1.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_tor_reg = build_arrangement(
+        &mut k,
+        Some(&tor),
+        &raw_tor_reg,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_tor_reg = arr_tor_reg.verify_winding_consistency().unwrap();
+    w_tor_reg.sort_unstable();
+    assert_eq!(w_tor_reg, vec![(0, 0), (1, 0), (1, 1)]);
+
+    // 4. Inverted swallowtail torus (R = 20, r = 5, t = -7) -> inverted sheet gives w_Sigma = -1,
+    //    so no cavity cell (1, >= 1) exists.
+    let raw_tor_inv = build_raw_offset_surface(
+        &k,
+        &mut tor,
+        &OffsetSpec::Shell {
+            thickness: -7.0,
+            open_faces: BTreeSet::new(),
+        },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let arr_tor_inv = build_arrangement(
+        &mut k,
+        Some(&tor),
+        &raw_tor_inv,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let mut w_tor_inv = arr_tor_inv.verify_winding_consistency().unwrap();
+    w_tor_inv.sort_unstable();
+    assert_eq!(w_tor_inv, vec![(0, 0), (1, -1), (1, 0)]);
+}
+
+#[test]
+fn s4_shell_box_closed_open_top_and_outward_labels_and_shells() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::{label_arrangement, CellLabel, PieceRole};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::query::api_queries::face_bounding_box;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let mut box_b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    box_b.refresh_cached_topology();
+
+    // 1. Closed box shelled -2.0 -> 2 boundary shells, 1 sealed void, 0 openings.
+    let spec_closed = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_closed =
+        build_raw_offset_surface(&k, &mut box_b, &spec_closed, &MitreOptions::default()).unwrap();
+    let arr_closed = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_closed,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_closed = label_arrangement(&k, &arr_closed, Some(&raw_closed), &spec_closed).unwrap();
+    assert_eq!(lbl_closed.boundary_shells.len(), 2);
+    assert_eq!(lbl_closed.sealed_void_count(), 1);
+    assert_eq!(lbl_closed.opening_piece_count(), 0);
+    assert_eq!(lbl_closed.material_components.len(), 1);
+    assert_eq!(lbl_closed.cavity_components.len(), 1);
+    assert!(!lbl_closed.cavity_components[0].is_open);
+
+    // Pick top face z == 20.
+    let mut open_faces = BTreeSet::new();
+    for f in bp1::faces(&box_b, None).unwrap() {
+        let bb = face_bounding_box(&k, &box_b, f, true).unwrap();
+        if bb.min().z > 19.9 && bb.max().z > 19.9 {
+            open_faces.insert(f);
+        }
+    }
+    assert_eq!(open_faces.len(), 1);
+
+    // 2. Open-top box shelled -2.0 -> 1 boundary shell, 0 sealed voids, 1 open cavity + opening.
+    let spec_open = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: open_faces.clone(),
+    };
+    let raw_open =
+        build_raw_offset_surface(&k, &mut box_b, &spec_open, &MitreOptions::default()).unwrap();
+    let arr_open = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_open,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_open = label_arrangement(&k, &arr_open, Some(&raw_open), &spec_open).unwrap();
+    assert_eq!(lbl_open.boundary_shells.len(), 1);
+    assert_eq!(lbl_open.sealed_void_count(), 0);
+    assert_eq!(lbl_open.cavity_components.len(), 1);
+    assert!(lbl_open.cavity_components[0].is_open);
+    assert_eq!(lbl_open.opening_piece_count(), 1);
+    assert_eq!(lbl_open.material_components.len(), 1);
+    assert!(lbl_open
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 0 && c.label == CellLabel::Material));
+    assert!(lbl_open
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 1 && c.label == CellLabel::Cavity));
+    assert!(lbl_open
+        .pieces
+        .iter()
+        .any(|p| matches!(p.role, PieceRole::Opening)));
+
+    // 3. Outward shell +2.0 open at top -> 1 boundary shell, 0 sealed voids, 1 open cavity.
+    let spec_out = OffsetSpec::Shell {
+        thickness: 2.0,
+        open_faces,
+    };
+    let raw_out =
+        build_raw_offset_surface(&k, &mut box_b, &spec_out, &MitreOptions::default()).unwrap();
+    let arr_out = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_out,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_out = label_arrangement(&k, &arr_out, Some(&raw_out), &spec_out).unwrap();
+    assert_eq!(lbl_out.boundary_shells.len(), 1);
+    assert_eq!(lbl_out.sealed_void_count(), 0);
+    assert_eq!(lbl_out.cavity_components.len(), 1);
+    assert!(lbl_out.cavity_components[0].is_open);
+    assert_eq!(lbl_out.opening_piece_count(), 1);
+    assert_eq!(lbl_out.material_components.len(), 1);
+    assert!(lbl_out
+        .cells
+        .iter()
+        .any(|c| c.w_b == 0 && c.w_sigma == 1 && c.label == CellLabel::Material));
+}
+
+#[test]
+fn s4_no_room_refusal_cube_and_swallowtail_torus() {
+    use solidcore::error::offset::OffsetFailure;
+    use solidcore::error::{ErrorKind, Reason, SM_ERR_INVALID_INPUT};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_torus};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    cube.refresh_cached_topology();
+
+    // 1. Cube of side 10 shelled at exact half-width (-5.0) collapses all offset edges to (5,5,5) -> NO_ROOM in S2.
+    {
+        let spec_half = OffsetSpec::Shell {
+            thickness: -5.0,
+            open_faces: BTreeSet::new(),
+        };
+        let err = build_raw_offset_surface(&k, &mut cube, &spec_half, &MitreOptions::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 5.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 2. Cube shelled -6.0 (inverted inner cube, w_Sigma = -1) -> NO_ROOM in S4.
+    {
+        let spec_over = OffsetSpec::Shell {
+            thickness: -6.0,
+            open_faces: BTreeSet::new(),
+        };
+        let raw =
+            build_raw_offset_surface(&k, &mut cube, &spec_over, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&cube), &raw, &ArrangementOptions::default()).unwrap();
+        let err = label_arrangement(&k, &arr, Some(&raw), &spec_over).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 6.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 3. Uniform 4 mm thick cup shelled -2.0 closed leaves zero cavity (all walls cancel to (1,0)) -> NO_ROOM in S4.
+    {
+        use solidcore::boolean::api_brep::boolean_difference;
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let pocket = create_box(&mut k, Point3::new(4.0, 4.0, 4.0), 12.0, 12.0, 8.0).unwrap();
+        let mut cup = boolean_difference(&mut k, outer, pocket).unwrap();
+        cup.refresh_cached_topology();
+        let spec_cup = OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        };
+        let raw =
+            build_raw_offset_surface(&k, &mut cup, &spec_cup, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&cup), &raw, &ArrangementOptions::default()).unwrap();
+        let err = label_arrangement(&k, &arr, Some(&raw), &spec_cup).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 2.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 4. Torus (R = 20, r = 5) shelled -7.0 (swallowtail w_Sigma = -1) -> NO_ROOM in S4.
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    tor.refresh_cached_topology();
+    let spec_tor = OffsetSpec::Shell {
+        thickness: -7.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_tor =
+        build_raw_offset_surface(&k, &mut tor, &spec_tor, &MitreOptions::default()).unwrap();
+    let arr_tor =
+        build_arrangement(&mut k, Some(&tor), &raw_tor, &ArrangementOptions::default()).unwrap();
+    let err_tor = label_arrangement(&k, &arr_tor, Some(&raw_tor), &spec_tor).unwrap_err();
+    assert_eq!(err_tor.kind(), ErrorKind::OffsetCollapses, "{err_tor:?}");
+    assert_eq!(
+        err_tor.sm_status(),
+        Some(SM_ERR_INVALID_INPUT),
+        "{err_tor:?}"
+    );
+    assert!(
+        matches!(
+            err_tor.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                if (*distance + 7.0).abs() <= 1e-12
+        ),
+        "{err_tor:?}"
+    );
+}
+
+#[test]
+fn s4_thin_floor_545_and_crossing_plate_labels() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::{label_arrangement, CellLabel, PieceRole};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Rig 545 thin floor (4 mm floor, 5 mm side walls shelled -2.0 closed): cancelled floor
+    //    pieces are InternalMaterial; side walls form 1 sealed void; 2 boundary shells.
+    let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+    let mut block = boolean_difference(&mut k, outer, pocket).unwrap();
+    block.refresh_cached_topology();
+    let spec_545 = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_545 =
+        build_raw_offset_surface(&k, &mut block, &spec_545, &MitreOptions::default()).unwrap();
+    let arr_545 = build_arrangement(
+        &mut k,
+        Some(&block),
+        &raw_545,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_545 = label_arrangement(&k, &arr_545, Some(&raw_545), &spec_545).unwrap();
+    assert_eq!(lbl_545.sealed_void_count(), 1);
+    assert_eq!(lbl_545.boundary_shells.len(), 2);
+    assert!(
+        arr_545
+            .pieces
+            .iter()
+            .zip(&lbl_545.pieces)
+            .any(|(p, lp)| p.sources_sigma.len() == 2
+                && p.mult_sigma == 0
+                && matches!(lp.role, PieceRole::InternalMaterial)),
+        "cancelled z=2 floor pieces must be InternalMaterial"
+    );
+
+    // 2. Plate with hole and crossing offsets shelled -4.0 closed: crossed crescent (1, -1)
+    //    stays Material while main (1, 1) becomes a sealed Cavity; 2 boundary shells.
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+    let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+    let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+    plate.refresh_cached_topology();
+    let spec_plate = OffsetSpec::Shell {
+        thickness: -4.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_plate =
+        build_raw_offset_surface(&k, &mut plate, &spec_plate, &MitreOptions::default()).unwrap();
+    let arr_plate = build_arrangement(
+        &mut k,
+        Some(&plate),
+        &raw_plate,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_plate = label_arrangement(&k, &arr_plate, Some(&raw_plate), &spec_plate).unwrap();
+    assert!(lbl_plate
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == -1 && c.label == CellLabel::Material));
+    assert!(lbl_plate
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 1 && c.label == CellLabel::Cavity));
+    assert_eq!(lbl_plate.sealed_void_count(), 1);
+    assert_eq!(lbl_plate.boundary_shells.len(), 2);
+}
+
+#[test]
+fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
+    use solidcore::boolean::api_brep::{boolean_difference, piecewise_merge};
+    use solidcore::error::offset::{OffsetFailure, WallContact};
+    use solidcore::error::{ErrorKind, SM_ERR_OFFSET_WALLS_TOUCH};
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::offset::construction::arrangement::{
+        build_arrangement, Arrangement, ArrangementCell, ArrangementOptions, ArrangementPiece,
+        CellId, PieceId,
+    };
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::query::api_queries::face_bounding_box;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::face::p2 as face2;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Rig 4711: 60x40x10 block minus r3 hole at (22.5, 7) and 10x10 notch (x=25..35, front),
+    //    shelled open at z == 0. At t = -2.0 the hole wall offset (r=5) touches the front wall
+    //    offset (y=2) along x=22.5 -> WALLS_TOUCH; at -1.5 and -2.5 it succeeds.
+    let make_4711 = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+        let pin = create_cylinder(k, Point3::new(22.5, 7.0, -5.0), 3.0, 20.0).unwrap();
+        let notch = create_box(k, Point3::new(25.0, -5.0, -5.0), 10.0, 10.0, 20.0).unwrap();
+        let holed = boolean_difference(k, block, pin).unwrap();
+        let mut part = boolean_difference(k, holed, notch).unwrap();
+        part.refresh_cached_topology();
+        let mut open = BTreeSet::new();
+        for f in bp1::faces(&part, None).unwrap() {
+            let bb = face_bounding_box(k, &part, f, true).unwrap();
+            if bb.min().z.abs() < 1e-6 && bb.max().z.abs() < 1e-6 {
+                open.insert(f);
+            }
+        }
+        assert_eq!(open.len(), 1);
+        (part, open)
+    };
+
+    {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let spec_touch = OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: open,
+        };
+        let raw_touch =
+            build_raw_offset_surface(&k, &mut part, &spec_touch, &MitreOptions::default()).unwrap();
+        let arr_touch = build_arrangement(
+            &mut k,
+            Some(&part),
+            &raw_touch,
+            &ArrangementOptions::default(),
+        )
+        .unwrap();
+        let err = label_arrangement(&k, &arr_touch, Some(&raw_touch), &spec_touch).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetWallsTouch, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_OFFSET_WALLS_TOUCH), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::WallsTouch {
+                    face: Some(_),
+                    contact: WallContact::Touch,
+                }))
+            ),
+            "{err:?}"
+        );
+    }
+
+    for thickness in [-1.5, -2.5] {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let spec = OffsetSpec::Shell {
+            thickness,
+            open_faces: open,
+        };
+        let raw = build_raw_offset_surface(&k, &mut part, &spec, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&part), &raw, &ArrangementOptions::default()).unwrap();
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.cavity_components.len(), 1, "t={thickness}");
+        assert!(lbl.cavity_components[0].is_open, "t={thickness}");
+        assert_eq!(lbl.sealed_void_count(), 0, "t={thickness}");
+        assert_eq!(lbl.boundary_shells.len(), 1, "t={thickness}");
+    }
+
+    // 2. Non-manifold vertex pinch: two unit cubes [0,10]^3 and [10,20]^3 merged into one complex
+    //    sharing only the single vertex (10,10,10) and zero edges (every edge has degree 2).
+    let mut k = Kernel::default();
+    let mut b1 = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let mut b2 = create_box(&mut k, Point3::new(10.0, 10.0, 10.0), 10.0, 10.0, 10.0).unwrap();
+    b1.set_editing_enabled(true);
+    b2.set_editing_enabled(true);
+    let mut merged = piecewise_merge(&mut k, b1, b2, true).unwrap().result;
+    merged.refresh_cached_topology();
+
+    let regions = bp1::regions(&merged, None).unwrap();
+    let inf = merged.infinite_region().unwrap();
+    let mut reg_to_cell = BTreeMap::new();
+    let mut cells = Vec::new();
+    let mut unbounded = CellId(0);
+    for r in regions {
+        let cid = CellId(cells.len());
+        let is_unb = r == inf;
+        if is_unb {
+            unbounded = cid;
+        }
+        reg_to_cell.insert(r, cid);
+        cells.push(ArrangementCell {
+            id: cid,
+            region: r,
+            is_unbounded: is_unb,
+            boundary_pieces: Vec::new(),
+        });
+    }
+    let mut pieces = Vec::new();
+    for f in bp1::faces(&merged, None).unwrap() {
+        let (fu1, fu2) = face2::faceuses(&merged, f).unwrap();
+        let mut pos = None;
+        let mut neg = None;
+        let mut rev = false;
+        for fu in [fu1, fu2].into_iter().flatten() {
+            let r = eu1::faceuse_region(&merged, fu).unwrap().unwrap();
+            let cid = reg_to_cell[&r];
+            let orient = merged.faceuse(fu).unwrap().orientation;
+            if r == inf {
+                rev = orient == OrientType::Opposite;
+            }
+            match orient {
+                OrientType::Same => pos = Some(cid),
+                OrientType::Opposite => neg = Some(cid),
+                OrientType::Unknown => panic!("unknown faceuse orientation"),
+            }
+        }
+        let pid = PieceId(pieces.len());
+        let (pc, nc) = (pos.unwrap(), neg.unwrap());
+        pieces.push(ArrangementPiece {
+            id: pid,
+            face: f,
+            pos_cell: pc,
+            neg_cell: nc,
+            mult_b: 0,
+            mult_sigma: if rev { -1 } else { 1 },
+            sources_b: Vec::new(),
+            sources_sigma: Vec::new(),
+        });
+        cells[pc.0].boundary_pieces.push(pid);
+        cells[nc.0].boundary_pieces.push(pid);
+    }
+    let mut edge_face_counts: BTreeMap<solidcore::topology::EdgeId, usize> = BTreeMap::new();
+    for p in &pieces {
+        for e in solidcore::topology::face::p4::edges(&merged, p.face, None, false, None).unwrap() {
+            *edge_face_counts.entry(e).or_insert(0) += 1;
+        }
+    }
+    assert!(!edge_face_counts.is_empty());
+    assert!(
+        edge_face_counts.values().all(|&c| c == 2),
+        "every edge in pinch_arr must be strictly 2-manifold so WallsTouch comes from the pinched vertex: {edge_face_counts:?}"
+    );
+    let pinch_arr = Arrangement {
+        complex: merged,
+        unbounded_cell: unbounded,
+        cells,
+        pieces,
+        tolerance: 1e-6,
+    };
+    let err_pinch = label_arrangement(
+        &k,
+        &pinch_arr,
+        None,
+        &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_pinch.kind(),
+        ErrorKind::OffsetWallsTouch,
+        "{err_pinch:?}"
+    );
+    assert_eq!(
+        err_pinch.sm_status(),
+        Some(SM_ERR_OFFSET_WALLS_TOUCH),
+        "{err_pinch:?}"
+    );
+}
+
+#[test]
+fn s4_thicken_parabolic_sheet_and_solid_offset_labels() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+
+    let mut k = Kernel::default();
+
+    // 1. Parabolic sheet thicken (-1.0, 1.0) -> 1 material component, 0 cavities, 1 shell, 6 faces.
+    let mut sheet = parabola_sheet(&mut k, false);
+    let spec_thicken = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
+    let raw_thicken =
+        build_raw_offset_surface(&k, &mut sheet, &spec_thicken, &MitreOptions::default()).unwrap();
+    let arr_thicken =
+        build_arrangement(&mut k, None, &raw_thicken, &ArrangementOptions::default()).unwrap();
+    let lbl_thicken =
+        label_arrangement(&k, &arr_thicken, Some(&raw_thicken), &spec_thicken).unwrap();
+    assert_eq!(lbl_thicken.material_components.len(), 1);
+    assert_eq!(lbl_thicken.cavity_components.len(), 0);
+    assert_eq!(lbl_thicken.boundary_shells.len(), 1);
+    assert_eq!(lbl_thicken.material_boundary_pieces().count(), 6);
+
+    // 2. SolidOffset both inward (-2.0) and outward (+2.0) on [0, 20]^3.
+    let mut box_b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    box_b.refresh_cached_topology();
+    for distance in [-2.0, 2.0] {
+        let spec = OffsetSpec::SolidOffset { distance };
+        let raw =
+            build_raw_offset_surface(&k, &mut box_b, &spec, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&box_b), &raw, &ArrangementOptions::default()).unwrap();
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.material_components.len(), 1, "d={distance}");
+        assert_eq!(lbl.cavity_components.len(), 0, "d={distance}");
+        assert_eq!(lbl.boundary_shells.len(), 1, "d={distance}");
+        assert_eq!(lbl.material_boundary_pieces().count(), 6, "d={distance}");
+    }
+}
+
+#[test]
+fn s5_shell_box_closed_open_top_outward_and_solid_offset() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::query::api_queries::brep_material_census;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let opts = ConstructionOptions::default();
+
+    // 1. Closed box 40 x 30 x 20 shelled -2: (1, 1), V = 24000 - 36*26*16 = 9024, 12 faces.
+    let mut b_closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_closed.refresh_cached_topology();
+    let mut out_closed = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_closed).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_closed, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_closed).unwrap(), (1, 1));
+    assert_eq!(bp1::faces(&out_closed, None).unwrap().len(), 12);
+    let vol_closed = volume(&k, &mut out_closed).unwrap();
+    assert!(
+        (vol_closed - 9024.0).abs() <= 1e-6,
+        "closed box shell vol {vol_closed} vs 9024"
+    );
+
+    // 2. Open-top box 40 x 30 x 20 shelled -2: (1, 0), V = 24000 - 36*26*18 = 7152, 11 faces.
+    let top = planar_faces_at(&k, &b_closed, 2, 20.0);
+    assert_eq!(top.len(), 1);
+    let mut out_open = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: top.iter().copied().collect(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_open).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_open, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_open).unwrap(), (1, 0));
+    assert_eq!(bp1::faces(&out_open, None).unwrap().len(), 11);
+    let vol_open = volume(&k, &mut out_open).unwrap();
+    assert!(
+        (vol_open - 7152.0).abs() <= 1e-6,
+        "open box shell vol {vol_open} vs 7152"
+    );
+
+    // 3. Outward closed box 40 x 30 x 20 shelled +2: (1, 1), V = 44*34*24 - 24000 = 11904.
+    let mut out_outward = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: 2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_outward).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_outward, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_outward).unwrap(), (1, 1));
+    assert_eq!(bp1::faces(&out_outward, None).unwrap().len(), 12);
+    let vol_outward = volume(&k, &mut out_outward).unwrap();
+    assert!(
+        (vol_outward - 11904.0).abs() <= 1e-6,
+        "outward box shell vol {vol_outward} vs 11904"
+    );
+
+    // 4. SolidOffset inward (-2) and outward (+2) on [0, 20]^3 -> (1, 0), 6 faces, exact cubes.
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    cube.refresh_cached_topology();
+    for (d, want) in [(-2.0, 4096.0), (2.0, 13824.0)] {
+        let mut solid = construct_offset_solid(
+            &mut k,
+            &mut cube,
+            &OffsetSpec::SolidOffset { distance: d },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&solid).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut solid, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&solid).unwrap(), (1, 0));
+        assert_eq!(bp1::faces(&solid, None).unwrap().len(), 6);
+        let got = volume(&k, &mut solid).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6,
+            "SolidOffset d={d}: {got} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn s5_analytic_solids_cup_sphere_torus_and_disc_rounds() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::error::{ErrorKind, Reason, SM_ERR_INVALID_INPUT};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::{
+        create_box, create_cylinder, create_sphere, create_torus,
+    };
+    use solidcore::query::api_queries::brep_material_census;
+    use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. cov-shell-cylinder-cup: r=10, h=20, t=-2 open top -> pi*(100*20 - 64*18) = 2664.070570.
+    {
+        let mut k = Kernel::default();
+        let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        cyl.refresh_cached_topology();
+        let top = planar_faces_at(&k, &cyl, 2, 20.0);
+        assert_eq!(top.len(), 1);
+        let mut cup = construct_offset_solid(
+            &mut k,
+            &mut cyl,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: top.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&cup).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut cup, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&cup).unwrap(), (1, 0));
+        let want = PI * (100.0 * 20.0 - 64.0 * 18.0);
+        let got = volume(&k, &mut cup).unwrap();
+        assert!((got - want).abs() <= 1e-4, "cup vol {got} vs {want}");
+    }
+
+    // 2. cov-shell-closed-sphere: R=10, t=-2 closed -> 4/3*pi*(1000 - 512) = 2044.129620, (1, 1).
+    {
+        let mut k = Kernel::default();
+        let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+        sph.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut sph,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let want = (4.0 / 3.0) * PI * (1000.0 - 512.0);
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - want).abs() <= 1e-4, "sphere vol {got} vs {want}");
+    }
+
+    // 3. cov-shell-closed-torus: R=20, r=5, t=-1 closed -> 2*pi^2*20*(25 - 16) = 3553.057584, (1, 1).
+    //    At t=-5 (r + d = 0), refused with ShellLeavesNoCavity.
+    {
+        let mut k = Kernel::default();
+        let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        tor.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -1.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let want = 2.0 * PI * PI * 20.0 * (25.0 - 16.0);
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - want).abs() <= 1e-3, "torus vol {got} vs {want}");
+
+        let err = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -5.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Collapses { radius, .. }))
+                    if (*radius - 5.0).abs() <= 1e-9
+            ),
+            "expected torus t=-5 Collapses naming radius 5, got {err:?}"
+        );
+
+        let err_over = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -7.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err_over.kind(), ErrorKind::OffsetCollapses, "{err_over:?}");
+        assert_eq!(
+            err_over.sm_status(),
+            Some(SM_ERR_INVALID_INPUT),
+            "{err_over:?}"
+        );
+        assert!(matches!(
+            err_over.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
+        ));
+    }
+
+    // 4. cov-shell-disc-top-round-r3 (4212.755217) & r1.5 (4363.701718): cylinder R=20, h=10,
+    //    top rim filleted r, shelled t=-2 open at bottom z=0.
+    for (r, want) in [(3.0_f64, 4_212.755_217_f64), (1.5_f64, 4_363.701_718_f64)] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut disc = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 10.0).unwrap();
+        let top_edges: Vec<_> = disc
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                matches!(c.kind(), CurveKind::Ellipse(_))
+                    && c.evaluate_point(&k, e.interval.mid()).unwrap().z > 9.9
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(top_edges.len(), 1, "disc r={r} must find 1 top rim edge");
+        fillet_edges(&mut k, &mut disc, &top_edges, r, 1, 1, 1.0).unwrap();
+        disc.refresh_cached_topology();
+        let bottom = planar_faces_at(&k, &disc, 2, 0.0);
+        assert_eq!(bottom.len(), 1);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut disc,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: bottom.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("disc r={r}: {e:?}"));
+        assert!(brep_is_manifold_solid(&out).unwrap(), "disc r={r}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "disc r={r}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "disc r={r}");
+        let got = volume(&k, &mut out).unwrap();
+        assert!(
+            (got - want).abs() <= 5e-4,
+            "disc top round r={r}: got {got} vs want {want}"
+        );
+    }
+
+    // Silence unused warning if create_box isn't needed in this block.
+    let _ = create_box;
+}
+
+#[test]
+fn s5_thicken_parabolic_sheet_one_sided_symmetric_two_spans_and_fold() {
+    use solidcore::error::{ErrorKind, Reason};
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::query::api_queries::brep_material_census;
+    use solidcore::topology::brep::p1 as bp1;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. One-sided thicken toward centre (+2 -> 855.403007, +5 -> 1902.888068), away (-2 -> 981.066713),
+    //    symmetric (-1, 1 -> 918.234860), and two-span sheet (D3 -> 6 faces, 855.403007).
+    let cases = [
+        (false, 0.0, 2.0, tube(2.0, true)),
+        (false, 0.0, 5.0, tube(5.0, true)),
+        (false, -2.0, 0.0, tube(2.0, false)),
+        (false, -1.0, 1.0, 20.0 * 2.0 * arc_length()),
+        (true, 0.0, 2.0, tube(2.0, true)),
+    ];
+    for (two_spans, d1, d2, want) in cases {
+        let mut k = Kernel::default();
+        let mut sheet = parabola_sheet(&mut k, two_spans);
+        let input_tol = sheet.tolerance();
+        let mut solid =
+            construct_offset_solid(&mut k, &mut sheet, &OffsetSpec::Thicken { d1, d2 }, &opts)
+                .unwrap_or_else(|e| panic!("parabola ({d1}, {d2}, two_spans={two_spans}): {e:?}"));
+        assert!(brep_is_manifold_solid(&solid).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut solid, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&solid).unwrap(), (1, 0));
+        assert_eq!(
+            bp1::faces(&solid, None).unwrap().len(),
+            6,
+            "parabola thicken ({d1}, {d2}, two_spans={two_spans}) must produce 6 faces"
+        );
+        assert!(
+            (solid.tolerance() - input_tol).abs() <= 1e-12,
+            "parabola thicken ({d1}, {d2}, two_spans={two_spans}) widened tolerance: {} vs {}",
+            solid.tolerance(),
+            input_tol
+        );
+        let got = volume(&k, &mut solid).unwrap();
+        let vol_tol = input_tol * 1500.0;
+        assert!(
+            (got - want).abs() <= vol_tol,
+            "parabola ({d1}, {d2}, two_spans={two_spans}): got {got} vs want {want} (tol {vol_tol})"
+        );
+    }
+
+    // 2. Fold refusal at d=11 toward the centre names largest working wall 10 (D5).
+    let mut k = Kernel::default();
+    let mut sheet = parabola_sheet(&mut k, false);
+    let err = construct_offset_solid(
+        &mut k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
+        &opts,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::OffsetFolds, "{err:?}");
+    assert!(
+        matches!(
+            err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (*largest - 10.0).abs() <= 1e-2
+        ),
+        "expected Folds naming ~10.0, got {err:?}"
+    );
+}
+
+#[test]
+fn s5_rigs_545_4711_316_cov_shell_again_and_crossing_plate() {
+    use offset_fixture::{planar_faces_at, shell};
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::error::{ErrorKind, SM_ERR_OFFSET_WALLS_TOUCH};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::query::api_queries::{brep_material_census, face_bounding_box};
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. Rig 545-style thin-floor closed shell: 30x20x10 minus 20x10x6 pocket at (5,5,4), t=-2.
+    //    Bottom floor cancels to solid material while side/top walls form a 480 mm^3 sealed void:
+    //    (1, 1) census and V = 4800 - 480 = 4320.
+    {
+        let mut k = Kernel::default();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+        let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+        let mut block = boolean_difference(&mut k, outer, pocket).unwrap();
+        block.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut block,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - 4320.0).abs() <= 1e-4, "thin-floor vol {got} vs 4320");
+    }
+
+    // 2. Rig 4711: -2.0 refused WallsTouch; -1.5 and -2.5 succeed as open manifold solids.
+    let make_4711 = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+        let pin = create_cylinder(k, Point3::new(22.5, 7.0, -5.0), 3.0, 20.0).unwrap();
+        let notch = create_box(k, Point3::new(25.0, -5.0, -5.0), 10.0, 10.0, 20.0).unwrap();
+        let holed = boolean_difference(k, block, pin).unwrap();
+        let mut part = boolean_difference(k, holed, notch).unwrap();
+        part.refresh_cached_topology();
+        let mut open = BTreeSet::new();
+        for f in bp1::faces(&part, None).unwrap() {
+            let bb = face_bounding_box(k, &part, f, true).unwrap();
+            if bb.min().z.abs() < 1e-6 && bb.max().z.abs() < 1e-6 {
+                open.insert(f);
+            }
+        }
+        (part, open)
+    };
+    {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let err = construct_offset_solid(
+            &mut k,
+            &mut part,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: open,
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetWallsTouch, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_OFFSET_WALLS_TOUCH), "{err:?}");
+    }
+    for t in [-1.5_f64, -2.5_f64] {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut part,
+            &OffsetSpec::Shell {
+                thickness: t,
+                open_faces: open,
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "4711 t={t}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "4711 t={t}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "4711 t={t}");
+        let got = volume(&k, &mut out).unwrap();
+        assert!(got > 0.0, "4711 t={t} volume must be positive: {got}");
+    }
+
+    // 3. Rig cov-shell-again (D2 revised): 70x50x30 box with R6 vertical rounds shelled -2 open
+    //    on top, then shelled -0.5 open at inner wall y=-23 -> (1, 0), V = 9026.8074.
+    {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut box_body =
+            create_box(&mut k, Point3::new(-35.0, -25.0, 0.0), 70.0, 50.0, 30.0).unwrap();
+        let vertical_edges: Vec<_> = box_body
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+                let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+                (p0.x - p1.x).abs() < 1e-9
+                    && (p0.y - p1.y).abs() < 1e-9
+                    && (p0.z - p1.z).abs() > 1.0
+            })
+            .map(|(id, _)| id)
+            .collect();
+        fillet_edges(&mut k, &mut box_body, &vertical_edges, 6.0, 1, 1, 1.0).unwrap();
+        box_body.refresh_cached_topology();
+        let top = planar_faces_at(&k, &box_body, 2, 30.0);
+        let mut shelled = shell(&mut k, box_body, -2.0, &top).unwrap();
+        shelled.refresh_cached_topology();
+        let inner_wall = planar_faces_at(&k, &shelled, 1, -23.0);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut shelled,
+            &OffsetSpec::Shell {
+                thickness: -0.5,
+                open_faces: inner_wall.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "cov-shell-again");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "cov-shell-again"
+        );
+        assert_eq!(
+            brep_material_census(&out).unwrap(),
+            (1, 0),
+            "cov-shell-again"
+        );
+        let got = volume(&k, &mut out).unwrap();
+        assert!(
+            (got - 9026.8074).abs() <= 1e-3,
+            "cov-shell-again: vol {got} vs 9026.8074"
+        );
+    }
+
+    // 4. Plate with hole & crossing offsets: 40x30x12 minus r=4 hole at (10, 15), t=-4.0 closed
+    //    -> (1, 1) sealed void with crossed crescent retained as solid material.
+    {
+        let mut k = Kernel::default();
+        let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+        let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+        let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+        plate.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut plate,
+            &OffsetSpec::Shell {
+                thickness: -4.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "crossing_plate");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "crossing_plate"
+        );
+        assert_eq!(
+            brep_material_census(&out).unwrap(),
+            (1, 1),
+            "crossing_plate"
+        );
+        let got = volume(&k, &mut out).unwrap();
+        let plate_vol = 40.0 * 30.0 * 12.0 - PI * 16.0 * 12.0;
+        assert!(
+            got > 0.0 && got < plate_vol,
+            "crossing_plate: unexpected vol {got}"
+        );
+    }
+
+    // 5. Rig 316 (r=2.0 -> 4394.890822, r=2.4 -> 4446.399483,
+    //    r=1.5 -> inverted quarter-cylinders joining step walls to vertical walls).
+    for (r, want_opt) in [
+        (2.0_f64, Some(4_394.890_822_f64)),
+        (2.4_f64, Some(4_446.399_483_f64)),
+        (1.5_f64, None),
+    ] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+        let bottom_edges: Vec<_> = body
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                [e.interval.min(), e.interval.max()].into_iter().all(|u| {
+                    let p = c.evaluate_point(&k, u).unwrap();
+                    p.z.abs() < 1e-9
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        fillet_edges(&mut k, &mut body, &bottom_edges, r, 1, 1, 1.0).unwrap();
+        body.refresh_cached_topology();
+        let v_in = volume(&k, &mut body).unwrap();
+        let bottom = planar_faces_at(&k, &body, 2, 0.0);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut body,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: bottom.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "316 r={r}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "316 r={r}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "316 r={r}");
+        let got = volume(&k, &mut out).unwrap();
+        let want = want_opt.unwrap_or_else(|| {
+            let v_cavity = 36.0 * 26.0 * 8.0
+                + (37.0 * 27.0 - 36.0 * 26.0) * 1.5
+                + 2.0 * (36.0 + 26.0) * (PI / 4.0) * 0.25
+                + 4.0 * (PI / 2.0 - 2.0 / 3.0) * 0.125;
+            v_in - v_cavity
+        });
+        assert!((got - want).abs() <= 5e-4, "316 r={r}: got {got} vs {want}");
+    }
+}
+
+#[test]
+fn s5_ring_torus_outward_offset_refuses_fold_past_major_radius() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::error::{ErrorKind, Reason};
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::create_torus;
+    use solidcore::surface::surf_of_revolution::SurfOfRevolution;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::p1 as bp1;
+
+    let check_body = |k: &mut Kernel, body: &mut Brep| {
+        let faces = bp1::faces(body, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        let torus_face = faces[0];
+
+        // Outward offset within r_major - r_minor = 20 - 5 = 15 builds a Regular exact torus.
+        let plan = build_offset_sheets(
+            k,
+            body,
+            &OffsetSpec::SolidOffset { distance: 14.0 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.sheets.len(), 1);
+        assert_eq!(plan.sheets[0].class, SheetClass::Regular);
+        assert_eq!(plan.sheets[0].tolerance, 0.0);
+        match plan.sheets[0].base_surface.kind() {
+            SurfaceKind::Torus(tor) => {
+                assert!(
+                    (tor.major_radius() - 20.0).abs() <= 1e-9
+                        && (tor.minor_radius() - 19.0).abs() <= 1e-9,
+                    "unexpected torus radii: R={}, r={}",
+                    tor.major_radius(),
+                    tor.minor_radius()
+                );
+            }
+            other => panic!("expected exact Torus offset sheet, got {other:?}"),
+        }
+
+        // At and past d = r_major - r_minor = 15, outward offset is refused naming 15.
+        for bad_d in [15.0_f64, 16.0_f64] {
+            let err = build_offset_sheets(
+                k,
+                body,
+                &OffsetSpec::SolidOffset { distance: bad_d },
+                &MitreOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::OffsetFolds, "d={bad_d}: {err:?}");
+            assert!(
+                matches!(
+                    err.failure().map(|f| &f.reason),
+                    Some(Reason::Offset(OffsetFailure::Folds {
+                        face,
+                        distance,
+                        largest,
+                        ..
+                    })) if *face == torus_face
+                        && (*distance - bad_d).abs() <= 1e-9
+                        && (*largest - 15.0).abs() <= 1e-9
+                ),
+                "d={bad_d}: expected Folds naming face {torus_face:?} and largest 15, got {err:?}"
+            );
+        }
+    };
+
+    // 1. Canonical ring torus (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        tor.refresh_cached_topology();
+        check_body(&mut k, &mut tor);
+    }
+
+    // 2. SurfOfRevolution with a circular generator (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let gen = Ellipse::new_circle(
+            &k,
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let rev = SurfOfRevolution::create_canonical(
+            &k,
+            Curve::from(gen),
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            false,
+        )
+        .unwrap();
+        let surf = Surface::from(rev);
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut rev_brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        {
+            let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+            let mut state = ArenaNotifyState::new(&rev_brep);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(&mut k, &mut rev_brep, Some(surf), &dom, &mut fenv).unwrap();
+        }
+        rev_brep.refresh_cached_topology();
+        check_body(&mut k, &mut rev_brep);
+    }
 }

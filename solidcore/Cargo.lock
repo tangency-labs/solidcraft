@@ -607,6 +607,7 @@ dependencies = [
  "solidcore-failure",
  "solidcore-nurbs",
  "solidcore-par",
+ "solidcore-weld-values",
  "spade",
  "thiserror",
 ]
@@ -638,6 +639,7 @@ dependencies = [
  "cad-geom",
  "cad-values",
  "solidcore-numerics",
+ "solidcore-par",
 ]
 
 [[package]]
@@ -665,6 +667,7 @@ dependencies = [
  "solidcore-nurbs",
  "solidcore-osd",
  "solidcore-record",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -725,6 +728,7 @@ dependencies = [
 name = "solidcore-sweep"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
 ]
 
@@ -753,6 +757,10 @@ version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
 ]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
 
 [[package]]
 name = "spade"
