@@ -303,12 +303,22 @@ impl MovePreview {
         };
         let hidden_edges = app.preferences.show_selected_hidden_edges;
         if self.cached.as_ref().is_none_or(|c| {
-            c.revision != app.session.revision || !Arc::ptr_eq(&c.document, &app.session.doc) || c.names != names || c.hidden_edges != hidden_edges
+            c.revision != app.session.revision
+                || !Arc::ptr_eq(&c.document, &app.session.doc)
+                || c.names != names
+                || c.hidden_edges != hidden_edges
+                || c.looks.iter().zip(&names).any(|(look, name)| look.display != app.display_opacity(name))
         }) {
             let state = crate::open_meshing::session_world(&app.session);
             let drawn: Vec<&solidcraft_engine::doc::ModelBody> = names.iter().map(|n| state.body(n)).collect::<Option<_>>()?;
             let meshes: Vec<Arc<Mesh>> = drawn.iter().map(|b| b.mesh()).collect();
-            let looks: Vec<Look> = drawn.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
+            let looks: Vec<Look> = drawn
+                .iter()
+                .map(|b| {
+                    let (body, faces) = crate::viewport::body_face_rgba(app, b);
+                    Look { body, faces, display: app.display_opacity(&b.name) }
+                })
+                .collect();
             let triangles = meshes.iter().map(|m| m.triangles.len()).sum();
             // A component's copy moves in the world (`occurrence.move`), so its bodies take the world's.
             let mut frames = placed_frames(app, &bodies);
@@ -428,16 +438,22 @@ fn ghost(scene: &mut GpuScene, mesh: &Mesh, removed: crate::gpu::PaletteIndex) {
     }
 }
 
-/// A body's own colour and each of its faces' (`viewport::body_face_rgba`).
-type Look = ([u8; 4], Vec<[u8; 4]>);
+/// A body's own colour and each of its faces' (`viewport::body_face_rgba`), with its display opacity.
+struct Look {
+    body: [u8; 4],
+    faces: Vec<[u8; 4]>,
+    display: f64,
+}
 
 /// `mesh` moved by `m`, in its own look (`look`: a move makes no new surface, and what moves
 /// keeps its appearance), with its edges, and outlined as picked as the view outlines it before
 /// it moves (`viewport::moved_body_outline`): the same all through the move, dragged or not,
 /// whatever the move type.
 fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, hidden_edges: bool, bounds: &mut Aabb3) {
-    let body = scene.color(look.0);
-    let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
+    let display = look.display.clamp(0.0, 1.0);
+    let glass = display < 0.999;
+    let body = scene.color(crate::viewport::at_display(look.body, display));
+    let faces: Vec<_> = look.faces.iter().map(|c| scene.color(crate::viewport::at_display(*c, display))).collect();
     // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
     // vanishes: the view's silhouettes are only those of the bodies that stand.
     let wireframe = colors.wireframe && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
@@ -450,14 +466,19 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
                 let p = apply_point(m, *p);
                 bounds.add(p);
                 if !wireframe {
-                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    if glass {
+                        scene.glass_tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    } else {
+                        scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    }
                 }
             }
         }
     }
     // In wireframe, the view's own wireframe line colour. The outline below covers a B-rep edge;
     // a mesh's outline, which is not picked, shows in it.
-    let edge = scene.color(if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge });
+    let edge_colour = if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge };
+    let edge = scene.color(crate::viewport::at_display(edge_colour, display));
     for (ei, e) in mesh.edges.iter().enumerate() {
         // Wireframe shows the smooth edges too, as it does where the body stands.
         if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
@@ -814,6 +835,30 @@ mod tests {
         // A copy keeps the original shown.
         let copy = [("solid.move".to_string(), json!({"bodies": ["Plate"], "translate": [0, 0, 10], "copy": true}))];
         assert!(pv.compute(&app, &copy, c).unwrap().unwrap().replaced.is_empty());
+    }
+
+    /// A Move preview uses the same display opacity as the model scene, including when its cache
+    /// was first built before the opacity changed.
+    #[test]
+    fn a_moved_body_keeps_display_opacity_in_its_preview() {
+        let mut app = app();
+        let cmds = [("solid.move".to_string(), json!({"bodies": ["Plate"], "translate": ["30 mm", "0 mm", "0 mm"]}))];
+        let mut preview = MovePreview::default();
+
+        let opaque = preview.compute(&app, &cmds, colors(&app)).expect("taken here").expect("built");
+        assert!(!opaque.scene.tris.is_empty() && opaque.scene.glass.is_empty());
+
+        app.run("browser.opacity", json!({"percent": 40, "bodies": ["Plate"]})).unwrap();
+        let translucent = preview.compute(&app, &cmds, colors(&app)).expect("taken here").expect("built");
+        assert!(translucent.scene.tris.is_empty(), "the preview must not redraw the body as opaque");
+        assert!(!translucent.scene.glass.is_empty(), "the moved body should use the glass pass");
+        assert!(translucent.scene.palette.entries().iter().any(|rgba| rgba[3] == 102), "40% opacity must reach the preview palette");
+
+        let gpu = on_gpu(app);
+        let layered = preview.compute(&gpu, &cmds, colors(&gpu)).expect("taken here").expect("built");
+        let (_, moving) = layered.layer.expect("GPU preview layer").scenes.expect("layer scenes");
+        assert!(moving.tris.is_empty() && !moving.glass.is_empty(), "the GPU layer must preserve display opacity too");
+        assert!(moving.palette.entries().iter().any(|rgba| rgba[3] == 102));
     }
 
     /// What moves keeps its look: the preview draws a body in its own colour and a face in the
