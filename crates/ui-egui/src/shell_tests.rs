@@ -1713,6 +1713,68 @@ fn sketched(h: &mut Harness) {
 }
 
 #[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
+fn document_import_keeps_the_last_fillet_with_validation_off() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("diagnostics.validation", json!({"mode": "off"})).unwrap();
+    // The bar's top edge runs into the boss's round. The per-feature check can
+    // refuse this last fillet even though it builds with validation off (#32858).
+    h.app.run("solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[16, 12, 10]], "radius": 2})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges": [[60, -15, 10]], "radius": 0.5})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let direct = volume(&mut h);
+
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+    let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let last = h.app.session.model.results.last().unwrap();
+    assert_eq!(last.id, fillet);
+    assert!(!last.skipped && last.error.is_none(), "last fillet skipped or failed: {:?}", last.error);
+    let imported = volume(&mut h);
+    assert!((imported - direct).abs() <= 1e-9 * direct, "imported volume {imported} vs direct {direct}");
+}
+
+#[test]
 fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     let mut h = Harness::new();
     h.app.embed_editor = true;
