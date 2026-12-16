@@ -1135,6 +1135,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
+        "Motion" | "Axis" if command == "solid.solid_sweep" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
@@ -2153,6 +2154,27 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
         assert!(matches!(&d.kind, Kind::Pipe { wall, .. } if wall == "2 mm"));
         assert_eq!(apply_commands(&h.app, d).unwrap()[0].1.get("wall").and_then(Value::as_str), (mode == "Hollow").then_some("2 mm"));
     }
+}
+form_case!(solid_sweep, "solid.solid_sweep", ["Motion", "Axis", "Distance", "Angle", "Pitch", "Operation"]);
+
+/// The Solid Sweep window sends the motion its rows hold: a slide along the axis picked by the
+/// distance typed, a screw about it by the angle and pitch, the tool picked as `tool`.
+#[test]
+fn solid_sweep_sends_the_motion_its_rows_hold() {
+    let h = fixture();
+    let mut d = representative(&h, "solid.solid_sweep");
+    let Kind::SolidSweep { motion, axis, distance, .. } = &mut d.kind else { panic!("no solid sweep") };
+    (*motion, *axis, *distance) = (1, 0, "15 mm".into());
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (cmd, p) = &commands[0];
+    assert_eq!(cmd, "solid.solid_sweep");
+    assert_eq!((p["tool"].as_str(), p["motion"].as_str()), (Some("Body1"), Some("slide")), "{p}");
+    assert_eq!((p["direction"].clone(), p["distance"].as_str()), (json!([1, 0, 0]), Some("15 mm")), "{p}");
+    let Kind::SolidSweep { motion, pitch, .. } = &mut d.kind else { panic!("no solid sweep") };
+    (*motion, *pitch) = (3, "2 mm".into());
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1;
+    assert_eq!((p["motion"].as_str(), p["axis"].clone(), p["pitch"].as_str()), (Some("screw"), json!([1, 0, 0]), Some("2 mm")), "{p}");
+    assert!(p.get("angle").is_some() && p.get("direction").is_none(), "{p}");
 }
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);

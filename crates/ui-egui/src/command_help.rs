@@ -365,6 +365,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.rib",
     "solid.scale",
     "solid.shell",
+    "solid.solid_sweep",
     "solid.sphere",
     "solid.split_body",
     "solid.split_face",
