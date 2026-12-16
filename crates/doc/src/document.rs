@@ -5477,7 +5477,7 @@ pub enum PatternKind {
         #[serde(default, skip_serializing_if = "PatternDistance::is_default")]
         distance2: PatternDistance,
         /// The distance from the first copy to the last along the first direction, for the
-        /// distance types with an extent.
+        /// distance types with an extent. With count_total this includes the seed width.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Extent")]
         extent1: Option<Expr>,
@@ -7076,7 +7076,7 @@ pub fn is_counted_body_name(name: &str) -> bool {
 }
 
 /// The document.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
@@ -7317,6 +7317,26 @@ pub struct Document {
     /// that copies the design does not copy the pictures.
     #[serde(default, skip_serializing, deserialize_with = "crate::markup_image::deserialize")]
     pub markup_images: std::collections::BTreeMap<String, crate::blob::Blob>,
+}
+
+/// A part of a design that a change can be limited to: [`Document::same_apart_from`] leaves it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignPart {
+    /// [`Document::render`].
+    Render,
+    /// [`Document::appearances`].
+    Appearances,
+    /// The browser's groups and order, and [`Document::next_id`], which a new group takes its id from.
+    Browser,
+    /// [`Document::drawings`].
+    Drawings,
+}
+
+/// Every field, by [`Document::same_apart_from`] with nothing left out.
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_apart_from(other, &[])
+    }
 }
 
 /// The browser's view of a design: items and folders hidden or shown, sketch profiles and
@@ -8069,16 +8089,162 @@ impl Document {
         (expected == *self).then(|| (old.to_string(), new.to_string()))
     }
 
+    /// Whether this design and `other` are the same in every field but those of the `apart` parts:
+    /// the whole-Document proof the `differs_only_in_*` checks make, with no copy of either design
+    /// (#30731: a copy of a large design cost a drawing edit about 5 ms). Every field is named, with
+    /// no `..`, so a field added to [`Document`] stops this building until it is compared here too.
+    /// Small fields that edits often change come first and the big lists last, so two designs that
+    /// differ are told apart early.
+    pub fn same_apart_from(&self, other: &Document, apart: &[DesignPart]) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let Document {
+            load_warnings,
+            newer_file,
+            container_generator,
+            render,
+            format,
+            format_pending,
+            name,
+            units,
+            certify_geometry,
+            kernel,
+            metadata,
+            params,
+            text_params,
+            features,
+            marker,
+            next_id,
+            reserved_body_names,
+            first_box_picks,
+            deleted_feature_names,
+            components,
+            next_component_color_index,
+            occurrences,
+            assembly,
+            cable_routes,
+            sheet,
+            plastic,
+            parts,
+            gears,
+            links,
+            linked_bodies_left_out,
+            configs,
+            favorites,
+            canvases,
+            point_clouds,
+            param_comments,
+            materials,
+            file_materials,
+            print_faces,
+            plugin_screens,
+            collision_shapes,
+            edgeless_bodies,
+            triangle_edge_bodies,
+            user_materials,
+            appearances,
+            body_components,
+            body_offsets,
+            browser_groups,
+            timeline_groups,
+            browser_order,
+            named_views,
+            named_selections,
+            home_view,
+            saved_sections,
+            plane_extents,
+            view_frame,
+            notes,
+            annotations,
+            welds,
+            weld_execution_class,
+            bend_notes,
+            visibility,
+            drawings,
+            plugin_data,
+            plugin_data_omissions,
+            markup_images,
+        } = self;
+        let leave = |part: DesignPart| apart.contains(&part);
+        // A model edit keeps every drawing's and the render settings' `Arc`: the same pointer is the
+        // same value, without comparing what it holds.
+        let same_drawings =
+            || drawings.len() == other.drawings.len() && drawings.iter().zip(&other.drawings).all(|(a, b)| std::sync::Arc::ptr_eq(a, b) || a == b);
+        (leave(DesignPart::Drawings) || same_drawings())
+            && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
+            && (leave(DesignPart::Appearances) || *appearances == other.appearances)
+            && (leave(DesignPart::Browser)
+                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && *visibility == other.visibility
+            && *view_frame == other.view_frame
+            && *home_view == other.home_view
+            && *named_views == other.named_views
+            && *named_selections == other.named_selections
+            && *saved_sections == other.saved_sections
+            && *plane_extents == other.plane_extents
+            && *notes == other.notes
+            && *annotations == other.annotations
+            && *welds == other.welds
+            && *weld_execution_class == other.weld_execution_class
+            && *bend_notes == other.bend_notes
+            && *timeline_groups == other.timeline_groups
+            && *marker == other.marker
+            && *metadata == other.metadata
+            && *name == other.name
+            && *units == other.units
+            && *load_warnings == other.load_warnings
+            && *newer_file == other.newer_file
+            && *container_generator == other.container_generator
+            && *format == other.format
+            && *format_pending == other.format_pending
+            && *certify_geometry == other.certify_geometry
+            && *kernel == other.kernel
+            && *reserved_body_names == other.reserved_body_names
+            && *first_box_picks == other.first_box_picks
+            && *deleted_feature_names == other.deleted_feature_names
+            && *next_component_color_index == other.next_component_color_index
+            && *sheet == other.sheet
+            && *plastic == other.plastic
+            && *parts == other.parts
+            && *gears == other.gears
+            && *links == other.links
+            && *linked_bodies_left_out == other.linked_bodies_left_out
+            && *configs == other.configs
+            && *favorites == other.favorites
+            && *canvases == other.canvases
+            && *point_clouds == other.point_clouds
+            && *param_comments == other.param_comments
+            && *materials == other.materials
+            && *file_materials == other.file_materials
+            && *print_faces == other.print_faces
+            && *plugin_screens == other.plugin_screens
+            && *collision_shapes == other.collision_shapes
+            && *edgeless_bodies == other.edgeless_bodies
+            && *triangle_edge_bodies == other.triangle_edge_bodies
+            && *user_materials == other.user_materials
+            && *body_components == other.body_components
+            && *body_offsets == other.body_offsets
+            && *cable_routes == other.cable_routes
+            && *plugin_data == other.plugin_data
+            && *plugin_data_omissions == other.plugin_data_omissions
+            && *markup_images == other.markup_images
+            && *params == other.params
+            && *text_params == other.text_params
+            && *assembly == other.assembly
+            && *occurrences == other.occurrences
+            && *components == other.components
+            && *features == other.features
+    }
+
     /// A complete structural proof: no non-render field is allowed to differ. Keeping this
     /// comparison based on the whole Document also includes fields added in future versions.
-    /// The clone/comparison is only needed when render intent actually differs.
+    /// The comparison is only needed when render intent actually differs.
     pub fn differs_only_in_render(&self, previous: &Document) -> bool {
         if std::sync::Arc::ptr_eq(&self.render, &previous.render) || self.render == previous.render || self.render.validate().is_err() {
             return false;
         }
-        let mut normalized = previous.clone();
-        normalized.render = self.render.clone();
-        *self == normalized
+        self.same_apart_from(previous, &[DesignPart::Render])
     }
 
     /// Only part properties changed (the fields `with_part_properties_of` names), and perhaps
@@ -8128,9 +8294,7 @@ impl Document {
         if self.appearances == previous.appearances {
             return false;
         }
-        let mut normalized = previous.clone();
-        normalized.appearances = self.appearances.clone();
-        *self == normalized
+        self.same_apart_from(previous, &[DesignPart::Appearances])
     }
 
     /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
@@ -8162,9 +8326,7 @@ impl Document {
         if shared || self.drawings == previous.drawings {
             return false;
         }
-        let mut normalized = previous.clone();
-        normalized.drawings = self.drawings.clone();
-        *self == normalized
+        self.same_apart_from(previous, &[DesignPart::Drawings])
     }
 
     /// The design's drawing `id`.

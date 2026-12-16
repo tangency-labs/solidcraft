@@ -2497,7 +2497,9 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
-        | FeatureKind::SurfaceFromNet { .. } => Some(Family::Make),
+        | FeatureKind::SurfaceFromNet { .. }
+        // Its flat sheets are planar patches (`kernel::patch_region`), sewn.
+        | FeatureKind::SurfaceMidsurface { .. } => Some(Family::Make),
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
             Some(Family::Split)
         }

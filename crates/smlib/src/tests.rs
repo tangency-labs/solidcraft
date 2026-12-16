@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 20] = [
+const NO_KERNEL: [&str; 21] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -159,6 +159,8 @@ const NO_KERNEL: [&str; 20] = [
     "overflow",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
+    // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
+    "with_input_checked",
 ];
 
 const ANSWERING: &[&str] = &[
