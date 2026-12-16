@@ -307,7 +307,10 @@ impl Piece {
     fn tangent_turn(&self) -> Result<f64> {
         if let Piece::Spline(curve) = self {
             let (a, b) = curve.param_bounds();
-            return spline_integral(curve, a, b, |span, u| {
+            // Allocate the angular budget over the whole parameter range. Curvature can
+            // start at zero: scaling by the integral so far asks for relative accuracy
+            // against roundoff there and can exhaust step control on a regular curve.
+            return spline_integral(curve, a, b, Some(1.0 / (b - a)), |span, u| {
                 let (v, d) = spline_derivatives(span, u)?;
                 Ok(v.cross(d).length() / v.length_squared())
             });
@@ -1190,6 +1193,7 @@ fn spline_integral(
     c: &NurbCurve,
     a: f64,
     b: f64,
+    rate: Option<f64>,
     mut f: impl FnMut(&NurbCurve, f64) -> Result<f64>,
 ) -> Result<f64> {
     let mut sum = 0.0;
@@ -1198,16 +1202,44 @@ fn spline_integral(
         let (lo, hi) = span.param_bounds();
         let (lo, hi) = (lo.max(a), hi.min(b));
         if lo < hi {
-            sum += solidcore_kernel::mass::integrator::integrate(lo, hi, SPLINE_ACCURACY, |u| {
-                f(&span, u)
-            })?;
+            if rate.is_none() {
+                sum +=
+                    solidcore_kernel::mass::integrator::integrate(lo, hi, SPLINE_ACCURACY, |u| {
+                        f(&span, u)
+                    })?;
+                continue;
+            }
+            use solidcore_kernel::mass::integrator::{OdeIntegrator, OdeOptions};
+            let mut value = [0.0];
+            OdeIntegrator::default().integrate(
+                &mut value,
+                lo,
+                hi,
+                OdeOptions {
+                    accuracy: SPLINE_ACCURACY,
+                    initial_step: (hi - lo) / 10.0,
+                    minimum_step: (hi - lo) / 100_000_000.0,
+                    scale: None,
+                    quadrature: true,
+                    rounding: None,
+                    rate,
+                },
+                |u, _, dy| {
+                    if let Some(out) = dy.first_mut() {
+                        *out = f(&span, u)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let [integral] = value;
+            sum += integral;
         }
     }
     Ok(sum)
 }
 
 fn spline_length(c: &NurbCurve, a: f64, b: f64) -> Result<f64> {
-    spline_integral(c, a, b, |span, u| {
+    spline_integral(c, a, b, None, |span, u| {
         Ok(spline_derivatives(span, u)?.0.length())
     })
 }
