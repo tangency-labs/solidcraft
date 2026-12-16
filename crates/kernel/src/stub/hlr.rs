@@ -160,6 +160,37 @@ pub fn hidden_lines_on(
     Err(REFUSED)
 }
 
+/// [`hidden_lines`] drawing the lines of only the placements `lines_of` marks: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn hidden_lines_of(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Drawing, HlrError> {
+    Err(REFUSED)
+}
+
+/// [`hidden_lines_of`] on `workers`: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
+    Err(REFUSED)
+}
+
 /// The silhouettes of `def`'s curved faces: no prepared body exists to draw.
 ///
 /// # Errors

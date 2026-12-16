@@ -723,6 +723,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Dogbone(crate::dialogs_dogbone::Dogbone),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
+            /// Living Hinge (`dialogs_living_hinge`).
+            LivingHinge(crate::dialogs_living_hinge::LivingHinge),
             /// Cell Grid (`dialogs_cell_grid`).
             CellGrid(crate::dialogs_cell_grid::CellGrid),
             /// Rotate Member (`dialogs_rotate_member`).
@@ -921,9 +923,22 @@ struct HolePlacementDraft {
     direction: Option<Value>,
 }
 
+/// The viewport picks before a command distributed them among its inputs (#32769).
+/// A dialog may convert a face to a body, skip a pick or replace it during editing.
+#[derive(Clone, Debug)]
+struct Preselection {
+    design: solidcraft_engine::plugin::DesignToken,
+    history: u64,
+    sketch: Option<u64>,
+    all_bodies: bool,
+    items: Vec<Sel>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Dialog {
     pub kind: Kind,
+    /// Preview copies of the dialog share the original selection until Cancel or Apply.
+    preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
     pub active: usize,
@@ -1412,6 +1427,7 @@ impl Dialog {
             reset_scroll: true,
             preview_enabled: true,
             repeat_after_apply: false,
+            preselection: None,
             extra: serde_json::Map::new(),
             projection_alternate: None,
             revolve_second_angle: None,
@@ -1914,6 +1930,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
+                    .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
@@ -2394,6 +2411,7 @@ impl Dialog {
             | Kind::EndPlate(_)
             | Kind::Dogbone(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
             | Kind::RotateMember(_)
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
@@ -2542,6 +2560,33 @@ impl Dialog {
 
     pub fn wants_picks(&self) -> bool {
         !self.inputs.is_empty()
+    }
+
+    /// While a pick dialog is open, its inputs alone show what the command will use.
+    pub(crate) fn take_preselection(&mut self, s: &mut Session) {
+        if self.wants_picks() && s.has_selection() {
+            self.preselection = Some(std::sync::Arc::new(Preselection {
+                design: s.design_token(),
+                history: s.history_traversals(),
+                sketch: s.active_sketch,
+                all_bodies: s.all_bodies_selected(),
+                items: std::mem::take(&mut s.selection),
+            }));
+            let _ = s.execute("select.clear", &json!({}));
+        }
+    }
+
+    fn restore_preselection(&mut self, s: &mut Session) {
+        let Some(saved) = self.preselection.take() else { return };
+        // A newer selection wins. Even an identical face index can mean another face after an edit.
+        // Undo also clears picks for steps that leave the authored design unchanged.
+        if s.has_selection() || s.design_token() != saved.design || s.active_sketch != saved.sketch || s.history_traversals() != saved.history {
+            return;
+        }
+        let saved = std::sync::Arc::unwrap_or_clone(saved);
+        // The viewport keys highlights on the picks themselves. Restoring them leaves the view revision alone.
+        s.selection = saved.items;
+        s.selection_all_bodies = saved.all_bodies;
     }
 
     pub fn active_input(&self) -> Option<&SelInput> {
@@ -3949,6 +3994,7 @@ fn retain_profile_list_sketch(kind: &Kind, input: &mut SelInput, sel: &Sel) {
             | Kind::Frame(_)
             | Kind::Sheet(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     ) {
         retain_profile_sketch(kind, input, sel);
     }
@@ -4767,6 +4813,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
+        Kind::LivingHinge(_) => "ui.living_hinge_title",
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
@@ -6142,6 +6189,10 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if let Some(key) = stored_input_reference_key(d, i) {
         d.extra.remove(key);
     }
+    // A cleared Living Hinge Anchor (input 2) drops the anchor an edit loaded with it.
+    if matches!(d.kind, Kind::LivingHinge(_)) && i == 2 {
+        d.extra.remove("anchor");
+    }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
     clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
@@ -7148,7 +7199,7 @@ const CONFIGURATIONS_SIZE: crate::card_resize::CardSize =
     crate::card_resize::CardSize { width: "sc_configurations_width", height: "sc_configurations_height", handle: "config" };
 
 /// The width a dialog's card asks for: the managers' wider form, a study's table, Frame Member's
-/// corner rows, or a card.
+/// corner rows, Equation Curve's formulas, or a card.
 pub(crate) fn card_width(d: &Dialog) -> f32 {
     let t = Tokens::get();
     if matches!(d.kind, Kind::Appearance(_) | Kind::Material { .. }) {
@@ -7166,6 +7217,10 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // Room for a chamfer's type ("Distance and Angle") beside the dialog's long labels.
         t.form_card_width + 2.0 * t.space_24
+    } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { .. })) {
+        // Room to read a formula with a few parameter names in it (#32977): a card showed
+        // about its first 15 characters.
+        t.form_card_width * 2.0
     } else {
         t.form_card_width
     }
@@ -7888,6 +7943,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if applied && apply_again {
+        d.preselection = None;
         d.other_hole_placement = None;
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
@@ -7975,6 +8031,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             restore_editing(app, marker);
         }
+    } else if !applied {
+        d.restore_preselection(&mut app.session);
     }
     // The shortcut that asked for this sketch starts its tool in it.
     if let Some(id) = then_start {
@@ -8060,6 +8118,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Dogbone(_)
             | Kind::TabSlot(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     )
 }
 
@@ -8166,6 +8225,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *from = fresh_from.clone();
             *to = fresh_to.clone();
         }
+        // The rule comes back with its own value; the Offset under it starts in this design's unit.
+        (Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)), Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(fresh))) => {
+            f.offset.clone_from(&fresh.offset);
+        }
         (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
         (
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
@@ -8195,6 +8258,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
+        }
+        // The Plate and the Bend axis follow the new area, so the next dialog starts from its own.
+        (Kind::LivingHinge(previous), Kind::LivingHinge(fresh)) => {
+            previous.plate_filled = fresh.plate_filled;
+            previous.axis_set = fresh.axis_set;
         }
         // The points an edit loaded belonged to that edit, and the tubes picked to that dialog.
         // Ghost Frame Members is unticked whenever the dialog opens. Corner Type and Flip come
@@ -8397,10 +8465,12 @@ pub fn cancel(app: &mut SolveApp) {
         }
         app.dialog = Some(d);
     }
-    if let Some(d) = app.dialog.take()
-        && let Some((_, marker)) = d.editing
-    {
-        restore_editing(app, marker);
+    if let Some(mut d) = app.dialog.take() {
+        if let Some((_, marker)) = d.editing {
+            restore_editing(app, marker);
+        } else {
+            d.restore_preselection(&mut app.session);
+        }
     }
     app.editing_state = None;
 }
@@ -9630,6 +9700,9 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane
             .find(|(_, n, _)| n == name)
             .map(|(_, _, pl)| pl)
             .or_else(|| plane_by_name(s, name))
+            // A component's origin plane that was picked cuts even while its Origin folder is
+            // hidden, as it is by default: the Browser lets it be picked there (#30152).
+            .or_else(|| if s.doc.find_feature(name).is_none() { s.origin_plane(name) } else { None })
             .ok_or_else(|| "unknown plane".into()),
         _ => Err("pick a plane or a planar face".into()),
     }
@@ -9862,8 +9935,7 @@ pub struct SectionDraft {
 
 /// The same cut, up to rounding.
 fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
-    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+    cad_geom::plane_geom::same_cut(a, b)
 }
 
 /// Placement used to edit a definition in the selected authoring occurrence.
@@ -11799,6 +11871,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
+        Kind::LivingHinge(k) => return crate::dialogs_living_hinge::commands(app, k, &d.inputs, &d.extra),
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
@@ -15231,6 +15304,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_dogbone::for_feature(app, &f))
                 .or_else(|| crate::dialogs_tab_slot::for_feature(app, other))
                 .or_else(|| crate::dialogs_cell_grid::for_feature(app, other))
+                .or_else(|| crate::dialogs_living_hinge::for_feature(app, other))
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
@@ -17475,6 +17549,27 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,
+    /// as it is by default: the cut goes on that plane, at its placement (#30152).
+    #[test]
+    fn section_cuts_on_a_picked_component_origin_plane_while_its_folder_is_hidden() {
+        use solidcraft_engine::origins;
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).unwrap().id;
+        h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,5]})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let key = origins::key(&[occurrence], "XY");
+        assert!(!h.app.session.construction_visible(&key), "a component's origin starts hidden");
+        h.step(&json!({"start":"inspect.section"})).unwrap();
+        h.frames(2);
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: key, feature: None });
+        let d = h.app.dialog.as_ref().expect("the section dialog opens");
+        let commands = dialog_commands(&h.app, d).unwrap();
+        let (_, p) = commands.first().unwrap();
+        assert_eq!(p["plane"]["origin"], json!([0.0, 0.0, 5.0]), "the picked plane, at its placement: {p}");
     }
 }
 

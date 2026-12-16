@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod annotation;
 pub mod arc_fit;
 pub mod bezier;
 pub mod blend_groups;
@@ -25,6 +26,7 @@ pub mod clipped_dashes;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;
+pub mod dimension;
 pub mod drawing_break;
 pub mod eigen;
 pub mod ellipse_distance;
@@ -35,6 +37,7 @@ pub mod frame;
 pub mod hash;
 pub mod interval;
 pub mod lean_geom;
+pub mod loop_corner;
 pub mod loop_flatten;
 pub mod mass;
 pub mod mesh_qualification;

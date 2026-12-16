@@ -599,7 +599,19 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 
 // ---- Faces of a body --------------------------------------------------------------------
 
-/// Index of the face nearest a point (over its mesh triangles).
+/// Index of the face nearest a point, by the exact distance to each trimmed face, as Trim's keep
+/// picks are read. A display triangle's corners are no measure of how near its face is: a point
+/// on a long face beside its edge lies nearer the corners of the narrow face across that edge. A
+/// body solidcore can't measure is picked by [`nearest_face`].
+pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
+    match crate::surface_trim::exact_nearest_face(body, p)? {
+        Some(face) => Ok(face),
+        None => nearest_face(body, p),
+    }
+}
+
+/// Index of the face with a display triangle's corner or middle nearest a point: how
+/// [`copy_faces`] reads its picks, and [`picked_face`] a body solidcore can't measure.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     let mut best: Option<(f64, u32)> = None;
@@ -745,8 +757,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 }
 
 /// The faces picked by points on them (each once, in the order picked); every face when no point
-/// is given.
-fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+/// is given. `face_at` reads one point.
+fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usize>) -> Result<Vec<usize>> {
     if at.len() > 10_000 {
         return Err(invalid("too many faces picked"));
     }
@@ -755,7 +767,7 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
     }
     let mut chosen = Vec::new();
     for p in at {
-        let i = nearest_face(body, *p)?;
+        let i = face_at(body, *p)?;
         if !chosen.contains(&i) {
             chosen.push(i);
         }
@@ -765,10 +777,14 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 
 /// Faces of a body copied out as a surface body (faces picked by points on them). Its history is
 /// over `[body]`: the faces and their edges are the body's.
+///
+/// The points are read by display triangles ([`nearest_face`]), not by exact distance: a surfacing
+/// weld is built again from its picks at every open and saves nothing to tell how they were read,
+/// so another reading would move the beads of saved welds without a word.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("copy faces")?;
     crate::checks::copy_faces(at)?;
-    let chosen = picked_faces(body, at)?;
+    let chosen = picked_faces(body, at, nearest_face)?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
@@ -1096,7 +1112,7 @@ fn rounds_of(body: &Body) -> Result<Vec<usize>> {
 /// The faces nearest `a` and `b`, when neither is one of `rounds` and they lie on different
 /// `pieces`.
 fn picks_off_the_rounds(body: &Body, a: Vec3, b: Vec3, rounds: &[usize], pieces: &Pieces) -> Result<(usize, usize)> {
-    let (fa, fb) = (nearest_face(body, a)?, nearest_face(body, b)?);
+    let (fa, fb) = (picked_face(body, a)?, picked_face(body, b)?);
     if rounds.contains(&fa) || rounds.contains(&fb) {
         return Err(invalid("pick a point on each surface that is farther from the seam than the radius"));
     }
@@ -1117,7 +1133,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     if r.faces.len() < 2 {
         return Err(invalid("the body has one face: nothing to unstitch"));
     }
-    let chosen = picked_faces(body, at)?;
+    let chosen = picked_faces(body, at, picked_face)?;
     let pieces = chosen.iter().map(|f| taken(body, r, &[(*f, false)])).collect::<Result<Vec<_>>>()?;
     let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !chosen.contains(f)).map(|f| (f, false)).collect();
     let rest = if rest.is_empty() { None } else { Some(taken(body, r, &rest)?) };
@@ -1130,7 +1146,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("reverse normal")?;
     crate::checks::reverse_faces(body.is_surface())?;
-    let chosen = picked_faces(body, at)?;
+    let chosen = picked_faces(body, at, picked_face)?;
     let r = body.record();
     taken(body, r, &(0..r.faces.len()).map(|f| (f, chosen.contains(&f))).collect::<Vec<_>>())
 }
@@ -4574,6 +4590,68 @@ mod tests {
         let v = measure(&thicken(&side, 1.0, false).unwrap()).unwrap().volume;
         let want = std::f64::consts::PI * l * (15.0 + 10.0 / l);
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
+    }
+
+    /// #32854: a cone lofted up to a tiny tip circle (radius 2e-5) and thickened outward must
+    /// build both at the origin and far from the origin (at scale 1 and scale 1000) with the
+    /// exact Pappus volume, rather than failing regularity certification with `not proved regular`.
+    #[test]
+    fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
+        use std::f64::consts::{PI, TAU};
+
+        let exact_vol = |r0: f64, r1: f64, h: f64, t: f64| -> f64 {
+            let dr = r0 - r1;
+            let slant = (h * h + dr * dr).sqrt();
+            PI * t * (slant * (r0 + r1) + t * h)
+        };
+        assert!((exact_vol(15.00002, 2e-5, 20.0, 2.0) - (415_001.0 / 500.0) * PI).abs() < 1e-9);
+        assert!((exact_vol(15_000.000_02, 2e-5, 20_000.0, 2000.0) - 830_000_002_000.0 * PI).abs() < 1e-3);
+
+        let circle = |r: f64| vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: TAU }];
+        let plane = |o: [f64; 3]| Plane { origin: Vec3::new(o[0], o[1], o[2]), x: Vec3::X, y: Vec3::Y };
+
+        let cases = [
+            ("s1 origin t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, 0.0, 0.0]),
+            ("s1 (1e5,0,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [100_000.0, 0.0, 0.0]),
+            ("s1 (3e5,0,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [300_000.0, 0.0, 0.0]),
+            ("s1 (0,0,5e4) t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, 0.0, 50_000.0]),
+            ("s1 (0,-1e5,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, -100_000.0, 0.0]),
+            ("s1 (1e5,-2e5,5e4) t=2", 15.00002, 2e-5, 20.0, 2.0, [100_000.0, -200_000.0, 50_000.0]),
+            ("s1 (0,-2e5,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, -200_000.0, 0.0]),
+            ("s1 (1e5,-2e5,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [100_000.0, -200_000.0, 0.0]),
+            ("s1 (0,-4e5,0) t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, -400_000.0, 0.0]),
+            ("s1 (1e5,-2e5,5e4) t=0.5", 15.00002, 2e-5, 20.0, 0.5, [100_000.0, -200_000.0, 50_000.0]),
+            ("s1 (1e5,-2e5,5e4) t=1", 15.00002, 2e-5, 20.0, 1.0, [100_000.0, -200_000.0, 50_000.0]),
+            ("s1 (1e5,-2e5,5e4) t=4", 15.00002, 2e-5, 20.0, 4.0, [100_000.0, -200_000.0, 50_000.0]),
+            ("s1000 origin t=2000", 15_000.000_02, 2e-5, 20_000.0, 2000.0, [0.0, 0.0, 0.0]),
+            ("s1000 (1e5,-2e5,5e4) t=2000", 15_000.000_02, 2e-5, 20_000.0, 2000.0, [100_000.0, -200_000.0, 50_000.0]),
+        ];
+
+        let mut failures = Vec::new();
+        crate::validation::validating(crate::validation::Validation::EachStep, || {
+            for (label, r0, r1, h, t, o) in cases {
+                let want = exact_vol(r0, r1, h, t);
+                let secs = [(plane(o), circle(r0)), (plane([o[0], o[1], o[2] + h]), circle(r1))];
+                let joins = [vec![false], vec![false]];
+                let sheet = match loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &LoftShape::default()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        failures.push(format!("{label}: loft failed: {e}"));
+                        continue;
+                    }
+                };
+                match thicken(&sheet, t, false) {
+                    Ok(solid) => {
+                        let got = measure(&solid).unwrap().volume;
+                        if !got.is_finite() || rel(got, want) > 1e-4 {
+                            failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{label}: thicken failed: {e}")),
+                }
+            }
+        });
+        assert!(failures.is_empty(), "#32854 failures ({}):\n{}", failures.len(), failures.join("\n"));
     }
 
     #[test]
