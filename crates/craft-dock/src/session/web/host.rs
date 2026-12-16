@@ -16,9 +16,9 @@ use web_sys::{MessagePort, Window};
 use web_time::Instant;
 
 use crate::envelope::{Envelope, Failure};
-use crate::host_session::{HostConfig, HostEvent, HostSession, Presented};
-use crate::iframe::{GuestFrame, PageRect};
-use crate::protocol::{WEB, WEB_PRESENTATION, codes};
+use crate::host_session::{HostConfig, HostEvent, HostSession};
+use crate::iframe::{GuestFrame, PageRect, Shown};
+use crate::protocol::{GuestNote, PopupsShown, Role, WEB, WEB_PRESENTATION, codes};
 use crate::session::web::bootstrap::{Halves, HostBootstrap, offer_move, random_token};
 use crate::session::web::page::{Driven, Driver};
 use crate::session::web::{Loaded, Origin, Token, moving};
@@ -34,16 +34,29 @@ const DOCKINGS: usize = 2;
 /// Why the session of a page that loaded again ended.
 const PAGE_LOADED_AGAIN: &str = "its page loaded again";
 
+/// Where each placed part's popups are, as the guest said (`popups.shown`), in the part's points.
+type Popups = Rc<RefCell<Vec<(Role, [f32; 4])>>>;
+
 /// A session in a page, waking the host's window when the guest says something.
 struct Live {
     session: HostSession<Sender>,
     wake: Rc<dyn Fn()>,
+    popups: Popups,
 }
 
 impl Driven for Live {
     fn receive(&mut self, received: Received<Envelope, Handle>) {
-        // A page's presentation sends nothing of its own: the browser shows the page.
-        let _: Option<Presented<Handle>> = self.session.receive(received);
+        // The browser shows the page as it draws; of the presentation's notes, the host keeps only
+        // where a part's popups are, which the page's clip lets through.
+        match self.session.receive(received) {
+            Some((GuestNote::PopupsShown(PopupsShown { role, rect }), _)) => {
+                let mut popups = self.popups.borrow_mut();
+                popups.retain(|(shown, _)| *shown != role);
+                popups.extend(rect.map(|rect| (role, rect)));
+            }
+            Some((other, _)) => log::warn!("{} is not the iframe presentation's", crate::session::Message::name(&other)),
+            None => {}
+        }
         (self.wake)();
     }
 
@@ -122,14 +135,44 @@ struct Docked {
     moving: Option<Moving>,
 }
 
-/// The panel as the host lays it out, for each page's `iframe` and each new session's welcome.
+/// The guest's surfaces as the host lays them out over its page, in CSS pixels, for each page's
+/// `iframe` and each new session.
 #[derive(Clone, Default)]
 struct Panel {
     rect: Option<PageRect>,
+    /// The host's layers over the panel.
     holes: Vec<PageRect>,
+    /// The device pixels in a CSS pixel: a CSS pixel is a point of the surfaces' messages.
+    scale: f32,
+    /// The parts placed on their own, each with the host's layers above it.
+    parts: Vec<(Role, PageRect, Vec<PageRect>)>,
     interactive: bool,
     shown: bool,
     veiled: bool,
+}
+
+impl Panel {
+    /// The `iframe`'s rectangle: the panel and every placed part, which the one page holds.
+    fn frame(&self) -> Option<PageRect> {
+        let panel = self.rect?;
+        Some(self.parts.iter().fold(panel, |frame, (_, part, _)| frame.union(*part)))
+    }
+
+    /// Where the page shows: the panel and each part (with its popups, `popups`) less the host's
+    /// layers above each.
+    fn shown(&self, popups: &[(Role, [f32; 4])]) -> Vec<Shown> {
+        let panel = self.rect.map(|rect| Shown { rect, holes: self.holes.clone() });
+        let parts = self.parts.iter().flat_map(|(role, rect, holes)| {
+            let popups = popups.iter().filter(move |(shown, _)| shown == role).map(|(_, [x, y, w, h])| PageRect {
+                x: rect.x + f64::from(*x),
+                y: rect.y + f64::from(*y),
+                width: (*w).into(),
+                height: (*h).into(),
+            });
+            std::iter::once(*rect).chain(popups).map(|rect| Shown { rect, holes: holes.clone() })
+        });
+        panel.into_iter().chain(parts).collect()
+    }
 }
 
 /// The host in the browser.
@@ -149,6 +192,8 @@ pub struct Host {
     serial: u64,
     /// How far the guest's page has loaded, as it said before its session ([`Host::loading`]).
     loaded: Rc<Cell<Option<Loaded>>>,
+    /// Where the placed parts' popups are, as the session running now said.
+    popups: Popups,
 }
 
 impl Host {
@@ -169,6 +214,7 @@ impl Host {
             exited: None,
             serial: 0,
             loaded: Rc::new(Cell::new(None)),
+            popups: Popups::default(),
         };
         let page = host.frame()?;
         let hosted = host.host(page, None)?;
@@ -196,10 +242,10 @@ impl Host {
     fn frame(&self) -> Result<Page> {
         let body = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()).ok_or_else(|| Error("the page has no body".to_owned()))?;
         let mut frame = GuestFrame::open(&body, &self.url, &self.title)?;
-        if let Some(rect) = self.panel.rect {
+        if let Some(rect) = self.panel.frame() {
             frame.place(rect)?;
         }
-        frame.clip(&self.panel.holes, self.panel.interactive)?;
+        frame.clip(&self.panel.shown(&self.popups.borrow()), self.panel.interactive)?;
         frame.veil(self.panel.veiled)?;
         Ok(Page::Frame(frame))
     }
@@ -209,7 +255,8 @@ impl Host {
     fn host(&self, page: Page, resume: Option<(String, MessagePort)>) -> Result<Hosted> {
         let live: Rc<RefCell<Option<Driver<Live>>>> = Rc::new(RefCell::new(None));
         let sessions = Rc::new(Cell::new(0));
-        let (held, counted, config, wake) = (Rc::clone(&live), Rc::clone(&sessions), Rc::clone(&self.config), Rc::clone(&self.wake));
+        let (held, counted, config, wake, popups) =
+            (Rc::clone(&live), Rc::clone(&sessions), Rc::clone(&self.config), Rc::clone(&self.wake), Rc::clone(&self.popups));
         let start = move |halves: Halves, token: Token, resume: Option<String>| {
             counted.set(counted.get() + 1);
             // A page loaded again replaces the session before: it ends, its open requests fail.
@@ -222,7 +269,9 @@ impl Host {
                 None => Peer::awaiting_hello_with_token(tx, token, random_token),
             };
             let session = HostSession::new(peer, config.borrow().clone(), WEB, WEB_PRESENTATION, None, None);
-            match Driver::start(Live { session, wake: Rc::clone(&wake) }, rx) {
+            // A new session's page has no popups open yet.
+            popups.borrow_mut().clear();
+            match Driver::start(Live { session, wake: Rc::clone(&wake), popups: Rc::clone(&popups) }, rx) {
                 Ok(driver) => *held.borrow_mut() = Some(driver),
                 Err(e) => log::warn!("dock: the session did not start: {e}"),
             }
@@ -493,9 +542,12 @@ impl Host {
         self.docked.as_ref().and_then(|docked| docked.hosted.with(|session| session.work().clone())).unwrap_or_default()
     }
 
-    /// Place the guest's `iframe` over `rect` of this page in CSS pixels; `scale` is the device
+    /// Place the guest's panel over `rect` of this page in CSS pixels, with the host's own layers
+    /// over it (`holes`: its cards, menus, dialogs and tooltips), around which the page is clipped
+    /// so they show; under a modal dialog (`modal`) it takes no pointer. `scale` is the device
     /// pixels in a CSS pixel and `dark` the host's theme, for a session's welcome.
-    pub fn place(&mut self, [x, y, width, height]: [f32; 4], scale: f32, dark: bool) {
+    pub fn place(&mut self, rect: [f32; 4], holes: &[[f32; 4]], modal: bool, scale: f32, dark: bool) {
+        let [_, _, width, height] = rect;
         let size = ((width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32);
         {
             let mut config = self.config.borrow_mut();
@@ -505,24 +557,61 @@ impl Host {
             session.set_dark(dark);
             session.resize(size.0, size.1, scale);
         });
-        let rect = PageRect { x: x.into(), y: y.into(), width: width.into(), height: height.into() };
-        self.panel.rect = Some(rect);
-        for frame in self.frames() {
-            if let Err(e) = frame.place(rect) {
-                log::warn!("dock: {e}");
-            }
-        }
+        self.panel.rect = Some(PageRect::of(rect));
+        self.panel.holes = holes.iter().copied().map(PageRect::of).collect();
+        self.panel.interactive = !modal;
+        self.panel.scale = scale;
+        self.lay_out();
     }
 
-    /// This page's own overlays over the guest's (menus, dialogs, tooltips), in CSS pixels: the
-    /// `iframe` is clipped around them so they show; under a modal dialog it takes no pointer.
-    pub fn cover(&mut self, overlays: &[[f32; 4]], modal: bool) {
-        let holes: Vec<PageRect> =
-            overlays.iter().map(|&[x, y, width, height]| PageRect { x: x.into(), y: y.into(), width: width.into(), height: height.into() }).collect();
-        self.panel.holes = holes.clone();
-        self.panel.interactive = !modal;
-        for frame in self.frames() {
-            if let Err(e) = frame.clip(&holes, !modal) {
+    /// Show part `role` on its own over `rect` of this page in CSS pixels, with the host's own
+    /// layers above it there (`holes`): the guest draws it there in its page (`part.placed`'s
+    /// `at`), and the page shows there through the host's card under it.
+    pub fn place_part(&mut self, role: Role, rect: [f32; 4], holes: &[[f32; 4]]) {
+        let laid = (role, PageRect::of(rect), holes.iter().copied().map(PageRect::of).collect());
+        match self.panel.parts.iter_mut().find(|(placed, _, _)| *placed == role) {
+            Some(part) => *part = laid,
+            None => self.panel.parts.push(laid),
+        }
+        self.lay_out();
+    }
+
+    /// Stop showing part `role` on its own: the guest draws it inside the panel again.
+    pub fn remove_part(&mut self, role: Role) {
+        self.panel.parts.retain(|(placed, _, _)| *placed != role);
+        self.with_session(|session| session.remove_part(role));
+        self.lay_out();
+    }
+
+    /// Give the session where each surface lies in the guest's page, and place and clip the
+    /// `iframe`s: the page holds the panel and every part.
+    fn lay_out(&mut self) {
+        let Some(frame) = self.panel.frame() else { return };
+        let scale = self.panel.scale;
+        // A point of the surfaces' messages is a CSS pixel: their sizes are in device pixels.
+        let at = |r: &PageRect| Some([(r.x - frame.x) as f32, (r.y - frame.y) as f32]);
+        let pixels = |css: f64| ((css as f32) * scale).round().max(1.0) as u32;
+        let panel_at = self.panel.rect.as_ref().and_then(at);
+        let parts: Vec<_> = self
+            .panel
+            .parts
+            .iter()
+            .map(|(role, rect, _)| {
+                // Its popups may go anywhere in the page.
+                let room = [(frame.x - rect.x) as f32, (frame.y - rect.y) as f32, frame.width as f32, frame.height as f32];
+                (*role, pixels(rect.width), pixels(rect.height), Some(room), at(rect))
+            })
+            .collect();
+        self.with_session(|session| {
+            session.set_panel_at(panel_at);
+            for (role, width, height, room, at) in parts {
+                session.place_part(role, width, height, scale, room, at);
+            }
+        });
+        let shown = self.panel.shown(&self.popups.borrow());
+        let interactive = self.panel.interactive;
+        for page in self.frames() {
+            if let Err(e) = page.place(frame).and_then(|()| page.clip(&shown, interactive)) {
                 log::warn!("dock: {e}");
             }
         }

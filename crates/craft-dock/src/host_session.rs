@@ -183,6 +183,7 @@ struct Placement {
     serial: u32,
     size: (u32, u32, f32),
     room: Option<[f32; 4]>,
+    at: Option<[f32; 2]>,
 }
 
 impl Placement {
@@ -190,7 +191,7 @@ impl Placement {
     fn note(&self, popups: bool) -> HostNote {
         let (width, height, scale) = self.size;
         let room = if popups { self.room } else { None };
-        HostNote::PartPlaced(PartPlaced { role: self.role, serial: self.serial, size: Size { width, height }, scale, room })
+        HostNote::PartPlaced(PartPlaced { role: self.role, serial: self.serial, size: Size { width, height }, scale, room, at: self.at })
     }
 }
 
@@ -245,6 +246,8 @@ pub struct HostSession<S: MessageSender> {
     id: Option<String>,
     /// The part of the panel the host's controls leave uncovered, last sent.
     clear: Option<[f32; 4]>,
+    /// Where the panel lies in the guest's page (`surface.resize`'s `at`).
+    panel_at: Option<[f32; 2]>,
     /// The serial of the last `surface.resize`.
     resize_serial: u32,
     /// Whether the host shows the panel, as last told to the guest.
@@ -303,6 +306,7 @@ impl<S: MessageSender> HostSession<S> {
             exited: None,
             id: None,
             clear: None,
+            panel_at: None,
             resize_serial: 0,
             shown: true,
             parts: Vec::new(),
@@ -462,7 +466,7 @@ impl<S: MessageSender> HostSession<S> {
         for note in early {
             self.send(note);
         }
-        if self.clear.is_some() {
+        if self.clear.is_some() || self.panel_at.is_some() {
             self.send_resize();
         }
         self.events.push(HostEvent::Connected { app: hello.app, tool_sets });
@@ -629,6 +633,16 @@ impl<S: MessageSender> HostSession<S> {
         self.send_resize();
     }
 
+    /// Tell the guest where its panel lies in its page, `[x, y]` in points (`None`: at its
+    /// corner); see `surface.resize`. Sends only when it changed.
+    pub fn set_panel_at(&mut self, at: Option<[f32; 2]>) {
+        if at == self.panel_at {
+            return;
+        }
+        self.panel_at = at;
+        self.send_resize();
+    }
+
     /// Send `surface.resize` once connected; before, the answer to `session.hello` carries the size.
     fn send_resize(&mut self) {
         if !self.peer.is_running() {
@@ -636,7 +650,8 @@ impl<S: MessageSender> HostSession<S> {
         }
         self.resize_serial = self.resize_serial.wrapping_add(1);
         let HostConfig { width, height, pixels_per_point, .. } = self.config;
-        let resize = Resize { serial: self.resize_serial, size: Size { width, height }, scale: pixels_per_point, clear: self.clear };
+        let resize =
+            Resize { serial: self.resize_serial, size: Size { width, height }, scale: pixels_per_point, clear: self.clear, at: self.panel_at };
         self.send(HostNote::Resize(resize));
     }
 
@@ -664,20 +679,23 @@ impl<S: MessageSender> HostSession<S> {
     /// popups may use (feature `popups`): `[x, y, width, height]` in the part's points from its
     /// top-left corner. Cheap to call every frame: it only sends when something changed. Ignored
     /// for a part the guest did not offer, once it has said hello.
-    pub fn place_part(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32, room: Option<[f32; 4]>) {
+    /// `at`: where the part lies in the guest's page (`part.placed`'s `at`), for a presentation
+    /// whose one page holds every surface.
+    pub fn place_part(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32, room: Option<[f32; 4]>, at: Option<[f32; 2]>) {
         if self.peer.is_running() && !self.offers(role) {
             return;
         }
         let size = (width.max(1), height.max(1), pixels_per_point);
         let serial = self.part_serial.wrapping_add(1);
         match self.parts.iter_mut().find(|placed| placed.role == role) {
-            Some(placed) if (placed.size, placed.room) == (size, room) => return,
+            Some(placed) if (placed.size, placed.room, placed.at) == (size, room, at) => return,
             Some(placed) => {
                 placed.size = size;
                 placed.room = room;
+                placed.at = at;
                 placed.serial = serial;
             }
-            None => self.parts.push(Placement { role, serial, size, room }),
+            None => self.parts.push(Placement { role, serial, size, room, at }),
         }
         self.part_serial = serial;
         let popups = self.speaks(POPUPS);

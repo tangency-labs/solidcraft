@@ -125,8 +125,8 @@ desktop and the web.
 | 5. [Features](#features) | what the two apps do together: the document, the design, the view, the look, commands, agents | the same | the same |
 
 A feature never depends on how messages travel or how pixels reach the screen, so every feature
-works on both, except where its section says it needs a desktop presentation (the 3D layer, placed
-parts and popups past a part: [On the web](#on-the-web)).
+works on both, except where its section says it needs a desktop presentation (the 3D layer:
+[On the web](#on-the-web)).
 
 ## Transport
 
@@ -465,10 +465,10 @@ guest  note     undock.closed  {}
 | `undock` | 1 | no | session | `undock.*` |
 | `frames` | 1 | desktop | presentation | `texture.*`, `frame.*`, `input.*`; with `core`'s `surface.resize`, `surface.shown`, `display.changed` |
 | `iframe` | 1 | web | presentation | `core`'s `surface.resize`, `surface.shown`, `display.changed` |
-| `popups` | 1 | no | presentation, desktop | `part.placed`'s room, `popups.shown` |
+| `popups` | 1 | no | presentation | `part.placed`'s room, `popups.shown` |
 | `ime` | 1 | no | presentation, desktop | `input.ime`, `input.caret` |
 | `fences` | 1 | no | presentation, desktop | `fence.*`, `ready_at`, `free_at` |
-| `surfaces` | 1 | no | presentation, desktop | `parts` in `session.hello`, `part.placed`, `part.removed` |
+| `surfaces` | 1 | no | presentation | `parts` in `session.hello`, `part.placed`, `part.removed`; `surface.resize`'s and `part.placed`'s `at` on the web |
 | `layer3d` | 2 | no | presentation, desktop | `layer3d.camera`, depth textures (version 1: none, the layer in front) |
 | `document` | 2 | no | features | `document.save`, `document.modified` |
 | `design` | 2 | no | features | `design.open`, `design.change`, `design.close` |
@@ -530,8 +530,12 @@ guest note  surface.drawn    {}
   panel, so the guest's view has the size and centre the host's has and the same camera draws the
   same picture in both. The guest's view fills the panel; everything the guest draws over its view
   (its cards, bars, compass and legend) keeps inside `clear`. The host sends `surface.resize` again
-  when only `clear` changes (a ribbon folded or unfolded). On the web the host's controls are its
-  own page's elements over the `iframe`, so the same rule holds. Wayland's `xdg_toplevel` has no
+  when only `clear` changes (a ribbon folded or unfolded). On the web the host's controls are drawn
+  in its own page, the `iframe` clipped around them, so the same rule holds.
+- `at`, on the web, is where the panel lies in the guest's page, in the panel's points from the
+  page's top-left: the page holds the panel and every placed part ([Surfaces](#surfaces)), so it
+  can be larger than the panel. The guest lays its window's interface out in the panel's rectangle
+  there. Absent: the panel is the whole page. Wayland's `xdg_toplevel` has no
   such hint; Android's window insets and CSS's `env(safe-area-inset-*)` are the same idea.
 - `surface.shown { shown: false }` means the panel is hidden (another tab or workspace is in front).
   The guest keeps its state current and draws nothing into the panel until it is shown again. On
@@ -755,11 +759,11 @@ composites it and gives it its input.
 
 ### Surfaces
 
-Feature `surfaces`, desktop. Wayland: `wl_subsurface`, whose position the compositor decides.
+Feature `surfaces`. Wayland: `wl_subsurface`, whose position the compositor decides.
 
 ```
 guest  request  session.hello  { …, parts: [Part] }
-host   note     part.placed    { role: Role, serial: u32, size: Size, scale: f32, room?: Rect }
+host   note     part.placed    { role: Role, serial: u32, size: Size, scale: f32, room?: Rect, at?: [f32; 2] }
 host   note     part.removed   { role: Role }
 ```
 
@@ -777,6 +781,12 @@ interface that it can draw on their own, and the host places the ones it wants i
   point. From the guest's next frame on, the part is drawn into its own textures, named by
   `Part(role)` in `frame.ready`, and no longer inside the panel. A later `part.placed` with a higher
   `serial` resizes it, answered by a `frame.ready` with that serial in `size_for`.
+- On the web the guest has one page, in one `iframe`. The host places the `iframe` over the panel
+  and every placed part (their bounding rectangle) and clips it to the panel and the parts, each
+  less the host's own layers drawn above it there (its cards over the panel, its menus over a
+  part): a part shows through the host's card it lies on. `at` says where the part lies in the
+  page, in the part's points from the page's top-left, and the guest draws it there, over its
+  panel; the browser gives the page its input there.
 - `part.removed` takes it back: the guest draws it inside the panel again, and removes its textures.
 - Each part has its own textures, frames, pointer input (`input.pointer { surface: Part(role) }`)
   and popups. The keyboard goes to the guest as a whole.
@@ -790,7 +800,7 @@ draws every surface and the app's state stays in one place.
 
 ### Popups
 
-Feature `popups`, desktop. Wayland: `xdg_popup` and `xdg_positioner`.
+Feature `popups`. Wayland: `xdg_popup` and `xdg_positioner`.
 
 ```
 guest  note  popups.shown  { role: Role, rect?: Rect }
@@ -812,6 +822,9 @@ edge.
   open, every click goes to the part as well, so a click elsewhere closes the popup as it would in
   the guest's own window.
 - The guest places its popups itself, inside the room the host gave; the host does not move them.
+- On the web the room is the guest's page, and the popups are drawn in it: `popups.shown` says
+  where, and the host's clip shows the page there too, over its own cards. The page's popups are
+  one set, said for each placed part.
 - The panel's popups stay inside the panel: the panel takes the host's whole view area, so they
   have room there already.
 
@@ -862,16 +875,16 @@ What the web's presentation cannot do, by the browser's own limits, and what a h
 
 | Desktop | Web | Why |
 |---|---|---|
-| placed parts (`surfaces`): the guest's ribbon in the host's ribbon card | the guest draws its ribbon inside its own panel, as it does on its own | a page is one rectangle; a second `iframe` would be a second guest |
-| popups past a part (`popups`) | popups stay inside the `iframe` | a page cannot draw outside its frame |
+| each surface its own textures (`surfaces`) | one page over the panel and the parts, clipped to them, each part drawn in it at `at` | a second `iframe` would be a second guest |
+| popups drawn to a surface of their own (`popups`) | popups drawn in the page, which the clip shows where they are | a page cannot draw outside its frame |
 | results on the host's view, tested against its depth (`layer3d`) | not offered in version 2; a transparent `iframe` over the host's view would show them in front of everything, never behind the design | two pages share no depth buffer |
 | input forwarded by the host | the browser gives the `iframe` its input | the browser owns input |
 
 Every feature is the same on both platforms: each side lists the same features, except the
 presentation's own. On the web the guest lists `iframe` for `frames`, and none of what goes with
 `frames`: `clipboard`, `ime` and `fences` (the browser gives the page its input and its clipboard,
-and draws it itself), and not `layer3d` (two pages share no depth). `surfaces`, `popups` and `mcp` are
-not built on the web yet. `surface.resize` and `surface.shown` belong to every presentation, so to
+and draws it itself), and not `layer3d` (two pages share no depth). `mcp` is not built on the web
+yet. `surface.resize` and `surface.shown` belong to every presentation, so to
 `core`.
 
 ## Document

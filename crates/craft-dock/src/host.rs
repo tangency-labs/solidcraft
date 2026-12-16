@@ -410,7 +410,8 @@ impl Host {
     /// Show part `role` on its own ([`HostSession::place_part`]): from its next frame on the guest
     /// draws it into its own textures ([`Host::frame_of`]) and no longer inside the panel.
     pub fn place_part(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32, room: Option<[f32; 4]>) {
-        self.session.place_part(role, width, height, pixels_per_point, room);
+        // Each part has textures of its own: where it lies in a page is the web's.
+        self.session.place_part(role, width, height, pixels_per_point, room, None);
         if self.session.is_placed(role) && !self.parts.iter().any(|part| part.role == role) {
             self.parts.push(PartFrames { role, frame: None, popups: None, popups_at: None });
         }

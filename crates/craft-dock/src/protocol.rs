@@ -88,7 +88,7 @@ pub const ALL: &[(&str, u32)] = &[
 /// what goes with it (`clipboard`, `fences`, `ime`: the browser does that work), and without
 /// `layer3d`: a page shares no depth with its host (docs/docking-protocol.md, "On the web").
 /// `mcp`, `surfaces` and `popups` are not built on the web yet.
-pub const WEB: &[(&str, u32)] = &[CORE, IFRAME, TOOL_SETS, DOCUMENT, COMMANDS, DESIGN, VIEW, LOOK, KEYS, crate::undock::UNDOCK];
+pub const WEB: &[(&str, u32)] = &[CORE, IFRAME, SURFACES, POPUPS, TOOL_SETS, DOCUMENT, COMMANDS, DESIGN, VIEW, LOOK, KEYS, crate::undock::UNDOCK];
 
 /// What a host in the browser requires of a guest: its own page in the host's `iframe`.
 pub const WEB_PRESENTATION: &[(&str, u32)] = &[IFRAME];
@@ -441,6 +441,11 @@ pub struct Resize {
     /// the panel's points; the whole panel when absent.
     #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
     pub clear: Option<[f32; 4]>,
+    /// Where the panel lies in the guest's page, `[x, y]` in points from the page's top-left (the
+    /// `iframe` presentation, whose one page holds the panel and every placed part); at the page's
+    /// corner when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 2]>,
 }
 
 /// `surface.shown`.
@@ -495,6 +500,11 @@ pub struct PartPlaced {
     /// points, from its top-left corner, around the part. The part alone when absent.
     #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
     pub room: Option<[f32; 4]>,
+    /// Where the part lies in the guest's page, `[x, y]` in points from the page's top-left (the
+    /// `iframe` presentation: the guest draws the part there in its page). Absent where each
+    /// surface has frames of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 2]>,
 }
 
 /// `part.removed`.
