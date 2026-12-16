@@ -274,10 +274,10 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (body index, facet). A mesh
+/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (distance, body index, facet). A mesh
 /// body has no exact faces, so its facets answer ([`super::mesh::nearest_facet`]); a B-rep body is
 /// never taken here, its faces are found exactly.
-fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
+fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(f64, usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
         let Some((f, d)) = super::mesh::nearest_facet(b, at) else { continue };
@@ -285,7 +285,7 @@ fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&soli
             best = Some((d, bi, f));
         }
     }
-    best.filter(|b| b.0 < 1.0).map(|b| (b.1, b.2))
+    best.filter(|b| b.0 < PICK_REACH)
 }
 
 #[cfg(test)]
@@ -373,13 +373,16 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if let Some((_, body, f)) = nearest {
+        // Imported mesh facets compete on distance; B-rep distances and radii stay exact.
+        let mesh = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh());
+        if let Some((_, bi, f)) = mesh.filter(|(d, _, _)| nearest.is_none_or(|(bd, _, _)| *d < bd)) {
+            let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
+            items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
+        } else if let Some((_, body, f)) = nearest {
             items.push((item, crate::kernel::face_min_radius(&body.body, f)?));
-            continue;
+        } else {
+            return Err(bad(cmd, "no face there"));
         }
-        let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
-        let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's

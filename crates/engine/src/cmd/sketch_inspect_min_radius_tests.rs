@@ -336,6 +336,54 @@ fn a_pick_reaches_a_millimetre_off_a_small_face() {
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-9), "{r}");
 }
 
+/// The mesh is picked on its cylinder wall at x = 2; the box starts at x = 2.5,
+/// so its nearest face is 0.5 mm away. At x = 2.5 the box wins instead. Its
+/// planar face has zero principal curvatures and therefore no finite radius.
+#[test]
+fn minimum_radius_compares_mesh_and_exact_face_distances() {
+    use solidcraft_doc::{Document, FeatureKind, MeshData};
+
+    let mut source = Session::default();
+    source.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    let mesh = source.model.state().bodies[0].mesh();
+    let positions = mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>();
+    let triangles = mesh.triangles.iter().flatten().copied().collect::<Vec<_>>();
+    let corner_normals = mesh
+        .triangles
+        .iter()
+        .flatten()
+        .flat_map(|i| {
+            let n = mesh.normals[*i as usize];
+            [n.x, n.y, n.z]
+        })
+        .collect::<Vec<_>>();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "radius-cylinder.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                corner_normals: corner_normals.into(),
+                fan_diagonals: Default::default(),
+                color: None,
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut s = Session::new(doc);
+    let pick = json!({"faces": [[2, 0, 2]]});
+    let mesh_only = s.execute("inspect.minimum_radius", &pick).unwrap();
+    assert!(mesh_only["min_radius"].as_f64().is_some(), "{mesh_only}");
+    s.execute("solid.box", &json!({"corner": [2.5, -1, 1], "length": 1, "width": 2, "height": 2})).unwrap();
+    let mixed = s.execute("inspect.minimum_radius", &pick).unwrap();
+    assert_eq!(mixed, mesh_only, "the nearer mesh keeps its reading");
+    let box_pick = s.execute("inspect.minimum_radius", &json!({"faces": [[2.5, 0, 2]]})).unwrap();
+    assert_eq!(box_pick["min_radius"], serde_json::Value::Null, "{box_pick}");
+}
+
 /// Triangles read and time taken before and after on a mesh, after checking the results agree.
 fn bench_row(name: &str, m: &Mesh) {
     OLD_TRIANGLES_READ.with(|n| n.set(0));
