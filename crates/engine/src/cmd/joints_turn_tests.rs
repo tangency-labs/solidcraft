@@ -186,3 +186,74 @@ fn probe_33792_drive_with_threads() {
         }
     }
 }
+
+/// Probe for #33792: features authored in the root part on bodies of other parts.
+#[test]
+#[ignore = "probe"]
+fn probe_33792_root_features() {
+    use std::sync::Arc;
+    // (label, cut first, cut hits the moving part)
+    for (label, cut_first, cut_moving) in [("threads then cut", false, true), ("cut then threads", true, true), ("cut of static part then threads", true, false)] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "BaseBox"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Arm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "ArmBox"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Fix"}));
+        for i in 0..6 {
+            run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [200.0 + 30.0 * i as f64, 0, 0], "body_name": format!("S{i}")}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "revolute", "flip": true, "name": "J", "a": {"occurrence": "Base", "point": [10, 10, 10], "z": [0, 0, 1]}, "b": {"occurrence": "Arm", "point": [10, 10, 10], "z": [0, 0, 1]}}),
+        );
+        let target = if cut_moving { "ArmBox" } else { "BaseBox" };
+        let cut = |s: &mut Session, z: f64| {
+            run(s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [5, 5, z], "operation": "cut", "targets": [target]}));
+        };
+        let threads = |s: &mut Session| {
+            for i in 0..6 {
+                let r = s.execute(
+                    "solid.thread",
+                    &json!({"faces": [{"body": format!("S{i}"), "point": [204.0 + 30.0 * i as f64, 0, 5]}], "designation": "M8", "modeled": true}),
+                );
+                if let Err(e) = r {
+                    eprintln!("PROBE thread failed {e}");
+                }
+            }
+        };
+        if cut_first {
+            cut(&mut s, 12.0);
+            threads(&mut s);
+        } else {
+            threads(&mut s);
+            cut(&mut s, 12.0);
+        }
+        let errs = s.model.results.iter().filter(|r| r.error.is_some()).count();
+        for step in 0..3 {
+            let before: Vec<_> = s.model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
+            let t = std::time::Instant::now();
+            run(&mut s, "joint.drive", json!({"joint": "J", "value": 10.0 * (step + 1) as f64}));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let ran: Vec<String> = s
+                .model
+                .results
+                .iter()
+                .zip(&before)
+                .filter(|(r, (id, p))| r.id != *id || Arc::as_ptr(&r.state) != *p)
+                .map(|(r, _)| s.doc.feature(r.id).map(|f| format!("{}", format!("{:?}", f.kind).split([' ', '{']).next().unwrap_or(""))).unwrap_or_default())
+                .collect();
+            eprintln!(
+                "PROBE root {label} step {step}: {ms:.0} ms errs {errs} features {} recomputed {} restored {} changed {:?}",
+                s.model.results.len(),
+                s.model.last_recomputed,
+                s.model.last_restored,
+                ran
+            );
+        }
+    }
+}
