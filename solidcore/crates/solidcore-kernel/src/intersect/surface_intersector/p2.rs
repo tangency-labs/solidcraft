@@ -1077,6 +1077,7 @@ impl SurfaceIntersector<'_> {
         // for every point to flush: each point after the first ends a segment that
         // starts at the point before it
         let mut prev = first;
+        let replaced_start = std::cell::OnceCell::new();
         let mut rest = pnts.iter();
         rest.next();
         while let Some(mut curr) = rest.next() {
@@ -1124,16 +1125,26 @@ impl SurfaceIntersector<'_> {
             // begins with its start, the point before the step across the line and the
             // departing point (a corner). The span from the start to the point before the
             // step is a very short start segment, which the test of the curve's control
-            // points refuses ("Bad Repeated CPts"): leave it out, as the end segment is
-            // merged above, and go on from the departing point. The curve still starts at
-            // the trace's start
+            // points refuses ("Bad Repeated CPts"). It is left out when the span that
+            // replaces it, from the trace's start with the tangents of the departing point
+            // to the point after it, passes the trace's accuracy test as the end merge
+            // above requires, and is that span: the curve still starts at the trace's start
             if knots.len() == 1 && !curr.corner {
                 if let [departure, after, ..] = rest.as_slice() {
                     let t_delta = curr.curve_parameter - prev.curve_parameter;
                     let t_delta_next = after.curve_parameter - departure.curve_parameter;
-                    if departure.corner && t_delta / t_delta_next < 0.1 {
-                        if let Some(departure) = rest.next() {
-                            curr = departure;
+                    if departure.corner && !after.corner && t_delta / t_delta_next < 0.1 {
+                        let mut from = (*departure).clone();
+                        from.curve_parameter = prev.curve_parameter;
+                        *from.crv_pos_mut() = prev.crv_pos();
+                        for srf in [SrfIndex::First, SrfIndex::Second] {
+                            *from.uv_pos_mut(srf) = prev.uv_pos(srf);
+                        }
+                        if self.span_keeps_accuracy(k, &from, after)? {
+                            prev = replaced_start.get_or_init(|| from);
+                            curr = after;
+                            rest.next();
+                            rest.next();
                         }
                     }
                 }
