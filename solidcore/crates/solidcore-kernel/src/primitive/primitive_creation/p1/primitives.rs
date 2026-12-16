@@ -1603,11 +1603,6 @@ impl PrimitiveCreation {
             // A single full-circle sweep into an empty B-rep makes the same convex right cylinder
             // as `create_cylinder`, so `stitch_solid` can orient its shell without a closing ray.
             let was_empty = cap_ends && curves.len() == 1 && is_empty(brep);
-            let faces_before: Vec<FaceId> = if cap_ends {
-                Vec::new()
-            } else {
-                brep.face_list().to_vec()
-            };
             let mut single_cylinder: Option<FaceId> = None;
             for curve in &curves {
                 let interval = match curve.kind() {
@@ -1766,22 +1761,8 @@ impl PrimitiveCreation {
                     stitch_exact_sweep(k, brep)?;
                 }
             } else {
-                let wall_faces: Vec<FaceId> = brep
-                    .face_list()
-                    .iter()
-                    .copied()
-                    .filter(|f| !faces_before.contains(f))
-                    .collect();
                 // the profile's two copies stay open: the walls are a sheet
                 stitch_open(k, brep)?;
-                // A sheet sweep must not silently drop a profile leg that collapsed to a
-                // zero-area sliver along the sweep direction (#33633).
-                if wall_faces.iter().any(|&f| brep.face(f).is_err()) {
-                    return Err(SolidError::sweep(
-                        "primitive::create_linear_sweep",
-                        SweepFailure::CurveTangentToSweep,
-                    ));
-                }
             }
             brep.set_editing_enabled(false);
             Ok(())
