@@ -279,3 +279,36 @@ fn counterbores_and_countersinks_are_measured_at_their_widest() {
     let r = run(&mut t, "inspect.fastener_checks", json!({}));
     assert!((f(&rows(&r, "fasteners")[0]["edge_distance_mm"]) - 2.0).abs() < 1e-6, "{r}");
 }
+
+/// A mesh body inside a fastener tool's space cannot be intersected, so clearance is unknown
+/// (`clear: null`), the reason names the unchecked body, and opt-in placement checks warn.
+#[test]
+fn mesh_body_in_tool_path_sets_clear_to_none_and_warns_when_requested() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-fastener-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mesh_path = dir.join("Obstacle.stl");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [37.0, 12.0, 20.0], "body_name": "Obstacle"}));
+    run(&mut part, "file.export", json!({"path": mesh_path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let rims = plate(&mut s);
+    run(&mut s, "file.insert_mesh", json!({"path": mesh_path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let placed =
+        run(&mut s, "parts.fastener", json!({"family": "hex_bolt", "size": "M6", "length": 16, "at": rims[1], "check_tool_clearance": true}));
+    let check = &placed["checks"][0];
+    let tool = &check["tool"];
+    assert_eq!(tool["clear"], Value::Null, "unchecked mesh body must not report clear=true: {placed}");
+    assert!(tool.get("clear").is_none() && tool.get("blocked").is_none(), "{placed}");
+    assert_eq!(rows(tool, "unchecked").len(), 1, "{placed}");
+    assert!(tool["reason"].as_str().is_some_and(|w| w.contains("could not be fully checked")), "{placed}");
+    let warns: Vec<&str> = placed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(warns.iter().any(|w| w.contains("tool clearance not checked: ")), "{placed}");
+
+    let inspect = run(&mut s, "inspect.fastener_checks", json!({"check_tool_clearance": true}));
+    assert_eq!(inspect["violations"], json!(0), "unchecked tool clearance is not a violation: {inspect}");
+    assert_eq!(rows(&inspect, "fasteners")[0]["tool"]["clear"], Value::Null, "{inspect}");
+}

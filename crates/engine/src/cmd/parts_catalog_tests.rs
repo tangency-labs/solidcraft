@@ -223,3 +223,20 @@ fn without_them_nothing_is_written() {
         assert!(!keys.iter().any(|k| *k == key), "{out}");
     }
 }
+
+#[test]
+fn resize_with_equivalent_size_spelling_keeps_catalog_number() {
+    let mut s = Session::default();
+    let out = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 30, "catalog_part_number": "BOLT-M8-30"}));
+    let comp = id_of(&out);
+    if let Some(part) = s.doc_mut().parts.get_mut(&comp) {
+        part.size = "m8".into();
+    }
+    let resized = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8", "length": 30}));
+    assert!(resized.get("param_warnings").is_none(), "{resized}");
+    assert_eq!(component(&s, comp).properties.get("catalog_part_number").map(String::as_str), Some("BOLT-M8-30"));
+
+    let changed = run(&mut s, "parts.resize", json!({"component": comp, "size": "M10", "length": 30}));
+    assert!(changed["param_warnings"].as_array().is_some_and(|w| !w.is_empty()), "{changed}");
+    assert!(!component(&s, comp).properties.contains_key("catalog_part_number"));
+}

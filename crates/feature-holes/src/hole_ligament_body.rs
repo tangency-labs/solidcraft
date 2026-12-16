@@ -60,6 +60,10 @@ impl HoleBody for Reader<'_> {
     fn is_outside(&self, at: [f64; 3]) -> bool {
         self.0.classify_point(Vec3::from(at)).map_or(true, |class| matches!(class, PointClass::Outside))
     }
+
+    fn tolerance(&self) -> f64 {
+        self.0.tolerance()
+    }
 }
 
 /// The hole of `body` about the line through `origin` along the unit `axis` whose nearest end lies

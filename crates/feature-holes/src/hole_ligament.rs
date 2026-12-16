@@ -159,6 +159,12 @@ pub trait HoleBody {
 
     /// Whether `at` is outside the body; `true` when that cannot be told.
     fn is_outside(&self, at: [f64; 3]) -> bool;
+
+    /// How far apart two points of the body may be and still be one, in mm: a point this near a
+    /// face may read as on it, not outside.
+    fn tolerance(&self) -> f64 {
+        0.0
+    }
 }
 
 /// A hole in a body, and the wall around it.

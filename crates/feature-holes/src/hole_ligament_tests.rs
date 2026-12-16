@@ -259,3 +259,83 @@ fn coaxial_needs_both_the_direction_and_the_line_and_behind_is_the_tools_way() {
     assert!(behind(o, z, [0.0, 0.0, 10.0005], 1e-3));
     assert!(!behind(o, z, [0.0, 0.0, 11.0], 1e-3));
 }
+
+#[test]
+fn out_of_tolerance_face_past_max_named_is_not_misidentified() {
+    use super::MAX_NAMED;
+
+    let far = Face { foot: Some(Near { distance: 50.0, from: [99.0, 15.0, 5.0], to: [99.0, 15.0, 5.0] }), ..Face::default() };
+    let mut faces = vec![bore(8.0, 3.2, 0.0, 10.0, true)];
+    faces.resize(MAX_NAMED + 1, far);
+    faces.push(end_wall(4.8));
+    let body = Table { faces, outside: outside_plate };
+    let near = ask(&body, 8.0, 100.0).expect("a hole").nearest.expect("a wall");
+    assert!((near.distance - 4.8).abs() < 1e-9, "{near:?}");
+    assert_eq!(near.face, None, "far candidate inside MAX_NAMED must not be named as owning near.to");
+}
+
+#[test]
+fn narrow_neighbor_bore_on_large_plate_is_kept() {
+    // On a 10 m plate (size = 10_000), a 0.5 mm wide neighboring bore 0.8 mm away must not be
+    // stepped over by a size-scaled probe into the solid material beyond x = 44.5.
+    fn outside_narrow_bore(p: [f64; 3]) -> bool {
+        (p[0] > 44.0 && p[0] < 44.5) || p[0] < 0.0 || p[0] > 10_000.0 || !(0.0..=30.0).contains(&p[1]) || !(0.0..=10.0).contains(&p[2])
+    }
+    let neighbor = Face {
+        foot: Some(Near { distance: 0.8, from: [43.2, 15.0, 5.0], to: [44.0, 15.0, 5.0] }),
+        outward: Some([1.0, 0.0, 0.0]),
+        ..Face::default()
+    };
+    let side = Face {
+        foot: Some(Near { distance: 11.8, from: [40.0, 18.2, 5.0], to: [40.0, 30.0, 5.0] }),
+        outward: Some([0.0, 1.0, 0.0]),
+        ..Face::default()
+    };
+    let body = Table { faces: vec![bore(40.0, 3.2, 0.0, 10.0, true), neighbor, side], outside: outside_narrow_bore };
+    let hole = hole_ligament(&body, 10_000.0, [40.0, 15.0, 10.0], [0.0, 0.0, 1.0], 2.0, 100.0).unwrap().expect("a hole");
+    let near = hole.nearest.expect("a wall");
+    assert!((near.distance - 0.8).abs() < 1e-9 && near.face == Some(1), "must keep 0.8 mm bore instead of dropping it: {hole:?}");
+}
+
+#[test]
+fn wide_body_tolerance_steps_probe_past_boundary_zone() {
+    struct WideBody<'a>(&'a Table, f64);
+    impl HoleBody for WideBody<'_> {
+        type Error = ();
+        fn face_count(&self) -> usize {
+            self.0.face_count()
+        }
+        fn piece(&self, face: usize) -> Option<Piece> {
+            self.0.piece(face)
+        }
+        fn plane_normal(&self, face: usize) -> Option<[f64; 3]> {
+            self.0.plane_normal(face)
+        }
+        fn closest(&self, hole: &[usize], others: &[usize]) -> Result<Option<Near>, ()> {
+            self.0.closest(hole, others)
+        }
+        fn distance_to_face(&self, at: [f64; 3], face: usize) -> Option<f64> {
+            self.0.distance_to_face(at, face)
+        }
+        fn outward(&self, face: usize, at: [f64; 3]) -> Option<[f64; 3]> {
+            self.0.outward(face, at)
+        }
+        fn is_outside(&self, at: [f64; 3]) -> bool {
+            self.0.is_outside(at)
+        }
+        fn tolerance(&self) -> f64 {
+            self.1
+        }
+    }
+    // Simulate a wide STEP uncertainty (zone = 0.05 mm at x = 0): points within 0.05 mm of the
+    // outer wall classify as "on the boundary" (`is_outside == false`), so a <= 0.01 mm probe
+    // would stay inside the zone and falsely drop the true end wall.
+    fn outside_past_zone(p: [f64; 3]) -> bool {
+        p[0] < -0.05 || p[0] > 60.0 || !(0.0..=30.0).contains(&p[1]) || !(0.0..=10.0).contains(&p[2])
+    }
+    let table = Table { faces: vec![bore(8.0, 3.2, 0.0, 10.0, true), end_wall(4.8)], outside: outside_past_zone };
+    let body = WideBody(&table, 0.05);
+    let hole = hole_ligament(&body, 60.0, [8.0, 15.0, 10.0], [0.0, 0.0, 1.0], 2.0, 100.0).unwrap().expect("a hole");
+    let near = hole.nearest.expect("wide body tolerance must step probe past boundary zone");
+    assert!((near.distance - 4.8).abs() < 1e-9 && near.face == Some(1), "{hole:?}");
+}

@@ -403,3 +403,61 @@ fn a_trajectory_out_of_range_in_time_is_refused() {
     assert!(message.contains("below 1e9 seconds"), "{message}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A quoted field of a CSV file keeps its line breaks (CR, LF or both): they end no row.
+#[test]
+fn a_quoted_field_keeps_its_line_breaks() {
+    let mut s = door();
+    let dir = folder("quoted");
+    let path = file(&dir, "quoted.csv", "time,note,a\n0,\"line1\nline2\",0\n0.5,\"cr\r\nlf\",30\n");
+    let r = run(&mut s, json!({"name": "Quoted", "file": path, "columns": {"a": "Hinge"}}));
+    assert_eq!(r["steps"].as_u64(), Some(1), "{r}");
+    assert_points(&points(&mut s, "Quoted", 0), &[[0.0, 0.0], [1.0, 30.0]]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An imported angle is held to ±1e9 in degrees, as `motion.list` shows it and `motion.study` takes it.
+#[test]
+fn an_imported_angle_is_held_to_the_range_in_degrees() {
+    let mut s = door();
+    let dir = folder("degrees");
+    for (value, unit) in [("2000000000", "deg"), ("100000000", "rad")] {
+        let path = file(&dir, &format!("{unit}.csv"), &format!("time,a\n0,0\n1,{value}\n"));
+        let message = refused(&mut s, json!({"file": path, "columns": {"a": "Hinge"}, "units": {"a": unit}}));
+        assert!(message.contains("within ±1e9"), "{message}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 0.04 s at 10 Hz is 0.4 of a step, which an import rounds up to 1: the study takes back the three
+/// numbers it reports, and still refuses another step count.
+#[test]
+fn a_study_takes_back_an_import_shorter_than_half_a_step() {
+    let mut s = door();
+    let dir = folder("half-step");
+    let path = file(&dir, "tiny.csv", "time,a\n0,0\n0.04,20\n");
+    let r = run(&mut s, json!({"name": "Tiny", "file": path, "columns": {"a": "Hinge"}, "sample_rate_hz": 10}));
+    assert_eq!(r["steps"].as_u64(), Some(1), "{r}");
+    let timing = |steps: u32| json!({"study": r["study"], "duration_s": 0.04, "sample_rate_hz": 10, "steps": steps});
+    assert_eq!(run(&mut s, timing(1))["steps"].as_u64(), Some(1));
+    assert!(refused(&mut s, timing(5)).contains("1…100000"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A rate so low that a step takes no finite time (1 / 1e-320 overflows) is refused when it is given,
+/// plotted or opened.
+#[test]
+fn a_rate_whose_step_takes_no_finite_time_is_refused() {
+    let mut s = door();
+    let key = json!([{"joint": "Hinge", "points": [[0, 0], [4, 40]]}]);
+    run(&mut s, json!({"name": "Slow", "sample_rate_hz": 10, "steps": 4, "keys": key}));
+    let given = s.execute("motion.study", &json!({"study": "Slow", "sample_rate_hz": 1e-320})).err().map(|e| e.to_string());
+    s.doc_mut().assembly.studies.iter_mut().find(|m| m.name == "Slow").unwrap().sample_rate_hz = Some(1e-320);
+    let plotted = s.execute("motion.plot", &json!({"study": "Slow", "joints": ["Hinge"]})).err().map(|e| e.to_string());
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).err().map(|e| e.to_string());
+    let says = |message: &Option<String>, why: &str| message.as_ref().is_some_and(|m| m.contains(why));
+    assert!(
+        says(&given, "above 0") && says(&plotted, "finite range") && says(&opened, "invalid duration or sample rate"),
+        "given: {given:?}, plotted: {plotted:?}, opened: {opened:?}"
+    );
+}
