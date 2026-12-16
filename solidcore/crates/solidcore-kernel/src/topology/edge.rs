@@ -2001,6 +2001,38 @@ pub fn is_seam_of_surface(
     Ok(false)
 }
 
+/// Whether `e` joins the face `f` to the face `g` across a seam of one surface: the
+/// first edge use on each lies on it with UV trim midpoints that differ (the test of
+/// [`is_seam_of_surface`], without its closed-surface and shared-surface gates, which the
+/// caller has settled).
+///
+/// # Errors
+///
+/// Those of the edge-use evaluation.
+pub fn joins_faces_across_a_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    f: FaceId,
+    g: FaceId,
+) -> Result<bool> {
+    let mut uses = Vec::new();
+    for face in [f, g] {
+        for eu in edgeuses(b, e, None, None)? {
+            if eu1::face(b, eu)? == Some(face) {
+                uses.push(eu);
+                break;
+            }
+        }
+    }
+    let [a, c] = uses.as_slice() else {
+        return Ok(false);
+    };
+    let uv1 = normalized_evaluate_uv(k, b, *a, 0.5)?;
+    let uv2 = normalized_evaluate_uv(k, b, *c, 0.5)?;
+    Ok(uv1.distance(uv2) > EFF_ZERO_SQ)
+}
+
 /// The result of [`is_topological`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Topological {

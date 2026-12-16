@@ -42,6 +42,7 @@ use solidcore::offset::thin_features::shell_brep;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
+use solidcore::surface::implicit::{AnalyticSupport, Implicit};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
@@ -470,6 +471,59 @@ fn faces_of(b: &Brep, order: &Order, faces: &[usize]) -> Result<Vec<FaceId>> {
             return Err(Error::Argument);
         }
         out.push(f);
+    }
+    Ok(out)
+}
+
+/// The faces of `picked` with the faces joined to them across a seam: the kernel keeps a
+/// closed wall whose seam falls inside the part that remains (a hole cut by another hole) as
+/// two faces, and the wall a person picks is the one round wall. Two faces join only on exact
+/// grounds: they share an edge, hold the same stored surface (every parameter equal), and the
+/// edge's two uses meet the surface at different points of its parameter space, as the two
+/// sides of its seam do ([`solidcore::topology::edge::is_seam_of_surface`]'s test). Two faces
+/// of one surface across a real edge stay two. Picked faces first, in order, then those
+/// joined, each once.
+///
+/// # Errors
+/// The kernel's, from its topology and parameter queries.
+fn with_seam_siblings(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[FaceId],
+) -> solidcore::Result<Vec<FaceId>> {
+    use solidcore::topology::edge as edge_q;
+    let mut out = picked.to_vec();
+    let mut next = 0;
+    while let Some(&f) = out.get(next) {
+        next += 1;
+        for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+            let faces = edge_q::faces(b, e, None)?;
+            let [x, y] = faces.as_slice() else {
+                continue;
+            };
+            let g = if *x == f { *y } else { *x };
+            if g == f || out.contains(&g) || (*x != f && *y != f) {
+                continue;
+            }
+            let same = {
+                let form = |face: FaceId| -> solidcore::Result<Option<Implicit>> {
+                    Ok(b.face(face)?
+                        .surface
+                        .as_ref()
+                        .and_then(AnalyticSupport::of)
+                        .map(|a| a.implicit()))
+                };
+                let (sf, sg) = (form(f)?, form(g)?);
+                sf.is_some() && sf == sg
+            };
+            if !same {
+                continue;
+            }
+            // the kernel's seam test: the edge joins the surface to itself
+            if edge_q::joins_faces_across_a_seam(k, b, e, f, g)? {
+                out.push(g);
+            }
+        }
     }
     Ok(out)
 }
@@ -1309,6 +1363,8 @@ pub fn draft_with(
             return Ok(Err(Error::Argument));
         }
         complete_uv_trims(k, b)?;
+        // (a wall the kernel holds as two faces at its seam is one wall to draft)
+        let picked = with_seam_siblings(k, b, &picked)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {

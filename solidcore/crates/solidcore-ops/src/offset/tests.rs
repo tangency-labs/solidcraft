@@ -10969,6 +10969,7 @@ mod drafts {
     /// (2 d R), b = (d^2 + r^2 - R^2) / (2 d r) and D = (-d + R + r)(d + R - r)(d - R + r)
     /// (d + R + r), so V = 18000 - the integral of pi (R^2 + r^2) - I over z in 0..5 (composite
     /// Simpson, the integrand smooth, so far inside the test's 1e-6).
+    #[allow(clippy::disallowed_methods)] // the hand-derived oracle, not ops geometry
     fn plate_with_a_drafted_overlapping_hole_volume(d: f64, t: f64) -> f64 {
         let r = 3.0_f64;
         let removed = |z: f64| {
@@ -10976,7 +10977,7 @@ mod drafts {
             let a = (d * d + big * big - r * r) / (2.0 * d * big);
             let b = (d * d + r * r - big * big) / (2.0 * d * r);
             let disc = (-d + big + r) * (d + big - r) * (d - big + r) * (d + big + r);
-            let both = big * big * a.acos() + r * r * b.acos() - disc.sqrt() / 2.0;
+            let both = big * big * det::acos(a) + r * r * det::acos(b) - det::sqrt(disc) / 2.0;
             PI * (big * big + r * r) - both
         };
         let n = 200;
@@ -10988,14 +10989,10 @@ mod drafts {
         18000.0 - sum * h / 3.0
     }
 
-    /// Draft is refused on a valid wall: the second of two Ø6 through-holes 3 apart in a
-    /// 60 x 60 x 5 plate (so the holes overlap) drafted 3 degrees, hinge on the plate's foot,
-    /// refused "how far its neighbours extend to meet it has no certified bound". The wall is
-    /// an ordinary bounded solid (the circles cross at two points throughout the 5): the body
-    /// built is the plate less the holes, the second hole widening with height.
-    #[test]
-    fn a_hole_wall_overlapped_by_another_hole_drafts_to_its_closed_form() {
-        all_fixes();
+    /// A 60 x 60 x 5 plate with two through holes of radius 3, their axes 3 apart (x = 15 and
+    /// x = 18, y = 30). The second hole's wall is the arc the first leaves, with the second's
+    /// seam inside it: the kernel holds it as two faces, one each side of the seam.
+    fn plate_with_two_overlapping_holes() -> crate::Body {
         let mut b = make_box([0.0; 3], [60.0, 60.0, 5.0]).unwrap();
         for x in [15.0, 18.0] {
             let hole = make_cylinder([x, 30.0, -1.0], 3.0, 7.0).unwrap();
@@ -11003,9 +11000,73 @@ mod drafts {
                 .unwrap()
                 .unwrap();
         }
+        b
+    }
+
+    /// The wall the kernel holds as two faces at its seam is one wall: picking one half, the
+    /// other half or both gives the same body.
+    #[test]
+    fn a_seam_split_hole_wall_drafts_whole_from_either_half_or_both() {
+        all_fixes();
+        let mut volumes = Vec::new();
+        for pick in [[7usize].as_slice(), &[8], &[7, 8]] {
+            let b = plate_with_two_overlapping_holes();
+            let o = order(&b);
+            draft(&b, &o, pick, [0.0; 3], Z, Z, THREE).unwrap();
+            assert!(b.is_manifold_solid().unwrap());
+            volumes.push(volume(&b));
+        }
+        assert!(rel(volumes[0], volumes[2]) < 1e-12, "{volumes:?}");
+        assert!(rel(volumes[1], volumes[2]) < 1e-12, "{volumes:?}");
+    }
+
+    /// Two arcs of one hole wall a slot separates are two walls: drafting one leaves the other
+    /// a cylinder (refused or built, never joined across the slot).
+    #[test]
+    fn a_hole_wall_split_by_a_slot_drafts_only_the_picked_arc() {
+        all_fixes();
+        let mut b = make_box([0.0; 3], [60.0, 60.0, 5.0]).unwrap();
+        let hole = make_cylinder([30.0, 30.0, -1.0], 3.0, 7.0).unwrap();
+        b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let slot = make_box([20.0, 29.0, -1.0], [20.0, 2.0, 7.0]).unwrap();
+        b = crate::boolean::boolean(b, slot, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let o = order(&b);
+        let north = face(&b, &o, |bx| {
+            bx.min().x > 26.0 && bx.max().x < 34.0 && bx.max().y > 32.5 && bx.min().y > 30.5
+        });
+        let drafted = draft(&b, &o, &[north], [0.0; 3], Z, Z, THREE);
+        if drafted.is_ok() {
+            assert!(b.is_manifold_solid().unwrap());
+            // at z = 2.5 the picked arc leans out to y = 33.131, the other stays at y = 27
+            for (point, wanted) in [
+                ([30.0, 33.08, 2.5], crate::PointClass::Outside),
+                ([30.0, 33.18, 2.5], crate::PointClass::Inside),
+                ([30.0, 26.95, 2.5], crate::PointClass::Inside),
+                ([30.0, 27.05, 2.5], crate::PointClass::Outside),
+            ] {
+                assert_eq!(b.classify_point(point).unwrap(), wanted, "{point:?}");
+            }
+        }
+    }
+
+    /// Draft is refused on a valid wall: the second of two Ø6 through-holes 3 apart in a
+    /// 60 x 60 x 5 plate (so the holes overlap) drafted 3 degrees, hinge on the plate's foot,
+    /// refused "how far its neighbours extend to meet it has no certified bound". The wall is
+    /// an ordinary bounded solid (the circles cross at two points throughout the 5): the body
+    /// built is the plate less the holes, the second hole widening with height. The kernel holds
+    /// that wall as two faces at its seam; the north half is picked, and the whole wall drafts.
+    #[test]
+    fn a_hole_wall_overlapped_by_another_hole_drafts_to_its_closed_form() {
+        all_fixes();
+        let b = plate_with_two_overlapping_holes();
+        let o = order(&b);
+        // the north half of the second hole's wall, split from the south half at its seam
         let wall = face(&b, &o, |bx| {
-            bx.min().x > 15.0 && bx.max().x > 20.0 && bx.max().x < 22.0 && bx.max().z > bx.min().z
+            bx.min().x > 15.0 && bx.max().x > 20.0 && bx.max().x < 22.0 && bx.min().y > 29.5
         });
         draft(&b, &o, &[wall], [0.0; 3], Z, Z, THREE).unwrap();
         assert!(b.is_manifold_solid().unwrap());
