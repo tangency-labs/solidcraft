@@ -335,7 +335,8 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    CylinderFace, EdgeCircle, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    end_opening,
     cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
     material_in_ring, split_piece_sides,
 };
