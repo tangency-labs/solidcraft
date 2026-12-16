@@ -1168,6 +1168,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
         // Offset Curve's deviation from the true offset (#22414): what the command measured.
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
+        // The turns and pitch the helix made, which its end angle can round.
+        let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
         app.command_completed(&id, Ok(reply))?;
         if let Some(why) = stop.or(offset) {
             app.set_status(why, false);
@@ -8243,6 +8245,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
+        (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (

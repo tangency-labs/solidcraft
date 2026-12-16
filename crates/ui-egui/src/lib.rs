@@ -92,6 +92,7 @@ pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
+pub mod dialogs_helix;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
