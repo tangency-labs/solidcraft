@@ -220,7 +220,13 @@ fn icon_button_with_id(
     let t = Tokens::get();
     let response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
-        response.request_focus();
+        // The click is the action. Holding the keyboard on the icon made the next
+        // shortcut look like typing, so Isolate did nothing after Select (#33830).
+        ui.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
     }
     if response.hovered() && presentation != IconPresentation::Bare {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);

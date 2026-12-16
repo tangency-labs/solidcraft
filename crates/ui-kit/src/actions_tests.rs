@@ -101,6 +101,31 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
     assert_eq!(action, Action::None);
 }
 
+/// #33830: a click on a row icon does the action and leaves the keyboard free, so the
+/// next shortcut is not swallowed as typing.
+#[test]
+fn clicking_an_icon_button_leaves_the_keyboard_free() {
+    let ctx = crate::test_support::context();
+    let mut text = "note".to_string();
+    let clicked = std::cell::Cell::new(false);
+    let rect = egui::Rect::from_min_size(egui::pos2(240.0, 80.0), egui::vec2(24.0, 24.0));
+    frame(&ctx, vec![], |ui| {
+        ui.text_edit_singleline(&mut text).request_focus();
+        quiet_icon_button_at(ui, rect, "select", "Select");
+    });
+    assert!(ctx.memory(|memory| memory.focused().is_some()), "the text box starts with the keyboard");
+    frame(&ctx, pointer(rect.center(), true), |ui| {
+        ui.text_edit_singleline(&mut text);
+        quiet_icon_button_at(ui, rect, "select", "Select");
+    });
+    frame(&ctx, pointer(rect.center(), false), |ui| {
+        ui.text_edit_singleline(&mut text);
+        clicked.set(quiet_icon_button_at(ui, rect, "select", "Select").clicked());
+    });
+    assert!(clicked.get(), "the icon still clicks");
+    assert!(ctx.memory(|memory| memory.focused().is_none()), "the icon does not keep the keyboard");
+}
+
 #[test]
 fn enabled_buttons_show_the_pointing_hand_and_disabled_ones_do_not() {
     for (enabled, expected) in [(true, egui::CursorIcon::PointingHand), (false, egui::CursorIcon::Default)] {
