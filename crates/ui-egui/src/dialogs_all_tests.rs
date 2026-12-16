@@ -6551,7 +6551,6 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
 mod fillet_groups {
     use super::*;
     use crate::dialogs_fillet_groups as groups;
-    use solidcraft_engine::doc::FeatureKind;
 
     const TOP_FRONT: [f64; 3] = [20.0, 0.0, 20.0];
     const TOP_BACK: [f64; 3] = [20.0, 30.0, 20.0];
