@@ -1980,11 +1980,13 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
 
 /// What panel `panel`'s outline, placed by `place`, leaves out under a bend whose zone spans `span`
 /// along the joint, carried into the zone by the bend's `map` (see [`Zone::cuts`]): the `b`
-/// panel's when `on_b`. Each hole of the panel that reaches past its tangent line toward the sharp,
-/// and each notch its outline makes in from the sharp (see [`notches`]), laid out as the bend lays
-/// the panel's surface out (see [`laid_under`]). A loop that lies along the joint clear of the
-/// span reaches no zone. Refused ([`JointRefusal::CutFit`]) where no cubic pieces are proved to
-/// follow one's image.
+/// panel's when `on_b`. Each hole of the panel that reaches past its tangent line toward the sharp
+/// and stays on the panel's side of the sharp, and each notch its outline makes in from the sharp
+/// (see [`notches`]), laid out as the bend lays the panel's surface out (see [`laid_under`]). A
+/// hole that reaches past the sharp lies past the panel's edge along the bend, where the other
+/// panel's outline speaks for the zone: a tongue bends from a hole's edge and is laid out in the
+/// hole (#11903). A loop that lies along the joint clear of the span reaches no zone. Refused
+/// ([`JointRefusal::CutFit`]) where no cubic pieces are proved to follow one's image.
 fn under(
     sheet: &Sheet,
     panel: usize,
@@ -2008,7 +2010,13 @@ fn under(
         let hi = pts.iter().map(along).fold(f64::NEG_INFINITY, f64::max);
         pts.iter().any(|q| into(q) > EDGE_TOL) && hi > span.0 + EDGE_TOL && lo < span.1 - EDGE_TOL
     };
-    let mut gaps: Vec<Vec<Seg2>> = p.region.holes.iter().map(placed).filter(|h| reaches(h)).collect();
+    // Past the sharp, as `notches` reads it.
+    let past = |l: &[Seg2]| {
+        l.iter()
+            .flat_map(|s| extremes(s, &[frame.toward_b]))
+            .any(|q| ((q - frame.origin).dot(frame.toward_b) - tangent) * way - map.setback > EDGE_TOL)
+    };
+    let mut gaps: Vec<Vec<Seg2>> = p.region.holes.iter().map(placed).filter(|h| reaches(h) && !past(h)).collect();
     let outline = placed(&p.region.outer.clone().ccw());
     gaps.extend(notches(&outline, frame, tangent + way * map.setback, way).into_iter().filter(|n| reaches(n)));
     gaps.iter()
