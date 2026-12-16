@@ -4610,6 +4610,30 @@ fn a_full_section_view_draws_the_bodies_cut_along_its_line() {
     assert!(body(&again).same(&body(&set)));
 }
 
+#[test]
+fn a_finite_section_depth_follows_the_cut_direction_in_model_units() {
+    let (mut s, _, cut) = drilled_with_tab();
+    let check = |s: &Session, min: f64, max: f64| {
+        let (set, hatches) = drawn_hatches(s, cut);
+        assert!(set.uncut.is_none());
+        assert_eq!(set.bodies.len(), 1);
+        let bounds = set.body(&set.bodies[0]).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds.min.x - min).abs() < 1e-6 && (bounds.max.x - max).abs() < 1e-6, "{bounds:?}");
+        assert_eq!(hatches.len(), 1);
+        assert!(!hatches[0].strokes.is_empty());
+    };
+    edit_view(&mut s, cut, json!({"depth_mm": 10.0}));
+    check(&s, 50.0, 60.0);
+    edit_view(&mut s, cut, json!({"scale": "1:4"}));
+    check(&s, 50.0, 60.0);
+    edit_view(&mut s, cut, json!({"line": cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "left")}));
+    check(&s, 40.0, 50.0);
+    edit_view(&mut s, cut, json!({"depth_mm": null}));
+    let view = saved(&s, cut);
+    let ViewKind::Section { line, .. } = view.kind else { panic!("not a section view") };
+    assert_eq!(line.depth_mm(), None);
+}
+
 /// A section's cut bodies never lend their geometry to another copy of the part, as the plane cuts
 /// each copy where it stands: with the line through the first of two cubes, each copy is a group of
 /// its own, while the parent's view still shares one copy's geometry between them.
@@ -5868,6 +5892,7 @@ fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
     let model = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
     let far = json!({"kind": "full", "points": [[0.0, 0.0], [1e12, 0.0]], "arrows": "right"});
     for (bad, says) in [
+        (json!({"parent": parent, "line": model.clone(), "excluded_occurrences": [[]]}), "nonempty path"),
         (json!({"parent": parent, "line": model, "line_mm": paper}), "not both"),
         (json!({"parent": parent}), "is needed"),
         (json!({"parent": parent, "line_mm": far}), SECTION),

@@ -32,8 +32,11 @@ const LEAST_MM: f64 = 0.5;
 const ARROW_MM: f64 = 6.0;
 
 /// What the tool has so far, kept while it is in hand.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Draft {
+    pub(crate) profiles_only: bool,
+    pub(crate) depth_mm: Option<f64>,
+    pub(crate) component_choices: Option<(u64, Vec<ComponentChoice>)>,
     /// The view picked, and the line's first point on the sheet.
     pub(crate) start: Option<(u64, Vec2)>,
     /// The line's last point on the sheet, once fixed.
@@ -45,6 +48,44 @@ pub(crate) struct Draft {
     pub(crate) parent: Option<u64>,
     /// Half chosen in the panel: the second click is the line's turn and the third its end.
     pub(crate) half: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ComponentChoice {
+    path: Vec<u64>,
+    label: String,
+    cut: bool,
+}
+
+fn components(app: &mut SolveApp, parent: u64) -> Option<Vec<ComponentChoice>> {
+    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(parent)})).ok()?;
+    let mut paths = std::collections::BTreeSet::new();
+    for body in read["bodies"].as_array()? {
+        if body["drawn"].as_bool() == Some(true) {
+            let path: Vec<u64> = serde_json::from_value(body["path"].clone()).ok()?;
+            paths.extend((1..=path.len()).map(|n| path[..n].to_vec()));
+        }
+    }
+    let mut choices: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let names: Vec<_> = (1..=path.len())
+                .map(|n| app.session.occurrence_placement(&path[..n]).map(|p| p.name).unwrap_or_else(|_| path[n - 1].to_string()))
+                .collect();
+            ComponentChoice { label: names.join(" / "), path, cut: true }
+        })
+        .collect();
+    let mut label_counts = std::collections::BTreeMap::new();
+    for choice in &choices {
+        *label_counts.entry(choice.label.clone()).or_insert(0usize) += 1;
+    }
+    for choice in &mut choices {
+        if label_counts.get(&choice.label).copied().unwrap_or_default() > 1 {
+            let occurrence = choice.path.last().copied().unwrap_or_default();
+            choice.label = format!("{} ({})", choice.label, ids::encode(occurrence));
+        }
+    }
+    Some(choices)
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -131,16 +172,17 @@ fn preview(painter: &egui::Painter, at: OnScreen, kind: SectionKind, points: &[V
 /// Starts the tool again when `sheet` isn't the one its clicks were on: clicks on one sheet never
 /// join clicks on another. The sheet page calls it every frame the tool is in hand.
 pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
-    let draft = app.drawing_workspace.section.unwrap_or_default();
-    if draft.sheet != Some(sheet) {
-        app.drawing_workspace.section = Some(Draft { sheet: Some(sheet), half: draft.half, ..Draft::default() });
+    if app.drawing_workspace.section.as_ref().and_then(|draft| draft.sheet) != Some(sheet) {
+        let old = app.drawing_workspace.section.take().unwrap_or_default();
+        app.drawing_workspace.section =
+            Some(Draft { sheet: Some(sheet), half: old.half, profiles_only: old.profiles_only, depth_mm: old.depth_mm, ..Draft::default() });
     }
 }
 
 /// The tool on the sheet, the pointer at `point`: its preview, and what a click does.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
     follow_sheet(app, sheet);
-    let mut draft = app.drawing_workspace.section.unwrap_or_default();
+    let mut draft = app.drawing_workspace.section.take().unwrap_or_default();
     match (draft.start, draft.end) {
         (None, _) => {
             if clicked {
@@ -170,7 +212,23 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             preview(painter, at, kind, &points, long_enough.then_some(arrows));
             if clicked && long_enough {
                 let kind_name = if draft.half { "half" } else { "full" };
-                match app.run("drawing.view.section", params(parent, kind_name, &points, arrows)) {
+                let mut request = params(parent, kind_name, &points, arrows);
+                if !draft.half && draft.profiles_only {
+                    request["profiles_only"] = json!(true);
+                }
+                if !draft.half
+                    && let Some(depth) = draft.depth_mm
+                {
+                    request["depth_mm"] = json!(depth);
+                }
+                if !draft.half
+                    && let Some((owner, choices)) = &draft.component_choices
+                {
+                    if *owner == parent {
+                        request["excluded_occurrences"] = json!(choices.iter().filter(|c| !c.cut).map(|c| &c.path).collect::<Vec<_>>());
+                    }
+                }
+                match app.run("drawing.view.section", request) {
                     Ok(_) => {
                         app.drawing_workspace.section = None;
                         super::close_panel(app);
@@ -180,7 +238,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     // only be refused again. The status names the tool, as the command's own does.
                     Err(error) => {
                         app.set_status(crate::friendly_error("drawing.view.section", &error), true);
-                        draft = Draft { sheet: draft.sheet, parent: draft.parent, half: draft.half, ..Draft::default() };
+                        draft.start = None;
+                        draft.end = None;
                     }
                 }
             }
@@ -191,7 +250,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 
 /// The right panel: what the next click does. True when it closes.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
-    let mut draft = app.drawing_workspace.section.unwrap_or_default();
+    let mut draft = app.drawing_workspace.section.take().unwrap_or_default();
+    if let Some(parent) = draft.start.map(|s| s.0).or(draft.parent) {
+        if draft.component_choices.as_ref().map(|(owner, _)| *owner) != Some(parent) {
+            draft.component_choices = components(app, parent).map(|choices| (parent, choices));
+        }
+    }
     let cancel = super::inset(ui, |ui| {
         let mut kind = usize::from(draft.half);
         let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
@@ -205,10 +269,47 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             (Some(_), Some(_), true) => "ui.drawing_section.step_half_end",
         };
         ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
+        if !draft.half {
+            if ui.radio(!draft.profiles_only && draft.depth_mm.is_none(), tr!("ui.drawing_section.full_depth")).clicked() {
+                draft.profiles_only = false;
+                draft.depth_mm = None;
+            }
+            if ui.radio(draft.depth_mm.is_some(), tr!("ui.drawing_section.finite_depth")).clicked() {
+                draft.profiles_only = false;
+                draft.depth_mm.get_or_insert(10.0);
+            }
+            if let Some(depth) = &mut draft.depth_mm {
+                ui.add(egui::DragValue::new(depth).range(0.000001..=1e12).speed(0.1).suffix(" mm"));
+            }
+            if ui.radio(draft.profiles_only, tr!("ui.drawing_section.profiles_only")).clicked() {
+                draft.profiles_only = true;
+                draft.depth_mm = None;
+            }
+            if let Some((_, choices)) = &mut draft.component_choices {
+                if !choices.is_empty() {
+                    ui.label(tr!("ui.drawing_section.components_to_cut"));
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        let mut excluded = Vec::<Vec<u64>>::new();
+                        for choice in choices {
+                            let inherited = excluded.iter().any(|path| choice.path.starts_with(path));
+                            let mut cut = !inherited && choice.cut;
+                            ui.push_id(&choice.path, |ui| {
+                                if ui.add_enabled(!inherited, egui::Checkbox::new(&mut cut, choice.label.as_str())).changed() {
+                                    choice.cut = cut;
+                                }
+                            });
+                            if !choice.cut {
+                                excluded.push(choice.path.clone());
+                            }
+                        }
+                    });
+                }
+            }
+        }
         ui.separator();
         ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
     });
-    app.drawing_workspace.section = if cancel { None } else { Some(draft) };
+    app.drawing_workspace.section = (!cancel).then_some(draft);
     cancel
 }
 
@@ -217,6 +318,80 @@ mod tests {
     use super::*;
     use crate::scenario::Harness;
     use solidcraft_engine::doc::drawing::view::ViewKind;
+
+    #[test]
+    fn copied_components_have_independent_section_choices() {
+        let mut s = solidcraft_engine_app::session();
+        let first = s.execute("component.create", &json!({"name":"Pin"})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":10,"height":10})).unwrap();
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        let second = s.execute("occurrence.copy", &json!({"component":"Pin","translate":[30,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let v = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[150,150]})).unwrap();
+        let parent = ids::decode(v["view"].as_str().unwrap()).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let mut choices = components(&mut app, parent).unwrap();
+        assert_eq!(choices.len(), 2);
+        choices.iter_mut().find(|c| c.path == [second]).unwrap().cut = false;
+        assert!(choices.iter().find(|c| c.path == [first]).unwrap().cut);
+        let sheet = app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+        app.drawing_workspace.section = Some(Draft {
+            start: Some((parent, Vec2::new(100.0, 150.0))),
+            end: Some(Vec2::new(200.0, 150.0)),
+            sheet: Some(sheet),
+            component_choices: Some((parent, choices)),
+            ..Draft::default()
+        });
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        on_sheet(&mut app, &painter, OnScreen::for_test(), &[], sheet, Vec2::new(150.0, 190.0), true);
+        let drawing = app.session.drawing("drawing.inspect").unwrap();
+        let id = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { .. })).unwrap().id;
+        use solidcraft_engine::drawing_view;
+        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        let cut = view.cut.as_ref().unwrap();
+        assert_eq!(cut.line.excluded_occurrences(), &[vec![second]]);
+        let shown = drawing_view::shown(&app.session);
+        let (set, extents) = drawing_view::measured(&shown, &view).unwrap();
+        assert!(set.bodies.iter().any(|b| b.path == [second]), "the excluded pin remains visible");
+        let frame = drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+        let hatch = drawing_view::hatches(&set, cut, &frame, view.line_group.value);
+        assert!(hatch.refused.is_empty() && hatch.doubted.is_empty());
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(set.bodies[hatch.bodies[0].shown].path, [first]);
+        assert!(!hatch.bodies[0].strokes.is_empty());
+        app.run("drawing.view.edit", json!({"view": ids::encode(id), "set": {"depth_mm": 2.0}})).unwrap();
+        let drawing = app.session.drawing("drawing.inspect").unwrap();
+        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        assert!(!view.cut.as_ref().unwrap().line.profiles_only());
+        let (set, extents) = drawing_view::measured(&shown, &view).unwrap();
+        let height = |path: u64| {
+            let shown = set.bodies.iter().find(|b| b.path == [path]).unwrap();
+            let bounds = set.body(shown).unwrap().body.exact_bounds().unwrap();
+            bounds.max.z - bounds.min.z
+        };
+        assert!((height(first) - 2.0).abs() < 1e-6);
+        assert!((height(second) - 10.0).abs() < 1e-6);
+        let frame = drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+        let hatch = drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(set.bodies[hatch.bodies[0].shown].path, [first]);
+        let excluded = set.bodies.iter().find(|b| b.path == [second]).unwrap();
+        let excluded_faces = set.body(excluded).unwrap().body.face_count();
+        assert_eq!(excluded_faces, 6);
+        app.run("drawing.view.edit", json!({"view": ids::encode(id), "set": {"profiles_only": true}})).unwrap();
+        let drawing = app.session.drawing("drawing.inspect").unwrap();
+        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        let (set, extents) = drawing_view::measured(&shown, &view).unwrap();
+        let excluded = set.bodies.iter().find(|b| b.path == [second]).unwrap();
+        assert_eq!(set.body(excluded).unwrap().body.face_count(), excluded_faces);
+        let included = set.bodies.iter().find(|b| b.path == [first]).unwrap();
+        assert_eq!(set.body(included).unwrap().body.face_count(), 1);
+        let frame = drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+        let hatch = drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(set.bodies[hatch.bodies[0].shown].path, [first]);
+        assert!(!hatch.bodies[0].strokes.is_empty());
+    }
 
     /// A drawing of a 100 x 50 x 20 box with its front view at 1:2 centred on (150, 150): the
     /// harness, the sheet, the view and its objects.
@@ -255,7 +430,7 @@ mod tests {
         let undo = h.app.session.undo.len();
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(190.0, 150.0), true);
-        assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.end), Some(Vec2::new(190.0, 150.0)));
+        assert_eq!(h.app.drawing_workspace.section.as_ref().and_then(|d| d.end), Some(Vec2::new(190.0, 150.0)));
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 200.0), true);
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
         let sections: Vec<_> = d.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).collect();
@@ -279,7 +454,7 @@ mod tests {
         let at = OnScreen::for_test();
         let undo = h.app.session.undo.len();
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(20.0, 150.0), true);
-        assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.start), Some((front, Vec2::new(20.0, 150.0))));
+        assert_eq!(h.app.drawing_workspace.section.as_ref().and_then(|d| d.start), Some((front, Vec2::new(20.0, 150.0))));
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(60.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(40.0, 200.0), true);
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
@@ -305,7 +480,7 @@ mod tests {
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(said.starts_with("Section View: ") && said.contains("cross"), "the status names the tool and says why: {said}");
         assert!(!said.contains("invalid parameters"), "without the engine's prefix: {said}");
-        let draft = h.app.drawing_workspace.section.unwrap_or_default();
+        let draft = h.app.drawing_workspace.section.as_ref().unwrap();
         assert_eq!(
             (draft.start, draft.end, draft.parent, draft.sheet),
             (None, None, Some(front), Some(sheet)),
@@ -328,10 +503,10 @@ mod tests {
         let (mut h, sheet, front, objects) = front_view();
         assert!(crate::drawing_workspace::start_section(&mut h.app, front));
         follow_sheet(&mut h.app, sheet);
-        h.app.drawing_workspace.section = h.app.drawing_workspace.section.map(|d| Draft { half: true, ..d });
+        h.app.drawing_workspace.section = h.app.drawing_workspace.section.take().map(|d| Draft { half: true, ..d });
         follow_sheet(&mut h.app, sheet + 1);
         follow_sheet(&mut h.app, sheet);
-        assert!(h.app.drawing_workspace.section.is_some_and(|d| d.half), "kept when the tool starts again");
+        assert!(h.app.drawing_workspace.section.as_ref().is_some_and(|d| d.half), "kept when the tool starts again");
         let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
         let at = OnScreen::for_test();
         let undo = h.app.session.undo.len();
@@ -365,12 +540,12 @@ mod tests {
         let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
         let at = OnScreen::for_test();
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(20.0, 20.0), true);
-        assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.start), None, "far from every view");
+        assert_eq!(h.app.drawing_workspace.section.as_ref().and_then(|d| d.start), None, "far from every view");
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.0, 150.0), true);
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(110.2, 150.0), true);
-        assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.end), None, "a line of no length isn't ended");
+        assert_eq!(h.app.drawing_workspace.section.as_ref().and_then(|d| d.end), None, "a line of no length isn't ended");
         follow_sheet(&mut h.app, sheet + 1);
-        assert_eq!(h.app.drawing_workspace.section.map(|d| (d.start, d.sheet)), Some((None, Some(sheet + 1))));
+        assert_eq!(h.app.drawing_workspace.section.as_ref().map(|d| (d.start, d.sheet)), Some((None, Some(sheet + 1))));
     }
 
     /// The arrows look away from the clicked side in third angle and towards it in first, whichever

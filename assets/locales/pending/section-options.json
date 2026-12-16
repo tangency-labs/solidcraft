@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.drawing_section.components_to_cut": "المكونات المراد قطعها",
+    "ui.drawing_section.finite_depth": "عمق محدود",
+    "ui.drawing_section.full_depth": "العمق الكامل",
+    "ui.drawing_section.profiles_only": "المقاطع فقط"
+  },
+  "de": {
+    "ui.drawing_section.components_to_cut": "Zu schneidende Komponenten",
+    "ui.drawing_section.finite_depth": "Begrenzte Tiefe",
+    "ui.drawing_section.full_depth": "Volle Tiefe",
+    "ui.drawing_section.profiles_only": "Nur Schnittprofile"
+  },
+  "en": {
+    "ui.drawing_section.components_to_cut": "Components to cut",
+    "ui.drawing_section.finite_depth": "Limited depth",
+    "ui.drawing_section.full_depth": "Full depth",
+    "ui.drawing_section.profiles_only": "Profiles only"
+  },
+  "he": {
+    "ui.drawing_section.components_to_cut": "רכיבים לחיתוך",
+    "ui.drawing_section.finite_depth": "עומק מוגבל",
+    "ui.drawing_section.full_depth": "עומק מלא",
+    "ui.drawing_section.profiles_only": "פרופילים בלבד"
+  },
+  "ja": {
+    "ui.drawing_section.components_to_cut": "切断するコンポーネント",
+    "ui.drawing_section.finite_depth": "奥行きを制限",
+    "ui.drawing_section.full_depth": "全奥行き",
+    "ui.drawing_section.profiles_only": "断面輪郭のみ"
+  },
+  "ko": {
+    "ui.drawing_section.components_to_cut": "절단할 구성 요소",
+    "ui.drawing_section.finite_depth": "제한 깊이",
+    "ui.drawing_section.full_depth": "전체 깊이",
+    "ui.drawing_section.profiles_only": "단면 프로파일만"
+  },
+  "vi": {
+    "ui.drawing_section.components_to_cut": "Các thành phần cần cắt",
+    "ui.drawing_section.finite_depth": "Độ sâu giới hạn",
+    "ui.drawing_section.full_depth": "Toàn bộ độ sâu",
+    "ui.drawing_section.profiles_only": "Chỉ biên dạng mặt cắt"
+  },
+  "zh": {
+    "ui.drawing_section.components_to_cut": "要剖切的组件",
+    "ui.drawing_section.finite_depth": "有限深度",
+    "ui.drawing_section.full_depth": "完整深度",
+    "ui.drawing_section.profiles_only": "仅剖面轮廓"
+  }
+}

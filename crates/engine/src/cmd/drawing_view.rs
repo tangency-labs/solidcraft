@@ -344,6 +344,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "parent: a saved view's id; ",
             "line: {kind: full|half|offset|aligned, points: 2 to 32 [x, y] on the parent's plane in model mm (full 2, half and aligned 3, offset an even number from 4), arrows: left|right, the side of the line walked from its first point that is kept and seen}, ",
             "or line_mm: the same line drawn across the parent on its sheet, its points in paper mm (give one); ",
+            "for straight full sections: excluded_occurrences?: [[ids.]] of component occurrences to show uncut; ",
+            "depth_mm?: positive model millimetres behind the cutting plane, or profiles_only?: true to draw only cut profiles; omit both for full depth. ",
             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side, away from the parent and still lined up with it, past the views in its way, 20 mm past each; with no clear place that way it stays at the first, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Full, half and offset sections are supported so far; ",
             "aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
@@ -788,6 +790,16 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         kind: view.kind.name(),
         source: ids::encode(resolved.source),
         parent: view.kind.parent().map(ids::encode),
+        section_options: match &view.kind {
+            ViewKind::Section { line, .. } if line.kind() == solidcraft_doc::drawing::cutting_line::SectionKind::Full => {
+                Some(crate::schema::drawing_view::SectionOptionsResult {
+                    profiles_only: line.profiles_only(),
+                    depth_mm: line.depth_mm(),
+                    excluded_occurrences: line.excluded_occurrences().to_vec(),
+                })
+            }
+            _ => None,
+        },
         side: view.kind.beside().map(snake_name),
         toward: match &view.kind {
             ViewKind::Auxiliary { toward, .. } | ViewKind::Looking { toward, .. } => Some(*toward),
@@ -934,6 +946,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         || set.place.is_some()
         || set.view.is_some()
         || set.line.is_some()
+        || set.profiles_only.is_some()
+        || set.depth_mm.is_some()
+        || set.excluded_occurrences.is_some()
         || set.source.is_some()
         || set.hide.is_some()
         || set.hide_bodies.is_some()
@@ -1080,12 +1095,21 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         let ViewKind::Base { view: looking, .. } = &mut view.kind else { return Err(bad(EDIT, own_direction)) };
         *looking = direction.0;
     }
-    if let Some(line) = &set.line {
+    if set.line.is_some() || set.profiles_only.is_some() || set.depth_mm.is_some() || set.excluded_occurrences.is_some() {
         let what = before.kind.name();
         let ViewKind::Section { line: cut, .. } = &mut view.kind else {
             return Err(bad(EDIT, format!("only a section view has a cutting line, and this {what} view has none")));
         };
-        *cut = line.line().map_err(|e| bad(EDIT, e))?;
+        let profiles = set.profiles_only.unwrap_or(cut.profiles_only() && set.depth_mm.is_none());
+        let depth = set.depth_mm.unwrap_or(if set.profiles_only == Some(true) { None } else { cut.depth_mm() });
+        let exclusions = set.excluded_occurrences.as_deref().unwrap_or(cut.excluded_occurrences()).to_vec();
+        let mut changed = match &set.line {
+            Some(line) => line.line().map_err(|e| bad(EDIT, e))?,
+            None => cut.clone(),
+        };
+        changed.set_excluded_occurrences(exclusions).map_err(|e| bad(EDIT, e.to_string()))?;
+        changed.set_depth(profiles, depth).map_err(|e| bad(EDIT, e.to_string()))?;
+        *cut = changed;
     }
     if let Some(given) = set.axonometry {
         let ViewKind::Pictorial { axonometry, .. } = &mut view.kind else { return Err(bad(EDIT, ONLY_PICTORIAL)) };
@@ -2864,7 +2888,9 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
             line
         }
     };
-    let line = line.line().map_err(|e| bad(SECTION, e))?;
+    let mut line = line.line().map_err(|e| bad(SECTION, e))?;
+    line.set_excluded_occurrences(request.excluded_occurrences).map_err(|e| bad(SECTION, e.to_string()))?;
+    line.set_depth(request.profiles_only, request.depth_mm).map_err(|e| bad(SECTION, e.to_string()))?;
     let side = line.side(record.projection);
     let points = line.points().to_vec();
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(SECTION, e.to_string()))?;

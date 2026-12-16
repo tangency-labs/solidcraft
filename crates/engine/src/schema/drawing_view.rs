@@ -656,6 +656,17 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
+    /// Change whether the section shows only the intersected profiles.
+    #[schemars(with = "bool")]
+    #[serde(deserialize_with = "super::present")]
+    pub profiles_only: Option<bool>,
+    /// Replace the excluded occurrence paths; an empty list cuts every eligible component.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "Vec<Vec<u64>>")]
+    pub excluded_occurrences: Option<Vec<Vec<u64>>>,
+    /// Finite section depth in model millimetres; null restores full depth.
+    #[serde(deserialize_with = "super::present")]
+    pub depth_mm: Option<Option<f64>>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -910,6 +921,9 @@ pub struct InspectResult {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Depth and component participation for straight full sections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_options: Option<SectionOptionsResult>,
     /// The side of its parent a projected view sits on, or the diagonal a pictorial view sits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
@@ -973,6 +987,13 @@ pub struct InspectResult {
     pub choices: ChoicesResult,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SectionOptionsResult {
+    pub profiles_only: bool,
+    pub depth_mm: Option<f64>,
+    pub excluded_occurrences: Vec<Vec<u64>>,
 }
 
 /// What `drawing.view.edit` returns.
@@ -1449,6 +1470,15 @@ pub struct SectionParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CuttingLineParam")]
     pub line_mm: Option<CuttingLineParam>,
+    /// Occurrence subtrees to draw whole and unhatched in a straight full section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_occurrences: Vec<Vec<u64>>,
+    /// Show only intersected profiles of components included in the cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profiles_only: bool,
+    /// Positive finite section depth behind the cutting plane, in model millimetres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_mm: Option<f64>,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
     /// lined up with its parent, a gap past the parent's boundary).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
