@@ -27275,7 +27275,7 @@ mod round_into_wall {
 fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{
-        largest_that_fits, with_estimated_sizes, BooleanOp, FitRefusal, FIT_CANDIDATES,
+        largest_that_fits, with_estimated_sizes, BooleanOp, FitRefusal, RoomReason, FIT_CANDIDATES,
     };
     all_fixes();
     let l_wall = || {
