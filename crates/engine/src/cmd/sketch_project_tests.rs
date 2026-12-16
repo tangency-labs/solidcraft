@@ -3806,7 +3806,7 @@ fn intersect_keeps_its_exact_cuts() {
                 let major = curve["major_at"].as_array().unwrap();
                 let dx = major[0].as_f64().unwrap() - 10.0;
                 let dy = major[1].as_f64().unwrap();
-                assert!((dx.hypot(dy) - 5.0 * 2f64.sqrt()).abs() < 1e-4);
+                assert!((dx.det_hypot(dy) - 5.0 * 2f64.sqrt()).abs() < 1e-4);
                 on_ellipse(&curve["major_at"]);
             }
             "spline" => {
