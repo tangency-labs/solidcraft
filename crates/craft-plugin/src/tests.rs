@@ -2768,7 +2768,6 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
-<<<<<<< HEAD
 
 /// A choice file inside an `anyOf`, `oneOf` or `allOf` branch is read and expanded like one on a
 /// property, and a bad one there is refused, never left in the schema unread.
@@ -2878,8 +2877,6 @@ fn swatches_past_the_limit_warn_once_and_pictures_still_load() {
     assert_eq!(report.pictures.len(), 1000);
     assert_eq!(report.warnings, vec!["x-solidcraft-swatch: at most 256 distinct swatches; remaining swatches omitted".to_owned()]);
 }
-||||||| a0b5b80640
-=======
 
 #[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
@@ -2917,4 +2914,3 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
->>>>>>> origin/main
