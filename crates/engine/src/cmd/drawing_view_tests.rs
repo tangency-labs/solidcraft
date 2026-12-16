@@ -1657,8 +1657,7 @@ fn a_cylinder_in_iso_has_bounded_rims_and_exact_sides() {
 /// tangent point in one view or another: each side ends where a visible piece of its bottom rim ends
 /// (to 1e-6), and both its ends lie on a rim (within `chord_mm`). With hidden lines, the bottom rim's
 /// hidden half starts at a side's end too. Every view is checked before the test fails, so its
-/// message lists each side that misses. Listed in tests/KNOWN_FAILING_TESTS until `hlr` splits a rim
-/// where a side line touches it (#2455).
+/// message lists each side that misses. `hlr` cuts a rim where a side line touches it (#2455).
 #[test]
 fn a_cylinders_sides_meet_its_rims_from_every_corner() {
     let mut s = Session::default();
