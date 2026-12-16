@@ -550,51 +550,133 @@ fn rotated_bar_grazing_obstacle_is_never_falsely_culled() {
     }
 }
 
-/// #32748 A/B benchmark: 60 moving cylinders across 13 positions 0.25° apart against a fixed body.
-/// Run with `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --ignored --nocapture`.
+/// #32748: a 45°-tilted bar driven around `-45°` (so its exact box sits horizontally along X
+/// while its rotated conservative template box expands into `BA` at `y = 5..11`) must cull
+/// `(Bar, BA)` in the second exact pass and match `old_sweep_clearance` on `pairs`,
+/// `pairs_tested`, and `pairs_culled` — both when all pairs cull and when another body `BH` hits.
+fn tilted_bar_session(placed_horizontal: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 10, "corner": [8, 5, 0], "body_name": "BA"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [12, -2, 0], "body_name": "BH"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[1, -1], [21, 19], [19, 21], [-1, 1]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Bar"}));
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    if placed_horizontal {
+        run(&mut s, "occurrence.move", json!({"occurrence": b, "axis": [0, 0, 1], "angle": "-45 deg", "capture": true}));
+    } else {
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    }
+    s
+}
+
 #[test]
-#[ignore = "bench: A/B timing and BrepFromFlat counts for #32748"]
+fn rotated_bar_broad_overlap_exact_cull_matches_reference() {
+    let mut s = tilted_bar_session(false);
+    let b = occurrence(&s, "B");
+    let p_cull = json!({"occurrence": b, "joint": "Hinge", "from": -47, "to": -43, "step": 2, "against": ["BA"]});
+    let (o_cull, _, _) = parity(&mut s, &p_cull, true);
+    let r_cull = o_cull.as_ref().expect("joint sweep succeeds");
+    assert_eq!(r_cull["pairs"], json!([]), "{r_cull}");
+    assert_eq!(r_cull["pairs_tested"], 0, "{r_cull}");
+    assert_eq!(r_cull["pairs_culled"], 1, "{r_cull}");
+
+    let p_mix = json!({"occurrence": b, "joint": "Hinge", "from": -47, "to": -43, "step": 2, "against": ["BA", "BH"]});
+    let (o_mix, _, _) = parity(&mut s, &p_mix, false);
+    let r_mix = o_mix.as_ref().expect("joint sweep succeeds");
+    assert_eq!(r_mix["pairs_tested"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs_culled"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["b"], "BH", "{r_mix}");
+}
+
+/// #32748: the same rotated-template broad overlap / exact cull under `Motion::Slide` on an
+/// occurrence placed rotated by `-45°`.
+#[test]
+fn slide_rotated_body_broad_overlap_exact_cull_matches_reference() {
+    let mut s = tilted_bar_session(true);
+    let b = occurrence(&s, "B");
+    let p_cull = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA"]});
+    let (o_cull, _, _) = parity(&mut s, &p_cull, true);
+    let r_cull = o_cull.as_ref().expect("slide sweep succeeds");
+    assert_eq!(r_cull["pairs"], json!([]), "{r_cull}");
+    assert_eq!(r_cull["pairs_tested"], 0, "{r_cull}");
+    assert_eq!(r_cull["pairs_culled"], 1, "{r_cull}");
+
+    let p_mix = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA", "BH"]});
+    let (o_mix, _, _) = parity(&mut s, &p_mix, false);
+    let r_mix = o_mix.as_ref().expect("slide sweep succeeds");
+    assert_eq!(r_mix["pairs_tested"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs_culled"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["b"], "BH", "{r_mix}");
+}
+
+/// #32748 A/B benchmark: 60 moving cylinders across 13 positions, both all-culled and partial-survival.
+/// Compare `main` production files vs branch production files in alternating passes with
+/// `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --exact --ignored --nocapture`.
+#[test]
+#[ignore = "bench: timing and BrepFromFlat counts for #32748"]
 fn hinge_sweep_exact_bounds_bench() {
     let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _guard = ProfileGuard::start();
 
-    let mut s_before = multi_body_hinge(60, true);
-    let b_before = occurrence(&s_before, "B");
-    release_all_forms(&s_before);
-    let p_before = json!({"occurrence": b_before, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]});
-    let mark_before = solidcraft_profile::mark();
-    let t0 = std::time::Instant::now();
-    let out_before = outcome(old_sweep_clearance(&mut s_before, &p_before));
-    let ms_before = t0.elapsed().as_secs_f64() * 1000.0;
-    let rep_before = mark_before.report();
+    let mut run_case = |label: &str, s: &mut Session, p_cold: &Value, p_warm: &Value| {
+        release_all_forms(s);
+        let mark_cold = solidcraft_profile::mark();
+        let t0 = std::time::Instant::now();
+        let out_cold = outcome(super::sweep_clearance(s, p_cold));
+        let ms_cold = t0.elapsed().as_secs_f64() * 1000.0;
+        let rep_cold = mark_cold.report();
 
-    let mut s_after = multi_body_hinge(60, true);
-    let b_after = occurrence(&s_after, "B");
-    release_all_forms(&s_after);
-    let p_after = json!({"occurrence": b_after, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]});
-    let mark_after = solidcraft_profile::mark();
-    let t1 = std::time::Instant::now();
-    let out_after = outcome(super::sweep_clearance(&mut s_after, &p_after));
-    let ms_after = t1.elapsed().as_secs_f64() * 1000.0;
-    let rep_after = mark_after.report();
+        let mark_warm = solidcraft_profile::mark();
+        let t1 = std::time::Instant::now();
+        let out_warm = outcome(super::sweep_clearance(s, p_warm));
+        let ms_warm = t1.elapsed().as_secs_f64() * 1000.0;
+        let rep_warm = mark_warm.report();
 
-    // Warm-template second sweep (brand-new angles 0.125°..3.125°).
-    let p_warm = json!({"occurrence": b_after, "joint": "Hinge", "from": 0.125, "to": 3.125, "step": 0.25, "against": ["BC"]});
-    let mark_warm = solidcraft_profile::mark();
-    let t2 = std::time::Instant::now();
-    let out_warm = outcome(super::sweep_clearance(&mut s_after, &p_warm));
-    let ms_warm = t2.elapsed().as_secs_f64() * 1000.0;
-    let rep_warm = mark_warm.report();
+        let r_cold = out_cold.expect("cold sweep succeeds");
+        let r_warm = out_warm.expect("warm sweep succeeds");
+        let (bc, ec) = (span_count(&rep_cold, "BrepFromFlat"), span_count(&rep_cold, "exact_bounds"));
+        let (bw, ew) = (span_count(&rep_warm, "BrepFromFlat"), span_count(&rep_warm, "exact_bounds"));
+        println!(
+            "SWEEP_BENCH case={label}_cold bodies=60 steps={} pairs_tested={} pairs_culled={} brep_from_flat={bc} exact_bounds={ec} ms={ms_cold:.1}",
+            r_cold["steps"], r_cold["pairs_tested"], r_cold["pairs_culled"]
+        );
+        println!(
+            "SWEEP_BENCH case={label}_warm bodies=60 steps={} pairs_tested={} pairs_culled={} brep_from_flat={bw} exact_bounds={ew} ms={ms_warm:.1}",
+            r_warm["steps"], r_warm["pairs_tested"], r_warm["pairs_culled"]
+        );
+    };
 
-    assert_eq!(written(&out_after), written(&out_before));
-    assert!(out_warm.is_ok(), "{out_warm:?}");
-    let (bb, eb) = (span_count(&rep_before, "BrepFromFlat"), span_count(&rep_before, "exact_bounds"));
-    let (ba, ea) = (span_count(&rep_after, "BrepFromFlat"), span_count(&rep_after, "exact_bounds"));
-    let (bw, ew) = (span_count(&rep_warm, "BrepFromFlat"), span_count(&rep_warm, "exact_bounds"));
-    println!("SWEEP_BENCH_BEFORE bodies=60 steps=13 brep_from_flat={bb} exact_bounds={eb} ms={ms_before:.1}");
-    println!("SWEEP_BENCH_AFTER_COLD bodies=60 steps=13 brep_from_flat={ba} exact_bounds={ea} ms={ms_after:.1}");
-    println!("SWEEP_BENCH_AFTER_WARM bodies=60 steps=13 brep_from_flat={bw} exact_bounds={ew} ms={ms_warm:.1}");
-    assert!(ba < bb, "expected fewer BrepFromFlat conversions after fix: before={bb} after={ba}");
+    let mut s_all = multi_body_hinge(60, true);
+    let b_all = occurrence(&s_all, "B");
+    run_case(
+        "all_culled",
+        &mut s_all,
+        &json!({"occurrence": b_all, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]}),
+        &json!({"occurrence": b_all, "joint": "Hinge", "from": 0.125, "to": 3.125, "step": 0.25, "against": ["BC"]}),
+    );
+
+    let mut s_part = multi_body_hinge(60, true);
+    run(&mut s_part, "component.activate", json!({"component": 0}));
+    run(&mut s_part, "component.create", json!({"name": "Tall"}));
+    run(&mut s_part, "solid.box", json!({"length": 10, "width": 10, "height": 150, "corner": [0, 0, 0], "body_name": "BA_tall"}));
+    let tall = occurrence(&s_part, "Tall");
+    run(&mut s_part, "occurrence.ground", json!({"occurrence": tall, "grounded": true}));
+    let b_part = occurrence(&s_part, "B");
+    run_case(
+        "partial_survive",
+        &mut s_part,
+        &json!({"occurrence": b_part, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "against": ["BA_tall"]}),
+        &json!({"occurrence": b_part, "joint": "Hinge", "from": 7.5, "to": 187.5, "step": 15, "against": ["BA_tall"]}),
+    );
 }
 
 /// `inspect.sweep_clearance` as it was before #28216, unchanged but for the paths of its
