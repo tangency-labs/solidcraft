@@ -199,6 +199,25 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
             DrawingBorderProfile { margins: Margins { bottom_mm: 24.0, ..filed.margins }, ..filed },
             "turning filing back on discards an out-of-range left entry and permits other edits"
         );
+        // A top margin of two fifths of the paper (its centre stays inside the border) leaves views outside:
+        // the command says how many.
+        let height = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["size_mm"][1].as_f64().unwrap();
+        let top = (height * 0.4).round();
+        let reply = h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"top_mm":top}})).unwrap();
+        let outside = reply["outside"].as_array().map_or(0, Vec::len);
+        assert!(outside > 0, "{reply}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        open_editor(&mut h);
+        fill(&mut h, "drawing:margins:top", &top.to_string());
+        click(&mut h, "drawing:margins:apply");
+        assert_eq!(border(&h).margins.top_mm, top);
+        let notice = format!("Views outside the drawing area ({outside})");
+        assert!(rect_of("drawing:margins:left").is_some(), "Apply keeps the editor open");
+        assert!(h.widget(&notice).is_some(), "the open editor names the views Apply left outside the border");
+        click(&mut h, "drawing:margins:cancel");
+        assert!(rect_of("drawing:margins:left").is_none(), "Cancel closes the editor");
+        assert!(h.widget(&notice).is_some(), "Sheet Settings still names them once the editor closes");
         h.app
             .session
             .edit_drawing("drawing.sheet.set", |drawing| {

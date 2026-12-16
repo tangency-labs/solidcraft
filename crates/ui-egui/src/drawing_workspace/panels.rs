@@ -1268,7 +1268,9 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             && editor.owner == owner
             && let Some(border) = &sheet.border
         {
-            if !editor.show(app, ui, border) {
+            sheet_notice(app, ui, &drawing, sheet);
+            // A view picked in the notice opens its own editor, which closes this panel and the margins with it.
+            if app.drawing_workspace.settings_open && !editor.show(app, ui, border) {
                 app.drawing_workspace.margins = Some(editor);
             }
             return;
