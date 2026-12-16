@@ -1959,8 +1959,7 @@ fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
 /// to a curve nearer the pole than the surface's own parametrisation tells apart. `bump` lifts the
 /// middle of the net out of the plane (0: the patch is flat). The side u = 1 is a polyline of 120
 /// segments on the surface, so its curve and the face's boundary agree. One face, an open shell.
-fn bent_pole_patch(bump: f64) -> brep::Brep {
-    const BEND: f64 = 0.3;
+fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
     const SEGMENTS: usize = 120;
     let kv = [0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.9, 0.9, 1.0, 1.0, 1.0, 1.0];
     // The net's columns at the knots' averages, so the sides u = 0 and u = 1 are straight and
@@ -1971,7 +1970,7 @@ fn bent_pole_patch(bump: f64) -> brep::Brep {
     let mut hom = vec![vec![[0.0; 4]; 8]; 3];
     for j in 0..8 {
         let (p0, p2) = (lerp(base0, pole, g[j]), lerp(base1, pole, g[j]));
-        let mut p1 = lerp(p0, p2, 0.5);
+        let mut p1 = lerp(p0, p2, 0.5 + if j > 0 && j < 7 { skew } else { 0.0 });
         let inner = j > 0 && j < 7;
         if inner {
             p1[2] += bump * 4.0 * g[j] * (1.0 - g[j]);
@@ -1990,7 +1989,7 @@ fn bent_pole_patch(bump: f64) -> brep::Brep {
     };
     let dip = |v: f64| {
         let x = 1.0 - v;
-        BEND * if x < 0.11 { det::sin(std::f64::consts::FRAC_PI_2 * x / 0.11) } else { det::powi(1.0 - (x - 0.11) / 0.89, 2) }
+        bend * if x < 0.11 { det::sin(std::f64::consts::FRAC_PI_2 * x / 0.11) } else { det::powi(1.0 - (x - 0.11) / 0.89, 2) }
     };
     let (corner0, corner1, tip) = (at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0));
     let right: Vec<([f64; 2], [f64; 3])> = (0..=SEGMENTS)
@@ -2064,8 +2063,8 @@ fn distance_to_patch(s: &EvalSurface, p: [f64; 3], mut q: [f64; 2]) -> f64 {
 /// it), and a flat triangle's points stand off the patch by no more than the chord. Returns the
 /// mesh's area and the area its boundary polygon encloses (the patch's own, as the edges' nodes
 /// bound it).
-fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64) {
-    let b = bent_pole_patch(bump);
+fn assert_bent_pole_patch_meshes(bump: f64, bend: f64, skew: f64, chord: f64, what: &str) -> (f64, f64) {
+    let b = bent_pole_patch(bump, bend, skew);
     let (plan, _) = meshed(&b, &MeshSpec::chord(chord), 1.3, None);
     let (m, refused) = plan.evaluate();
     assert!(refused.is_empty(), "{what}: {refused:?}");
@@ -2078,6 +2077,7 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
     };
     let mut area = 0.0;
     let mut sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in &w.triangles {
         assert!(t[0] != t[1] && t[1] != t[2] && t[2] != t[0], "{what}: triangle {t:?} has two corners on one vertex");
         let (a, b, c) = (w.positions[t[0] as usize], w.positions[t[1] as usize], w.positions[t[2] as usize]);
@@ -2087,6 +2087,7 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
         for k in 0..3 {
             let (p, q) = (t[k], t[(k + 1) % 3]);
             *sides.entry((p.min(q), p.max(q))).or_default() += 1;
+            *directed.entry((p, q)).or_default() += 1;
         }
     }
     // The boundary the neighbours share: the nodes of the three edges, in the order of the loop.
@@ -2104,6 +2105,7 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
     }
     let once: BTreeMap<(u32, u32), u32> = sides.iter().filter(|(_, n)| **n == 1).map(|(s, n)| (*s, *n)).collect();
     assert!(sides.values().all(|n| *n <= 2), "{what}: a side in more than two triangles");
+    assert!(directed.values().all(|n| *n == 1), "{what}: a side run the same way by two triangles");
     assert_eq!(once, edge_sides, "{what}: the sides used once are not the sides of its edges' nodes");
     let mut sum = [0.0; 3];
     for k in 0..loop_nodes.len() {
@@ -2153,8 +2155,31 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
 fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
     for chord in [0.2, 0.06, 0.02, 0.012, 0.005] {
         let what = format!("flat, chord {chord}");
-        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, chord, &what);
+        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, 0.3, 0.0, chord, &what);
         assert!((area - enclosed).abs() <= 1e-9 * enclosed, "{what}: the mesh's area {area}, its boundary polygon's {enclosed}");
-        assert_bent_pole_patch_meshes(0.03, chord, &format!("bent, chord {chord}"));
+        assert_bent_pole_patch_meshes(0.03, 0.3, 0.0, chord, &format!("bent, chord {chord}"));
+    }
+}
+
+#[test]
+fn probe_33765_sweep() {
+    for bend in [0.1, 0.3, 0.5, 0.7, 0.9] {
+        for skew in [-0.2, -0.1, 0.0, 0.1, 0.2] {
+            for chord in [0.1, 0.06, 0.03, 0.02, 0.012, 0.008, 0.005] {
+                let what = format!("flat bend {bend} skew {skew} chord {chord}");
+                let r = std::panic::catch_unwind(|| assert_bent_pole_patch_meshes(0.0, bend, skew, chord, &what));
+                match r {
+                    Ok((a, e)) => {
+                        if (a - e).abs() > 1e-9 * e {
+                            eprintln!("SWEEP {what}: AREA {a} {e}")
+                        }
+                    }
+                    Err(p) => {
+                        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
+                        eprintln!("SWEEP {what}: FAIL {}", m.chars().take(200).collect::<String>());
+                    }
+                }
+            }
+        }
     }
 }
