@@ -16,8 +16,10 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
 use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
-use solidcore_ops::swept_volume::{swept_volume, Motion};
-use solidcore_ops::{affine, make_box, make_cylinder, make_torus, Body, Error};
+use solidcore_ops::swept_volume::{
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
+};
+use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
 /// tan 59°, the drill's half angle (the kernel's own trigonometry is not ops').
 const TAN_59: f64 = 1.664_279_482_350_518_3;
@@ -498,7 +500,6 @@ fn a_screw_off_a_cones_axis_is_refused_by_name() {
 /// with half a disc at each end, closed form `60·60·15 − 3(6(40 + 10π) + 9π)`.
 #[test]
 fn an_end_mill_taken_round_a_rounded_corner() {
-    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
     let plate = make_box([0.0, 0.0, -15.0], [60.0, 60.0, 15.0]).unwrap();
     let mill = make_cylinder([20.0, 10.0, -3.0], 3.0, 20.0).unwrap();
     let up = [0.0, 0.0, 1.0];
@@ -531,7 +532,6 @@ fn an_end_mill_taken_round_a_rounded_corner() {
 /// rounded to 6, at three depths: 120·90·15 − 2r·d·L with the centre line's length L.
 #[test]
 fn a_flat_end_mill_profile() {
-    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
     let plate = make_box([0.0, 0.0, -15.0], [120.0, 90.0, 15.0]).unwrap();
     let mill = make_cylinder([60.0, 10.0, 5.0], 3.0, 20.0).unwrap();
     let cross: [[f64; 2]; 12] = [
@@ -613,7 +613,6 @@ fn a_flat_end_mill_profile() {
 /// refused by name.
 #[test]
 fn an_arc_of_a_box_is_refused_by_name() {
-    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
     let b = make_box([10.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
     let r = swept_volume_along(
         &b,
@@ -752,4 +751,761 @@ fn bar_turn_removes() -> f64 {
         volume += r * 2.0 * w * ring * w_max / f64::from(nw);
     }
     TAU * volume
+}
+
+/// A ball of radius 3 carried a quarter turn round an arc of radius 12 (the swing of
+/// brep-bench swept/ball-swung-groove, without its block): a quarter of a torus's tube closed by
+/// two half balls, `πr²·Rθ + 4πr³/3` and `2πr·Rθ + 4πr²`, θ = π/2.
+#[test]
+fn a_ball_carried_round_a_quarter_arc() {
+    let (r, big, theta) = (3.0, 12.0, FRAC_PI_2);
+    let ball = make_sphere([12.0, 0.0, 0.0], r).unwrap();
+    let arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: big,
+        start: 0.0,
+        end: theta,
+    };
+    let swept = swept_volume_along_curve(&ball, &[arc]).unwrap();
+    matches(
+        "ball round a quarter arc",
+        &swept,
+        PI * r * r * big * theta + 4.0 * PI * r * r * r / 3.0,
+        2.0 * PI * r * big * theta + 4.0 * PI * r * r,
+    );
+}
+
+/// The cubic Bézier groove of brep-bench swept/ball-along-spline-groove.
+fn spline_groove_path() -> Curve {
+    Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [20.0, 20.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// swept/ball-along-spline-groove: a ball of radius 3 along a cubic Bézier in a block's top
+/// face, cut from the block. No closed form (the curve's length is an integral); the bench's
+/// value is two independent kernels' agreement.
+#[test]
+fn a_ball_along_a_spline_groove() {
+    let block = make_box([-6.0, -6.0, -8.0], [42.0, 32.0, 8.0]).unwrap();
+    let ball = make_sphere([0.0; 3], 3.0).unwrap();
+    let swept = swept_volume_along_curve(&ball, &[spline_groove_path()]).unwrap();
+    matches(
+        "ball along a spline groove",
+        &cut(block, swept),
+        10_173.828_705_378_295,
+        4_026.639_233_115_325_6,
+    );
+}
+
+/// Along a curve, only a ball or an upright solid of revolution is swept yet: a box is refused
+/// by name, a mill along a ramp is refused by name, and a path tighter than the ball folds its
+/// tube and is refused, never built folded.
+#[test]
+fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
+    let block = make_box([0.0; 3], [2.0, 1.0, 1.0]).unwrap();
+    let r = swept_volume_along_curve(&block, &[spline_groove_path()]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("only a ball")),
+        "{r:?}"
+    );
+    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
+    let ramp = Curve::Line {
+        start: [0.0; 3],
+        end: [10.0, 0.0, -1.0],
+    };
+    let r = swept_volume_along_curve(&drum, &[ramp]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("ramp")),
+        "{r:?}"
+    );
+    let ball = make_sphere([1.5, 0.0, 0.0], 2.0).unwrap();
+    let tight = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.5,
+        start: 0.0,
+        end: PI,
+    };
+    let r = swept_volume_along_curve(&ball, &[tight]);
+    assert!(
+        matches!(&r, Err(Error::Unsupported(why)) if why.contains("bends tighter")),
+        "a ball along a bend tighter than it: {r:?}"
+    );
+}
+
+/// swept/box-screwed-inside-a-rod: a box screwed two turns wholly inside a rod, a sealed
+/// helical cavity (two shells). The bench's value is cad-kernel's and OCCT's agreement.
+#[test]
+fn a_box_screwed_inside_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let b = make_box([2.5, -0.5, 2.0], [1.0, 1.0, 1.0]).unwrap();
+    let swept = screwed(&b, 0.0, 720.0, 4.0);
+    matches(
+        "box screwed inside a rod",
+        &cut(rod, swept),
+        1_522.316_218_895,
+        961.137_488_154_5,
+    );
+}
+
+/// swept/short-bar-screwed-through-rod: a bar short enough that its corners, not only its
+/// edges, carry the groove's walls.
+#[test]
+fn a_short_bar_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.0, -1.5, -1.0], [8.0, 3.0, 2.0]).unwrap();
+    let swept = screwed(&bar, -90.0, 1350.0, 6.0);
+    matches(
+        "short bar screwed through a rod",
+        &cut(rod, swept),
+        1_326.863_560_359_268_4,
+        882.290_972_524_117,
+    );
+}
+
+/// swept/square-thread-with-a-run-out: a screw to 900°, then the bar slid straight out of its
+/// groove along −x by 3; the two swept volumes united and cut from the rod.
+#[test]
+fn a_square_thread_with_a_run_out() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = || make_box([4.0, -8.0, -1.0], [8.0, 16.0, 2.0]).unwrap();
+    let thread = screwed(&bar(), -90.0, 900.0, 6.0);
+    let end = bar();
+    end.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(900.0)).unwrap())
+        .unwrap();
+    end.transform(&affine::translation([0.0, 0.0, 15.0]).unwrap())
+        .unwrap();
+    let out = swept_volume_along(
+        &end,
+        &[PathPiece::Line {
+            by: [-3.0, 0.0, 0.0],
+        }],
+    )
+    .unwrap();
+    let tool = solidcore_ops::boolean::union_all(vec![thread, out]).unwrap();
+    matches(
+        "square thread with a run-out",
+        &cut(rod, tool),
+        1_364.024_213_85,
+        822.633_576_989_3,
+    );
+}
+
+/// A ball-nose groove milled along a real tool path, not a bench case: a ball of radius 2, its
+/// centre in a plate's top face, run along a straight 10, a quarter arc of radius 8 and a
+/// straight 10, tangent at both joints (as a CAM program moves a cutter round a corner). Half of
+/// the canal is below the face: the plate less `½(πr²L + 4πr³/3)`, L = 20 + 8·π/2, its area the
+/// plate's less the groove's opening `2rL + πr²` plus half the tube `πrL` and a half ball's
+/// `2πr²`.
+#[test]
+fn a_ball_nose_groove_round_a_corner() {
+    let r = 2.0;
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    let ball = make_sphere([0.0; 3], r).unwrap();
+    let path = [
+        Curve::Line {
+            start: [0.0; 3],
+            end: [10.0, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [10.0, 8.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [18.0, 8.0, 0.0],
+            end: [18.0, 18.0, 0.0],
+        },
+    ];
+    let swept = swept_volume_along_curve(&ball, &path).unwrap();
+    let l = 20.0 + 8.0 * FRAC_PI_2;
+    let (plate_volume, plate_area) = (45.0 * 45.0 * 5.0, 2.0 * 45.0 * 45.0 + 4.0 * 45.0 * 5.0);
+    matches(
+        "ball-nose groove round a corner",
+        &cut(plate, swept),
+        plate_volume - 0.5 * (PI * r * r * l + 4.0 * PI * r * r * r / 3.0),
+        plate_area - (2.0 * r * l + PI * r * r) + (PI * r * l + 2.0 * PI * r * r),
+    );
+}
+
+/// The corner tool path of [`a_ball_nose_groove_round_a_corner`]: a straight 10, a quarter arc of
+/// radius 8 and a straight 10 in the plane z = 0, tangent at both joints; its length.
+fn corner_path() -> ([Curve; 3], f64) {
+    (
+        [
+            Curve::Line {
+                start: [0.0; 3],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [10.0, 8.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 8.0,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [18.0, 8.0, 0.0],
+                end: [18.0, 18.0, 0.0],
+            },
+        ],
+        20.0 + 8.0 * FRAC_PI_2,
+    )
+}
+
+/// A flat end mill of radius `r` cut `depth` into the 45 × 45 × 5 plate's top along a path of
+/// length `length` in its top face: the slot is the path's 2D canal, `2rL + πr²`, carried
+/// `depth` down. The plate loses that times `depth`; its area gains the slot's walls, `depth`
+/// times the canal's outline `2L + 2πr` (the floor replaces the opening).
+fn slot_matches(name: &str, swept: Body, r: f64, depth: f64, length: f64) {
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    matches(
+        name,
+        &cut(plate, swept),
+        45.0 * 45.0 * 5.0 - depth * (2.0 * r * length + PI * r * r),
+        2.0 * 45.0 * 45.0 + 4.0 * 45.0 * 5.0 + depth * (2.0 * length + 2.0 * PI * r),
+    );
+}
+
+/// A flat end mill (radius 2) slotting 1.5 deep round the corner tool path, carried along it as
+/// a curve: its section through its axis swept upright, the mill's halves at the ends.
+#[test]
+fn a_flat_end_mill_slotting_round_a_corner() {
+    let (path, length) = corner_path();
+    let mill = make_cylinder([0.0, 0.0, -1.5], 2.0, 6.5).unwrap();
+    let swept = swept_volume_along_curve(&mill, &path).unwrap();
+    slot_matches("flat end mill round a corner", swept, 2.0, 1.5, length);
+}
+
+/// The same mill slotting along the bench's cubic Bézier (moved into the plate): the slot's
+/// closed form with the curve's own length, the kernel's arc length of the path.
+#[test]
+fn a_flat_end_mill_slotting_along_a_spline() {
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [-10.0, -10.0, 0.0, 1.0],
+            [0.0, -10.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+            [20.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let held = path.to_record().unwrap();
+    let length = solidcore_ops::curve::arc_length(&held.curve, Some(held.interval)).unwrap();
+    let mill = make_cylinder([-10.0, -10.0, -1.5], 2.0, 6.5).unwrap();
+    let swept = swept_volume_along_curve(&mill, &[path]).unwrap();
+    slot_matches("flat end mill along a spline", swept, 2.0, 1.5, length);
+}
+
+/// A bull-nose mill (radius 2, corner radius 0.5, its tip 1.5 below the plate's top) round the
+/// corner tool path. Every slice square to its axis is a disc of radius ρ(z), whose 2D canal has
+/// area `2ρL + πρ²`, so the plate loses `2L·A + V`: `A` the area of the half section of the mill
+/// below the top, `V` the mill's own volume there (Pappus for the corner the round takes off).
+#[test]
+fn a_bull_nose_mill_round_a_corner() {
+    let (big, round, tip) = (2.0, 0.5, 1.5);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, -tip],
+            end: [big - round, 0.0, -tip],
+        },
+        Curve::Arc {
+            center: [big - round, 0.0, round - tip],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: round,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [big, 0.0, round - tip],
+            end: [big, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [big, 0.0, 5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -tip],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let (path, length) = corner_path();
+    let swept = swept_volume_along_curve(&mill, &path).unwrap();
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    let groove = cut(plate, swept);
+    // the corner the round takes off: a round² square less a quarter disc
+    let corner = round * round * (1.0 - PI / 4.0);
+    let square_x = big - round / 2.0;
+    let disc_x = big - round + 4.0 * round / (3.0 * PI);
+    let corner_x = (round * round * square_x - PI * round * round / 4.0 * disc_x) / corner;
+    let half_section = big * tip - corner;
+    let below = PI * big * big * tip - TAU * corner_x * corner;
+    let v = groove.volume(1e-10).unwrap();
+    let expected = 45.0 * 45.0 * 5.0 - (2.0 * length * half_section + below);
+    assert!(
+        (v - expected).abs() <= 1e-6 * expected,
+        "bull-nose groove: volume {v} (closed form {expected})"
+    );
+}
+
+/// swept/rounded-block-slid-aslant: everything within 1 of the box (1,1,1)-(9,5,3) (the box
+/// grown by 1, rounded: the offset holds its rounded edges as cones of no half angle) slid by
+/// (8, 5, 3). Steiner's formula over the zonotope Z of the 8 × 4 × 2 box slid by d, its four
+/// generators in general position: V(Z) = Σ|det| over the generator triples = 304, S(Z) =
+/// Σ 2|gᵢ × gⱼ| over the pairs, and each generator's zone of edges turning once round, so the
+/// edges' Σ ℓ(π − θ)/2 = π Σ|gᵢ|. Then V = V(Z) + S(Z) + π Σ|gᵢ| + 4π/3 and
+/// A = S(Z) + 2π Σ|gᵢ| + 4π.
+#[test]
+fn a_rounded_block_slid_aslant() {
+    let g: [[f64; 3]; 4] = [
+        [8.0, 0.0, 0.0],
+        [0.0, 4.0, 0.0],
+        [0.0, 0.0, 2.0],
+        [8.0, 5.0, 3.0],
+    ];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let len = |a: [f64; 3]| det::sqrt(dot(a, a));
+    let (mut zv, mut zs) = (0.0, 0.0);
+    for i in 0..4 {
+        for j in i + 1..4 {
+            zs += 2.0 * len(cross(g[i], g[j]));
+            for k in j + 1..4 {
+                zv += dot(cross(g[i], g[j]), g[k]).abs();
+            }
+        }
+    }
+    let belt: f64 = g.iter().map(|&x| len(x)).sum();
+    let block = make_box([1.0, 1.0, 1.0], [8.0, 4.0, 2.0]).unwrap();
+    solidcore_ops::offset::offset_solid(&block, 1.0, true).unwrap();
+    let swept = slid(&block, [8.0, 5.0, 3.0]);
+    matches(
+        "rounded block slid aslant",
+        &swept,
+        zv + zs + PI * belt + 4.0 * PI / 3.0,
+        zs + 2.0 * PI * belt + 4.0 * PI,
+    );
+}
+
+/// The bar placed by a screw about the z axis at `from` degrees, rising `per_turn` a turn, and
+/// the screw on from there to `to` degrees.
+fn placed_screw(bar: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
+    bar.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    bar.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    Motion::Screw {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(to - from),
+        rise: per_turn * (to - from) / 360.0,
+    }
+}
+
+/// swept/fine-thread-with-sharp-crests by `screw_cut`: the bar's helical shadow is taller than
+/// the pitch past radius 4.5/cos 18°, so its turns meet in the crests, which the screw sweep of
+/// the shadow unites in its half-plane. The bench's closed form,
+/// π ρf²·20 − 20·2π∫ ρ w(ρ) dρ, w(ρ) = 0.9 + acos(4.5/ρ)/π.
+#[test]
+fn a_fine_thread_cut_by_its_shadow() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.5, -8.0, -0.45], [7.5, 16.0, 0.9]).unwrap();
+    let motion = placed_screw(&bar, -180.0, 7380.0, 1.0);
+    let t = std::time::Instant::now();
+    let threaded = screw_cut(&rod, &bar, &motion).unwrap();
+    println!(
+        "fine thread by screw_cut: {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    matches(
+        "fine thread by its shadow",
+        &threaded,
+        1_276.702_999_207_806_7,
+        916.120_396_487_611_1,
+    );
+}
+
+/// swept/square-bar-screwed-through-rod and swept/short-bar-screwed-through-rod by
+/// `screw_cut`: shadows whose turns do not meet, against the bench's closed forms.
+#[test]
+fn square_threads_cut_by_their_shadows() {
+    for (name, size, volume, area) in [
+        (
+            "square thread",
+            [8.0, 16.0, 2.0],
+            1_300.550_213_182_866_9,
+            821.167_155_563_891_5,
+        ),
+        (
+            "short bar's thread",
+            [8.0, 3.0, 2.0],
+            1_326.863_560_359_268_4,
+            882.290_972_524_117,
+        ),
+    ] {
+        let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+        let bar = make_box([4.0, -size[1] / 2.0, -1.0], size).unwrap();
+        let motion = placed_screw(&bar, -90.0, 1350.0, 6.0);
+        let t = std::time::Instant::now();
+        let threaded = screw_cut(&rod, &bar, &motion).unwrap();
+        println!(
+            "{name} by screw_cut: {:.0} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        matches(name, &threaded, volume, area);
+    }
+}
+
+/// A box screwed wholly inside a rod (swept/box-screwed-inside-a-rod): the tool starts and
+/// ends inside the stock, so `screw_cut` takes the stock less the whole swept volume.
+#[test]
+fn a_tunnel_inside_the_stock_is_cut_by_the_whole_swept_volume() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let b = make_box([2.5, -0.5, 2.0], [1.0, 1.0, 1.0]).unwrap();
+    let motion = placed_screw(&b, 0.0, 720.0, 4.0);
+    matches(
+        "box screwed inside a rod by screw_cut",
+        &screw_cut(&rod, &b, &motion).unwrap(),
+        1_522.316_218_895,
+        961.137_488_154_5,
+    );
+}
+
+/// A ball-end mill (radius 3, its shank up to 30 above its tip, its top flat) slid almost
+/// level, as a three-axis raster moves it over a shallow trough (cnc/ball-end-surface-raster,
+/// pass 1, x 80 to 75): its top rim's wall runs almost along the slide at its ends. It must
+/// still be a valid solid (no flat corner), and its volume is a convex solid's slid,
+/// `V + |d| A`, `A` its shadow along the slide's direction `u`: half of the integral of `|n·u|`
+/// over its boundary, `πr²/2` for the half ball (the same as the other half, by symmetry),
+/// `2hr|u_xy|` for the shank and `πr²|u_z|/2` for the top.
+#[test]
+fn a_ball_end_mill_slid_almost_level() {
+    let (r, h) = (3.0, 27.0);
+    let profile = [
+        Curve::Arc {
+            center: [0.0, 0.0, r],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: r,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [r, 0.0, r],
+            end: [r, 0.0, r + h],
+        },
+        Curve::Line {
+            start: [r, 0.0, r + h],
+            end: [0.0, 0.0, r + h],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, r + h],
+            end: [0.0; 3],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    // the pass's surface z = −5 + 4 sin(πx/50) sin(π·2/40) from x = 80 to 75:
+    // 4 sin(π/20) (sin 1.5π − sin 1.6π)
+    let by = [-5.0, 0.0, -0.030_625_790_762_291_77];
+    let swept = slid(&mill, by);
+    let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let d = det::sqrt(by[0] * by[0] + by[1] * by[1] + by[2] * by[2]);
+    let (u_xy, u_z) = (
+        det::sqrt(by[0] * by[0] + by[1] * by[1]) / d,
+        by[2].abs() / d,
+    );
+    let shadow = PI * r * r / 2.0 + 2.0 * h * r * u_xy + PI * r * r * u_z / 2.0;
+    let expected = 2.0 * PI * r * r * r / 3.0 + PI * r * r * h + d * shadow;
+    let v = swept.volume(1e-10).unwrap();
+    assert!(
+        (v - expected).abs() <= 1e-6 * expected,
+        "ball-end mill slid almost level: volume {v} (closed form {expected})"
+    );
+}
+
+/// A ball of radius 2 along a hairpin tool path (up 10, round a half circle of radius 2.5, down
+/// 10): its legs 5 apart, more than the ball's diameter, its turn wider than the ball, so the
+/// canal is certified embedded and is the tube `πr²L` with a ball's worth at its ends,
+/// `πr²L + 4πr³/3` and `2πrL + 4πr²`, L = 20 + 2.5π.
+#[test]
+fn a_ball_along_a_hairpin() {
+    let (r, bend) = (2.0, 2.5);
+    let ball = make_sphere([bend, -10.0, 0.0], r).unwrap();
+    let path = [
+        Curve::Line {
+            start: [bend, -10.0, 0.0],
+            end: [bend, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: bend,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [-bend, 0.0, 0.0],
+            end: [-bend, -10.0, 0.0],
+        },
+    ];
+    let swept = swept_volume_along_curve(&ball, &path).unwrap();
+    let l = 20.0 + bend * PI;
+    matches(
+        "ball along a hairpin",
+        &swept,
+        PI * r * r * l + 4.0 * PI * r * r * r / 3.0,
+        2.0 * PI * r * l + 4.0 * PI * r * r,
+    );
+}
+
+/// A coil tool path (three turns of radius 6, rational quadratic quarter arcs lifted evenly)
+/// rising 3 a turn carries a ball of radius 1 clear of itself; rising 1.5 a turn, less than the
+/// ball's diameter, its turns overlap and the canal would pass through itself: refused by name,
+/// never built.
+#[test]
+fn a_ball_along_a_coil_tighter_than_the_ball_is_refused() {
+    let coil = |pitch: f64| -> Vec<Curve> {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let mut points = Vec::new();
+        let corners = [
+            [6.0, 0.0, 1.0],
+            [6.0, 6.0, w],
+            [0.0, 6.0, 1.0],
+            [-6.0, 6.0, w],
+            [-6.0, 0.0, 1.0],
+            [-6.0, -6.0, w],
+            [0.0, -6.0, 1.0],
+            [6.0, -6.0, w],
+        ];
+        for i in 0..=24 {
+            let [x, y, weight] = corners[i % 8];
+            points.push([x, y, pitch * i as f64 / 8.0, weight]);
+        }
+        let mut knots = vec![0.0; 3];
+        for k in 1..12 {
+            knots.extend([f64::from(k); 2]);
+        }
+        knots.extend([12.0; 3]);
+        vec![Curve::Nurbs {
+            degree: 2,
+            points,
+            knots,
+        }]
+    };
+    let ball = make_sphere([6.0, 0.0, 0.0], 1.0).unwrap();
+    assert!(swept_volume_along_curve(&ball, &coil(3.0)).is_ok());
+    let r = swept_volume_along_curve(&ball, &coil(1.5));
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("comes back")),
+        "{r:?}"
+    );
+}
+
+/// A bull-nose mill (radius 2) along the cubic Bézier of brep-bench
+/// swept/bull-nose-along-a-looping-spline, which crosses itself and turns tighter than the mill:
+/// refused by the path's certificate, never built through itself.
+#[test]
+fn a_mill_along_a_looping_path_is_refused_by_name() {
+    // the bench's bull nose: radius 2, its corner rounded to 0.5, from 1.5 below to 5 above
+    let (big, round, tip) = (2.0, 0.5, 1.5);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, -tip],
+            end: [big - round, 0.0, -tip],
+        },
+        Curve::Arc {
+            center: [big - round, 0.0, round - tip],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: round,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [big, 0.0, round - tip],
+            end: [big, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [big, 0.0, 5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -tip],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+            [-10.0, 20.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let r = swept_volume_along_curve(&mill, &[path]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.starts_with("swept volume along a curve: the path")),
+        "{r:?}"
+    );
+}
+
+/// A V-bit (a cone from its point at the origin to a rim of radius 2 three up) along the same
+/// looping cubic: its cone has no radius of its own at its point, so its reach is its rim's.
+/// Refused by the path's certificate, never built through itself.
+#[test]
+fn a_v_bit_along_a_looping_path_is_refused_by_name() {
+    let bit = revolve(
+        &polygon(&[[0.0, 0.0, 0.0], [2.0, 0.0, 3.0], [0.0, 0.0, 3.0]]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+            [-10.0, 20.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let r = swept_volume_along_curve(&bit, &[path]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.starts_with("swept volume along a curve: the path")),
+        "{r:?}"
+    );
+}
+
+/// A spherical sheet (half a sphere's surface, bounding no material) is no ball: refused by
+/// name, never carried as one.
+#[test]
+fn a_spherical_sheet_is_not_carried_as_a_ball() {
+    let half = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, -1.0, 0.0],
+        reference: [0.0, 0.0, -1.0],
+        radius: 2.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let sheet = revolve(&[half], [0.0; 3], [0.0, 0.0, 1.0], TAU, false).unwrap();
+    let r = swept_volume_along_curve(&sheet, &[spline_groove_path()]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("only a ball")),
+        "{r:?}"
+    );
+}
+
+/// Tools with a bore, whose slices square to the axis are rings: a tube (a bore right through)
+/// and a cup (a bore into its top). Their sections swept along a path would leave the bore's
+/// track uncut, so both are refused by name.
+#[test]
+fn a_hollow_tool_is_refused_by_name() {
+    let tube = revolve(
+        &polygon(&[
+            [1.0, 0.0, -1.5],
+            [2.0, 0.0, -1.5],
+            [2.0, 0.0, 5.0],
+            [1.0, 0.0, 5.0],
+        ]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cup = revolve(
+        &polygon(&[
+            [0.0, 0.0, -1.5],
+            [2.0, 0.0, -1.5],
+            [2.0, 0.0, 5.0],
+            [1.0, 0.0, 5.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let (path, _) = corner_path();
+    for (name, tool) in [("tube", tube), ("cup", cup)] {
+        let r = swept_volume_along_curve(&tool, &path);
+        assert!(
+            matches!(&r, Err(Error::Unsupported(why)) if why.contains("bore")),
+            "{name}: {r:?}"
+        );
+    }
+}
+
+/// A drum (a cylinder of radius 1 and height 1 about the line x = 10) screwed about the z axis
+/// through 280°, rising 0.5 a turn: everything it passes through. At each distance ρ from the
+/// axis its slice, in the angle and height, is a rectangle `2α(ρ)` by 1 carried along `(Θ, hΘ)`
+/// (h the rise per radian), less than a whole turn, so it sweeps `2α + Θ + hΘ·2α` and the volume
+/// is `π + 20Θ + hΘπ` (`∫2αρ dρ` the drum's cross-section π, `∫ρ dρ` over 9 to 11 is 20). Its
+/// flat ends sweep thin ramps whose walls start along the turn at the drum's seam.
+#[test]
+fn a_drum_screwed_about_a_parallel_axis() {
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let theta = degrees(280.0);
+    let h = 0.5 / TAU;
+    let swept = screwed(&drum, -140.0, 140.0, 0.5);
+    // the walls built on their continued curves pass the kernel's own check, flat corners and all
+    let report = swept
+        .check(solidcore_ops::check::CheckLevel::Basic)
+        .unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = swept.volume(1e-10).unwrap();
+    let exact = PI + 20.0 * theta + h * theta * PI;
+    assert!(
+        (v - exact).abs() <= 1e-6 * exact,
+        "volume {v}, exact {exact}"
+    );
+}
+
+/// swept/drum-screwed-across-ring-sector: that drum's helical groove milled through a ring
+/// sector. The bench's value is two independent kernels' agreement.
+#[test]
+fn a_drum_screwed_across_a_ring_sector() {
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let swept = screwed(&drum, -140.0, 140.0, 0.5);
+    matches(
+        "drum screwed across a ring sector",
+        &cut(ring_sector(), swept),
+        62.570_053_654_649_996,
+        200.454_280_452_5,
+    );
 }

@@ -249,6 +249,37 @@ impl Sphere {
     }
 }
 
+/// A torus as a measurement takes it (model): the centre of its ring, its axis, the ring's radius
+/// (`major`) and the tube's (`minor`). The round of a round part's edge is a piece of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub major: f64,
+    pub minor: f64,
+}
+
+impl Torus {
+    /// The centres of the two circles the tube shows on a view through `basis` that is square to
+    /// the torus's axis: where the view's plane through the axis cuts the ring, the first on the
+    /// side `normal × axis` points to. Each is a circle of the tube's radius lying flat on the view,
+    /// so the radius reads true there. A view that leans to the axis shows the tube as no circle.
+    pub fn tube_centres(&self, basis: &Plane) -> Result<[Vec3; 2]> {
+        use cad_geom::torus_view::NoTubeCircle;
+        validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
+        cad_geom::torus_view::tube_centres(self.center, self.axis, self.major, basis.normal(), 1e-6).map_err(|why| match why {
+            NoTubeCircle::Leans => Invalid("the rounded edge shows its radius only on a view square to its axis (a side view of the round part)"),
+            NoTubeCircle::NoDirection => Invalid("the rounded edge's axis has no direction"),
+        })
+    }
+
+    /// The point `angle` round the tube's circle about `centre` ([`Torus::tube_centres`]) on the
+    /// view through `basis`, from the view's horizontal and counter-clockwise as the view shows it.
+    pub fn tube_point(&self, centre: Vec3, basis: &Plane, angle: f64) -> Vec3 {
+        cad_geom::torus_view::circle_point(centre, basis.x, basis.y, self.minor, angle)
+    }
+}
+
 /// A cone as a measurement takes it (model): its apex, its axis (from the apex into the cone) and
 /// its half-angle, between the axis and its sides.
 #[derive(Clone, Copy, Debug, PartialEq)]
