@@ -1,5 +1,6 @@
 //! Associative offsets keep their output entity ids while their source curves move.
 use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -695,7 +696,7 @@ impl Sketch {
                     continue;
                 }
                 let toward = on - pos;
-                let off_the_line = toward.len() * along.angle_between(toward).sin();
+                let off_the_line = toward.len() * along.angle_between(toward).det_sin();
                 if gap < MAX_GAP && off_the_line <= crate::freeform_offset::OFFSET_TOLERANCE && on.x.is_finite() && on.y.is_finite() {
                     match moves.iter_mut().find(|(point, _, _)| *point == end) {
                         Some((_, best, best_gap)) if gap < *best_gap => {
