@@ -1327,19 +1327,21 @@ pub fn pick_shows_turn(
     selection: &ProfileSel,
     turned: &[String],
 ) -> Option<bool> {
-    pick_shows_turn_of(before, after, selection, turned, &[])
+    pick_shows_turn_of(before, after, selection, turned, &[], false)
 }
 
 /// [`pick_shows_turn`] where the lines in `read_off` are ones only the finished sketches say turned
 /// (the solve named none): one of them counts for a pick whose saved curves are all drawn
 /// before the edit and after it. A pick that lost a curve is left to the rules that decide it
 /// without the turn (a sketch turned over by a negative size), so it is no refusal here.
+/// `older_too` asks the picks of a design saved before the turn rule as well.
 pub fn pick_shows_turn_of(
     before: &solidcraft_sketch::Sketch,
     after: &solidcraft_sketch::Sketch,
     selection: &ProfileSel,
     turned: &[String],
     read_off: &[String],
+    older_too: bool,
 ) -> Option<bool> {
     let mut asked: Option<bool> = None;
     let mut ask = |sided: &[SidedCurve]| {
@@ -1357,7 +1359,7 @@ pub fn pick_shows_turn_of(
 
         asked = Some(asked.unwrap_or(true) && shown);
     };
-    each_saved_loop_of(selection, true, &mut ask);
+    each_saved_loop_of(selection, !older_too, &mut ask);
     asked
 }
 
@@ -1388,7 +1390,7 @@ fn each_saved_loop(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
 }
 
 /// [`each_saved_loop`], leaving out the picks of a design saved before the turn rule
-/// (`before_two_parts`) when `new_only`: those keep the result they always had.
+/// (`before_two_parts`) when `new_only`: those keep the result they had where the edit was taken then.
 fn each_saved_loop_of(selection: &ProfileSel, new_only: bool, ask: &mut dyn FnMut(&[SidedCurve])) {
     match selection {
         ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } if new_only && *before_two_parts => {}

@@ -4533,6 +4533,7 @@ fn turned_lines(from: &[Option<Vec2>], to: &[Option<Vec2>]) -> Vec<bool> {
 
 /// One component's driving values changed by an edit, and the orientations of the stored
 /// state.
+#[derive(Clone)]
 struct ValueEdit {
     /// Block index, constraint index, the constraint (with its new value) and its old value.
     changed: Vec<(usize, usize, ConstraintKind, f64)>,
@@ -6481,6 +6482,9 @@ fn solve_inner(
                 }
                 // The walk that follows each line first; where it does not arrive, as before it.
                 let mut from = start.clone();
+                // The edit as it was: a walk that arrives rewrites its signs, and the way before
+                // the walk is judged by the signs of the stored state.
+                let mut unwalked = edit.clone();
                 // Only points reached from fixed things one by one are followed: with another
                 // moved point, today's result stays.
                 let covered = covered_points(&State { sk, lay: &lay, x: &x0 }, &sub, &edit.orients);
@@ -6516,23 +6520,21 @@ fn solve_inner(
                 // The walk arrived where the one jump did not hold: would the way before the walk have
                 // solved it, with every orientation kept? Asked of a copy of the allowance.
                 if done && !held {
-                    let passed = edit.passed.clone();
                     let mut probe = start.clone();
                     let mut spare = *budget;
-                    let (_, mut old) = continue_values(sk, &lay, &sub, vars, &col, &mut probe, edit, &mut spare, false);
+                    let (_, mut old) = continue_values(sk, &lay, &sub, vars, &col, &mut probe, &mut unwalked, &mut spare, false);
                     if !old {
                         let (_, r) = lm_in(sk, &lay, &sub, vars, &mut probe, &col, &mut spare, false);
-                        old = edit.holds(r, &State { sk, lay: &lay, x: &probe });
+                        old = unwalked.holds(r, &State { sk, lay: &lay, x: &probe });
                     }
-                    let mut kept = old && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    let mut kept = old && unwalked.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
                     if !kept {
                         // The way before the walk ends as the walk's does: with the symmetry lengths
                         // kept, which can solve what it left or turn back what it had turned.
                         let mut ends = old_way_end(old, probe, &x);
-                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut ends, &x0, &col, Some(&*edit), &mut spare, give_up);
-                        kept = again.is_some() && edit.flipped(&State { sk, lay: &lay, x: &ends }).next().is_none();
+                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut ends, &x0, &col, Some(&unwalked), &mut spare, give_up);
+                        kept = again.is_some() && unwalked.flipped(&State { sk, lay: &lay, x: &ends }).next().is_none();
                     }
-                    edit.passed = passed;
                     walk_saved |= !kept;
                 }
                 if !done && !held {

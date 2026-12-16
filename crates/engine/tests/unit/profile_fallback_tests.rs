@@ -2070,6 +2070,59 @@ fn a_diameter_swung_round_the_middle_by_a_formula_that_never_shrinks_it_takes_it
     }
 }
 
+/// A diameter of a circle, held at its middle and angled by `P` to a level construction line whose
+/// ends sizes along x put at `A` and `200 mm - A`, so they swap places when `A` passes 100 mm.
+/// `piece` is the half picked, by its side of the diameter; `hold` is what keeps the line level.
+fn diameter_angled_to_a_level_line(piece: &str, hold: &str) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "P", "expression": "10 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [140, 20]], "construction": true, "connect": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_x", "value": "A"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_y", "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_x", "value": "200 mm - A"}));
+    // What keeps `l2` level: its own constraint, the two ends at one height, or a fixed line.
+    let fixed = |s: &mut Session, points: Value| {
+        run(s, "sketch.line", json!({"points": points, "construction": true, "connect": false}));
+        run(s, "sketch.constraint.fix", json!({"entity": "l3", "fixed": true}));
+    };
+    match hold {
+        "horizontal" => {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
+        }
+        "equal height" => {
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_y", "value": "20 mm"}));
+        }
+        "parallel" => {
+            fixed(&mut s, json!([[60, 0], [140, 0]]));
+            run(&mut s, "sketch.constraint.parallel", json!({"a": "l2", "b": "l3"}));
+        }
+        "perpendicular" => {
+            fixed(&mut s, json!([[0, 0], [0, 80]]));
+            run(&mut s, "sketch.constraint.perpendicular", json!({"a": "l2", "b": "l3"}));
+        }
+        _ => {
+            fixed(&mut s, json!([[-300, 20], [500, 20]]));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": "l3"}));
+        }
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "P"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+    );
+    s
+}
+
 /// A diameter of a circle held at an angle to a construction line, `l2`, whose own ends are held by
 /// sizes along x from the origin (`A` to its start, `200 mm - A` to its end, on a level line): the
 /// pick is the circle's inside with the `piece` side of `l1`. A size that makes `l2`'s ends pass
@@ -2082,28 +2135,7 @@ fn a_size_that_turns_round_the_line_a_diameter_is_angled_to_is_refused() {
     let paths: [&[(&str, bool)]; 3] = [&[("140", false)], &[("95", true), ("140", false)], &[("95", true), ("70", true), ("140", false)]];
     for piece in ["right", "left"] {
         for path in paths {
-            let mut s = crate::session();
-            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
-            run(&mut s, "parameters.add", json!({"name": "P", "expression": "10 deg"}));
-            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
-            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
-            run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
-            run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
-            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
-            run(&mut s, "sketch.line", json!({"points": [[60, 20], [140, 20]], "construction": true, "connect": false}));
-            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_x", "value": "A"}));
-            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_y", "value": "20 mm"}));
-            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_x", "value": "200 mm - A"}));
-            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
-            run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "P"}));
-            run(&mut s, "sketch.finish", json!({}));
-            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
-            run(
-                &mut s,
-                "solid.extrude",
-                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
-            );
+            let mut s = diameter_angled_to_a_level_line(piece, "horizontal");
             let mut was = middle(&s);
             let mut shown = result(&s, "E1");
             let name = format!("{piece} {path:?}");
@@ -2121,6 +2153,26 @@ fn a_size_that_turns_round_the_line_a_diameter_is_angled_to_is_refused() {
                     assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
                 }
             }
+        }
+    }
+}
+
+/// The same turn in a design saved before the turned-line rule. The edit was refused then, so the
+/// older pick has no result to keep: it is asked too, and the edit is refused.
+#[test]
+fn an_older_file_is_refused_a_turn_it_was_refused_before_the_rule() {
+    for hold in ["horizontal", "equal height", "parallel", "perpendicular", "on a line"] {
+        for piece in ["right", "left"] {
+            let mut s = diameter_angled_to_a_level_line(piece, hold);
+            from_an_older_file(&mut s);
+            let was = middle(&s);
+            let shown = result(&s, "E1");
+            let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": "140 mm"}));
+            let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("the region picked from it does not show the turn"), "{hold}, {piece}: {error:?}, at {:?}", middle(&s));
+            let now = middle(&s);
+            assert!((now.0 - was.0).abs() < 1e-6 && (now.1 - was.1).abs() < 1e-6, "{hold}, {piece}: moved to {now:?} from {was:?}");
+            assert_eq!(result(&s, "E1"), shown, "{hold}, {piece}: the feature keeps what it showed");
         }
     }
 }

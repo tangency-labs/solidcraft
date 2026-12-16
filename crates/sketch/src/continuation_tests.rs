@@ -966,7 +966,13 @@ fn the_report_says_which_lines_turned_and_whether_the_walk_kept_them() {
     };
     let past = edit(30.0);
     assert_eq!(past.turned_lines, ["l3"], "{past:?}");
-    assert!(!past.walk_saved, "the plain way keeps this turn too: {past:?}");
+    // `walk_saved` is what the solve refused before the walk. The tangent keeps its circle on one
+    // side of a line that turns round, so the walk carries that side's sign over: the way before
+    // the walk is judged by the sign as stored, under which 18.7 and 30 were refused and 32 taken.
+    for (h, refused_then) in [(18.7, true), (30.0, true), (32.0, false)] {
+        let report = edit(h);
+        assert_eq!(report.walk_saved, refused_then, "H {h}: {report:?}");
+    }
     let short = edit(12.0);
     assert!(short.turned_lines.is_empty() && !short.walk_saved, "{short:?}");
     // A line that swings half round past a fixed point is named with the name it has in the sketch.

@@ -5434,15 +5434,17 @@ impl Session {
                     }
                 }
                 // An edit the way before the walk solves too was accepted then, and stays so unless a
-                // line held level or plumb is proved to have passed through zero length. One only the
-                // walk solves was refused then: every line turned has to be shown.
+                // line with a horizontal or vertical constraint, on it or on its two ends, is proved
+                // to have passed through zero length. One only the walk solves was refused then:
+                // every line turned has to be shown, to older picks too.
                 if !k.report.walk_saved {
                     turned.retain(|id| before_sketch.line_held_through_zero(&k.sketch, id));
                 }
                 if k.report.walk_saved || !turned.is_empty() {
                     let picks = self.doc.features.iter().flat_map(|f| f.kind.profile_sels()).filter(|(sketch, _)| *sketch == r.id);
-                    let asked: Vec<Option<bool>> =
-                        picks.map(|(_, sel)| solidcraft_doc::pick_shows_turn_of(before_sketch, &k.sketch, sel, &turned, &read_off)).collect();
+                    let asked: Vec<Option<bool>> = picks
+                        .map(|(_, sel)| solidcraft_doc::pick_shows_turn_of(before_sketch, &k.sketch, sel, &turned, &read_off, k.report.walk_saved))
+                        .collect();
                     let followed = !turned.is_empty() && asked.iter().flatten().all(|shown| *shown);
                     if !followed {
                         return Err(EngineError::Other(format!(
