@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use solidcraft_doc::{Component, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Metadata, ModelState, Occurrence};
+use solidcraft_doc::{Component, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Metadata, ModelState, Occurrence, WorldNames};
 
 use crate::{Format, IoError, Result};
 
@@ -197,8 +197,15 @@ struct HierarchyBuilder<'a> {
     children_of: HashMap<u64, Vec<&'a Occurrence>>,
     bodies_by_comp: HashMap<u64, Vec<ManifestBody>>,
     visits: usize,
-    /// The occurrences from the root down to the node being built, for its pose.
+    /// The occurrences from the root down to the node being built, for its pose and its bodies.
     path: Vec<u64>,
+    /// For a file of placed bodies: how a placement names its bodies, and each written body's
+    /// definition by its placed name. `None` when the file holds each component once.
+    placed: Option<(WorldNames<'a>, HashMap<String, String>)>,
+    /// Only some bodies are written: a placement that holds none of them is left out.
+    selected: bool,
+    /// The components placed in the hierarchy.
+    seen: HashSet<u64>,
 }
 
 impl<'a> HierarchyBuilder<'a> {
@@ -209,7 +216,10 @@ impl<'a> HierarchyBuilder<'a> {
                 "the assembly is deeper than {MAX_PLACEMENT_DEPTH} levels or has more than {MAX_PLACEMENTS} placements"
             )));
         }
-        let bodies = self.bodies_by_comp.get(&component_id).cloned().unwrap_or_default();
+        let mut bodies = self.bodies_by_comp.get(&component_id).cloned().unwrap_or_default();
+        if let Some((names, definitions)) = &self.placed {
+            bodies.retain(|b| definitions.get(&b.name).is_some_and(|d| names.name(d, component_id, &self.path) == b.name));
+        }
         let (component_name, meta, properties, is_part) = if component_id == 0 {
             (self.doc.name.clone(), &self.doc.metadata, BTreeMap::new(), false)
         } else if let Some(c) = self.by_id.get(&component_id) {
@@ -229,7 +239,11 @@ impl<'a> HierarchyBuilder<'a> {
             self.path.push(occ.id);
             let child = self.build_node(Some(occ), occ.component, depth + 1);
             self.path.pop();
-            children.push(child?);
+            let child = child?;
+            if !self.selected || !child.bodies.is_empty() || !child.children.is_empty() {
+                self.seen.insert(child.component_id);
+                children.push(child);
+            }
         }
         // Where the CAD writers place it: a flexible linked subassembly's pose along this path,
         // else the occurrence's own transform (`Document::posed_local`).
@@ -258,7 +272,14 @@ impl<'a> HierarchyBuilder<'a> {
 }
 
 /// Build the structured export manifest for `doc` and `state`.
-pub fn build_manifest(doc: &Document, state: &ModelState, exported_bodies: &[String], export_path: &str, format: Format) -> Result<ExportManifest> {
+pub fn build_manifest(
+    doc: &Document,
+    state: &ModelState,
+    model: Option<&ModelState>,
+    exported_bodies: &[String],
+    export_path: &str,
+    format: Format,
+) -> Result<ExportManifest> {
     let bodies = exported_body_list(doc, state, exported_bodies);
     let mut bodies_by_comp: HashMap<u64, Vec<ManifestBody>> = HashMap::new();
     for b in &bodies {
@@ -280,17 +301,32 @@ pub fn build_manifest(doc: &Document, state: &ModelState, exported_bodies: &[Str
         metadata: dm.0.clone(),
     };
     let include_all_components = exported_bodies.is_empty();
-    // A selected export keeps each component that owns an exported body and every component above
-    // it, so each kept component is reachable from `hierarchy` and each `parent` resolves.
+    let by_id: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
+    let mut children_of: HashMap<u64, Vec<&Occurrence>> = HashMap::new();
+    for o in doc.active_occurrences() {
+        children_of.entry(o.parent).or_default().push(o);
+    }
+    let placed = model.map(|m| (WorldNames::new(doc, m), state.bodies.iter().map(|b| (b.name.clone(), b.definition_name().to_string())).collect()));
+    let mut builder = HierarchyBuilder {
+        doc,
+        by_id,
+        children_of,
+        bodies_by_comp: bodies_by_comp.clone(),
+        visits: 0,
+        path: Vec::new(),
+        placed,
+        selected: !include_all_components,
+        seen: HashSet::new(),
+    };
+    let hierarchy = builder.build_node(None, 0, 0)?;
+    // A selected export keeps the components its hierarchy places and every component above them,
+    // so each `parent` resolves.
     let mut kept: HashSet<u64> = HashSet::new();
     if !include_all_components {
         let parent_of: HashMap<u64, u64> = doc.components.iter().map(|c| (c.id, c.parent)).collect();
-        for &owner in bodies_by_comp.keys() {
-            let mut at = owner;
-            for _ in 0..=MAX_PLACEMENT_DEPTH {
-                if at == 0 || !kept.insert(at) {
-                    break;
-                }
+        for &placed in &builder.seen {
+            let mut at = placed;
+            while at != 0 && kept.insert(at) {
                 at = parent_of.get(&at).copied().unwrap_or(0);
             }
         }
@@ -301,13 +337,6 @@ pub fn build_manifest(doc: &Document, state: &ModelState, exported_bodies: &[Str
         .filter(|c| include_all_components || kept.contains(&c.id))
         .map(|c| component_entry(c, bodies_by_comp.get(&c.id).map(Vec::as_slice).unwrap_or(&[])))
         .collect();
-    let by_id: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
-    let mut children_of: HashMap<u64, Vec<&Occurrence>> = HashMap::new();
-    for o in doc.active_occurrences().filter(|o| include_all_components || kept.contains(&o.component)) {
-        children_of.entry(o.parent).or_default().push(o);
-    }
-    let mut builder = HierarchyBuilder { doc, by_id, children_of, bodies_by_comp, visits: 0, path: Vec::new() };
-    let hierarchy = builder.build_node(None, 0, 0)?;
     let file = std::path::Path::new(export_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| export_path.to_string());
     Ok(ExportManifest {
         format: MANIFEST_FORMAT,
@@ -320,8 +349,15 @@ pub fn build_manifest(doc: &Document, state: &ModelState, exported_bodies: &[Str
 }
 
 /// Serialize the export manifest to pretty-printed UTF-8 JSON bytes.
-pub fn encode_manifest(doc: &Document, state: &ModelState, exported_bodies: &[String], export_path: &str, format: Format) -> Result<Vec<u8>> {
-    let manifest = build_manifest(doc, state, exported_bodies, export_path, format)?;
+pub fn encode_manifest(
+    doc: &Document,
+    state: &ModelState,
+    model: Option<&ModelState>,
+    exported_bodies: &[String],
+    export_path: &str,
+    format: Format,
+) -> Result<Vec<u8>> {
+    let manifest = build_manifest(doc, state, model, exported_bodies, export_path, format)?;
     let mut out = serde_json::to_vec_pretty(&manifest).map_err(|e| IoError::Invalid(format!("manifest encoding failed: {e}")))?;
     out.push(b'\n');
     Ok(out)
@@ -401,7 +437,7 @@ mod tests {
         ];
 
         let state = ModelState::default();
-        let bytes = encode_manifest(&doc, &state, &[], "out/gantry.step", Format::Step).unwrap();
+        let bytes = encode_manifest(&doc, &state, None, &[], "out/gantry.step", Format::Step).unwrap();
         let parsed: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["format"], MANIFEST_FORMAT);
         assert_eq!(parsed["export"]["file"], "gantry.step");
@@ -449,7 +485,7 @@ mod tests {
                 expressed_moves: Vec::new(),
             },
         ];
-        let err = build_manifest(&doc, &ModelState::default(), &[], "cycle.step", Format::Step).unwrap_err();
+        let err = build_manifest(&doc, &ModelState::default(), None, &[], "cycle.step", Format::Step).unwrap_err();
         assert!(err.to_string().contains("deeper than"), "{err}");
     }
 
@@ -479,7 +515,7 @@ mod tests {
         };
         doc.occurrences = vec![occurrence(10, 1, 0, "Arm:1"), occurrence(11, 2, 1, "Link:1")];
         doc.assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: 10, through: Vec::new(), inner: 11, transform: posed }];
-        let manifest = build_manifest(&doc, &ModelState::default(), &[], "arm.step", Format::Step).unwrap();
+        let manifest = build_manifest(&doc, &ModelState::default(), None, &[], "arm.step", Format::Step).unwrap();
         let link = &manifest.hierarchy.children[0].children[0];
         assert_eq!(link.occurrence_id, Some(11));
         assert_eq!(link.transform, Some(posed), "the pose along Arm:1, not the stored transform");

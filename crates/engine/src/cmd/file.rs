@@ -4936,7 +4936,7 @@ fn export_to_stamped(
     if written_by_cadmpeg(format) {
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices { manifest, ..CadmpegChoices::default() });
     }
-    let sidecar = prepare_manifest(s, path, format, bodies, manifest, false)?;
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, false, false)?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
@@ -4980,7 +4980,15 @@ fn export_to_stamped(
 }
 
 /// Prepare `<stem>.manifest.json` sidecar bytes and check its path before writing anything.
-fn prepare_manifest(s: &Session, path: &str, format: Format, bodies: &[String], manifest: bool, cadmpeg: bool) -> Result<Option<(String, Vec<u8>)>> {
+fn prepare_manifest(
+    s: &Session,
+    path: &str,
+    format: Format,
+    bodies: &[String],
+    manifest: bool,
+    cadmpeg: bool,
+    flat: bool,
+) -> Result<Option<(String, Vec<u8>)>> {
     if !manifest {
         return Ok(None);
     }
@@ -4990,17 +4998,18 @@ fn prepare_manifest(s: &Session, path: &str, format: Format, bodies: &[String], 
     // The manifest describes what the CAD writer writes. A whole STEP design with components is a
     // STEP assembly: each component's bodies once, placed as the design stores them
     // (`solidcraft_io::step_assembly`, which warns about an uncaptured move), or as cadmpeg places
-    // them. Every other export writes the bodies the world places, uncaptured moves included.
-    let assembly = format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty();
+    // them. Every other export (`flat` STEP ones: `structure: products`, named faces, PMI) writes
+    // the bodies the world places, uncaptured moves included.
+    let assembly = !flat && format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty();
     let bytes = if assembly && !cadmpeg {
         let state = s.model.state();
-        solidcraft_io::manifest::encode_manifest(&s.doc, &state, bodies, path, format)?
+        solidcraft_io::manifest::encode_manifest(&s.doc, &state, None, bodies, path, format)?
     } else if assembly {
         let state = s.model.state();
-        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &state, bodies, path, format)?
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &state, None, bodies, path, format)?
     } else {
         let world = s.world_state()?;
-        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &world, bodies, path, format)?
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &world, Some(&s.model.state()), bodies, path, format)?
     };
     Ok(Some((sidecar, bytes)))
 }
@@ -5606,7 +5615,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
         report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false)?;
+        let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false, true)?;
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
             datums: report.datums,
@@ -5645,7 +5654,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false)?;
+    let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false, true)?;
     write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)
 }
 
@@ -6146,7 +6155,7 @@ fn export_cadmpeg(
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only, manifest } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let sidecar = prepare_manifest(s, path, format, bodies, manifest, true)?;
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, true, false)?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -12152,6 +12161,12 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("file.export", &json!({"path": dir.join("rails.igs"), "manifest": true})).unwrap();
         let manifest = read_manifest(&dir.join("rails.manifest.json"));
         assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(placed), "{manifest}");
+        let held: Vec<usize> = manifest["hierarchy"]["children"].as_array().unwrap().iter().map(|n| n["bodies"].as_array().unwrap().len()).collect();
+        assert_eq!(held, [1, 1], "each placement holds its own copy: {manifest}");
+        // `structure: products` writes the placed bodies too.
+        s.execute("file.export_step", &json!({"path": dir.join("products.step"), "structure": "products", "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("products.manifest.json"));
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(placed), "{manifest}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12166,7 +12181,7 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         let occurrence = s.doc.occurrences[0].id;
-        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": false})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": false, "move_grounded": true})).unwrap();
         assert!(s.moved_uncaptured(), "the move is not captured");
         s.execute("file.export", &json!({"path": dir.join("moved.igs"), "manifest": true})).unwrap();
         let manifest = read_manifest(&dir.join("moved.manifest.json"));
