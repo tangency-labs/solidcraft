@@ -1023,7 +1023,7 @@ pub fn best_fit_plane_to_points(points: &[Point3], tol3d: f64) -> Result<BestFit
 
     let mut max_gap = 0.0;
     for &p in points {
-        let dist = fit.normal.dot(p - fit.point);
+        let dist = fit.normal.dot(p - fit.point).abs();
         if max_gap < dist {
             max_gap = dist;
         }
