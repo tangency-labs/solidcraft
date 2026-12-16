@@ -2440,7 +2440,8 @@ fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
 /// `Body::face_point_clear_of_edges` on a slab 40 by 30 by 0.5: the face's point nearest the
 /// pick when that is clear of its edges; a pick past the top face's edge comes back square
 /// across from it, `reach` in from that edge (to within the search's eighth of it); one past a
-/// corner comes back clear of both edges; on the narrow end face (0.5 across) the margin is half
+/// corner comes back clear of both edges at the clear region's corner, also when the pick is
+/// already partly in from one of them; on the narrow end face (0.5 across) the margin is half
 /// the room its middle has, a quarter of the thickness. Bad input is refused.
 #[test]
 fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
@@ -2494,6 +2495,16 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
     // clear region (39, 29) to within the search's eighth of `reach` along each of its two
     // stretches (each way in is found to within an eighth, the last stretch narrowed to one).
     let q = clear(top, [45.0, 35.0, 0.5]);
+    assert!(q[0] <= 40.0 - reach && q[1] <= 30.0 - reach, "{q:?}");
+    let (dx, dy) = (q[0] - 39.0, q[1] - 29.0);
+    assert!(
+        dx * dx + dy * dy <= reach * reach / 16.0 && (q[2] - 0.5).abs() < 1e-9,
+        "{q:?}"
+    );
+    // Past the edge x = 40 but already half of `reach` in from the edge y = 30: the nearest clear
+    // point is still (39, 29), a full `reach` in from the first edge and only half of it further
+    // from the second, not a full `reach` further along that one too.
+    let q = clear(top, [45.0, 29.5, 0.5]);
     assert!(q[0] <= 40.0 - reach && q[1] <= 30.0 - reach, "{q:?}");
     let (dx, dy) = (q[0] - 39.0, q[1] - 29.0);
     assert!(
