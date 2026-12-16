@@ -799,8 +799,7 @@ fn length_to_linear(s: &Session, d: &Drawing, dimension: &Dimension, first: bool
     let direction = match (direction, reading) {
         (LinearDirection::Aligned, Reading::Projected) => {
             let basis = d.resolve_view(dimension.view).map_err(|why| bad(ATTACH, why.to_string()))?.basis;
-            let run = end - start;
-            LinearDirection::Along(Vec2::new(run.dot(basis.x), run.dot(basis.y)))
+            LinearDirection::Along(basis.dir_to_local(end - start))
         }
         (other, _) => *other,
     };
