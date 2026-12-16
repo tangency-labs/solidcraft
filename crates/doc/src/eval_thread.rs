@@ -2586,6 +2586,111 @@ mod tests {
         assert!(refused.contains("`M6` on a shaft takes class") && refused.contains("not 6H"), "{refused}");
     }
 
+    /// The radius of the void about the z axis at height `z` along the ray at `angle`, from point
+    /// classification (the first material going out from the axis).
+    fn void_radius(body: &Body, z: f64, angle: f64) -> f64 {
+        let inside = |r: f64| matches!(body.classify_point(Vec3::new(r * angle.cos(), r * angle.sin(), z)), Ok(solidcraft_kernel::PointClass::Inside));
+        let step = 0.02;
+        let mut hi = step;
+        while hi < 9.0 && !inside(hi) {
+            hi += step;
+        }
+        let mut lo = hi - step;
+        for _ in 0..30 {
+            let mid = 0.5 * (lo + hi);
+            if inside(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+
+    /// A 20 x 20 x 12 mm block (top at z = 12) with a 5 mm hole through it along z at the origin,
+    /// opened at the top by `top`: its countersink cone from `(radius, z)` to the bore's wall at
+    /// `(2.5, z)`, or a counterbore of that radius down to that depth.
+    fn holed_block(top: Option<(f64, f64, bool)>) -> ModelState {
+        let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)).unwrap();
+        let mut pts = vec![Vec2::new(0.0, -1.0), Vec2::new(2.5, -1.0)];
+        match top {
+            None => pts.extend([Vec2::new(2.5, 13.0), Vec2::new(0.0, 13.0)]),
+            // A countersink: 45 degrees to the axis, up to the radius at the top face.
+            Some((radius, z, false)) => pts.extend([Vec2::new(2.5, z), Vec2::new(radius, 12.0), Vec2::new(radius + 1.0, 13.0), Vec2::new(0.0, 13.0)]),
+            Some((radius, z, true)) => pts.extend([Vec2::new(2.5, z), Vec2::new(radius, z), Vec2::new(radius, 13.0), Vec2::new(0.0, 13.0)]),
+        }
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let region = Region2 { outer: cad_values::Loop2::polygon(&pts), holes: Vec::new() };
+        let tool = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap(), 1));
+        st
+    }
+
+    /// `st` threaded M6 with both ends chamfered 1 mm deep (or not at all), modelled or cosmetic.
+    fn threaded_block(mut st: ModelState, tip: ThreadTip, modelled: bool) -> Body {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, ..ask() }).unwrap();
+        if modelled {
+            cut_with_flanks(&mut st, on, (tip, None, Some(1.0)), true, true).unwrap();
+        } else {
+            cut_tip(&mut st, &on, (tip, None, Some(1.0)), true).unwrap();
+        }
+        st.bodies[0].body.clone()
+    }
+
+    const ANGLES: [f64; 6] = [0.0, 0.5, 1.0, 2.0, 3.5, 5.0];
+
+    /// A thread's chamfered end on a hole already opened by a countersink adds no second cone
+    /// inside it (#33713): the countersink is the entry, so the profile runs from it into the
+    /// thread, as with no chamfer at all. Cosmetic, the radius is the countersink's closed form
+    /// (5 - depth, then the bore's 2.5) at every depth; modelled, the same as the thread cut without
+    /// chamfered ends, and nowhere past the countersink at the countersink's depths.
+    #[test]
+    fn a_chamfered_end_adds_no_cone_inside_the_holes_countersink() {
+        let csk = || holed_block(Some((5.0, 9.5, false)));
+        let plain = csk().bodies[0].body.clone();
+        let cosmetic = threaded_block(csk(), ThreadTip::Both, false);
+        for depth in [0.5, 1.0, 2.0, 2.4, 2.55, 2.8, 3.1, 4.0, 6.0] {
+            let want = (5.0 - depth).max(2.5);
+            for angle in ANGLES {
+                let got = void_radius(&cosmetic, 12.0 - depth, angle);
+                assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
+                assert!((void_radius(&plain, 12.0 - depth, angle) - want).abs() < 2e-3);
+            }
+        }
+        let with = threaded_block(csk(), ThreadTip::Both, true);
+        let without = threaded_block(csk(), ThreadTip::None, true);
+        for depth in [0.5, 1.0, 2.0, 2.4, 2.55, 2.8, 3.1, 3.5, 4.0] {
+            for angle in ANGLES {
+                let (got, base) = (void_radius(&with, 12.0 - depth, angle), void_radius(&without, 12.0 - depth, angle));
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+            if depth < 2.5 {
+                assert!(void_radius(&with, 12.0 - depth, 0.0) <= 5.0 - depth + 2e-3, "depth {depth}");
+            }
+        }
+    }
+
+    /// Controls: a plain hole keeps its entry chamfer, and so does a hole with a counterbore (a flat
+    /// shoulder, no cone to run out into), the chamfer on the shoulder.
+    #[test]
+    fn a_chamfered_end_keeps_its_cone_on_a_plain_hole_and_a_counterbore() {
+        for modelled in [false, true] {
+            let plain = threaded_block(holed_block(None), ThreadTip::Both, modelled);
+            let bare = threaded_block(holed_block(None), ThreadTip::None, modelled);
+            let counterbored = threaded_block(holed_block(Some((4.5, 10.0, true))), ThreadTip::Both, modelled);
+            for angle in ANGLES {
+                // The cone opens to the minor radius plus the 1 mm depth at the face, 45 degrees.
+                let (cone, wall) = (void_radius(&plain, 11.95, angle), void_radius(&bare, 11.95, angle));
+                assert!(cone > wall + 0.8 && (3.3..3.5).contains(&cone), "modelled {modelled}: plain hole {cone} mm at 0.05 mm depth, {wall} without");
+                let shoulder = void_radius(&counterbored, 9.95, angle);
+                assert!((3.3..3.5).contains(&shoulder), "modelled {modelled}: counterbore's shoulder {shoulder} mm at 0.05 mm below it");
+                assert!((void_radius(&counterbored, 10.5, angle) - 4.5).abs() < 2e-3);
+            }
+        }
+    }
+
     /// A hole's countersink opens from the internal thread's minor diameter, its groove's crest
     /// ([`internal_minor_r`]). For M10 that is also the root less the thread's depth; for a Tr20x4
     /// nut it is not: its root lies the crest clearance ac = 0.25 mm (ISO 2904, a 4 mm pitch) past
