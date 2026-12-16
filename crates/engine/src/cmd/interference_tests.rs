@@ -310,6 +310,53 @@ fn a_small_overlap_with_a_large_envelope_is_found() {
     assert!((f(&env["interferences"][0]["volume_mm3"]) - 32.0).abs() < 1e-6, "{env}");
 }
 
+/// #31930: a 30 m rod cuts 0.01 mm into the top of a 60 m plate. The small
+/// circular segment along the rod shares about 4,000 mm³ with the plate,
+/// below the plate's volume threshold of about 440,000 mm³.
+#[test]
+fn the_rod_sunk_into_a_large_plate_is_counted_below_threshold() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 60000, "width": 40000, "height": 25000, "corner": [0, 0, 0],
+            "operation": "new", "name": "A", "body_name": "A"
+        }),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "radius": 5000, "height": 30000, "base": [15000, 20000, 29999.99], "axis": [1, 0, 0],
+            "operation": "new", "name": "B", "body_name": "B"
+        }),
+    );
+    let result = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(result["count"], 0, "{result}");
+    assert_eq!(result["unchecked"], json!([]), "{result}");
+    assert_eq!(result["pairs_below_threshold"], 1, "{result}");
+}
+
+/// #31930: for a 2000 mm cube the volume threshold is 1e-9 × (2000√3)³ ≈ 41.6 mm³.
+/// A shared corner of side 0.5 mm (0.125 mm³) falls below it, one of side 5 mm (125 mm³)
+/// counts as interference, and touching or separated cubes share no volume at all.
+#[test]
+fn positive_overlaps_below_the_threshold_are_counted_separately_even_when_cached() {
+    for (corner, small, hits) in [([1999.5; 3], 1, 0), ([1995.0; 3], 0, 1), ([2000.0, 0.0, 0.0], 0, 0), ([2001.0; 3], 0, 0)] {
+        let mut s = Session::default();
+        cube(&mut s, "A", 2000.0, [0.0; 3]);
+        cube(&mut s, "B", 2000.0, corner);
+        let first = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(first["count"], hits, "{corner:?}: {first}");
+        assert_eq!(first["unchecked"], json!([]), "{corner:?}: {first}");
+        assert_eq!(first["pairs_below_threshold"], small, "{corner:?}: {first}");
+        let (again, work) = cost(&mut s, &json!({}));
+        assert_eq!(work, (0, 0), "{corner:?}");
+        assert_eq!(answer(&again), answer(&first), "{corner:?}");
+    }
+}
+
 /// Two large envelopes sharing a sliver too small to count at their size are not passed as clear:
 /// the parts inside can be far smaller than the envelopes, so the pair is listed as not checked.
 #[test]
@@ -329,6 +376,7 @@ fn a_sliver_shared_by_two_large_envelopes_is_listed_not_cleared() {
     // the cube of its 3464 mm diagonal).
     let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
     assert_eq!(env["count"], 0, "{env}");
+    assert_eq!(env["pairs_below_threshold"], 0, "{env}");
     let unchecked = env["unchecked"].as_array().unwrap();
     assert!(
         unchecked.iter().any(|u| {
@@ -1039,6 +1087,7 @@ fn without_against_and_skip_within_the_reply_is_unchanged() {
         "pairs_candidate",
         "pairs_cleared",
         "pairs_intersected",
+        "pairs_below_threshold",
         "pairs_not_checked",
         "pairs_excluded",
         "budget_exceeded",
@@ -1186,6 +1235,7 @@ fn near_whole_overlap_with_protruding_stem_is_measured_not_refused() {
     assert_eq!(super::unchecked_overlap_invalid(&shared_mass, stem_cube, cover), None);
 }
 
+#[cfg(feature = "solidcore")]
 /// A small body with a large tolerance (box diagonal under `1e4 * tol`) must never be silently
 /// accepted when a whole-body overlap is claimed: when a tolerance-sized step still finds material
 /// points, a false whole-body claim against a pocketed housing is refused; when the body is
@@ -1238,6 +1288,33 @@ fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted(
         unchecked_fallback.as_deref().is_some_and(|r| r.starts_with("not checked:") && r.contains("no material point")),
         "{unchecked_fallback:?}"
     );
+}
+
+#[test]
+fn a_surface_pair_left_by_the_budget_is_listed_not_checked() {
+    let mut s = Session::default();
+    cube(&mut s, "Box", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "surface.patch", json!({"edges": [[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]], "body": "Box", "body_name": "Lid"}));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.body("Box").unwrap().body.face_count(), 6);
+    assert_eq!(st.body("Lid").unwrap().body.face_count(), 1);
+
+    // The positive limit rounds to a zero Duration, so the pair cannot start contact work.
+    let i = run(&mut s, "inspect.interference", json!({"budget_s": 1e-12}));
+    assert_eq!(i["pairs_candidate"], 1, "{i}");
+    assert_eq!(i["pairs_not_checked"], 1, "{i}");
+    assert_eq!(i["budget_exceeded"], true, "{i}");
+    let unchecked = i["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{i}");
+    assert_eq!((&unchecked[0]["a"], &unchecked[0]["b"]), (&json!("Box"), &json!("Lid")), "{i}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|r| r.contains("time budget")), "{i}");
+    assert_eq!(kept(&s), 0, "the timed-out contact cannot be reused");
+
+    // A later call can finish the contact test and report its open-body result.
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["pairs_not_checked"], 0, "{i}");
+    assert_eq!(i["budget_exceeded"], false, "{i}");
+    assert_eq!(i["unchecked"][0]["reason"], OPEN_BODY_NOT_CHECKED, "{i}");
 }
 
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
@@ -1356,11 +1433,13 @@ fn turned_plates(cols: usize, rows: usize) -> Session {
     Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
 }
 
+#[cfg(feature = "solidcore")]
 /// The bodies of the scene that keep a kernel form.
 fn holding_forms(s: &Session) -> Vec<String> {
     s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
 /// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
 /// the forms again.
@@ -1399,6 +1478,7 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+#[cfg(feature = "solidcore")]
 /// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
 /// is over every form is let go, then made again on this thread, and the resident memory that
 /// takes is read (indicative: the allocator does not hand freed memory back, so the release
@@ -1609,6 +1689,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         unchecked.push(placed(Unchecked { a, b: Some(b), reason: OPEN_BODY_NOT_CHECKED.to_string(), distance_mm: None, exact: None }));
     }
     let (mut hits, mut timed) = (Vec::new(), Vec::new());
+    let mut pairs_below_threshold = 0;
     let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
     for ((a, b), d) in done {
         let Some(d) = d else {
@@ -1636,6 +1717,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
             Outcome::Hit(overlap) => {
                 hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() })
             }
+            Outcome::BelowThreshold => pairs_below_threshold += 1,
             Outcome::Clear => {}
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -1676,6 +1758,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         pairs_candidate: pairs.len(),
         pairs_cleared: cleared,
         pairs_intersected: intersected,
+        pairs_below_threshold,
         pairs_not_checked: not_checked,
         pairs_excluded,
         budget_s,
@@ -1859,15 +1942,25 @@ fn the_work_of_a_repeated_call_falls_by_a_large_factor() {
     assert_eq!(warm, (0, 0));
 }
 
-/// Pairs the time budget left are never kept: the next call checks them. The contact test that
-/// cleared a pair is complete, and kept.
+/// A spent budget leaves all cold pairs unchecked. A completed contact answer can still be reused
+/// when a later call has no time to check the other pairs.
 #[test]
 fn pairs_the_budget_left_are_checked_next_time() {
     let mut s = three_cubes_and_two_cylinders();
-    let (cut, spent) = cost(&mut s, &json!({"budget_s": 1e-12}));
+    let budget = json!({"budget_s": 1e-12});
+    let cut = now(&mut s, &budget);
+    assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(3), &json!(true)), "{cut}");
+    assert_eq!(cut["pairs_intersected"], 0, "{cut}");
+    assert_eq!(kept(&s), 0, "no contact finished");
+
+    // The cylinders' boxes overlap, but the center distance sqrt(9² + 9²) exceeds their combined radii of 10 mm.
+    let clear = now(&mut s, &json!({"bodies": ["C1", "C2"]}));
+    assert_eq!(clear["pairs_cleared"], 1, "{clear}");
+    assert_eq!(kept(&s), 1, "only the cleared pair");
+    let (cut, spent) = cost(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
-    assert_eq!(spent, (3, 2));
-    assert_eq!(answer(&cut), answer(&old(&mut s, &json!({"budget_s": 1e-12}))));
+    assert_eq!(cut["pairs_cleared"], 1, "{cut}");
+    assert_eq!(spent, (2, 0));
     assert_eq!(kept(&s), 1, "only the cleared pair");
     // The two pairs the budget left are tested and intersected, the cleared one is not.
     let (cold, warm) = same_twice(&mut s, &json!({}));
@@ -2088,4 +2181,35 @@ fn contact_meshes_bench() {
         count("mesh"),
         count("mesh_plan")
     );
+}
+
+/// #32155: two linked tori touching along two circles (where B's seam meets the contact circle)
+/// share no volume: `inspect.interference` must report no overlaps and nothing unchecked, and
+/// `inspect.clearance` must report the pair as touching (`distance_mm == 0`) with no overlaps
+/// and nothing unchecked.
+#[test]
+fn issue_32155_linked_tori_interference_and_clearance_are_zero_and_checked() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"center": [0.0, 0.0, 0.0], "major": 30.0, "minor": 15.0, "operation": "new", "name": "A", "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -1.0, 0.0]}, "name": "sk1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60.0, 0.0], "radius": 15.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "sk1", "axis": {"origin": [30.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}, "angle": "360.0 deg", "operation": "new", "name": "B", "body_name": "B"}),
+    );
+
+    let interf = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(interf["interferences"].as_array().map(Vec::len), Some(0), "expected no interference: {interf}");
+    assert_eq!(interf["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {interf}");
+
+    let clear = run(&mut s, "inspect.clearance", json!({"clearance": 1_000_000}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(0), "expected no clearance overlaps: {clear}");
+    assert_eq!(clear["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {clear}");
+    let near = clear["near"].as_array().unwrap();
+    assert_eq!(near.len(), 1, "expected the linked pair in near: {clear}");
+    let pair = [near[0]["a"].as_str().unwrap_or(""), near[0]["b"].as_str().unwrap_or("")];
+    assert!(pair.contains(&"A") && pair.contains(&"B"), "expected pair (A, B): {clear}");
+    assert!(near[0]["distance_mm"].as_f64().is_some_and(|d| d.abs() <= 1e-6), "expected touching distance 0: {clear}");
 }

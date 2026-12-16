@@ -141,6 +141,10 @@ pub struct Outgoing {
     /// The ticket's number once the server filed it (a resumed report then only uploads).
     #[serde(default)]
     pub filed: Option<u64>,
+    /// The dialog whose form it was sent from in this run (0: none, or an earlier run's): what
+    /// tells two reports with the same text apart (#26540).
+    #[serde(skip)]
+    pub form: u64,
 }
 
 /// What the user typed.
@@ -334,7 +338,7 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
         add(case.entry_name(), "application/json", "kernel_case", case.entry.clone());
         add(case.bodies_name(), "application/gzip", "kernel_case", case.bodies.clone());
     }
-    Outgoing { ticket, files, filed: None }
+    Outgoing { ticket, files, filed: None, form: 0 }
 }
 
 /// The SolidCraft and solidcore commits a kernel case ran on, as its entry names them.

@@ -326,7 +326,7 @@ impl Drop for NameCell {
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
     EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
-    locate_face_on_body, locate_one, locate_vertex, successor_edge,
+    locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -560,6 +560,45 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
         return None;
     }
     edge_sides(edge)
+}
+
+/// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
+/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
+/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+    if b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
+    let names = face_names(b);
+    // A face as the pick named it, whatever later split or copied it.
+    let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
+    let topology = b.body.topology();
+    // Whether the face and `other` share a tangent plane half way along `edge`.
+    let tangent = |edge: usize, other: usize| {
+        let Some(curve) = b.body.edge_curve(edge) else { return false };
+        let [t0, t1] = curve.interval();
+        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
+        // Parallel within about half a degree.
+        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+    };
+    let beside: Vec<String> = topology
+        .face_edge_loops(face)?
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e as usize)
+        .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
+        .filter(|(e, f)| *f != face && tangent(*e, *f))
+        .filter_map(|(_, f)| names.get(f))
+        .map(|n| plain(n))
+        .collect();
+    let mut found = edge_names
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let (i, _) = found.next()?;
+    found.next().is_none().then_some(i)
 }
 
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
@@ -2416,7 +2455,7 @@ mod tests {
         if b.body.is_mesh() {
             return Vec::new();
         }
-        let record = b.body.record();
+        let record = b.body.try_record().unwrap();
         let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let mut out: Vec<String> = incident
@@ -2495,7 +2534,7 @@ mod tests {
                 assert_eq!(hit.edge, i, "{label}: edge `{name}` resolved to wrong index");
             }
             if !body.body.is_mesh() {
-                let rec = body.body.record();
+                let rec = body.body.try_record().unwrap();
                 for (v, name) in expected_vertices.iter().enumerate() {
                     if name.is_empty() {
                         continue;
@@ -2642,7 +2681,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&e2, &e1));
         assert!(!Arc::ptr_eq(&v2, &v1));
         assert_eq!(v2.names, naive_vertex_names(&body));
-        assert_eq!(v2.incident.len(), body.body.record().vertices.len());
+        assert_eq!(v2.incident.len(), body.body.try_record().unwrap().vertices.len());
         assert!(Arc::ptr_eq(&edge_name_index(&snapshot), &e1));
         assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1));
 
@@ -2662,7 +2701,7 @@ mod tests {
         let mv2 = vertex_name_index(&from_mesh);
         assert!(!Arc::ptr_eq(&mv2, &mv1));
         assert_eq!(mv2.names, naive_vertex_names(&from_mesh));
-        assert_eq!(mv2.incident.len(), from_mesh.body.record().vertices.len());
+        assert_eq!(mv2.incident.len(), from_mesh.body.try_record().unwrap().vertices.len());
         assert_eq!(locate_vertex(&from_mesh, &mv2.names[0], Vec3::ZERO).unwrap().vertex, 0);
     }
 }
