@@ -1882,18 +1882,36 @@ impl CylSpec {
     }
 }
 
-/// Exact `[min_r, max_r]` of the 2D ellipse `E(t) = cos(t) a + sin(t) b` around the origin.
-fn ellipse_2d_radius_bounds(a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
-    let a2 = a[0] * a[0] + a[1] * a[1];
-    let b2 = b[0] * b[0] + b[1] * b[1];
-    let dot_ab = a[0] * b[0] + a[1] * b[1];
-    let half_sum = 0.5 * (a2 + b2);
-    let half_diff = 0.5 * (a2 - b2);
-    let swing = det::hypot(half_diff, dot_ab);
-    (
-        (half_sum - swing).max(0.0).sqrt(),
-        (half_sum + swing).max(0.0).sqrt(),
-    )
+/// Enclose the singular values of the matrix with columns `a` and `b`.
+fn ellipse_2d_radius_bounds([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> (f64, f64) {
+    use cad_geom::interval::{norm3_upper, round_down, Interval};
+    let (ax, ay, bx, by) = (
+        Interval::point(ax),
+        Interval::point(ay),
+        Interval::point(bx),
+        Interval::point(by),
+    );
+    let a2 = ax.square().add(ay.square());
+    let b2 = bx.square().add(by.square());
+    let half = Interval::point(0.5);
+    let half_sum = a2.add(b2).mul(half);
+    let half_diff = a2.sub(b2).mul(half);
+    let dot = ax.mul(bx).add(ay.mul(by));
+    let magnitude = |x: Interval| x.lo.abs().max(x.hi.abs());
+    let swing = norm3_upper([magnitude(half_diff), magnitude(dot), 0.0]);
+    let upper = half_sum.add(Interval::point(swing)).sqrt().hi;
+
+    // The product of the singular values is the absolute determinant.
+    // Dividing its lower bound by the larger singular value avoids cancellation
+    // in the smaller eigenvalue of the Gram matrix.
+    let determinant = ax.mul(by).sub(ay.mul(bx));
+    let det_lower = determinant.lo.max(-determinant.hi).max(0.0);
+    let lower = if upper.is_finite() && upper > 0.0 {
+        round_down(det_lower / upper).max(0.0)
+    } else {
+        0.0
+    };
+    (lower, upper)
 }
 
 /// Radial bounds `[r_min, r_max]` of a 3D AABB `[lo, hi]` (in world coordinates) around `cyl`.
