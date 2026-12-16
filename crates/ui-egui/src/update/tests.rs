@@ -2215,8 +2215,8 @@ fn a_switch_that_never_ran_offers_the_newest_again_at_the_next_start() {
 }
 
 /// A session confined to folders (`allow_paths`, an MCP `--allow-path`) hears only of its own
-/// designs from `app.switch_version`, including the open design with unsaved changes, which is
-/// named without being read; an unconfined call names it.
+/// designs from `app.switch_version`, including one open behind another tab with unsaved changes,
+/// which is named without being read; an unconfined call names it.
 #[test]
 fn a_confined_session_hears_only_of_its_own_designs() {
     let (mut h, dir, _target) = versions_window(b"x");
@@ -2225,11 +2225,14 @@ fn a_confined_session_hears_only_of_its_own_designs() {
     let inside = inside_dir.join("inside.sc");
     std::fs::write(&inside, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("i")).unwrap()).unwrap();
     h.app.home.recent = vec![inside.to_string_lossy().to_string()];
-    // The open design: saved outside the agent's folder, with unsaved changes.
+    // A design open behind another tab: saved outside the agent's folder, with unsaved changes,
+    // so it is named without being read.
     let outside = dir.0.join("outside.sc").to_string_lossy().to_string();
-    h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
-    h.app.session.path = Some(outside.clone());
-    assert!(h.app.session.is_dirty());
+    let mut behind = solidcraft_engine_app::session();
+    behind.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+    behind.path = Some(outside.clone());
+    assert!(behind.is_dirty());
+    crate::documents::open_tab_behind(&mut h.app, behind).unwrap();
     h.call("ui.help", json!({"item": "versions"}));
     h.frames(2);
     let named = |reply: &Value| -> Vec<String> {
