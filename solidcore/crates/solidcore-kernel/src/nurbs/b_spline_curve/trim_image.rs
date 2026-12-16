@@ -232,6 +232,24 @@ fn image_clears(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Ok(None) | Err(_) => return Ok(false),
     };
+    let key = memo::key(k, &curve, Some(&net), lo, hi, bound);
+    if let Some(hit) = memo::get(k, key)? {
+        return Ok(hit);
+    }
+    let (clears, polls) = image_clears_on(k, &curve, &net, lo, hi, bound)?;
+    memo::put(k, key, clears, polls);
+    Ok(clears)
+}
+
+/// [`image_clears`]' pieces, on the trim's and the surface's data.
+fn image_clears_on(
+    k: &Kernel,
+    curve: &NurbsCurve,
+    net: &Nurbs,
+    lo: f64,
+    hi: f64,
+    bound: ImageBound,
+) -> Result<(bool, usize)> {
     let mut cuts = vec![lo];
     for &x in &curve.u {
         if x > lo && x < hi && cuts.last().is_some_and(|&l| x > l) {
@@ -245,26 +263,86 @@ fn image_clears(
         .map(|(&a, &b)| (a, b, 0))
         .collect();
     let mut enclosed = 0usize;
+    // the answers of the pieces at the front of the queue, worked out beside each other
+    let mut ahead: VecDeque<Option<bool>> = VecDeque::new();
+    let mut doom_looked = false;
     while let Some((a, b, halvings)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
         enclosed += 1;
         if enclosed > MAX_PIECES {
-            return Ok(false);
+            return Ok((false, enclosed));
+        }
+        // Past the budget with the pieces queued, the queue runs out of budget before any
+        // piece pushed from now is taken. Unless one of those it takes could end it first (a
+        // piece that may not be halved again), it ends with `false` at the budget's last
+        // piece, its stops polled as many times as it would have taken pieces.
+        if !doom_looked && enclosed + pieces.len() > MAX_PIECES {
+            doom_looked = true;
+            let ends_early = |&(a, b, halvings): &(f64, f64, u32)| {
+                let m = 0.5 * (a + b);
+                halvings >= MAX_HALVINGS || !(a < m && m < b)
+            };
+            let taken = MAX_PIECES - enclosed;
+            if !ends_early(&(a, b, halvings)) && !pieces.iter().take(taken).any(ends_early) {
+                for _ in 0..=taken {
+                    k.check_cancelled(OP)?;
+                }
+                return Ok((false, MAX_PIECES + 1));
+            }
         }
         // a piece whose rounded (u, v) range runs off the surface's knots (easy near a pole
         // on the domain's boundary) is halved like one that does not clear
-        if piece_clears(&curve, &net, a, b, bound) == Some(true) {
+        let clears = if let Some(clears) = ahead.pop_front() {
+            clears
+        } else {
+            ahead = pieces_ahead(k, curve, net, (a, b), &pieces, bound);
+            ahead
+                .pop_front()
+                .unwrap_or_else(|| piece_clears(curve, net, a, b, bound))
+        };
+        if clears == Some(true) {
             continue;
         }
         let m = 0.5 * (a + b);
         let splits = a < m && m < b;
         if halvings >= MAX_HALVINGS || !splits {
-            return Ok(false);
+            return Ok((false, enclosed));
         }
         pieces.push_back((a, m, halvings + 1));
         pieces.push_back((m, b, halvings + 1));
     }
-    Ok(true)
+    Ok((true, enclosed))
+}
+
+/// How many pieces [`pieces_ahead`] works out at once.
+const AHEAD: usize = 64;
+
+/// [`piece_clears`] of `first` and of the pieces queued after it (up to [`AHEAD`] in all), in
+/// queue order, worked out on the kernel's workers beside each other: what the queue would
+/// work out next one after another, as each piece's answer is a function of its own data.
+/// Empty where they are not worked out beside each other (the caller works the piece out).
+fn pieces_ahead(
+    k: &Kernel,
+    curve: &NurbsCurve,
+    net: &Nurbs,
+    first: (f64, f64),
+    queued: &VecDeque<(f64, f64, u32)>,
+    bound: ImageBound,
+) -> VecDeque<Option<bool>> {
+    if queued.is_empty() || crate::beside::declines(k) {
+        return VecDeque::new();
+    }
+    let batch: Vec<(f64, f64)> = std::iter::once(first)
+        .chain(queued.iter().map(|&(a, b, _)| (a, b)))
+        .take(AHEAD)
+        .collect();
+    crate::beside::work_beside(k, batch.len(), |_, i| {
+        batch
+            .get(i)
+            .and_then(|&(a, b)| piece_clears(curve, net, a, b, bound))
+    })
+    .map(|made| made.into_iter().map(|(clears, _)| clears).collect())
+    .unwrap_or_default()
 }
 
 /// Whether `curve` has a knot strictly inside its domain and within `[lo, hi]` (ends
@@ -945,6 +1023,24 @@ pub(crate) fn radius_clears_in_space(
     let Some(about) = nearer_end_control(&curve, 0.5 * (lo + hi)) else {
         return Ok(false);
     };
+    let key = memo::key(k, &curve, None, lo, hi, ImageBound::Radius(tol));
+    if let Some(hit) = memo::get(k, key)? {
+        return Ok(hit);
+    }
+    let (clears, polls) = radius_clears_in_space_on(k, &curve, about, lo, hi, tol)?;
+    memo::put(k, key, clears, polls);
+    Ok(clears)
+}
+
+/// [`radius_clears_in_space`]'s pieces, on the trim's data.
+fn radius_clears_in_space_on(
+    k: &Kernel,
+    curve: &NurbsCurve,
+    about: [f64; 3],
+    lo: f64,
+    hi: f64,
+    tol: f64,
+) -> Result<(bool, usize)> {
     let mut cuts = vec![lo];
     for &u in &curve.u {
         if u > lo && u < hi && cuts.last().is_some_and(|&v| u > v) {
@@ -964,12 +1060,12 @@ pub(crate) fn radius_clears_in_space(
         k.check_cancelled(OP)?;
         count += 1;
         if count > MAX_PIECES {
-            return Ok(false);
+            return Ok((false, count));
         }
         let m = 0.5 * (a + b);
         let h = Ivl::from(round_up((b - m).max(m - a)));
         let span_t = span(&curve.u, curve.p, curve.n, m);
-        let d = curve_derivs_over_about(&curve, Ivl::from(m), curve.p, Some(span_t), about)?;
+        let d = curve_derivs_over_about(curve, Ivl::from(m), curve.p, Some(span_t), about)?;
         let mut q = [Poly::new(), Poly::new(), Poly::new()];
         let mut scale = Ivl::from(1.0);
         for (j, dj) in d.iter().enumerate() {
@@ -985,12 +1081,12 @@ pub(crate) fn radius_clears_in_space(
             continue;
         }
         if depth >= MAX_HALVINGS || !(a < m && m < b) {
-            return Ok(false);
+            return Ok((false, count));
         }
         pieces.push_back((a, m, depth + 1));
         pieces.push_back((m, b, depth + 1));
     }
-    Ok(true)
+    Ok((true, count))
 }
 
 pub(crate) fn sliver_within_space(
@@ -1001,4 +1097,187 @@ pub(crate) fn sliver_within_space(
     length: f64,
 ) -> Result<bool> {
     sliver_within_impl(k, trim, None, lo, hi, length)
+}
+
+/// Answers of [`image_clears`] and [`radius_clears_in_space`] already worked out, in the
+/// kernel's certificates ([`crate::geom::certificates`], [`Proof::TrimImage`]): each is a
+/// function of the trim's data, the surface's net (or none), the range and the bound alone,
+/// all of which its key is taken over, so a hit is what working it out again gives. Kept with
+/// the times its work polled the kernel's stop: a hit polls as many times, so a stop that
+/// counts its polls (SMLib's work limit on a face's trims) stops it where the work would have.
+///
+/// [`Proof::TrimImage`]: crate::geom::certificates::Proof::TrimImage
+mod memo {
+    use super::{ImageBound, Nurbs, NurbsCurve, OP};
+    use crate::error::Result;
+    use crate::geom::certificates::{self, Certificate, Proof, Rigor};
+    use crate::geom::content::ContentId;
+    use crate::kernel::Kernel;
+
+    /// The key of the answer over everything it is worked out from (`None`: no memo, as with
+    /// [`Kernel::memoize_curve_caches`] off).
+    pub(super) fn key(
+        k: &Kernel,
+        curve: &NurbsCurve,
+        net: Option<&Nurbs>,
+        lo: f64,
+        hi: f64,
+        bound: ImageBound,
+    ) -> Option<ContentId> {
+        certificates::key(k, Proof::TrimImage, false, |d| {
+            let (tag, tol) = match bound {
+                ImageBound::Radius(t) => (0, t),
+                ImageBound::Speed(t) => (1, t),
+            };
+            d.tag(tag);
+            d.f64s(&[tol, lo, hi]);
+            d.usize(curve.p);
+            d.usize(curve.n);
+            d.f64s(&curve.u);
+            d.f64s(&curve.pw);
+            match net {
+                Some(n) => {
+                    d.tag(2);
+                    d.usize(n.p);
+                    d.usize(n.q);
+                    d.usize(n.nu);
+                    d.usize(n.nv);
+                    d.f64s(&n.u);
+                    d.f64s(&n.v);
+                    d.f64s(&n.pw);
+                }
+                None => d.tag(3),
+            }
+            Some(())
+        })
+    }
+
+    /// The answer kept for `key`, its polls made again on `k` (`None`: not kept).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation, at the poll the work would have been stopped at.
+    pub(super) fn get(k: &Kernel, key: Option<ContentId>) -> Result<Option<bool>> {
+        let Some(key) = key else { return Ok(None) };
+        let Some(value) = certificates::lock(k).get(key, Rigor::of(k)) else {
+            return Ok(None);
+        };
+        // (kept by `put` only: a whole, non-negative count of polls and a verdict)
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let coded = value as u64;
+        for _ in 0..coded / 2 {
+            k.check_cancelled(OP)?;
+        }
+        Ok(Some(coded % 2 == 1))
+    }
+
+    /// Keeps the answer `clears`, worked out in `polls` polls, for `key`.
+    pub(super) fn put(k: &Kernel, key: Option<ContentId>, clears: bool, polls: usize) {
+        let Some(key) = key else { return };
+        #[allow(clippy::cast_precision_loss)]
+        let value = (2 * polls as u64 + u64::from(clears)) as f64;
+        certificates::lock(k).keep(
+            key,
+            Certificate {
+                value,
+                rigor: Rigor::Proved,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::CancelToken;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    /// A cubic with control points `points` (in a plane: z 0) and a knot at 0.5.
+    fn cubic(points: [(f64, f64); 5]) -> BSplineCurve {
+        let pw = points
+            .iter()
+            .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        BSplineCurve::from_nurb(NurbCurve::new(pw, 3, knots).unwrap(), 3, false)
+    }
+
+    /// `f`'s answer under a token that counts its polls, and their count.
+    fn counted<T>(k: &mut Kernel, f: impl FnOnce(&Kernel) -> Result<T>) -> (T, u64) {
+        let token = CancelToken::after_polls(u64::MAX);
+        k.cancel = Some(token.clone());
+        let answer = f(&*k).unwrap();
+        k.cancel = None;
+        (answer, token.polls().unwrap())
+    }
+
+    /// An answer of [`radius_clears_in_space`] is kept, and asked again it is given again with as
+    /// many polls of the stop as its work made, for a trim that clears and one that does not.
+    #[test]
+    fn a_trim_image_answer_kept_is_given_again_with_the_polls_of_its_work() {
+        let trim = cubic([(0.0, 0.0), (1.0, 0.3), (2.0, -0.3), (3.0, 0.3), (4.0, 0.0)]);
+        for (tol, clears) in [(1e-3, true), (1e3, false)] {
+            let mut k = Kernel::default();
+            let ask = |k: &Kernel| radius_clears_in_space(k, &trim, 0.0, 1.0, tol);
+            let first = counted(&mut k, ask);
+            assert_eq!(first.0, clears, "{tol}");
+            assert!(first.1 > 0, "{tol}");
+            let key = memo::key(
+                &k,
+                &NurbsCurve::of(&trim).unwrap(),
+                None,
+                0.0,
+                1.0,
+                ImageBound::Radius(tol),
+            );
+            assert!(key.is_some());
+            assert_eq!(memo::get(&k, key).unwrap(), Some(clears), "{tol}: kept");
+            assert_eq!(counted(&mut k, ask), first, "{tol}");
+        }
+    }
+
+    /// A trim image whose queued pieces already pass the piece budget, none of which could end
+    /// the work first, is refused there without enclosing them, its stop polled as often as the
+    /// work up to the budget would have polled it: a stop at any of those polls stops it.
+    #[test]
+    fn a_trim_image_its_budget_dooms_is_refused_polling_as_its_work_would() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        crate::topology::brep::p5::turn_to_nurbs_plain(&mut k, &mut b).unwrap();
+        let f = b.face_list()[0];
+        let surface = crate::topology::face::p2::surface(&b, f)
+            .unwrap()
+            .unwrap()
+            .clone();
+        let net = Nurbs::of(&as_b_spline(&k, &surface).unwrap().unwrap()).unwrap();
+        let (u0, u1) = (net.u[0], net.u[net.u.len() - 1]);
+        let (v0, v1) = (net.v[0], net.v[net.v.len() - 1]);
+        let at = |s: f64| (u0 + s * (u1 - u0), v0 + s * (v1 - v0));
+        let trim = cubic([at(0.2), at(0.35), at(0.5), at(0.65), at(0.8)]);
+        let curve = NurbsCurve::of(&trim).unwrap();
+        // no piece moves this fast: each is halved until the budget
+        let bound = ImageBound::Speed(1e12);
+        let ask = |k: &Kernel| image_clears_on(k, &curve, &net, 0.0, 1.0, bound);
+        let ((clears, enclosed), polls) = counted(&mut k, ask);
+        assert!(!clears);
+        assert_eq!(enclosed, MAX_PIECES + 1);
+        assert_eq!(polls, (MAX_PIECES + 1) as u64);
+        for n in [1, MAX_PIECES as u64 / 2, MAX_PIECES as u64 + 1] {
+            k.cancel = Some(CancelToken::after_polls(n));
+            assert!(
+                ask(&k).is_err_and(|e| e.is_cancelled()),
+                "stopped at poll {n}"
+            );
+        }
+        k.cancel = Some(CancelToken::after_polls(MAX_PIECES as u64 + 2));
+        assert_eq!(ask(&k).unwrap(), (false, MAX_PIECES + 1));
+    }
 }
