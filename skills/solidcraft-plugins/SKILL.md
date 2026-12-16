@@ -41,5 +41,6 @@ the manifest budget. Follow each error's named limit instead of raising unrelate
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
 
-**Restore defaults** resets entry values and edits, refreshes hook suggestions once without
-running the entry, then updates live preview.
+Entry dialogs with supported fields offer **Restore defaults** to reset entry values and edits
+without running the entry. If the entry declares a dialog hook, it refreshes hook suggestions
+once before updating live preview. Without a hook, live preview updates directly.

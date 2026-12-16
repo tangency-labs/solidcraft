@@ -2259,7 +2259,7 @@ does not change. Scripts and control clients can use `plugin.precompile` with
 `{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
 `written`) and elapsed `seconds`.
 
-Every entry dialog offers **Restore defaults**: it resets schema values and user edits, then refreshes the dialog hook once to apply suggestions without running the entry; live preview updates after the hook completes.
+Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
 
 ### Reading usage during a command
 
