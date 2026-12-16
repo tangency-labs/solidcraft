@@ -309,15 +309,16 @@ mod tests {
             "partial overlap centroid: {pts:?}"
         );
 
-        // Cross overlap where no vertex of either face lies inside the other:
-        // [0,10]x[4,6] vs [4,6]x[0,10] on z = 10.
-        let bar_x = make_box([0.0, 4.0, 0.0], [10.0, 2.0, 10.0]).unwrap();
-        let bar_y = make_box([4.0, 0.0, 10.0], [2.0, 10.0, 10.0]).unwrap();
+        // Asymmetric cross overlap where neither centroid ((5, 2, 10) vs (2, 5, 10)) nor any
+        // vertex of either face lies inside the other: [0,10]x[1,3] vs [1,3]x[0,10] on z = 10
+        // (overlap [1,3]^2, area 4 mm^2), exercising the curve-crossing midpoint path directly.
+        let bar_x = make_box([0.0, 1.0, 0.0], [10.0, 2.0, 10.0]).unwrap();
+        let bar_y = make_box([1.0, 0.0, 10.0], [2.0, 10.0, 10.0]).unwrap();
         let pts = flush_contact_points(&bar_x, &bar_y).unwrap();
         assert_eq!(pts.len(), 1, "cross overlap: {pts:?}");
         let [x, y, z] = pts[0];
         assert!(
-            (x - 5.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            (x - 2.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
             "cross overlap centroid: {pts:?}"
         );
 
