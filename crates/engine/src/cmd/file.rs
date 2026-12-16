@@ -4936,7 +4936,7 @@ fn export_to_stamped(
     if written_by_cadmpeg(format) {
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices { manifest, ..CadmpegChoices::default() });
     }
-    let sidecar = prepare_manifest(s, path, format, bodies, manifest)?;
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, false)?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
@@ -4980,19 +4980,27 @@ fn export_to_stamped(
 }
 
 /// Prepare `<stem>.manifest.json` sidecar bytes and check its path before writing anything.
-fn prepare_manifest(s: &Session, path: &str, format: Format, bodies: &[String], manifest: bool) -> Result<Option<(String, Vec<u8>)>> {
+fn prepare_manifest(s: &Session, path: &str, format: Format, bodies: &[String], manifest: bool, cadmpeg: bool) -> Result<Option<(String, Vec<u8>)>> {
     if !manifest {
         return Ok(None);
     }
     let sidecar = solidcraft_io::manifest::sidecar_path(path);
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     solidcraft_io::vfs::check(&sidecar).map_err(|e| EngineError::Other(format!("{sidecar}: {e}")))?;
-    let bytes = if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+    // The manifest describes what the CAD writer writes. A whole STEP design with components is a
+    // STEP assembly: each component's bodies once, placed as the design stores them
+    // (`solidcraft_io::step_assembly`, which warns about an uncaptured move), or as cadmpeg places
+    // them. Every other export writes the bodies the world places, uncaptured moves included.
+    let assembly = format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty();
+    let bytes = if assembly && !cadmpeg {
         let state = s.model.state();
         solidcraft_io::manifest::encode_manifest(&s.doc, &state, bodies, path, format)?
+    } else if assembly {
+        let state = s.model.state();
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &state, bodies, path, format)?
     } else {
         let world = s.world_state()?;
-        solidcraft_io::manifest::encode_manifest(&s.doc, &world, bodies, path, format)?
+        solidcraft_io::manifest::encode_manifest(&s.placed_document(), &world, bodies, path, format)?
     };
     Ok(Some((sidecar, bytes)))
 }
@@ -5016,8 +5024,9 @@ fn write_export_reply(
     stamp: Option<crate::schema::export_stamp::StampReport>,
     sidecar: Option<(String, Vec<u8>)>,
 ) -> Result<Value> {
-    let (manifest, files) = write_sidecar(path, sidecar)?;
+    // The CAD file first: a failed write leaves the previous file and its manifest as they were.
     write_export_file(path, bytes)?;
+    let (manifest, files) = write_sidecar(path, sidecar)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
     let reply = ExportResult {
@@ -5528,6 +5537,13 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 
 /// `file.export` through an exporter plugin: the whole design, with the slot's options.
 fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::plugin::FormatSlot, p: &Value) -> Result<Value> {
+    match p.get("manifest") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(bad(cmd, "`manifest` is for SolidCraft's own STEP and IGES exports; an exporter plugin writes the files it writes"));
+        }
+        Some(_) => return Err(bad(cmd, "`manifest` must be true or false")),
+    }
     for key in ["bodies", "quality", "chord", "flat_faces", "curved_faces", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
@@ -5590,7 +5606,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
         report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest)?;
+        let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false)?;
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
             datums: report.datums,
@@ -5629,7 +5645,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest)?;
+    let sidecar = prepare_manifest(s, path, Format::Step, &bodies, manifest, false)?;
     write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped, sidecar)
 }
 
@@ -6130,7 +6146,7 @@ fn export_cadmpeg(
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only, manifest } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let sidecar = prepare_manifest(s, path, format, bodies, manifest)?;
+    let sidecar = prepare_manifest(s, path, format, bodies, manifest, true)?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -6181,8 +6197,8 @@ fn export_cadmpeg(
             }
         }
     }
-    let (manifest_path, files) = write_sidecar(path, sidecar)?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let (manifest_path, files) = write_sidecar(path, sidecar)?;
     let reply = ExportResult {
         path: path.to_string(),
         bytes: bytes.len(),
@@ -12106,6 +12122,100 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(err.contains("manifest"), "{err}");
         assert!(!dir.join("mesh.manifest.json").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn manifest_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("solidcraft-manifest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_manifest(path: &std::path::Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The native IGES writer writes the bodies the world places: a component placed twice is
+    /// written twice. Its manifest lists both copies, not the component's bodies once.
+    #[test]
+    fn an_iges_manifest_lists_every_placed_copy_of_a_component() {
+        let dir = manifest_dir("iges-copies");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Rail"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Rail", "translate": [0, 40, 0]})).unwrap();
+        let placed = s.world_state().unwrap().bodies.iter().filter(|b| !b.body.is_mesh()).count();
+        assert_eq!(placed, 2, "the world places the rail twice");
+        s.execute("file.export", &json!({"path": dir.join("rails.igs"), "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("rails.manifest.json"));
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(placed), "{manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An uncaptured move places the component where it was moved in the IGES file; the manifest
+    /// gives the same placement.
+    #[test]
+    fn an_iges_manifest_places_a_moved_component_where_the_file_has_it() {
+        let dir = manifest_dir("iges-moved");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Rail"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 15, "height": 12, "body_name": "RailBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let occurrence = s.doc.occurrences[0].id;
+        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": false})).unwrap();
+        assert!(s.moved_uncaptured(), "the move is not captured");
+        s.execute("file.export", &json!({"path": dir.join("moved.igs"), "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("moved.manifest.json"));
+        let x = manifest["hierarchy"]["children"][0]["transform"][3][0].as_f64().unwrap();
+        assert!((x - 50.0).abs() < 1e-9, "the manifest places the rail at x = {x}: {manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A selected export keeps the components above each exported body: every component listed is
+    /// reachable from `hierarchy` and every `parent` names a listed component.
+    #[test]
+    fn a_selected_step_manifest_reaches_each_listed_component_from_its_hierarchy() {
+        let dir = manifest_dir("selected");
+        let mut s = Session::default();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Frame"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bolt", "parent": "Frame"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 20, "body_name": "BoltBody"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": "Other"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "OtherBody"})).unwrap();
+        s.execute("file.export", &json!({"path": dir.join("bolt.step"), "bodies": ["BoltBody"], "manifest": true})).unwrap();
+        let manifest = read_manifest(&dir.join("bolt.manifest.json"));
+        let comps = manifest["components"].as_array().unwrap();
+        let mut names: Vec<&str> = comps.iter().filter_map(|c| c["name"].as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Bolt", "Frame"], "{manifest}");
+        let ids: Vec<&Value> = comps.iter().map(|c| &c["id"]).collect();
+        for c in comps {
+            assert!(c["parent"] == json!(0) || ids.contains(&&c["parent"]), "parent of {} is not listed: {manifest}", c["name"]);
+        }
+        let frame = &manifest["hierarchy"]["children"][0];
+        assert_eq!(frame["component_name"], "Frame", "{manifest}");
+        assert_eq!(frame["children"][0]["component_name"], "Bolt", "{manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The CAD file is written before its manifest: a CAD write that fails leaves no new manifest
+    /// beside the previous file.
+    #[test]
+    fn a_failed_cad_write_leaves_no_new_manifest() {
+        let dir = manifest_dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        // A folder where the IGES file should go: the CAD write cannot replace it.
+        let target = dir.join("busy.igs");
+        std::fs::create_dir_all(&target).unwrap();
+        let err = s.execute("file.export", &json!({"path": target, "manifest": true})).unwrap_err().to_string();
+        assert!(!dir.join("busy.manifest.json").exists(), "a manifest was written for a failed export: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

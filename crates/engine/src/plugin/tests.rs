@@ -6538,6 +6538,20 @@ mod exporters {
         assert_eq!(written, inspected);
     }
 
+    /// `manifest` is for SolidCraft's own STEP and IGES exports: an exporter plugin refuses
+    /// `manifest: true` before it writes anything, and takes `false` as it takes nothing.
+    #[test]
+    fn an_exporter_plugin_refuses_manifest_true_before_writing() {
+        let (mut s, root) = installed("manifest");
+        let path = at(&root, "bracket.smp");
+        let err = s.execute("file.export", &json!({"path": path, "format": "smp.copy", "manifest": true})).unwrap_err().to_string();
+        assert!(err.contains("manifest"), "{err}");
+        assert!(!std::path::Path::new(&path).exists(), "nothing is written");
+        assert!(!std::path::Path::new(&at(&root, "bracket.manifest.json")).exists());
+        s.execute("file.export", &json!({"path": path, "format": "smp.copy", "manifest": false})).unwrap();
+        assert!(std::path::Path::new(&path).exists());
+    }
+
     #[test]
     fn a_files_export_slot_writes_a_folder_or_the_original_zip_and_lists_files() {
         let (mut s, root) = installed("multi-file");

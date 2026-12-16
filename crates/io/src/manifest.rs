@@ -2,7 +2,7 @@
 //! part numbers, materials, and arbitrary component/design `metadata` (`vendor.*` namespaced
 //! keys and free properties).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -197,6 +197,8 @@ struct HierarchyBuilder<'a> {
     children_of: HashMap<u64, Vec<&'a Occurrence>>,
     bodies_by_comp: HashMap<u64, Vec<ManifestBody>>,
     visits: usize,
+    /// The occurrences from the root down to the node being built, for its pose.
+    path: Vec<u64>,
 }
 
 impl<'a> HierarchyBuilder<'a> {
@@ -224,8 +226,14 @@ impl<'a> HierarchyBuilder<'a> {
         let child_occs = self.children_of.get(&component_id).cloned().unwrap_or_default();
         let mut children = Vec::with_capacity(child_occs.len());
         for occ in child_occs {
-            children.push(self.build_node(Some(occ), occ.component, depth + 1)?);
+            self.path.push(occ.id);
+            let child = self.build_node(Some(occ), occ.component, depth + 1);
+            self.path.pop();
+            children.push(child?);
         }
+        // Where the CAD writers place it: a flexible linked subassembly's pose along this path,
+        // else the occurrence's own transform (`Document::posed_local`).
+        let transform = occurrence.map(|o| self.doc.posed_local(&self.path, o));
         Ok(ManifestNode {
             occurrence_id: occurrence.map(|o| o.id),
             component_id,
@@ -240,7 +248,7 @@ impl<'a> HierarchyBuilder<'a> {
             bom_type,
             bom_quantity: is_part.then(|| meta.bom_quantity().map(str::to_string)).flatten(),
             is_virtual: is_part && meta.is_virtual(),
-            transform: occurrence.map(|o| o.transform),
+            transform,
             bodies,
             properties,
             metadata: meta.0.clone(),
@@ -272,20 +280,33 @@ pub fn build_manifest(doc: &Document, state: &ModelState, exported_bodies: &[Str
         metadata: dm.0.clone(),
     };
     let include_all_components = exported_bodies.is_empty();
+    // A selected export keeps each component that owns an exported body and every component above
+    // it, so each kept component is reachable from `hierarchy` and each `parent` resolves.
+    let mut kept: HashSet<u64> = HashSet::new();
+    if !include_all_components {
+        let parent_of: HashMap<u64, u64> = doc.components.iter().map(|c| (c.id, c.parent)).collect();
+        for &owner in bodies_by_comp.keys() {
+            let mut at = owner;
+            for _ in 0..=MAX_PLACEMENT_DEPTH {
+                if at == 0 || !kept.insert(at) {
+                    break;
+                }
+                at = parent_of.get(&at).copied().unwrap_or(0);
+            }
+        }
+    }
     let components: Vec<ManifestComponent> = doc
         .components
         .iter()
-        .filter(|c| include_all_components || bodies_by_comp.contains_key(&c.id))
+        .filter(|c| include_all_components || kept.contains(&c.id))
         .map(|c| component_entry(c, bodies_by_comp.get(&c.id).map(Vec::as_slice).unwrap_or(&[])))
         .collect();
     let by_id: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
     let mut children_of: HashMap<u64, Vec<&Occurrence>> = HashMap::new();
-    if include_all_components {
-        for o in doc.active_occurrences() {
-            children_of.entry(o.parent).or_default().push(o);
-        }
+    for o in doc.active_occurrences().filter(|o| include_all_components || kept.contains(&o.component)) {
+        children_of.entry(o.parent).or_default().push(o);
     }
-    let mut builder = HierarchyBuilder { doc, by_id, children_of, bodies_by_comp, visits: 0 };
+    let mut builder = HierarchyBuilder { doc, by_id, children_of, bodies_by_comp, visits: 0, path: Vec::new() };
     let hierarchy = builder.build_node(None, 0, 0)?;
     let file = std::path::Path::new(export_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| export_path.to_string());
     Ok(ExportManifest {
@@ -430,5 +451,38 @@ mod tests {
         ];
         let err = build_manifest(&doc, &ModelState::default(), &[], "cycle.step", Format::Step).unwrap_err();
         assert!(err.to_string().contains("deeper than"), "{err}");
+    }
+
+    /// A flexible linked subassembly driven with `joint.drive` keeps its occurrences' stored
+    /// transforms and changes `assembly.poses`; the STEP writer places each inner occurrence with
+    /// `Document::posed_local` along its path, so the manifest must report that pose too.
+    #[test]
+    fn manifest_reports_the_pose_of_an_occurrence_inside_a_flexible_subassembly() {
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let mut posed = identity;
+        posed[3][0] = 25.0;
+        let mut doc = Document::new("Flexible");
+        doc.components = vec![
+            Component { id: 1, name: "Arm".into(), parent: 0, ..Component::default() },
+            Component { id: 2, name: "Link".into(), parent: 1, ..Component::default() },
+        ];
+        let occurrence = |id: u64, component: u64, parent: u64, name: &str| Occurrence {
+            id,
+            component,
+            parent,
+            name: name.into(),
+            transform: identity,
+            base_transform: None,
+            grounded: false,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
+        doc.occurrences = vec![occurrence(10, 1, 0, "Arm:1"), occurrence(11, 2, 1, "Link:1")];
+        doc.assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: 10, through: Vec::new(), inner: 11, transform: posed }];
+        let manifest = build_manifest(&doc, &ModelState::default(), &[], "arm.step", Format::Step).unwrap();
+        let link = &manifest.hierarchy.children[0].children[0];
+        assert_eq!(link.occurrence_id, Some(11));
+        assert_eq!(link.transform, Some(posed), "the pose along Arm:1, not the stored transform");
+        assert_eq!(manifest.hierarchy.children[0].transform, Some(identity));
     }
 }
