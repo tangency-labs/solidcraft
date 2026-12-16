@@ -97,9 +97,49 @@ pub fn biarc(p0: Vec3, t0: Vec3, p1: Vec3, t1: Vec3) -> Option<[PathSpan; 2]> {
     ])
 }
 
+/// How far a circular arc rounding the corner at `at`, between the straights from `prev` and to
+/// `next`, sets back from the corner along each straight, per unit of its radius: tan(θ/2) of
+/// the turn θ, in a form that keeps its precision on both sides of a right angle. `None` where
+/// the path runs straight on (a turn of no more than [`MIN_ARC_TURN`]) or `at` sits on a
+/// neighbour; infinite at a fold-back, which no arc rounds.
+#[must_use]
+pub fn corner_setback(prev: Vec3, at: Vec3, next: Vec3) -> Option<f64> {
+    let (a, b) = (at - prev, next - at);
+    let turn = crate::vector::angle_between(a.into(), b.into(), crate::vector::EFF_ZERO_SQ)?;
+    if turn <= MIN_ARC_TURN {
+        return None;
+    }
+    let (u, v) = (a / a.len(), b / b.len());
+    let (sin, cos) = (u.cross(v).len(), u.dot(v));
+    Some(if sin == 0.0 {
+        f64::INFINITY
+    } else if cos >= 0.0 {
+        sin / (1.0 + cos)
+    } else {
+        (1.0 - cos) / sin
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A right angle sets back one radius (tan 45°), 60° a third of √3, 120° √3; straight on
+    /// and an anchor on its neighbour give none, a fold-back an infinite setback.
+    #[test]
+    fn a_corner_sets_back_tan_half_its_turn() {
+        let o = v(0.0, 0.0, 0.0);
+        let at = v(10.0, 0.0, 0.0);
+        let right = corner_setback(o, at, v(10.0, 5.0, 0.0)).unwrap();
+        assert!((right - 1.0).abs() < 1e-15, "{right}");
+        let sixty = corner_setback(o, at, at + v(0.5, 0.75f64.sqrt(), 0.0)).unwrap();
+        assert!((sixty - 3.0f64.sqrt() / 3.0).abs() < 1e-15, "{sixty}");
+        let wide = corner_setback(o, at, at + v(-0.5, 0.75f64.sqrt(), 0.0)).unwrap();
+        assert!((wide - 3.0f64.sqrt()).abs() < 1e-14, "{wide}");
+        assert_eq!(corner_setback(o, at, v(20.0, 0.0, 0.0)), None);
+        assert_eq!(corner_setback(o, at, at), None);
+        assert_eq!(corner_setback(o, at, v(5.0, 0.0, 0.0)), Some(f64::INFINITY));
+    }
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)

@@ -410,27 +410,6 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     Ok(out)
 }
 
-/// The straight a rounded corner at interior anchor `i` of `pose` takes off each span it joins,
-/// per mm of its radius: tan(θ/2) of its turn θ, in the form of [`rounded_pose`]. `None` where
-/// [`laid_arcs`] passes straight through the anchor (no turn, or an anchor on its neighbour);
-/// infinite at a fold-back, which no arc rounds.
-fn setback_per_radius(pose: &[Vec3], i: usize) -> Option<f64> {
-    let (a, b) = (pose[i] - pose[i - 1], pose[i + 1] - pose[i]);
-    let turn = angle_between(a.into(), b.into(), EFF_ZERO_SQ)?;
-    if turn <= 1e-9 {
-        return None;
-    }
-    let (u, v) = (a / a.len(), b / b.len());
-    let (sin, cos) = (u.cross(v).len(), u.dot(v));
-    Some(if sin == 0.0 {
-        f64::INFINITY
-    } else if cos >= 0.0 {
-        sin / (1.0 + cos)
-    } else {
-        (1.0 - cos) / sin
-    })
-}
-
 /// The corners a cable's body rounds along `pose` when it is given a corner radius: the route's
 /// own rounded corners `own` (each its anchor and radius) as they are, and every other interior
 /// anchor the route turns at rounded at `radius`, or smaller where that arc would take more than
@@ -447,16 +426,18 @@ pub fn body_corners(pose: &[Vec3], own: &[(usize, f64)], radius: f64) -> Option<
     }
     let interior = 1..pose.len().saturating_sub(1);
     let own_radius = |i: usize| own.iter().find(|&&(c, _)| c == i).map(|&(_, r)| r);
+    // What a rounded corner at interior anchor `i` takes off each span per mm of its radius.
+    let setback_per_radius = |i: usize| cad_geom::arc_fit::corner_setback(pose[i - 1], pose[i], pose[i + 1]);
     // The corners this rounds, by anchor, with their setback per mm of radius.
     let added: Vec<(usize, f64)> =
-        interior.clone().filter(|&i| own_radius(i).is_none()).filter_map(|i| setback_per_radius(pose, i).map(|k| (i, k))).collect();
+        interior.clone().filter(|&i| own_radius(i).is_none()).filter_map(|i| setback_per_radius(i).map(|k| (i, k))).collect();
     // What a span from corner `i` to its neighbour `other` leaves corner `i`'s arc.
     let share = |i: usize, other: usize| {
         let length = (pose[other] - pose[i]).len();
         let room = if added.iter().any(|&(c, _)| c == other) {
             length / 2.0
         } else if let (Some(r), true) = (own_radius(other), interior.contains(&other)) {
-            length - r * setback_per_radius(pose, other).filter(|k| k.is_finite()).unwrap_or(0.0)
+            length - r * setback_per_radius(other).filter(|k| k.is_finite()).unwrap_or(0.0)
         } else {
             length
         };
