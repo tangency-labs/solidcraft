@@ -34,6 +34,7 @@ mod desktop_transparency;
 mod device_lost;
 mod device_recovery;
 mod gpu_probe;
+mod microphone;
 #[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
@@ -1428,6 +1429,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         agent_http: Some(std::sync::Arc::new(agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
+        recorder: Some(std::sync::Arc::new(microphone::Microphone)),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
