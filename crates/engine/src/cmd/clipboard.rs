@@ -400,6 +400,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A pasted cut chooses anew which piece keeps a body's name (#29302): the original's
+            // record names faces after the original.
+            nf.name_kept_by = solidcraft_doc::names_pieces_by_size(nf).then(Vec::new);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.

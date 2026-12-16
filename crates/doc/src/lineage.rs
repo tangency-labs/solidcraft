@@ -1623,8 +1623,15 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// they are. A feature saved before then (`Feature::least_face_piece_order`), or one that split
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
 /// then did.
+///
+/// A cut made since #29302 (`Feature::name_kept_by`) puts first, among pieces that each hold
+/// faces of the body and faces it cut, the largest piece the first time it splits the body, and
+/// from then on the piece its record names, so the body's name stays on the main part whatever
+/// the sizes become. Returns the keys of those pieces, for the session to store in the record.
 /// `origin` is the feature that made them, for naming their faces.
-pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) {
+pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) -> Vec<String> {
+    let mut kept_by = Vec::new();
+    let record = origin.feature.name_kept_by.as_deref().filter(|_| crate::names_pieces_by_size(&origin.feature));
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
@@ -1655,6 +1662,18 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
+        if let Some(record) = record
+            && keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
+            && let Some(at) = if record.is_empty() {
+                largest_piece(bodies, &keys, &origin.feature.name)
+            } else {
+                recorded_piece(bodies, &keys, record, origin, had.as_ref())
+            }
+            && let Some(ahead) = keys.get_mut(..=at)
+        {
+            ahead.rotate_right(1);
+            kept_by.extend(keys.first().and_then(|((_, made, _), _)| made.clone()));
+        }
         // A name moves with the feature it belongs to: in a cut's family the first name is the
         // cut body's own feature's and the rest are the cut's, and `body.rename` stores a name in
         // the `body_names` of the feature a body says made it (#10438). So does the body a name
@@ -1684,6 +1703,53 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             }
         }
     }
+    kept_by
+}
+
+/// How much smaller than the largest piece a piece may be and still count as the largest
+/// ([`largest_piece`]): equal pieces' volumes, integrated one by one, differ in their last digits,
+/// and the first of them in face order then keeps the name, whichever rounds larger.
+const SAME_SIZE: f64 = 1e-6;
+
+/// The place in `keys` (pieces of one body in face order) of the first of the largest pieces, by
+/// the kernel's exact measure. `None` when a piece is open or the measure fails: then the face
+/// order stands.
+fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: &str) -> Option<usize> {
+    let volume = |i: &usize| bodies.get(*i).filter(|b| b.is_closed()).and_then(crate::ModelBody::volume).filter(|v| v.is_finite());
+    let volumes = solidcraft_kernel::guard(what, || Ok(keys.iter().map(|(_, i)| volume(i)).collect::<Option<Vec<f64>>>())).ok().flatten()?;
+    let max = volumes.iter().copied().fold(0.0, f64::max);
+    volumes.iter().position(|v| max > 0.0 && *v >= max * (1.0 - SAME_SIZE))
+}
+
+/// The place in `keys` of the piece a cut's `record` names: the one whose key it holds, else the
+/// only piece with a face the cut made on a face of the recorded stem (an upstream edit changed
+/// the faces that tell the pieces of that face apart, the `#[…]` of its name). `None` when no
+/// piece has it, or several do: then the face order stands. `had` is as for [`piece_key`].
+fn recorded_piece(
+    bodies: &[crate::ModelBody],
+    keys: &[(PieceKey, usize)],
+    record: &[String],
+    origin: &Arc<crate::naming::NamingOrigin>,
+    had: Option<&std::collections::BTreeSet<String>>,
+) -> Option<usize> {
+    if let Some(at) = keys.iter().position(|((_, made, _), _)| made.as_ref().is_some_and(|m| record.contains(m))) {
+        return Some(at);
+    }
+    let (had, stems): (_, std::collections::BTreeSet<&str>) = (had?, record.iter().map(|k| crate::naming::strip_piece(k)).collect());
+    let has_stem = |b: &crate::ModelBody| {
+        let names = named_faces(b, origin);
+        names.iter().map(|n| crate::naming::strip_piece(n)).any(|stem| !had.contains(stem) && stems.contains(stem))
+    };
+    let mut found = keys.iter().enumerate().filter(|(_, (_, i))| bodies.get(*i).is_some_and(has_stem)).map(|(at, _)| at);
+    let at = found.next()?;
+    found.next().is_none().then_some(at)
+}
+
+/// The face names of piece `b` as `origin`, the feature that made it, names them.
+fn named_faces(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>) -> Arc<Vec<String>> {
+    let mut named = b.clone();
+    named.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+    crate::naming::face_names(&named)
 }
 
 /// What [`order_lumps`] sorts a piece by: whether it holds none of the faces of the body it was
@@ -1697,9 +1763,7 @@ type PieceKey = (bool, Option<String>, String);
 /// of the face names of the body it was split from, as it was before the feature
 /// ([`faces_before`]). `None` for a piece without faces.
 fn piece_key(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>, had: Option<&std::collections::BTreeSet<String>>) -> Option<PieceKey> {
-    let mut named = b.clone();
-    named.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-    let names = crate::naming::face_names(&named);
+    let names = named_faces(b, origin);
     let Some(had) = had else { return names.iter().min().cloned().map(|least| (false, None, least)) };
     // A piece of a face the body had keeps that face's name as its stem (`F1:+y#[…]`).
     let mut least: Option<&String> = None;

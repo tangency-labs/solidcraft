@@ -6425,6 +6425,16 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// Which piece keeps a body's name when this cut splits it (#29302): for each body it split,
+    /// the least name of the faces it made on the piece that kept the name
+    /// (`lineage::order_lumps`). `Some([])` on a cut made since then, until it first splits a
+    /// body: then the largest piece keeps the name, and the next command that pins body names
+    /// stores its key here (not one run during a drag or a deferred evaluation, which leave it to
+    /// the next). Once stored, the name stays on that piece whatever the sizes become. `None` on
+    /// cuts saved before then and on other features: their pieces are ordered by their faces
+    /// alone, as is a body the cut splits only after the record was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_kept_by: Option<Vec<String>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
     /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
     /// kernel's face order. That order can change with a tube's length, and every tube had the
@@ -9204,6 +9214,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
             pattern_names_in_order: false,

@@ -59,7 +59,8 @@ curve the profile segment lies on exactly; nothing is sampled.
 - **Lumps.** When a cut leaves a body in pieces, the whole is named first, so pieces of one face in
   different bodies are told apart, and the bodies (`Bar`, `Bar (1)`) are assigned in the order of
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
-  [Older designs](#older-designs)).
+  [Older designs](#older-designs)). A cut made since #29302 gives the body's name to its largest
+  piece when it first splits the body, and keeps it on that piece afterwards (`name_kept_by`).
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
