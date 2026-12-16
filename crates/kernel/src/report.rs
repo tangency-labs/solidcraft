@@ -3,15 +3,22 @@
 //! ([`active_backend`]), whose caches it trusts ([`persistent_cache_backend`]), and the route
 //! with the kernel the composition root registered ([`kernel_route`], [`route_spelling`]).
 
+/// The stub build's backend: no kernel ([`crate::stub`]), so a design it saves records that no
+/// kernel built it, and a report says so.
+#[cfg(not(feature = "solidcore"))]
+pub const STUB_BACKEND: &str = "stub";
+
 /// The selected geometry backend for this process, including the opt-in measurement backend and
 /// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
-/// caches it writes are its own, never solidcore's.
+/// caches it writes are its own, never solidcore's. In the stub build, `"stub"`.
 pub fn active_backend() -> &'static str {
+    #[cfg(not(feature = "solidcore"))]
+    return STUB_BACKEND;
     #[cfg(feature = "backend-occt")]
     {
         crate::foreign::kernel().name()
     }
-    #[cfg(not(feature = "backend-occt"))]
+    #[cfg(all(feature = "solidcore", not(feature = "backend-occt")))]
     {
         #[cfg(feature = "backend-loopback")]
         if solidcraft_kernel_solidcore::loopback::on() {
@@ -46,8 +53,13 @@ impl KernelRoute {
 /// composition root registered, if any.
 pub fn kernel_route() -> KernelRoute {
     let built_in = env!("CARGO_PKG_VERSION").to_owned();
-    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
     let backend = active_backend();
+    // The stub build has no solidcore to name; every other build has it, as the kernel that
+    // makes what the route sends nowhere else.
+    let mut versions = std::collections::BTreeMap::new();
+    if cfg!(feature = "solidcore") {
+        versions.insert("solidcore".to_owned(), built_in.clone());
+    }
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
@@ -64,6 +76,8 @@ pub fn kernel_route() -> KernelRoute {
             }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
+        // The stub build: nothing makes bodies.
+        None if !cfg!(feature = "solidcore") => "no kernel".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.
         None if backend == "loopback" => backend.to_owned(),
         None => format!("{backend} first, solidcore the rest"),
@@ -123,7 +137,7 @@ fn cache_kernel_name(backend: &str, spelling: &std::collections::BTreeMap<String
     format!("{backend} route:{}", spelled.join(","))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 

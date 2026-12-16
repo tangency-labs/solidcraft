@@ -16,6 +16,7 @@ const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixt
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
 const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
 
+#[cfg(feature = "solidcore")]
 /// A placed FreeCAD box whose lines are held 705 m from their edges used to import and measure
 /// correctly but write a record its reader refused. Exercise the real import → linked design →
 /// save → fresh uncached reopen path, not just the still-live bodies from the saving session.
