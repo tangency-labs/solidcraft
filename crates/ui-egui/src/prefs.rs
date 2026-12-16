@@ -2634,11 +2634,26 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
     rebuild_open_designs(app);
 }
 
-/// Every open design built again on the kernel the program switched to.
-fn rebuild_open_designs(app: &mut SolveApp) {
-    app.session.rebuild_on_kernel();
+/// Every open design built again on the kernel the program switched to, off the window thread:
+/// the shown one at once, as Compute All runs (its progress shows, and Cancel stops it), the
+/// others when they are next shown ([`crate::documents::DocSlot::kernel_rebuild_owed`]). Built on
+/// the window thread, a kernel that never answered froze the app (ticket 7072). A rebuild beside
+/// the window (an open's recheck) stops: its model would be the old kernel's, and the design is
+/// built from nothing on the new one anyway.
+pub(crate) fn rebuild_open_designs(app: &mut SolveApp) {
+    rebuild_open_designs_shown(app);
     for slot in app.docs.background_mut() {
-        slot.session.rebuild_on_kernel();
+        slot.session.drop_recheck();
+        slot.kernel_rebuild_owed = true;
+    }
+}
+
+/// The shown design built from nothing on the kernel the program switched to, off the window
+/// thread ([`rebuild_open_designs`]).
+pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
+    app.session.drop_recheck();
+    if let Err(e) = app.run_heavy("timeline.compute_all", serde_json::json!({})) {
+        log::warn!("the design was not built again on the new kernel: {e}");
     }
 }
 
