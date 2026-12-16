@@ -534,10 +534,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(CMD, "cancelled"));
                     }
                     if let Some(t) = kept.get(idx) {
-                        accumulate(&t.world_state()?)?;
+                        let at = t.world_state()?;
+                        accumulate(&at)?;
                     } else {
                         let t = pose(s, &motion, x, &cache)?;
-                        accumulate(&t.world_state()?)?;
+                        let at = t.world_state()?;
+                        accumulate(&at)?;
                     }
                 }
             }

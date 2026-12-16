@@ -432,7 +432,8 @@ impl Drop for ProfileGuard {
 
 /// A grounded block `BA` (`x = 0..10, z = 0..10`), a moving component `B` holding `count` stacked
 /// 10 mm cubes `BB0..BB{count-1}` (`x = 20..30, z = 15*k..15*k+10`) on revolute joint `Hinge`
-/// about `[15, 5, 0]`, and a far block `BC` (`x = -80..-70`).
+/// about `[15, 5, 0]`, and a far block `BC` (`x = -80..-70`). The joint is flipped: its two origins
+/// have the same z, so unflipped it would turn `B` upside down, under `BA`, before any sweep.
 fn multi_body_hinge(count: usize, cylinders: bool) -> Session {
     let mut s = Session::default();
     block(&mut s, "A", "BA", 0.0);
@@ -452,7 +453,7 @@ fn multi_body_hinge(count: usize, cylinders: bool) -> Session {
     let b = occurrence(&s, "B");
     run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
     let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
     s
 }
 
@@ -473,9 +474,24 @@ fn span_count(report: &solidcraft_profile::Report, name: &str) -> u64 {
 
 /// #32748: a revolute sweep over non-axis-aligned positions must box moving bodies from their
 /// template's cached exact bounds rather than converting every body to an SMLib B-rep at every
-/// position.
+/// position. The profiler counts for the whole process, the other tests' conversions included, so
+/// the counts are read in a child process of its own.
 #[test]
 fn a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions() {
+    const TEST: &str = "cmd::sweep_clearance::pose_tests::a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions";
+    const CHILD: &str = "SOLIDCRAFT_SWEEP_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stdout}\n{stderr}", output.status);
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"), "the child must run the test: {stdout}");
+        return;
+    }
     let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut s = multi_body_hinge(6, false);
     let b = occurrence(&s, "B");
@@ -512,12 +528,15 @@ fn a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions() {
 fn multi_body_hinge_sweep_matches_reference_numerically() {
     let mut s = multi_body_hinge(6, false);
     let b = occurrence(&s, "B");
-    for p in [
-        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "contact_tolerance": 0.5}),
-        json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 170, "step": 20, "clearance": 6.0}),
+    // `BB0` turns into `BA`; `BB1` passes 5 mm above it, tested only with the 6 mm clearance.
+    for (p, tested) in [
+        (json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "contact_tolerance": 0.5}), 1),
+        (json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 170, "step": 20, "clearance": 6.0}), 2),
     ] {
         let (o, _, _) = parity(&mut s, &p, true);
-        assert!(pairs_tested(&o) >= 1, "{p}: {o:?}");
+        assert_eq!(pairs_tested(&o), tested, "{p}: {o:?}");
+        let reply = o.as_ref().expect("sweep succeeds");
+        assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
     }
 }
 
@@ -536,16 +555,19 @@ fn rotated_bar_grazing_obstacle_is_never_falsely_culled() {
     let b = occurrence(&s, "B");
     run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
     let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
 
-    for p in [
-        json!({"occurrence": b, "joint": "Hinge", "from": 15, "to": 165, "step": 15, "contact_tolerance": 0.5}),
-        json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 85, "step": 15}),
+    // Worked out by hand: the bar, 2 mm to each side of its axis, is clear of `BA` at 60 and 70
+    // degrees and in it at 75, 85, 90 and 105.
+    for (p, overlaps) in [
+        (json!({"occurrence": b, "joint": "Hinge", "from": 15, "to": 165, "step": 15, "contact_tolerance": 0.5}), json!([[75.0, 105.0]])),
+        (json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 85, "step": 15}), json!([[85.0, 85.0]])),
     ] {
         let (o, _, _) = parity(&mut s, &p, true);
         let reply = o.as_ref().expect("sweep succeeds");
         assert_eq!(reply["pairs_tested"], 1, "{reply}");
         assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
+        assert_eq!(reply["pairs"][0]["overlap_intervals"], overlaps, "{reply}");
         assert!(reply["pairs"][0]["first_contact"].as_f64().is_some(), "{reply}");
     }
 }
@@ -573,7 +595,7 @@ fn tilted_bar_session(placed_horizontal: bool) -> Session {
         run(&mut s, "occurrence.move", json!({"occurrence": b, "axis": [0, 0, 1], "angle": "-45 deg", "capture": true}));
     } else {
         let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
-        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
     }
     s
 }
@@ -595,6 +617,7 @@ fn rotated_bar_broad_overlap_exact_cull_matches_reference() {
     assert_eq!(r_mix["pairs_tested"], 1, "{r_mix}");
     assert_eq!(r_mix["pairs_culled"], 1, "{r_mix}");
     assert_eq!(r_mix["pairs"][0]["b"], "BH", "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["overlap_intervals"], json!([[-47.0, -43.0]]), "{r_mix}");
 }
 
 /// #32748: the same rotated-template broad overlap / exact cull under `Motion::Slide` on an
@@ -627,7 +650,7 @@ fn hinge_sweep_exact_bounds_bench() {
     let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _guard = ProfileGuard::start();
 
-    let mut run_case = |label: &str, s: &mut Session, p_cold: &Value, p_warm: &Value| {
+    let run_case = |label: &str, s: &mut Session, p_cold: &Value, p_warm: &Value| {
         release_all_forms(s);
         let mark_cold = solidcraft_profile::mark();
         let t0 = std::time::Instant::now();
