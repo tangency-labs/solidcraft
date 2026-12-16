@@ -67,6 +67,74 @@ fn a_copy_with_another_solid_makes_its_own_meshes() {
     assert_eq!(m.triangles.len(), other.mesh(&crate::MeshTolerance::chord(0.5)).unwrap().triangles.len());
 }
 
+#[test]
+fn cylinder_end_at_finds_both_ends_without_tessellating() {
+    let base = Vec3::new(1.0, 2.0, 3.0);
+    for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
+        let body = cylinder(base, axis, 2.0, 5.0).unwrap().keeping_meshes();
+        // Two caps and the wall, two rim edges and the seam, one vertex per rim.
+        let topology = crate::topo::merged_topology(&body).unwrap();
+        assert_eq!((topology.faces, topology.edges, topology.vertices, body.record().shells.len()), (3, 3, 2, 1));
+        let top = base + axis * 5.0;
+        for (center, outward) in [(base, -axis), (top, axis)] {
+            let hit = crate::cylinder_end_at(&body, center).unwrap();
+            let start = hit.axis_point + hit.axis * hit.start;
+            let end = hit.axis_point + hit.axis * hit.end;
+            let (at, direction) = if start.dist(center) < end.dist(center) { (start, -hit.axis) } else { (end, hit.axis) };
+            assert!(at.dist(center) < 1e-9, "{at:?} vs {center:?}");
+            assert!(direction.dist(outward) < 1e-9, "{direction:?} vs {outward:?}");
+            assert!((hit.radius - 2.0).abs() < 1e-9 && !hit.internal, "{hit:?}");
+            assert!(((hit.end - hit.start) - 5.0).abs() < 1e-9, "{hit:?}");
+        }
+        assert!(crate::cylinder_end_at(&body, base + axis * 2.5).is_none());
+        assert!(crate::cylinder_end_at(&body, top + Vec3::X * 0.1).is_none());
+        assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cylinder_end_at_obeys_a_cancelled_watch() {
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap().keeping_meshes();
+    assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_end_at(&body, Vec3::ZERO)).is_none());
+    assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cylinder_end_at_uses_the_extreme_of_an_oblique_trim() {
+    let tube = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
+    let lower = crate::split_by_plane(&tube, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    // On x² + y² = 25, the cap z = 10 - y/2 reaches its maximum at y = -5.
+    let hit = crate::cylinder_end_at(&lower, Vec3::Z * 12.5).unwrap();
+    let end = hit.axis_point + hit.axis * hit.end;
+    assert!(end.dist(Vec3::Z * 12.5) < 1e-9, "projected axial extreme: {end:?}");
+}
+
+#[test]
+fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
+    let stock = box_solid(Vec3::new(-4.0, -4.0, 0.0), Vec3::new(4.0, 4.0, 3.0)).unwrap();
+    let tool = cylinder(-Vec3::Z, Vec3::Z, 1.0, 5.0).unwrap();
+    let bore = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+    let hit = crate::cylinder_end_at(&bore, Vec3::Z * 3.0).unwrap();
+    assert!(hit.internal, "{hit:?}");
+    assert!((hit.radius - 1.0).abs() < 1e-9, "{hit:?}");
+    assert!(((hit.end - hit.start) - 3.0).abs() < 1e-9, "{hit:?}");
+    assert!(bore.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+
+    let mesh = bore.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    let triangles = crate::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+    assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
+}
+
 /// A placed copy that shows its original's display is planned as the original, moved: the same
 /// triangles on every face, its points the original's placed (so within the original's chord of
 /// the copy's surfaces), and the original planned once for every copy.
@@ -186,6 +254,49 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     let other = box_solid(Vec3::ZERO, Vec3::new(300.0, 200.0, 3.0)).unwrap();
     let ot = crate::MeshTolerance::chord((other.size() * 2e-3).max(1e-3));
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
+}
+
+/// `Body::faces` reads the triangles of `Body::mesh` at its tolerance, to the bit, without the
+/// display edges' flags: its areas and centroids are those of the flagged mesh, the unflagged
+/// triangles kept by record never stand in for a mesh (the next `mesh` is the flagged one made
+/// afresh), and a flagged mesh kept first is read as it is.
+#[test]
+fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
+    let faces_of = |m: &Mesh, n: usize| -> Vec<(u64, [u64; 3])> {
+        let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let [a, b, c] = m.tri(t).unwrap();
+            let ar = (b - a).cross(c - a).len() * 0.5;
+            let slot = &mut acc[*f as usize];
+            slot.0 += ar;
+            slot.1 += (a + b + c) * (ar / 3.0);
+        }
+        acc.into_iter()
+            .map(|(ar, c)| {
+                let c = if ar > 0.0 { c / ar } else { Vec3::ZERO };
+                (ar.to_bits(), [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
+            })
+            .collect()
+    };
+    let bits = |fs: &[FaceInfo]| -> Vec<(u64, [u64; 3])> {
+        fs.iter().map(|f| (f.area.to_bits(), [f.centroid.x.to_bits(), f.centroid.y.to_bits(), f.centroid.z.to_bits()])).collect()
+    };
+    let tol = 0.01;
+    let t = crate::MeshTolerance::chord(tol);
+    // Unflagged first: the faces of the flagged mesh made afresh.
+    let body = plate();
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let faces = body.faces(tol).unwrap();
+    assert_eq!(bits(&faces), faces_of(&fresh, body.face_count()));
+    // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
+    // Flagged first (now kept): the same faces again.
+    assert_eq!(bits(&body.faces(tol).unwrap()), bits(&faces));
+    // A body made anew, meshed before its faces are asked for.
+    let other = plate();
+    let mesh = other.mesh(&t).unwrap();
+    assert_eq!(bits(&other.faces(tol).unwrap()), faces_of(&mesh, other.face_count()));
+    assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
 }
 
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12

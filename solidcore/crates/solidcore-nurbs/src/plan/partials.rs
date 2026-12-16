@@ -6,8 +6,8 @@
 
 use cad_geom::det;
 use super::{EvalCurve, EvalSurface, affine, linear, onto_knots};
-use super::MAX_SPLINE_DEGREE;
-use super::basis::{basis_derivatives, binomial};
+use super::{MAX_SPLINE_DEGREE, W};
+use super::basis::{basis_derivatives_array, binomial};
 use crate::plan::vec::VecExt as _;
 use cad_values::Vec3;
 
@@ -93,8 +93,8 @@ pub fn trig_derivative(t: f64, k: usize) -> (f64, f64) {
 
 /// The basis functions alive at `t` and their derivatives up to `order`: the index of the first
 /// and, for each, element `k` its `k`-th derivative (a `t` past an end by rounding is that end).
-fn basis(knots: &[f64], p: usize, n: usize, t: f64, order: usize) -> Option<(usize, Vec<Vec<f64>>)> {
-    basis_derivatives(knots, p, n, onto_knots(knots, p, n, t)?, order)
+fn basis(knots: &[f64], p: usize, n: usize, t: f64, order: usize) -> Option<(usize, [[f64; W]; MAX_PARTIAL_ORDER + 1])> {
+    basis_derivatives_array::<{ MAX_PARTIAL_ORDER + 1 }>(knots, p, n, onto_knots(knots, p, n, t)?, order)
 }
 
 fn valid(p: usize, n: usize, knots: &[f64]) -> bool {
@@ -114,11 +114,11 @@ fn nurbs_partials(degree: [usize; 2], knots: &[Vec<f64>; 2], count: [usize; 2], 
     let ((fu, bu), (fv, bv)) = (basis(&knots[0], pu, nu, u, MAX_PARTIAL_ORDER)?, basis(&knots[1], pv, nv, v, MAX_PARTIAL_ORDER)?);
     // The homogeneous partials A_ij = Σ N_a^(i) N_b^(j) P_ab (weights in the fourth place).
     let mut a = [[[0.0f64; 4]; MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
-    for (jb, nb) in bv.iter().enumerate() {
-        for (ia, na) in bu.iter().enumerate() {
+    for jb in 0..=pv {
+        for ia in 0..=pu {
             let c = ctrl.get((fv + jb) * nu + fu + ia)?;
             for (i, j) in orders() {
-                let w = na.get(i)? * nb.get(j)?;
+                let w = bu.get(i)?.get(ia)? * bv.get(j)?.get(jb)?;
                 let sum = a.get_mut(i)?.get_mut(j)?;
                 for (s, c) in sum.iter_mut().zip(c) {
                     *s += w * c;
@@ -156,9 +156,9 @@ impl EvalCurve {
         }
         let (first, b) = basis(&self.knots, p, n, t, order)?;
         let mut a = vec![[0.0f64; 4]; order + 1];
-        for (k, nk) in b.iter().enumerate() {
+        for k in 0..=p {
             let c = self.ctrl.get(first + k)?;
-            for (ak, w) in a.iter_mut().zip(nk) {
+            for (ak, w) in a.iter_mut().zip(b.iter().map(|row| row.get(k).copied().unwrap_or(0.0))) {
                 for (s, c) in ak.iter_mut().zip(c) {
                     *s += w * c;
                 }
