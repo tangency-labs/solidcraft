@@ -85,91 +85,108 @@ fn an_angle_typed_as_an_expression_is_not_replaced_by_the_kept_turn() {
 fn probe_33792_drive_with_threads() {
     use std::sync::Arc;
     let n: usize = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    // (label, captured position, hole instead of shaft, thread before joints, thread after joints, modelled)
-    let variants: [(&str, bool, bool, bool, bool, bool); 10] = [
-        ("shaft before  modelled", false, false, true, false, true),
-        ("shaft after   modelled", false, false, false, true, true),
-        ("shaft both    modelled", false, false, true, true, true),
-        ("hole  both    modelled", false, true, true, true, true),
-        ("shaft both    cosmetic", false, false, true, true, false),
-        ("CAP shaft before modelled", true, false, true, false, true),
-        ("CAP shaft after  modelled", true, false, false, true, true),
-        ("CAP shaft both   modelled", true, false, true, true, true),
-        ("CAP hole both    modelled", true, true, true, true, true),
-        ("CAP shaft both   cosmetic", true, false, true, true, false),
+    // (label, face joints, reopened from a file, chain (a foot joint under each arm), contact sets, capture)
+    let variants: [(&str, bool, bool, bool, bool, bool); 8] = [
+        ("points", false, false, false, false, false),
+        ("faces", true, false, false, false, false),
+        ("faces reopened", true, true, false, false, false),
+        ("points reopened", false, true, false, false, false),
+        ("points chain", false, false, true, false, false),
+        ("faces chain reopened", true, true, true, false, false),
+        ("points contact", false, false, false, true, false),
+        ("faces chain contact CAP reopened", true, true, true, true, true),
     ];
-    for (label, cap, hole, before, after, modeled) in variants {
+    for (label, faces, reopen, chain, contact, cap) in variants {
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
         run(&mut s, "solid.box", json!({"length": 40.0 * n as f64, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "BaseBlock"}));
         run(&mut s, "component.activate", json!({"component": "root"}));
-        let part = |s: &mut Session, tag: &str, x: f64, y: f64| {
-            if hole {
-                run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x - 10.0, y - 10.0, 10], "body_name": format!("P{tag}")}));
-                let r = s.execute("solid.hole", &json!({"position": [x, y, 20], "diameter": 6.8, "depth": 8, "thread": "M8", "modeled": modeled}));
-                if let Err(e) = r {
-                    eprintln!("PROBE hole failed {e}");
-                }
-            } else {
-                run(s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, y, 10], "body_name": format!("P{tag}")}));
-                let r = s.execute("solid.thread", &json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
-                if let Err(e) = r {
-                    eprintln!("PROBE thread failed {e}");
-                }
+        let thread = |s: &mut Session, tag: &str, x: f64, y: f64, z: f64| {
+            run(s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, y, z], "body_name": format!("P{tag}")}));
+            let r = s.execute("solid.thread", &json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, z + 5.0]}], "designation": "M8", "modeled": true}));
+            if let Err(e) = r {
+                eprintln!("PROBE thread failed {e}");
             }
         };
         for i in 0..n {
             let x = 40.0 * i as f64;
             run(&mut s, "component.create", json!({"name": format!("Arm{i}")}));
-            if before {
-                part(&mut s, &format!("{i}a"), x, 0.0);
-            } else {
-                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [x - 5.0, -30, 10], "body_name": format!("Stub{i}")}));
-            }
+            thread(&mut s, &format!("{i}a"), x, 0.0, 10.0);
+            thread(&mut s, &format!("{i}c"), x, 20.0, 10.0);
             run(&mut s, "component.activate", json!({"component": "root"}));
-            run(
-                &mut s,
-                "joint.create",
-                json!({"type": "revolute", "flip": true, "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
-            );
+            let (a, b) = if faces {
+                (json!({"occurrence": "Base", "face": [x, 0, 10]}), json!({"occurrence": format!("Arm{i}"), "face": [x, 0, 10]}))
+            } else {
+                (json!({"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}), json!({"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}))
+            };
+            let r = s.execute("joint.create", &json!({"type": "revolute", "flip": !faces, "name": format!("J{i}"), "a": a, "b": b}));
+            if let Err(e) = r {
+                eprintln!("PROBE joint failed {e}");
+            }
+            if chain {
+                run(&mut s, "component.create", json!({"name": format!("Foot{i}")}));
+                thread(&mut s, &format!("{i}f"), x, 0.0, 20.0);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                let r = s.execute(
+                    "joint.create",
+                    &json!({"type": "revolute", "flip": true, "name": format!("K{i}"), "a": {"occurrence": format!("Arm{i}"), "point": [x, 0, 20], "z": [0, 1, 0]}, "b": {"occurrence": format!("Foot{i}"), "point": [x, 0, 20], "z": [0, 1, 0]}}),
+                );
+                if let Err(e) = r {
+                    eprintln!("PROBE chain joint failed {e}");
+                }
+            }
+        }
+        if contact {
+            let r = s.execute("contact.enable_all", &json!({}));
+            eprintln!("PROBE {label}: contact {:?}", r.map(|_| ()).map_err(|e| e.to_string()));
         }
         if cap {
             let r = s.execute("joint.drive", &json!({"joint": "J0", "value": 5}));
             let c = s.execute("component.capture_position", &json!({}));
             eprintln!("PROBE {label}: capture {:?} {:?}", r.is_ok(), c.map(|_| ()).map_err(|e| e.to_string()));
         }
-        if after {
-            for i in 0..n {
-                let x = 40.0 * i as f64;
-                run(&mut s, "component.activate", json!({"component": format!("Arm{i}")}));
-                part(&mut s, &format!("{i}b"), x, 20.0);
-                run(&mut s, "component.activate", json!({"component": "root"}));
-            }
+        if reopen {
+            let dir = std::env::temp_dir().join(format!("probe33792-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("d.sc");
+            run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+            s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         }
         let errs = s.model.results.iter().filter(|r| r.error.is_some()).count();
+        let joints: Vec<String> = s.doc.assembly.joints.iter().map(|j| j.name.clone()).collect();
         for step in 0..3 {
-            let before_ptrs: Vec<_> = s.model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
-            let t = std::time::Instant::now();
-            let r = s.execute("joint.drive", &json!({"joint": "J1", "value": 10.0 * (step + 1) as f64}));
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            let (mut reran, mut reran_ms, mut threads) = (0, 0.0, 0);
-            for (r, (id, p)) in s.model.results.iter().zip(&before_ptrs) {
-                if r.id != *id || Arc::as_ptr(&r.state) != *p {
-                    reran += 1;
-                    reran_ms += r.ms;
-                    if s.doc.feature(r.id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Thread { .. } | solidcraft_doc::FeatureKind::Hole { .. })) {
-                        threads += 1;
+            for joint in if chain { vec!["J1", "K0"] } else { vec!["J1"] } {
+                let before_ptrs: Vec<_> = s.model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
+                let tj = std::time::Instant::now();
+                let _ = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+                let solve_ms = tj.elapsed().as_secs_f64() * 1e3;
+                let t = std::time::Instant::now();
+                let r = s.execute("joint.drive", &json!({"joint": joint, "value": 10.0 * (step + 1) as f64}));
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let (mut reran, mut reran_ms, mut threads) = (0, 0.0, 0);
+                for (r, (id, p)) in s.model.results.iter().zip(&before_ptrs) {
+                    if r.id != *id || Arc::as_ptr(&r.state) != *p {
+                        reran += 1;
+                        reran_ms += r.ms;
+                        if s.doc.feature(r.id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Thread { .. })) {
+                            threads += 1;
+                        }
                     }
                 }
+                eprintln!(
+                    "PROBE {label} {joint} step {step}: ok={} total {ms:.0} ms (a bare joints::solve {solve_ms:.0} ms), features {} errs {errs} joints {}, states changed {reran} (threads {threads}, ms {reran_ms:.0}), recomputed {}, restored {}, evals {}",
+                    r.as_ref().map(|_| true).unwrap_or_else(|e| {
+                        eprintln!("PROBE drive error {e}");
+                        false
+                    }),
+                    s.model.results.len(),
+                    joints.len(),
+                    s.model.last_recomputed,
+                    s.model.last_restored,
+                    s.evaluation_count()
+                );
             }
-            eprintln!(
-                "PROBE {label} step {step}: ok={} total {ms:.0} ms, features {} errs {errs}, states changed {reran} (thread/hole {threads}, their ms {reran_ms:.0}), last_recomputed {}, last_restored {}, evals {}",
-                r.is_ok(),
-                s.model.results.len(),
-                s.model.last_recomputed,
-                s.model.last_restored,
-                s.evaluation_count()
-            );
         }
     }
 }
