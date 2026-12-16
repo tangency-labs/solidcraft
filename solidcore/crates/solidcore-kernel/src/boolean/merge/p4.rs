@@ -48,12 +48,12 @@
 //! for a primary face bounding material (keep the pair on the sheet's `SM_OT_SAME` side
 //! only) instead of upstream's difference rule, which keeps a face lying in the sheet in
 //! both parts (issue #528, WR-254). After step 8 a Union, Difference or Intersection
-//! whose result is a manifold solid with a nested shell runs
-//! `SetRegionIsVoidFlagsForNestedSolids`, so every region's outer shell is first (and
-//! its void flags follow the nesting): upstream's union that seals a void left the
-//! void's shell first and failed `SmBrep::AssertValid` test 12 (the fork's fix,
-//! tangency-labs/smlib `abastran/void-shell-check`; WR-265,
-//! `WR-265`). Own design
+//! whose result is a manifold solid with a nested shell moves each bounded region's
+//! enclosing shell to the head of its shell list (`outer_shells` + `region_set_list`),
+//! without overwriting step 7's region void flags (#33520): upstream's union that seals a
+//! void left the void's shell first and failed `SmBrep::AssertValid` test 12 (WR-265),
+//! while overwriting void flags by alternating nesting parity flipped inner solid regions
+//! of a multi-region operand into voids. Own design
 //! (WR-619): a union whose step 6 deletes a face between the infinite region and a solid
 //! region, and after which that solid's side (the uses of its faces that stay) no longer lies
 //! in a solid region (the solid merged into the outside), is refused with `SM_ERR` (the face
@@ -3075,20 +3075,15 @@ fn joined_without_data(
     Ok(joined)
 }
 
-/// Every region's enclosing shell first, the region's outer shell that
-/// `SmBrep::AssertValid` test 12 takes it to be (the fork's fix, tangency-labs/smlib
-/// `abastran/void-shell-check`; WR-265); upstream leaves step 6's order. Step 6 merges
-/// regions and appends the merged region's shells after
-/// the survivor's own, so when a union seals a void the void's shell can come first;
-/// step 8 only swaps void flags. [`bp::set_region_is_void_flags_for_nested_solids`]
-/// walks the nesting from the infinite region and makes each nested region's outer
-/// shell its list head. It also sets every region's void flag from that nesting, which
-/// differs from step 7's flags where those disagree with the nesting.
-fn put_outer_shells_first(
-    kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    operation: BooleanOperation,
-) -> Result<()> {
+/// Every bounded region's enclosing shell first, the region's outer shell that
+/// `SmBrep::AssertValid` test 12 takes it to be (WR-265); upstream leaves step 6's order.
+/// Step 6 merges regions and appends the merged region's shells after the survivor's own, so
+/// when a union seals a void the void's shell can come first. Walking the nesting from the
+/// infinite region ([`crate::topology::brep::outer_shells::outer_shells`]) moves each bounded
+/// region's enclosing shell to the head of its shell list without overwriting the region void
+/// flags already decided by step 7 (which may keep two adjacent solid regions when an operand
+/// carries internal solid partitions, #33520).
+fn put_outer_shells_first(primary: &mut Brep, operation: BooleanOperation) -> Result<()> {
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
@@ -3100,7 +3095,9 @@ fn put_outer_shells_first(
         && regions.first() == primary.infinite_region().as_ref()
         && crate::topology::brep::p2::is_manifold_solid(primary)?
     {
-        bp::set_region_is_void_flags_for_nested_solids(kernels.primary, primary)?;
+        for (region, outer) in crate::topology::brep::outer_shells::outer_shells(primary)? {
+            bp::region_set_list(primary, region, outer)?;
+        }
     }
     Ok(())
 }
@@ -3403,7 +3400,7 @@ fn editing_stages(
             None,
         )?;
     }
-    put_outer_shells_first(kernels, primary, operation)?;
+    put_outer_shells_first(primary, operation)?;
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
     if options.boolean_post_process
         && matches!(

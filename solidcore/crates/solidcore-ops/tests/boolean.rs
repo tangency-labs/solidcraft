@@ -15059,11 +15059,16 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
-/// #33520: a union with a body that has two solid regions (a 20 x 20 x 20 box with a 5 x 5 x 5
-/// box merged inside it via `boolean_merge`, volume 8000, solid_count 2) and a cylinder of
-/// radius 5 from z = -1 to z = 21 at (14, 14) must keep all material: the box plus the two
-/// 1 mm cylinder ends protruding past z = 0 and z = 20, total volume 20^3 + 2 * 25 * pi =
-/// 8157.07963268 mm^3, with the interior of the inner region ([7.5, 7.5, 7.5]) classified Inside.
+/// #33520: a boolean with a body that has two solid regions (a 20 x 20 x 20 box with a 5 x 5 x 5
+/// box merged inside it via `boolean_merge`, volume 8000, `solid_count` 2) and a cylinder of
+/// radius 5 at (14, 14) from z = -1 to z = 21 must keep all material in the inner solid region
+/// rather than flipping it to a void cavity:
+/// - Union (both operand orders): total volume 20^3 + 2 * 25 * pi = 8157.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Inside.
+/// - Difference: total volume 20^3 - 20 * 25 * pi = 6429.20367321 mm^3, [7.5, 7.5, 7.5] Inside.
+/// - Control with a genuine void cavity (5 x 5 x 5 subtracted instead of merged):
+///   Union keeps the cavity hollow, volume 7875 + 2 * 25 * pi = 8032.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Outside.
 #[test]
 fn issue_33520_union_with_multi_region_body_keeps_all_material() {
     use solidcore::boolean::api_brep::boolean_merge;
@@ -15078,7 +15083,8 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
             boolean_merge(k, outer, inner)
         })
     };
-    let want = 8000.0 + 2.0 * 25.0 * PI;
+    let want_union = 8000.0 + 2.0 * 25.0 * PI;
+    let want_diff = 8000.0 - 20.0 * 25.0 * PI;
 
     for (label, first_is_regions) in [("regions_first", true), ("regions_second", false)] {
         let regions = make_regions();
@@ -15094,9 +15100,9 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
         assert!(report.is_valid(), "{label}: invalid: {}", report.text);
         let got = volume(&r);
         assert!(
-            near(got, want),
-            "{label}: volume {got:.6} != expected {want:.6} (lost {:.3} mm^3)",
-            want - got
+            near(got, want_union),
+            "{label}: volume {got:.6} != expected {want_union:.6} (lost {:.3} mm^3)",
+            want_union - got
         );
         assert_eq!(
             r.classify_point([7.5, 7.5, 7.5]).unwrap(),
@@ -15104,4 +15110,45 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
             "{label}: inner region center should be Inside"
         );
     }
+
+    // Difference on the multi-region body must also keep the inner solid region.
+    let regions = make_regions();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let diff = boolean(regions, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = diff.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "difference invalid: {}", report.text);
+    let got_diff = volume(&diff);
+    assert!(
+        near(got_diff, want_diff),
+        "difference: volume {got_diff:.6} != expected {want_diff:.6}"
+    );
+    assert_eq!(
+        diff.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Inside,
+        "difference: inner region center should be Inside"
+    );
+
+    // Control: a genuine subtracted cavity stays hollow after union.
+    let outer = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let cavity = make_box([5.0, 5.0, 5.0], [5.0, 5.0, 5.0]).unwrap();
+    let hollow = boolean(outer, cavity, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let hollow_union = boolean(hollow, tool, BooleanOp::Union).unwrap().unwrap();
+    let report = hollow_union.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "hollow union invalid: {}", report.text);
+    let want_hollow = 7875.0 + 2.0 * 25.0 * PI;
+    let got_hollow = volume(&hollow_union);
+    assert!(
+        near(got_hollow, want_hollow),
+        "hollow union: volume {got_hollow:.6} != expected {want_hollow:.6}"
+    );
+    assert_eq!(
+        hollow_union.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Outside,
+        "hollow union: genuine cavity center must stay Outside"
+    );
 }
