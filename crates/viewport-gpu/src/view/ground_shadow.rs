@@ -107,10 +107,12 @@ pub(super) struct Resources {
     pub(super) kept: Kept,
 }
 
-/// GPU buffers kept from one shadow `prepare` to the next, by slot.
+/// GPU buffers kept from one shadow `prepare` to the next, by slot: the quad at 0, each
+/// instanced draw's placements at 1 and on. A slot holds only what was kept at that slot, in
+/// whatever order the slots are kept (#32530).
 #[derive(Default)]
 pub(super) struct Kept {
-    buffers: Vec<wgpu::Buffer>,
+    buffers: Vec<Option<wgpu::Buffer>>,
     /// Buffers made, for the tests.
     #[cfg(test)]
     pub(super) made: u64,
@@ -389,7 +391,7 @@ impl Kept {
         let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
         let mut padded = bytes.to_vec();
         padded.resize(bytes.len().div_ceil(align) * align, 0);
-        if let Some(buffer) = self.buffers.get(i).filter(|b| b.size() >= padded.len() as u64) {
+        if let Some(buffer) = self.buffers.get(i).and_then(Option::as_ref).filter(|b| b.size() >= padded.len() as u64) {
             queue.write_buffer(buffer, 0, &padded);
             return Some(buffer.clone());
         }
@@ -398,13 +400,20 @@ impl Kept {
         {
             self.made += 1;
         }
+        if self.buffers.len() <= i {
+            self.buffers.resize(i + 1, None);
+        }
         if let Some(slot) = self.buffers.get_mut(i) {
-            *slot = buffer.clone();
-        } else {
-            // The quad and the draws are kept in order, so `i` is at most the next one.
-            self.buffers.push(buffer.clone());
+            *slot = Some(buffer.clone());
         }
         Some(buffer)
+    }
+
+    /// Whether the buffer kept at slot 0 (the quad) is also kept at another slot, for the tests.
+    #[cfg(test)]
+    pub(super) fn first_is_shared(&self) -> bool {
+        let Some(Some(first)) = self.buffers.first() else { return false };
+        self.buffers.iter().skip(1).flatten().any(|b| b == first)
     }
 }
 

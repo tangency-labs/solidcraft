@@ -8732,27 +8732,31 @@ mod glass_tests {
             tri_face: vec![0; 4],
             ..Default::default()
         };
-        let mut part = InstancedMesh {
-            key: 1,
-            tris: Arc::new(SharedTris::new(&mesh)),
-            instances: Vec::new(),
-            look: InstanceLook::Opaque,
-            levels: Vec::new(),
-            closed: true,
-            edges: None,
+        // One part placed once at each x, as one instanced draw.
+        let placed = |xs: &[f32]| {
+            let mut part = InstancedMesh {
+                key: 1,
+                tris: Arc::new(SharedTris::new(&mesh)),
+                instances: Vec::new(),
+                look: InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: None,
+            };
+            let mut scene = GpuScene::default();
+            let color = scene.color([150, 150, 150, 255]);
+            for x in xs {
+                part.place([[1.0, 0.0, 0.0, *x], [0.0, 1.0, 0.0, -5.0], [0.0, 0.0, 1.0, 1.0]], color);
+            }
+            scene.instanced.push(part);
+            let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::new(-15.0, -5.0, 1.0), max: Vec3::new(15.0, 5.0, 11.0) };
+            let projection = ground_shadow::Projection::new(bounds, 0.0, &solidcraft_viewport::Camera::default(), 0.3, Vec::new());
+            scene.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
+            scene
         };
-        let mut scene = GpuScene::default();
-        let color = scene.color([150, 150, 150, 255]);
-        for x in [-15.0, 5.0] {
-            part.place([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, -5.0], [0.0, 0.0, 1.0, 1.0]], color);
-        }
-        scene.instanced.push(part);
-        let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::new(-15.0, -5.0, 1.0), max: Vec3::new(15.0, 5.0, 11.0) };
-        let projection = ground_shadow::Projection::new(bounds, 0.0, &solidcraft_viewport::Camera::default(), 0.3, Vec::new());
-        scene.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
         let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
         let mut renderer = Renderer::new(&device, target, None);
-        let mut frame = test_frame(scene, 1.0);
+        let mut frame = test_frame(placed(&[-15.0, 5.0]), 1.0);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut made = Vec::new();
         for x in [0.0, 0.2, 0.4, 0.6, 0.8] {
@@ -8766,6 +8770,15 @@ mod glass_tests {
         // each frame writes into the buffers it has (before #32073, two more each frame).
         assert!(made.iter().all(|m| m.is_some_and(|m| (2..=3).contains(&m))), "{made:?}");
         assert!(made[1..].windows(2).all(|w| w[0] == w[1]), "no buffer made once settled: {made:?}");
+
+        // #32530: a part placed three times has a placements buffer (192 bytes) large enough for
+        // the quad (144). On the first frame of a fresh shadow the quad was written into that
+        // draw's buffer, so the mask pass took the quad's corners as placements.
+        let mut renderer = Renderer::new(&device, target, None);
+        render_frame(&mut renderer, &device, &queue, &test_frame(placed(&[-15.0, -5.0, 5.0]), 1.0), false);
+        let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
+        assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
+        assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
     }
 
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
