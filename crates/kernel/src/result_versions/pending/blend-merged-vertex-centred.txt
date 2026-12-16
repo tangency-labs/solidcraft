@@ -1,0 +1,1 @@
+blend: a blend whose internal Boolean merged a corner onto a plane-face edge a hair away centres that corner and builds where it was refused (#33471)

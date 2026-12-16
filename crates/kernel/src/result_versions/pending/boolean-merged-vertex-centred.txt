@@ -1,0 +1,1 @@
+boolean: a union whose merged corner sat at one of its points, its ball reaching a neighbour, centres the corner and builds where it was refused (#33471)
