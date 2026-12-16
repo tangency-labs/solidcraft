@@ -1464,7 +1464,7 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "present")]
     pub groups: Option<Vec<u32>>,
     /// Optional local divisions. The fraction runs from the selected edge's start to its end.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_splits_schema")]
     pub splits: Option<Value>,
     #[serde(default, deserialize_with = "patch_points", skip_serializing_if = "Option::is_none")]

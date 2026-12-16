@@ -63,7 +63,8 @@ mod tests {
             points: (0..3)
                 .map(|i| {
                     let z = if i == 2 { height } else { 0.0 };
-                    vec![[i as f64 * 0.5, 0.0, z], [i as f64 * 0.5, 1.0, z]]
+                    let x = f64::from(i) * 0.5;
+                    vec![[x, 0.0, z], [x, 1.0, z]]
                 })
                 .collect(),
         };
