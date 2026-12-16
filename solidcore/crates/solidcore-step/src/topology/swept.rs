@@ -699,14 +699,14 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
     let kernel = solidcore::kernel::Kernel::default();
     match certify_regular(&kernel, &base, d, None).map_err(|e| format!("an offset spline: {e}"))? {
         Regularity::Regular => {}
-        Regularity::Folds { largest, .. } => {
-            return Err(format!("an offset spline that folds past its curvature (largest regular offset {largest:.6})"));
+        Regularity::Folds { .. } => {
+            return Err("an offset spline that folds past its curvature".into());
         }
         Regularity::NotCertified => {
             if let Some(largest) = least_wall(&base, d, None).map_err(|e| format!("an offset spline: {e}"))?
                 && largest <= d.abs() + tol
             {
-                return Err(format!("an offset spline that collapses or folds past its curvature (largest regular offset {largest:.6})"));
+                return Err("an offset spline that collapses or folds past its curvature".into());
             }
             return Err(unsupported("an OFFSET_SURFACE of a spline whose offset cannot be certified regular"));
         }
