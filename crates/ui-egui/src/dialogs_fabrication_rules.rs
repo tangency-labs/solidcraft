@@ -5,15 +5,17 @@
 //! nothing here changes a plate. A rule set is a fabrication aid, not a design check.
 use crate::{
     SolveApp,
+    dialogs::tool_body::{ToolBody, desktop_fields},
     joint_rule_sets::Library,
-    ui_kit::{self, BackingTooltipExt as _, StatusTone},
+    tool_form::{Accessory, Control, Field},
+    ui_kit,
 };
 use solidcraft_engine::doc::{
     frame::short,
     joint_rule_file,
     joint_rules::{self, Basis, Company, Confidence, Limit, MAX_THICKNESSES, Set, Snapshot},
 };
-use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
 use solidcraft_ui_text::{format, tr};
 
 /// The built-in sets in the set pickers' order (this window's and the Joint Plate dialog's), with
@@ -368,7 +370,7 @@ pub(crate) fn show(ctx: &egui::Context, app: &mut SolveApp) -> (bool, Option<(Co
     // While a prompt is open Enter is the prompt's: the window, drawn first, leaves it alone.
     let window = if modal { window } else { window.fields() };
     let (closed, action) = window.cards(3.0).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
-        ui.add_enabled_ui(!modal, |ui| body(ui, &mut m, library));
+        ui.add_enabled_ui(!modal, |ui| desktop_fields(ui, |host| body(host, &mut m, library)));
     });
     if !modal && (closed || action == ui_kit::Action::Cancel) {
         m.open = false;
@@ -395,7 +397,7 @@ pub(crate) fn show(ctx: &egui::Context, app: &mut SolveApp) -> (bool, Option<(Co
     (true, changed)
 }
 
-fn body(ui: &mut egui::Ui, m: &mut Manager, library: &mut Library) {
+fn body(host: &mut impl ToolBody, m: &mut Manager, library: &mut Library) {
     let mut names: Vec<String> = BUILT_IN.iter().map(|(_, key)| tr(*key).to_string()).collect();
     names.extend(library.sets().iter().map(|c| c.name.clone()));
     let was = match &m.shown {
@@ -404,7 +406,7 @@ fn body(ui: &mut egui::Ui, m: &mut Manager, library: &mut Library) {
     };
     let mut pick = was;
     let shown: Vec<&str> = names.iter().map(String::as_str).collect();
-    ui_kit::choice_row(ui, tr!("ui.joint_plate.rule_set"), "fabrication_rules_set", &mut pick, &shown);
+    host.show([Field::choice("fabrication_rules_set", tr!("ui.joint_plate.rule_set"), &mut pick, &shown)]);
     if pick != was {
         let set = match pick.checked_sub(BUILT_IN.len()) {
             None => BUILT_IN.get(pick).map_or_else(Shown::default, |b| Shown::Builtin(b.0)),
@@ -414,107 +416,99 @@ fn body(ui: &mut egui::Ui, m: &mut Manager, library: &mut Library) {
     }
     let bolts = m.company(library).map(|c| base_bolts(c.base)).unwrap_or_default();
     if let Some(draft) = &mut m.draft {
-        ui_kit::text_row(ui, tr!("ui.joint_rules.edge_factor"), &mut draft.edge_factor, "1.0");
-        ui_kit::text_row(ui, tr!("ui.joint_rules.pitch_factor"), &mut draft.pitch_factor, "1.0");
-        ui_kit::row(ui, tr!("ui.joint_rules.bolts"), |_| {});
+        let mut fields = vec![
+            Field::text("edge_factor", tr!("ui.joint_rules.edge_factor"), &mut draft.edge_factor, "1.0"),
+            Field::text("pitch_factor", tr!("ui.joint_rules.pitch_factor"), &mut draft.pitch_factor, "1.0"),
+        ];
+        // The bolts, five to a row.
         let mut boxes: Vec<(&str, &mut bool)> = bolts.iter().map(String::as_str).zip(draft.bolts.iter_mut()).collect();
-        ui_kit::checkbox_grid(ui, &mut boxes, 5);
-        ui_kit::status_line(ui, tr!("ui.joint_rules.bolts_hint"), StatusTone::Dim);
-        ui_kit::text_row(ui, tr!("ui.joint_rules.thicknesses"), &mut draft.thicknesses, tr!("ui.joint_rules.thicknesses_hint"));
-        ui_kit::row(ui, tr!("ui.joint_rules.punching"), |ui| {
-            ui_kit::checkbox(ui, "", &mut draft.punching);
-        });
+        let ids: Vec<String> = (0..boxes.len().div_ceil(5)).map(|i| format!("bolts:{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let label = if i == 0 { tr!("ui.joint_rules.bolts") } else { "" };
+            let items = boxes.drain(..boxes.len().min(5)).collect();
+            fields.push(Field::accessory(id, Accessory::CheckRow { label, items }));
+        }
+        fields.extend([
+            Field::status("bolts_hint", tr!("ui.joint_rules.bolts_hint")),
+            Field::text("thicknesses", tr!("ui.joint_rules.thicknesses"), &mut draft.thicknesses, tr!("ui.joint_rules.thicknesses_hint")),
+            Field::toggle("punching", tr!("ui.joint_rules.punching"), &mut draft.punching),
+        ]);
+        host.show(fields);
     }
     let company = m.company_shown();
     let modified = m.modified(library);
-    let button = |ui: &mut egui::Ui, action: &str, key: &str, enabled: bool| {
-        let response = ui_kit::button(ui, tr(key), ui_kit::Button::Enabled(enabled));
-        crate::scenario::publish_handle(&format!("dialog:fabrication_rules:{action}"), response.rect.center());
-        response.clicked()
-    };
-    ui.horizontal_wrapped(|ui| {
-        if company && button(ui, "save", "ui.joint_rules.save", modified) {
-            let _ = m.save(library);
-        }
-        if button(ui, "copy", "ui.joint_rules.copy", m.shown != Shown::Builtin(Set::None)) {
-            let name = match &m.shown {
-                Shown::Company(name) => format("ui.joint_rules.copy_name", &[("name", name)]),
-                Shown::Builtin(_) => String::new(),
-            };
-            m.prompt = Some(Prompt::Copy(name));
-            (m.error, m.cut) = (None, false);
-        }
-        if button(ui, "rename", "ui.joint_rules.rename", company) {
-            m.prompt = Some(Prompt::Rename(m.company(library).map(|c| c.name.clone()).unwrap_or_default()));
-            (m.error, m.cut) = (None, false);
-        }
-        if button(ui, "delete", "ui.joint_rules.delete", company) {
-            m.ask_delete();
-        }
-        if button(ui, "import", "ui.joint_rules.import", true) {
-            m.request = Some(Request::Import);
-        }
-        if button(ui, "export", "ui.joint_rules.export", !library.sets().is_empty()) {
-            m.request = Some(Request::Export);
-        }
-    });
+    let (mut save, mut copy, mut rename, mut delete, mut import, mut export) = (false, false, false, false, false, false);
+    let mut buttons = Vec::new();
+    if company {
+        buttons.push(("dialog:fabrication_rules:save", tr!("ui.joint_rules.save"), modified, &mut save));
+    }
+    buttons.extend([
+        ("dialog:fabrication_rules:copy", tr!("ui.joint_rules.copy"), m.shown != Shown::Builtin(Set::None), &mut copy),
+        ("dialog:fabrication_rules:rename", tr!("ui.joint_rules.rename"), company, &mut rename),
+        ("dialog:fabrication_rules:delete", tr!("ui.joint_rules.delete"), company, &mut delete),
+        ("dialog:fabrication_rules:import", tr!("ui.joint_rules.import"), true, &mut import),
+        ("dialog:fabrication_rules:export", tr!("ui.joint_rules.export"), !library.sets().is_empty(), &mut export),
+    ]);
+    host.show([Field::control("fabrication_rules_actions", Control::Actions { buttons })]);
+    if save {
+        let _ = m.save(library);
+    }
+    if copy {
+        let name = match &m.shown {
+            Shown::Company(name) => format("ui.joint_rules.copy_name", &[("name", name)]),
+            Shown::Builtin(_) => String::new(),
+        };
+        m.prompt = Some(Prompt::Copy(name));
+        (m.error, m.cut) = (None, false);
+    }
+    if rename {
+        m.prompt = Some(Prompt::Rename(m.company(library).map(|c| c.name.clone()).unwrap_or_default()));
+        (m.error, m.cut) = (None, false);
+    }
+    if delete {
+        m.ask_delete();
+    }
+    if import {
+        m.request = Some(Request::Import);
+    }
+    if export {
+        m.request = Some(Request::Export);
+    }
     if m.prompt.is_none()
         && let Some(error) = &m.error
     {
-        ui_kit::status_line(ui, error, StatusTone::Error);
+        host.show([Field::error_status("fabrication_rules_error", error)]);
     }
     // The limits last: the window's body scrolls, and the fields and actions above stay in reach.
     match m.snapshot(library) {
         None => {
-            ui_kit::status_line(ui, tr!("ui.joint_rules.none_note"), StatusTone::Dim);
+            host.show([Field::status("none_note", tr!("ui.joint_rules.none_note"))]);
         }
         Some(s) => {
             if !m.company_shown() {
-                ui_kit::status_line(ui, tr!("ui.joint_rules.built_in_note"), StatusTone::Dim);
+                host.show([Field::status("built_in_note", tr!("ui.joint_rules.built_in_note"))]);
             }
             if s.draft {
-                ui_kit::status_line(ui, &format("ui.joint_rules.draft_note", &[("edition", &s.edition)]), StatusTone::Warning);
+                host.show([Field::warning("draft_note", &format("ui.joint_rules.draft_note", &[("edition", &s.edition)]))]);
             }
-            table(ui, &s);
+            table(host, &s);
         }
     }
 }
 
-fn table(ui: &mut egui::Ui, s: &Snapshot) {
-    let labels =
-        ["ui.joint_rules.limit", "ui.joint_rules.value", "ui.joint_rules.clause", "ui.joint_rules.edition", "ui.joint_rules.confidence"].map(tr);
-    let rows = limit_rows(s);
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
-    let widths: Vec<[f32; 5]> = rows.iter().map(|r| r.each_ref().map(|c| width(c))).collect();
-    // Value, clause, edition and confidence keep their widest text in full (the table scrolls
-    // sideways when the window is narrower); the limit's name takes the rest, cut with the full
-    // text on hover.
-    let columns: Vec<ui_kit::Column> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let column = ui_kit::Column::new(l, if i == 0 { 3.0 } else { 1.0 } * 60.0).flex();
-            let widest = widths.iter().filter_map(|w| w.get(i).copied()).fold(width(l), f32::max);
-            if i == 0 { column } else { column.min_content_width(widest + Tokens::get().space_16) }
-        })
-        .collect();
-    ui_kit::table_custom(ui, "fabrication_rules_limits", &columns, "", |ui, table| {
-        table.headers(ui, |_, _| false);
-        for (i, (cells, widths)) in rows.iter().zip(&widths).enumerate() {
-            table.row(ui, &format!("limit_{i}"), false, |row| {
-                for (cell, w) in cells.iter().zip(widths) {
-                    row.cell(|ui| {
-                        let cut = *w > ui.available_width();
-                        let label = ui.label(cell);
-                        if cut {
-                            label.backing_on_hover_text(cell);
-                        }
-                    });
-                }
-            });
+/// The limits, grouped by the edition they come from: each with its value, clause and confidence.
+fn table(host: &mut impl ToolBody, s: &Snapshot) {
+    let mut groups: Vec<ResultGroup> = Vec::new();
+    for [label, value, clause, edition, confidence] in limit_rows(s) {
+        let value = [value, clause, confidence].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+        let row = ResultRow { label, help: value.clone(), value };
+        match groups.iter_mut().find(|g| g.key == edition) {
+            Some(group) => group.rows.push(row),
+            None => groups.push(ResultGroup { key: edition.clone(), label: edition, severity: ResultSeverity::Normal, rows: vec![row] }),
         }
-    });
+    }
+    let columns = [tr!("ui.joint_rules.limit"), tr!("ui.joint_rules.value")];
+    host.show([Field::control("fabrication_rules_limits", Control::Results { id: "fabrication_rules_limits", columns, groups })]);
 }
 
 /// The name prompt of Copy and Rename, and Delete's confirmation, each a `ui_kit::Confirm`.
@@ -526,7 +520,7 @@ fn prompts(ctx: &egui::Context, m: &mut Manager, library: &mut Library) {
             .tone(ui_kit::Tone::Danger)
             .actions(tr!("ui.joint_rules.delete"), tr!("ui.cancel"), None)
             .show(ctx, true, |ui| {
-                ui.label(message);
+                desktop_fields(ui, |host| host.show([Field::status("message", &message)]));
             });
         if action == ui_kit::Action::Ok {
             m.delete(library);
@@ -544,11 +538,14 @@ fn prompts(ctx: &egui::Context, m: &mut Manager, library: &mut Library) {
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_fabrication_rules_name"), "save", tr(key))
         .actions(tr(key), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
-            ui_kit::row(ui, tr!("ui.joint_rules.name"), |ui| ui_kit::focused_text_field(ui, name, ""));
-            m.bound(name);
-            if let Some(error) = &error {
-                ui_kit::status_line(ui, error, StatusTone::Error);
-            }
+            desktop_fields(ui, |host| {
+                let label = tr!("ui.joint_rules.name");
+                host.show([Field::accessory("name", Accessory::InitialFocus { label, text: name, expression: false })]);
+                m.bound(name);
+                if let Some(error) = &error {
+                    host.show([Field::error_status("error", error)]);
+                }
+            });
         });
     ctx.input_mut(|input| {
         input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);

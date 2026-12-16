@@ -7780,11 +7780,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // The Fabrication Rules window over a Joint Plate dialog owns Enter and Escape while open;
     // the dialog's OK, Cancel and close stay live. A set it saved, renamed or deleted, the dialog follows.
-    let (rules_window, changed) =
-        if matches!(d.kind, Kind::JointPlate(_)) { crate::dialogs_fabrication_rules::show(ctx, app) } else { (false, None) };
-    if let (Some((old, new)), Kind::JointPlate(k)) = (changed, &mut d.kind) {
-        crate::dialogs_joint_plate::company_changed(app, k, &old, new.as_ref());
-    }
+    let rules_window = if let Kind::JointPlate(k) = &mut d.kind { crate::dialogs_joint_plate::rules_window(ctx, app, k) } else { false };
     let preset_prompt = preset_prompt | rules_window;
     // New Sketch: the dialog waits while its sketch is drawn.
     if std::mem::take(&mut d.new_sketch) {
