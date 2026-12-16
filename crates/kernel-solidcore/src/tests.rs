@@ -2812,9 +2812,7 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
 /// resolution, the intersection loop stays open, and main returned the sector unchanged
 /// (volume 20π) as success. The right cut is 479π/24 (kernel cases
 /// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
-/// the cut is refused by name, never returned unchanged. Moving the disc seam away from
-/// the radial extrema can instead reach the common-edge radial-sector check: that also
-/// refuses the unresolved tangent contact rather than returning an unchanged body.
+/// the cut is refused by name, never returned unchanged. The tangent contact must be refused by name before radial-sector classification.
 #[test]
 fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
     let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
@@ -2840,15 +2838,9 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         match boolean(&cut1, &ramp, BoolOp::Cut) {
             Err(e) => {
                 let reason = e.to_string();
-                // The free seam changes which check meets the tangent contact first: the disc's wall
-                // hugging the groove's cylinders past half a turn (`screw_edge_run`), a loop left
-                // open, or an edge with no sector. Each names that contact; other errors fail.
                 assert!(
                     reason.contains("screw-swept wall")
-                        || reason.contains("the intersection loop is left open across the cut")
-                        || reason.contains("the radial sector search at a common edge found no face use of the other operand")
-                        || (reason.contains("topology::brep::p6: no radial sector of the edge takes the new edge use")
-                            && reason.contains("caused by topology::edge: no radial sector lies between the faces")),
+                        || reason.contains("the intersection loop is left open across the cut"),
                     "wall {wall}: {e}"
                 );
             }

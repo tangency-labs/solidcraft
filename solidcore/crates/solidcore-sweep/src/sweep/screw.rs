@@ -1998,8 +1998,6 @@ fn sweep_pieces(
 /// which can fail the surface corner check even though the wall is regular.
 /// Rephase before constructing caps, nets and definitions so they share the seam.
 fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> {
-    use crate::nurbs::b_spline_curve::NurbCircleParam;
-
     let mut section = profile.to_vec();
     let [curve] = profile else {
         return Ok(section);
@@ -2008,9 +2006,8 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
     if spline.degree()? != 2 || !curve.is_closed(k, &curve.natural_interval(), 0.0)? {
         return Ok(section);
     }
-    // There is no closed-net rotation API here. Only replace a quadratic whose
-    // complete control data proves it is circular; recognition samples cannot
-    // establish this (a control point between samples may have moved).
+    // Control data chooses which sections benefit from a seam rotation. The
+    // original poles are retained even within the recognition rounding band.
     let (points, weights) = spline.control_polygon()?;
     let (_, multiplicities) = spline.knots(None)?;
     if points.len() < 5
@@ -2092,14 +2089,46 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
         return Ok(section);
     }
     let x = normal.cross(radial * (1.0 / reach));
-    let placement = Axis2Placement::new(centre, x, normal.cross(x));
-    let rebased = BSplineCurve::create_circle_segment(
-        3,
-        &placement,
-        radius,
-        0.0,
-        360.0,
-        NurbCircleParam::Quadratic,
+    // Rotate whole Bezier spans, including their original homogeneous poles and
+    // knot widths. Recognition only chooses a seam; it never defines the shape.
+    let (knots, _) = spline.knots(None)?;
+    let spans = points.len().saturating_sub(1) / 2;
+    if knots.len() != spans + 1 || points.first() != points.last() {
+        return Ok(section);
+    }
+    let mut start = 0;
+    let mut best = f64::NEG_INFINITY;
+    for (i, p) in points.iter().step_by(2).take(spans).enumerate() {
+        let score = (*p - centre).dot(x);
+        if score > best {
+            best = score;
+            start = i;
+        }
+    }
+    let poles = spline.control_points()?;
+    let mut rotated = Vec::new();
+    let mut widths = Vec::new();
+    for i in (start..spans).chain(0..start) {
+        if let (Some(a), Some(b), Some(lo), Some(hi)) =
+            (poles.get(2 * i), poles.get(2 * i + 1), knots.get(i), knots.get(i + 1))
+        {
+            rotated.push(*a);
+            rotated.push(*b);
+            widths.push(hi - lo);
+        }
+    }
+    let Some(first) = rotated.first().copied() else {
+        return Ok(section);
+    };
+    rotated.push(first);
+    let mut u = vec![0.0; 3];
+    let mut t = 0.0;
+    for (i, width) in widths.iter().enumerate() {
+        t += width;
+        u.extend(core::iter::repeat_n(t, if i + 1 == spans { 3 } else { 2 }));
+    }
+    let rebased = BSplineCurve::from_data(
+        3, rotated.len().saturating_sub(1), u.len().saturating_sub(1), 2, &rotated, &u,
     )?;
     section = vec![Curve::from(rebased)];
     Ok(section)
@@ -2259,6 +2288,43 @@ fn solid(brep: Brep) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ellipse has area pi*a*b, hence screw volume pi*a*b*lead*turns.
+    /// Even below recognition tolerance its poles must survive exactly: the
+    /// non-circular point (10, b, 0) must never become (10, 1, 0).
+    #[test]
+    fn a_closed_non_circular_rational_section_keeps_its_shape() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let m = screw_of(Point3::ZERO, Vec3::Z, 0.5, 280.0 / 360.0, 1e-4).unwrap();
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+            1.0, 0.0, 360.0, NurbCircleParam::Quadratic,
+        ).unwrap();
+        for b in [1.25, 1.0 + 1e-14] {
+            let mut poles = circle.control_points().unwrap().to_vec();
+            for p in &mut poles {
+                p.y *= b;
+            }
+            let knots = circle.nurb_ref().unwrap().knots();
+            let ellipse = BSplineCurve::from_data(
+                3, poles.len() - 1, knots.len() - 1, 2, &poles, knots,
+            ).unwrap();
+            let section = section_seam(&k, &[Curve::from(ellipse)], &m).unwrap();
+            let result = bspline_of(&section[0]).unwrap();
+            let actual = result.control_points().unwrap();
+            // Seam rotation can only permute original poles. Exact equality,
+            // rather than a geometric tolerance, detects even the tiny ellipse.
+            assert_eq!(actual.len(), poles.len());
+            for p in &poles {
+                assert!(actual.contains(p), "lost original pole {p:?}");
+            }
+            let (points, _) = result.control_polygon().unwrap();
+            assert!(points.iter().any(|p| p.y.abs() > 1.0));
+        }
+    }
 
     #[test]
     fn screw_section_follows_the_cylinder_extension_in_both_orders() {

@@ -1611,6 +1611,26 @@ fn classify_edge_faces(
             }
             continue;
         }
+        // Read the long screw-wall contact before asking for a radial sector:
+        // at tangency the sector can have no face use to return at all.
+        let (partner_b, partner_edge) = if reverse {
+            (&*primary, edge_id)
+        } else {
+            (&*other, other_edge)
+        };
+        for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
+            if let Some(partner_face) = eu::face(partner_b, partner_use)? {
+                if reverse && p1::faces_coincide(kernels.primary, primary, partner_face, other, source_face)? {
+                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                        kernels.primary, primary, partner_face, other, source_face,
+                    )?;
+                } else if !reverse && p1::faces_coincide(kernels.primary, primary, source_face, other, partner_face)? {
+                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                        kernels.primary, primary, source_face, other, partner_face,
+                    )?;
+                }
+            }
+        }
         let sector = if reverse {
             ignored(edge::find_radial_sector_between(
                 kernels.primary,
