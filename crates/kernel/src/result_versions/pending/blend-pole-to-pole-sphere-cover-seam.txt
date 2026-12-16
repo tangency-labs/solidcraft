@@ -1,0 +1,1 @@
+blend: detect interior seam crossings when covering pole-to-pole sphere faces (#33723)

@@ -15186,7 +15186,7 @@ fn issue_33723_quarter_ball_and_hemisphere_union_is_valid_both_orders() {
     use solidcore_ops::affine::{rotation, translation};
     all_fixes();
 
-    let make_operands = || {
+    let make_operands = |rot_z: f64| {
         let ball = make_sphere([0.0, 0.0, 0.0], 8.0).unwrap();
         ball.transform(&translation([40.0, 8.0, 10.0]).unwrap())
             .unwrap();
@@ -15202,7 +15202,7 @@ fn issue_33723_quarter_ball_and_hemisphere_union_is_valid_both_orders() {
 
         let ball2 = make_sphere([0.0, 0.0, 0.0], 8.0).unwrap();
         ball2
-            .transform(&rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], PI).unwrap())
+            .transform(&rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rot_z).unwrap())
             .unwrap();
         ball2
             .transform(&translation([40.0, 8.0, 10.0]).unwrap())
@@ -15215,29 +15215,35 @@ fn issue_33723_quarter_ball_and_hemisphere_union_is_valid_both_orders() {
     };
 
     let want = (5.0 / 8.0) * (4.0 / 3.0) * PI * 8.0 * 8.0 * 8.0;
-    for order in ["quarter_first", "top_first"] {
-        let (quarter, top) = make_operands();
-        let (a, b) = if order == "quarter_first" {
-            (quarter, top)
-        } else {
-            (top, quarter)
-        };
-        let res = boolean(a, b, BooleanOp::Union)
-            .unwrap_or_else(|e| panic!("{order}: union failed: {e:?}"))
-            .unwrap_or_else(|| panic!("{order}: union returned empty"));
-        let report = res.check(CheckLevel::All).unwrap();
-        let vol = volume(&res);
-        assert!(
-            report.is_valid(),
-            "{order}: invalid body (vol={vol}, counts={:?}): {}",
-            res.counts().unwrap(),
-            report.text
-        );
-        assert_eq!(res.solid_count().unwrap(), 1, "{order}: solid_count");
-        assert!(
-            (vol - want).abs() <= 1e-8 * want,
-            "{order}: volume {vol} != closed form {want} (counts={:?})",
-            res.counts().unwrap()
-        );
+    for rot_z in [PI, PI / 2.0, 3.0 * PI / 4.0] {
+        for order in ["quarter_first", "top_first"] {
+            let (quarter, top) = make_operands(rot_z);
+            let (a, b) = if order == "quarter_first" {
+                (quarter, top)
+            } else {
+                (top, quarter)
+            };
+            let res = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("rot_z={rot_z} {order}: union failed: {e:?}"))
+                .unwrap_or_else(|| panic!("rot_z={rot_z} {order}: union returned empty"));
+            let report = res.check(CheckLevel::All).unwrap();
+            let vol = volume(&res);
+            assert!(
+                report.is_valid(),
+                "rot_z={rot_z} {order}: invalid body (vol={vol}, counts={:?}): {}",
+                res.counts().unwrap(),
+                report.text
+            );
+            assert_eq!(
+                res.solid_count().unwrap(),
+                1,
+                "rot_z={rot_z} {order}: solid_count"
+            );
+            assert!(
+                (vol - want).abs() <= 1e-8 * want,
+                "rot_z={rot_z} {order}: volume {vol} != closed form {want} (counts={:?})",
+                res.counts().unwrap()
+            );
+        }
     }
 }
