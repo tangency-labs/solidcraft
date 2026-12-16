@@ -2495,8 +2495,9 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
     // stretches (each way in is found to within an eighth, the last stretch narrowed to one).
     let q = clear(top, [45.0, 35.0, 0.5]);
     assert!(q[0] <= 40.0 - reach && q[1] <= 30.0 - reach, "{q:?}");
+    let (dx, dy) = (q[0] - 39.0, q[1] - 29.0);
     assert!(
-        (q[0] - 39.0).hypot(q[1] - 29.0) <= reach / 4.0 && (q[2] - 0.5).abs() < 1e-9,
+        dx * dx + dy * dy <= reach * reach / 16.0 && (q[2] - 0.5).abs() < 1e-9,
         "{q:?}"
     );
 
@@ -2534,6 +2535,7 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
 /// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the
 /// seam line. Picks every 1/64 turn round the wall's middle stay where they are.
 #[test]
+#[allow(clippy::disallowed_methods)] // the picks' closed form, not ops geometry
 fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
     all_fixes();
     let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
