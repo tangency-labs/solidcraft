@@ -173,12 +173,28 @@ pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
 }
 pub use solidcraft_viewport_gpu::DeviceLost;
 
+/// Whether headless picture workers (Home thumbnails, save previews) may share the window's
+/// GPU device from background threads. OpenGL uses a single WGL/EGL context per device, so
+/// off-thread captures bounce that context against the window thread while it paints.
+#[cfg(not(target_arch = "wasm32"))]
+fn can_capture_off_thread(backend: wgpu::Backend) -> bool {
+    backend != wgpu::Backend::Gl
+}
+
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
 /// designs and saves) on the app's own device, with the viewport's pipelines (native only: a
 /// browser cannot wait for the GPU to hand a picture back); where the device cannot, the CPU
 /// rasterizer draws them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
+    let backend = rs.adapter.get_info().backend;
+    if !can_capture_off_thread(backend) {
+        log::info!(
+            "pictures of the model are drawn by the CPU rasterizer: {backend:?} uses one context and cannot be shared with background capture threads"
+        );
+        install_cpu_picture_renderer();
+        return;
+    }
     match solidcraft_viewport_gpu::capture::Capturer::new(&rs.adapter, rs.device.clone(), rs.queue.clone()) {
         Ok(capturer) => install_capturer(capturer.watching(solidcraft_viewport_egui::window_device(rs).lost.flag())),
         Err(e) => {
@@ -524,7 +540,7 @@ mod test_support {
 pub(crate) use test_support::{EguiFixture, test_picture_renderer};
 
 /// The shader's analysis colours and flags for the theme's colours.
-pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
     solidcraft_viewport_gpu::view::analysis_colors(c)
 }
 
@@ -636,7 +652,7 @@ pub(crate) fn render_offscreen(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen(
         scene,
@@ -685,7 +701,7 @@ pub(crate) fn render_product_offscreen(
             product: true,
             srgb,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -704,7 +720,7 @@ struct Offscreen<'a> {
     product: bool,
     srgb: bool,
     analysis: [f32; 8],
-    analysis_colors: [f32; 36],
+    analysis_colors: [f32; 44],
     ssaa: f32,
     ao_radius: f32,
     ao_samples: u32,
@@ -740,7 +756,7 @@ pub(crate) fn render_offscreen_preview(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -773,7 +789,7 @@ pub(crate) fn render_ao_offscreen(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -806,7 +822,7 @@ pub(crate) fn render_offscreen_ssaa(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -841,7 +857,7 @@ pub(crate) fn render_offscreen_ao(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples,
@@ -862,7 +878,7 @@ pub(crate) fn render_offscreen_layers(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen_layers(
         scene,
@@ -960,6 +976,7 @@ fn offscreen_layers(
         ao_radius,
         ao_samples,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         ssaa,
         sky: [0.0; 4],
@@ -1197,6 +1214,16 @@ mod tests {
         assert_eq!(super::scene_sample_choices(Backend::BrowserWebGpu, vec![1, 4]), [1, 4]);
         assert_eq!(super::scene_sample_choices(Backend::Gl, vec![1, 4]), [1]);
         assert_eq!(super::scene_sample_choices(Backend::Vulkan, vec![1, 2, 4, 8]), [1, 2, 4, 8]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opengl_keeps_off_thread_picture_captures_on_the_cpu_rasterizer() {
+        use egui_wgpu::wgpu::Backend;
+        assert!(!super::can_capture_off_thread(Backend::Gl));
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+            assert!(super::can_capture_off_thread(backend), "{backend:?}");
+        }
     }
 
     #[test]

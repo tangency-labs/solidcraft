@@ -192,7 +192,7 @@
     "ui.sketch_constraint_name.linear_diameter_dimension": "Lineare Durchmesserbemaßung",
     "ui.sketch_constraint_name.offset_dimension": "Versatzabstand",
     "ui.sketch_constraint_label": "{name} ({ids})",
-    "ui.sketch_constraint_label_redundant": "{name} ({ids}), redundant: bereits durch andere Bedingungen impliziert",
+    "ui.sketch_constraint_label_redundant": "{name} ({ids}), redundant: bereits durch andere Abhängigkeiten impliziert",
     "ui.sketch_detach_tooltip": "Koinzident auf {curve_id} (Rechtsklick zum Trennen)"
   },
   "ko": {

@@ -25,6 +25,7 @@
 use cad_values::Seg2;
 use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
 
+use super::{LineRole, dashed_role};
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
     DxfStandardWeight as StandardWeight, path_shapes, write_scene_dxf_file,
@@ -70,10 +71,11 @@ fn is_furniture(kind: ObjectKind) -> bool {
 }
 
 /// The layer of a stroke `width_mm` wide, dashed in `pattern` lengths, in a line group whose wide
-/// line is `wide_mm`. `furniture` strokes are wide from [`FURNITURE_WIDE_MM`] up.
+/// line is `wide_mm`. A dashed line's layer follows its role ([`dashed_role`]), as its colour does.
+/// `furniture` strokes are wide from [`FURNITURE_WIDE_MM`] up.
 fn stroke_layer(width_mm: f64, pattern: Option<usize>, wide_mm: f64, furniture: bool) -> Layer {
-    match pattern {
-        Some(2) => Layer::Hidden,
+    match pattern.map(dashed_role) {
+        Some(LineRole::Hidden) => Layer::Hidden,
         Some(_) => Layer::Dashed,
         None if furniture && width_mm >= FURNITURE_WIDE_MM => Layer::Visible,
         None if furniture => Layer::Thin,

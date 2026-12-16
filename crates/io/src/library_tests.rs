@@ -1010,6 +1010,29 @@ fn a_write_takes_its_id_and_size_from_the_library_on_disk_now() {
     assert_eq!(other.create_library(&place, "Bench", Provenance::default()).unwrap().1.library, "user.bench-2");
 }
 
+/// A refused file still names its id: a new entry takes another one. Two files a sync tool left
+/// with one id are both refused; a third would be refused with them. A file a newer SolidCraft
+/// made reads there as the entry it names, so a second entry with that id would lose both.
+#[test]
+fn a_new_entry_leaves_the_ids_of_refused_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let twin = material(ID, "material-steel", "Steel", 7.85);
+    put_json(&dir.path().join("materials/Steel.json"), &twin);
+    put_json(&dir.path().join("materials/Steel (conflicted copy).json"), &twin);
+    let mut newer = serde_json::to_value(material(ID, "material-brass", "Brass", 8.5)).unwrap();
+    newer["later_field"] = json!(1);
+    put_json(&dir.path().join("materials/Brass.json"), &newer);
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+
+    let (libraries, added) = libraries.add_entry(ID, steel(7.8), Provenance::default()).unwrap();
+    assert_eq!(added.entry.as_deref(), Some("user.shop/material-steel-2"));
+    assert!(libraries.set().get("user.shop/material-steel-2").is_some(), "the new entry is usable");
+    let brass = material(ID, "x", "Brass", 8.4).definition;
+    let (_, added) = libraries.add_entry(ID, brass, Provenance::default()).unwrap();
+    assert_eq!(added.entry.as_deref(), Some("user.shop/material-brass-2"));
+}
+
 /// A library place on a network location takes no write either, and nothing is asked of the network.
 #[test]
 fn a_library_cannot_be_made_on_a_network_location() {
@@ -1090,6 +1113,28 @@ fn a_new_files_name_is_safe_on_every_system_and_never_one_already_there() {
     assert!(long.len() <= 105 && long.ends_with(".json"), "{long}");
     assert_eq!(write::file_name("Steel", |n| n == "steel.json").as_deref(), Some("Steel (2).json"));
     assert_eq!(write::file_name("Steel", |_| true), None);
+}
+
+/// A name already there in another Unicode form (`é` as one character, or as `e` with a combining
+/// accent) is one file name on macOS: the new library or entry gets a `(2)`, not a refusal.
+#[test]
+fn a_name_already_there_in_another_unicode_form_gets_a_number() {
+    let (composed, apart) = ("\u{c9}tain", "E\u{301}tain");
+    let dir = tempfile::tempdir().unwrap();
+    let place = path(&dir.path().join("libraries"));
+    let libraries = libraries_of(vec![row(Place::Folder(place.clone()))]);
+    let (libraries, _) = libraries.create_library(&place, composed, Provenance::default()).unwrap();
+    libraries.create_library(&place, apart, Provenance::default()).unwrap();
+    assert!(dir.path().join("libraries").join(format!("{apart} (2)")).is_dir());
+
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+    let named = |name: &str| Definition::Material(LibraryMaterial { name: name.into(), density_g_cm3: 7.3, appearance: None, physical_card: None });
+    let (libraries, first) = libraries.add_entry(ID, named(composed), Provenance::default()).unwrap();
+    let (_, second) = libraries.add_entry(ID, named(apart), Provenance::default()).unwrap();
+    assert_eq!(first.file, format!("materials/{composed}.json"));
+    assert_eq!(second.file, format!("materials/{apart} (2).json"));
 }
 
 /// A changed-only refresh scans a place again only when a listing its scan made comes out
