@@ -27185,21 +27185,35 @@ fn variable_sphere_rim_closed_chain() {
         b.check_solid().unwrap();
         volumes.push(b.volume(1e-9).unwrap());
     }
-    for (knots, radii) in [
-        (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
-        (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
-    ] {
-        let b = sphere.copy().unwrap();
-        let e = edge_at(&b, [12.0, 16.0, 15.0]);
-        fillet_variable_from(&b, e, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
-        b.check_solid().unwrap();
-        let v = b.volume(1e-9).unwrap();
-        // Partition of unity makes equal control radii constant. The peaked law's
-        // nested rolling balls remove between the two constant-radius envelopes.
-        if radii.len() == 2 {
-            assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
-        } else {
-            assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
+    for propagate in [false, true] {
+        for (knots, radii) in [
+            (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
+            (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
+        ] {
+            let b = sphere.copy().unwrap();
+            let e = edge_at(&b, [12.0, 16.0, 15.0]);
+            if propagate {
+                solidcore_ops::blend::fillet_variable_chain_from(
+                    &b,
+                    &[e],
+                    [12.0, 16.0, 15.0],
+                    1,
+                    &knots,
+                    &radii,
+                )
+                .unwrap();
+            } else {
+                fillet_variable_from(&b, e, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
+            }
+            b.check_solid().unwrap();
+            let v = b.volume(1e-9).unwrap();
+            // Partition of unity makes equal control radii constant. The peaked law's
+            // nested rolling balls remove between the two constant-radius envelopes.
+            if radii.len() == 2 {
+                assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
+            } else {
+                assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
+            }
         }
     }
 }
@@ -27434,5 +27448,50 @@ mod pinched_floor {
         assert_eq!(b.solid_count().unwrap(), 1);
         let v = volume(&b);
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
+    }
+}
+
+/// The stadium has six faces and twelve edges. A round vanishing at both
+/// ends preserves its vertices and replaces one edge by two rails: F=7, E=13.
+/// Propagating a positive constant law round all four rim edges adds four
+/// faces, four rails and four cross-rib edges: F=10, E=20.
+#[test]
+fn variable_round_respects_explicit_tangent_propagation() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    all_fixes();
+    for propagate in [false, true] {
+        let b = slot();
+        let e = edge_at(&b, [5.0, 0.0, 2.0]);
+        let chain = tangent_chain(&b, None, &[e], &[], HALF_DEGREE)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 4);
+        if propagate {
+            fillet_variable_chain_from(
+                &b,
+                &chain,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.25, 0.25],
+            )
+            .unwrap();
+        } else {
+            // Zero end radii let the selected edge stop at its tangent neighbours
+            // without introducing a discontinuity in the round at either end.
+            fillet_variable_from(
+                &b,
+                e,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 0.5, 1.0, 1.0],
+                &[0.0, 0.25, 0.0],
+            )
+            .unwrap();
+        }
+        b.check_solid().unwrap();
+        let (_, result) = kernel_copy(&b);
+        assert_eq!(result.face_list().len(), if propagate { 10 } else { 7 });
+        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 13 });
     }
 }
