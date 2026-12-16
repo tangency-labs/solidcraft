@@ -374,14 +374,24 @@ fn make_unit_ortho_into(v: Vec3, y_ref: Option<Vec3>, x: &mut Vec3, y: &mut Vec3
 /// the two directions differ; where they are the same direction both `y` are the one
 /// arbitrary perpendicular, and the negated one turned the end over about its tangent
 /// (#33565). A frame that cannot be built (a tangent of no length) is left as upstream
-/// leaves it.
+/// leaves it. Each frame's plane is chosen with the other tangent at unit length: a short
+/// tangent read as given fails the frame's parallel test and gives the arbitrary
+/// perpendicular, which can lie square to both, and the `y` turned with it is then zero.
 fn tangent_frames(current: Vec3, target: Vec3, from: &mut [Vec3; 3], to: &mut [Vec3; 3]) {
     let built = current.make_unit_ortho_vectors(Some(target)).is_ok()
         && target.make_unit_ortho_vectors(Some(current)).is_ok();
+    let unit = |v: Vec3| {
+        let length = v.length();
+        if length > 0.0 {
+            v * (1.0 / length)
+        } else {
+            v
+        }
+    };
     let [from_x, from_y, from_z] = from;
     let [to_x, to_y, to_z] = to;
-    make_unit_ortho_into(current, Some(target), from_x, from_y, from_z);
-    make_unit_ortho_into(target, Some(current), to_x, to_y, to_z);
+    make_unit_ortho_into(current, Some(unit(target)), from_x, from_y, from_z);
+    make_unit_ortho_into(target, Some(unit(current)), to_x, to_y, to_z);
     *to_y = if built {
         from_x.dot(*to_x) * *from_y - from_y.dot(*to_x) * *from_x
     } else {
@@ -4174,6 +4184,37 @@ mod tests {
             "{tangent:?}"
         );
         assert!((start(&r)[0] - Vec3::new(5.0, 5.0, 0.0)).length() < 1e-12);
+
+        // a target tangent too short to set the frame's plane as given, square to the
+        // tangent and off the plane of the arbitrary perpendicular: the end turns, at both
+        // ends, onto it, and is not flattened onto a line
+        for at_start in [true, false] {
+            let mut t = curve(&[
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [2.0, 1.0, 1.0],
+                [3.0, 1.0, 1.0],
+                [4.0, 0.0, 1.0],
+                [5.0, 0.0, 1.0],
+            ]);
+            let tiny = Some(Vec3::new(0.0, 0.0, 1e-12));
+            let (start_t, end_t) = if at_start { (tiny, None) } else { (None, tiny) };
+            let (start_kind, end_kind) = if at_start {
+                (InValueType::Specified, InValueType::Same)
+            } else {
+                (InValueType::Same, InValueType::Specified)
+            };
+            t.deform_to_end_point_targets(None, None, start_t, start_kind, end_t, end_kind)
+                .unwrap();
+            let u = if at_start { 0.0 } else { 1.0 };
+            let d = t.evaluate(u, 2, false, false).unwrap();
+            assert!(
+                (unit(d[1]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
+                "{at_start}: {:?}",
+                d[1]
+            );
+            assert!(d[1].cross(d[2]).length() > 1.0, "{at_start}: {:?}", d[2]);
+        }
     }
 
     #[test]
