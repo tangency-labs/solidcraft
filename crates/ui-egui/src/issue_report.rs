@@ -670,6 +670,10 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let app = report.get("app");
     let field = |o: Option<&serde_json::Value>, k: &str| o.and_then(|o| o.get(k)).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let system = report.get("system");
+    let environment = match &shared.memory {
+        Some(memory) => format!("{}\n{}", shared.environment, memory),
+        None => shared.environment.clone(),
+    };
     let mut body = format!(
         "## What happened\n{what}{}.{detection}\n\nMessage: {}\nLocation: {}\nThread: {}\nRecorded {} time(s), first recorded {}\n\n## Backtrace\n{}\n## Command\n{}\n## Recent commands\n{}\n\n## Reproduction\nCrash report `{}` on the reporter's computer holds {}. Replay it with `solidcraft-cli crashes replay {}`.\nOnly attach the design if it can be shared publicly.\n\n## Environment\n{}\n",
         command.map(|c| format!(" while running `{c}`")).unwrap_or_default(),
@@ -695,7 +699,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
             field(app, "built"),
             field(system, "os"),
             field(system, "arch"),
-            shared.environment
+            environment
         )),
     );
     if body.len() > MAX_BODY {
@@ -1821,7 +1825,36 @@ mod tests {
             assert!(draft.body.contains("Recorded 1 time(s), first recorded 2026-10-12T16:23:41Z"), "{kind}: {}", draft.body);
             assert!(!draft.body.contains("Detected on a later launch"), "{kind}: {}", draft.body);
             assert!(!draft.body.contains("exact exit time was not recorded"), "{kind}: {}", draft.body);
+            assert!(!draft.body.contains("Memory:"), "legacy report without memory stays quiet: {}", draft.body);
         }
+    }
+
+    #[test]
+    fn crash_draft_formats_system_commit_and_private_memory_without_paths() {
+        let report = json!({
+            "id": "mem-1",
+            "kind": "unclean_exit",
+            "count": 1,
+            "first_seen": "2026-10-12T16:23:41Z",
+            "message": "SolidCraft 9.9.9 ended without a clean exit while computing `component.update_links` beside the window (exit code 0xC0000409)",
+            "command": {"command": "component.update_links"},
+            "system": {
+                "os": "windows",
+                "arch": "x86_64",
+                "environment": "Renderer: Dx12",
+                "memory": {
+                    "commit_used_bytes": 137_394_913_280_u64,
+                    "commit_limit_bytes": 137_438_953_472_u64,
+                    "process_private_bytes": 48_318_382_080_u64
+                }
+            }
+        });
+        let draft = crash_draft(&report);
+        assert!(
+            draft.body.contains("Memory: commit 127.96 GiB / 128.00 GiB (42 MiB free), app private 45.00 GiB"),
+            "the draft lacks its memory line: {}",
+            draft.body
+        );
     }
 
     #[test]

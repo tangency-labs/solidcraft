@@ -39,6 +39,7 @@
 /// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
+pub use solidcraft_kernel_api::memory::{HostMemory, probe_host_memory, set_host_memory_probe, with_host_memory_for_test};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 // The geometry-making operations the line above would re-export unmarked: each marks its family.

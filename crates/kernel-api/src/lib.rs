@@ -79,6 +79,7 @@ pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
+pub mod memory;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
