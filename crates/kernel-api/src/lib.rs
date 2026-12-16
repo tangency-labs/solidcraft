@@ -264,6 +264,7 @@ pub enum OpKind {
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
     /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
+    #[serde(rename = "tsplines")]
     TSplines,
 }
 
