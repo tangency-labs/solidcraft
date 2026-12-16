@@ -13419,9 +13419,15 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
-        ProfileSel::DrawnMaterial => match crate::default_profile_selection(ss) {
-            ProfileSel::DrawnMaterial => return Err(DocError::Invalid("the default profile selection named itself".into())),
-            sel => return select_profiles(ss, &sel),
+        ProfileSel::DrawnMaterial => match crate::profile_refs::default_pick(ss) {
+            crate::profile_refs::DefaultPick::Every => return select_profiles(ss, &ProfileSel::All),
+            // Material no curve list names (a projected edge across the outline): its regions as
+            // they are, so the hole stays open.
+            crate::profile_refs::DefaultPick::Unnamed(material) => material.into_iter().map(|p| p.region).collect(),
+            crate::profile_refs::DefaultPick::Named(ProfileSel::DrawnMaterial) => {
+                return Err(DocError::Invalid("the default profile selection named itself".into()));
+            }
+            crate::profile_refs::DefaultPick::Named(sel) => return select_profiles(ss, &sel),
         },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.

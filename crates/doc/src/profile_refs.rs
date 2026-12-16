@@ -204,21 +204,41 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// A feature saves [`ProfileSel::DrawnMaterial`] for this, so the pick is worked out again from
 /// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
 pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
+    match default_pick(ss) {
+        DefaultPick::Every | DefaultPick::Unnamed(_) => ProfileSel::All,
+        DefaultPick::Named(sel) => sel,
+    }
+}
+
+/// What a feature left without `profiles` takes ([`default_profile_selection`]), as a rebuild of a
+/// saved [`ProfileSel::DrawnMaterial`] needs it.
+pub(crate) enum DefaultPick {
+    /// Every profile: no loop inside another and no gap, or too many profiles to look.
+    Every,
+    /// The material profiles, named so that the selection finds them among the solved ones.
+    Named(ProfileSel),
+    /// The material profiles, where no such name finds them (a projected edge across the drawn
+    /// outline cuts it into pieces no curve list names): taken as they are, so a hole is never
+    /// filled.
+    Unnamed(Vec<solidcraft_sketch::Profile>),
+}
+
+pub(crate) fn default_pick(ss: &SolvedSketch) -> DefaultPick {
     let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
     let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
     if ps.len() > 10_000 {
-        return ProfileSel::All;
+        return DefaultPick::Every;
     }
     // Regions that drawn loops crossing each other shut off, inside none of them, were not drawn:
     // the middle of four strips laid out as a # (#19963).
     let gaps = solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps);
     if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
-        return ProfileSel::All;
+        return DefaultPick::Every;
     }
     let material = material_profiles(&ps, &gaps);
     let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.clone());
     if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
-        return ProfileSel::All;
+        return DefaultPick::Every;
     }
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
@@ -230,27 +250,32 @@ pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
         ProfileSel::Curves { loops: material.iter().map(|p| p.outer_curves.clone()).collect(), sides: Vec::new() }
     };
     match profile_selection_indices(ss, &sel) {
-        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
-        _ => ProfileSel::All,
+        Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => DefaultPick::Named(sel),
+        _ => DefaultPick::Unnamed(material.into_iter().cloned().collect()),
     }
 }
 
 /// The profiles of `ss` that make up what "every profile" builds ([`crate::select_profiles`] with
 /// [`ProfileSel::All`]): what was drawn, projected reference geometry only where the drawn curves
-/// make no profile, letters without their counters. Drawn profiles are found without the
-/// references, so a profile of `ss` is taken when its inside lies in one of them, which also
-/// takes every piece of a drawn region that a projected edge cuts in two. Used for the default
-/// pick once the sketch has no loop inside another (#33362), so its regions in an editor and a
-/// preview are the ones the feature builds.
+/// make no profile, letters without their counters. Used for the default pick once the sketch has
+/// no loop inside another (#33362), so its regions in an editor and a preview are the ones the
+/// feature builds.
 fn drawn_profile_indices(ss: &SolvedSketch) -> Vec<usize> {
     let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
     let chosen = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
+    profiles_inside(ss, &chosen)
+}
+
+/// The profiles of `ss` whose inside lies in one of `regions`: drawn profiles are found without
+/// projected references, so they are not entries of `ss.profiles`, and this also takes every
+/// piece of a drawn region that a projected edge cuts in two (#15521).
+pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::Profile]) -> Vec<usize> {
     ss.profiles
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             let probe = p.region.interior_point();
-            chosen.iter().any(|d| d.contains(probe))
+            regions.iter().any(|d| d.contains(probe))
         })
         .map(|(i, _)| i)
         .collect()
@@ -280,7 +305,7 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     // The default pick takes every profile too while the sketch has no loop inside another.
     let every = match selection {
         ProfileSel::All => true,
-        ProfileSel::DrawnMaterial => default_profile_selection(ss) == ProfileSel::All,
+        ProfileSel::DrawnMaterial => matches!(default_pick(ss), DefaultPick::Every),
         _ => false,
     };
     if !every {
@@ -576,10 +601,14 @@ fn selection_indices_in(
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
         // Never itself: `default_profile_selection` gives All, Indices or Curves.
-        ProfileSel::DrawnMaterial => match default_profile_selection(ss) {
-            ProfileSel::DrawnMaterial => return Err(DocError::Invalid("the default profile selection named itself".into())),
-            ProfileSel::All => drawn_profile_indices(ss),
-            sel => selection_indices_in(ss, &sel, notes.as_deref_mut(), gone)?,
+        ProfileSel::DrawnMaterial => match default_pick(ss) {
+            DefaultPick::Every => drawn_profile_indices(ss),
+            DefaultPick::Unnamed(material) => profiles_inside(ss, &material),
+            // Never itself: a named default is All, Indices or Curves.
+            DefaultPick::Named(ProfileSel::DrawnMaterial) => {
+                return Err(DocError::Invalid("the default profile selection named itself".into()));
+            }
+            DefaultPick::Named(sel) => selection_indices_in(ss, &sel, notes.as_deref_mut(), gone)?,
         },
         ProfileSel::Curves { loops, sides } => {
             let boundaries = reserved_boundaries(ss)?;
