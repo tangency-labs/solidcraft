@@ -355,6 +355,17 @@ impl GnDefFace<'_> {
     fn max_partials_order(&self) -> usize {
         MAX_S - usize::from(self.law.is_some())
     }
+
+    fn law_covers(&self, s: Ivl) -> bool {
+        match &self.law {
+            None => true,
+            Some(GnLaw::Curve { curve, .. }) => {
+                let domain = curve.natural_interval();
+                curve.is_out_of_bounds_enabled() || (s.lo >= domain.min() && s.hi <= domain.max())
+            }
+            Some(GnLaw::EqualSetback(_)) => false,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -698,6 +709,14 @@ fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl,
 /// lies on (a point on a knot: once with each side's piece), so each part's definition is
 /// that of one polynomial piece of the leader, exact (#2570).
 fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
+    // The box proof continues its polynomial. With continuation disabled, the
+    // definition clamps the law outside its domain.
+    if !d.law_covers(s) {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a box outside the domain of a radius law without continuation",
+        });
+    }
     let l = &d.leader;
     let s = if d.ends_cut {
         onto_leader_ends(l, s)

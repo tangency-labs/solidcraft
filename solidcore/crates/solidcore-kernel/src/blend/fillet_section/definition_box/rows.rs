@@ -46,7 +46,7 @@ use core::array::from_fn;
 
 use super::super::certificate::{
     arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, touch_offset,
-    ArcRows, Enclosure, GnLaw, NurbsCurve, SpanAt,
+    ArcRows, Enclosure, NurbsCurve, SpanAt,
 };
 use super::super::form::{binom, GnSectionForm};
 use super::super::interval::{cmax, cmin, Ivl};
@@ -564,19 +564,7 @@ pub fn on_the_leader(d: &GnDefFace<'_>, net: &Nurbs) -> bool {
     else {
         return false;
     };
-    st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| {
-        s.lo >= first
-            && s.hi <= last
-            && match &d.law {
-                None => true,
-                Some(GnLaw::Curve { curve, .. }) => {
-                    let domain = curve.natural_interval();
-                    curve.is_out_of_bounds_enabled()
-                        || (s.lo >= domain.min() && s.hi <= domain.max())
-                }
-                Some(GnLaw::EqualSetback(_)) => false,
-            }
-    })
+    st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| s.lo >= first && s.hi <= last && d.law_covers(s))
 }
 
 /// Whether the round `d`'s feet stay on its supports' domains as its seeds lay them out (the
