@@ -2562,7 +2562,7 @@ fn conflicting_parameter_precheck_preserves_valid_edits_preexisting_conflicts_an
         .as_str()
         .unwrap()
         .to_string();
-    let line = run(&mut pre, "sketch.line", json!({"points": [[0, 0], [10, -(44.0_f64).sqrt()]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut pre, "sketch.line", json!({"points": [[0, 0], [10, -6.6332495807108]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut pre, "sketch.dimension", json!({"entities": [line], "value": 12}));
     run(&mut pre, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": projected}));
     run(&mut pre, "sketch.finish", json!({}));
