@@ -8666,6 +8666,7 @@ mod tests {
             ("hole_moves", json!(true), PAGE_TOOLS),
             ("hole_several", json!(true), PAGE_TOOLS),
             ("hole_group", json!(true), PAGE_TOOLS),
+            ("align_from_moves_component", json!(false), PAGE_TOOLS),
             ("extrude_arrow_face_stops", json!(false), PAGE_TOOLS),
             ("extrude_auto_to_object", json!(false), PAGE_TOOLS),
             ("extrude_view_isometric", json!(true), PAGE_TOOLS),

@@ -1837,7 +1837,7 @@ fn degrees(text: &str) -> Option<f64> {
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     picks_range(host, d, &app.session, 1..d.inputs.len().min(3), PickLayout::Inline);
-    let blocked = crate::dialogs_align::flip_blocked(app, d);
+    let blocked = crate::dialogs::align_facts(app, d).0.then_some("dialog.align_flip_needs");
     let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
     let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
     // Flip is drawn off and disabled with the reason it has no effect; its ticked value is kept.
@@ -1876,7 +1876,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     }
     // A part inside a subassembly placed more than once sits where that shared definition says:
     // aligning it moves it in every placement.
-    if components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
+    if crate::dialogs::align_facts(app, d).1 {
         render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
     }
     enter

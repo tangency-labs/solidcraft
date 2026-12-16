@@ -3741,7 +3741,7 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
-fn pick_from_browser(app: &mut SolveApp, x: Sel) {
+pub(crate) fn pick_from_browser(app: &mut SolveApp, x: Sel) {
     // The chat's picker takes a body into Bodies whichever list is active (#11318).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);
@@ -3750,11 +3750,7 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         && dialog_takes_body(app)
         && let Some(mut d) = app.dialog.take()
     {
-        let pick = if d.takes_components() {
-            crate::dialogs::occurrence_path_of_body(&app.session, name).map(|path| Sel::Occurrence { path })
-        } else {
-            Some(x)
-        };
+        let pick = if d.takes_components() { d.component_path_of_body(&app.session, name).map(|path| Sel::Occurrence { path }) } else { Some(x) };
         if let Some(pick) = pick {
             d.pick(&app.session, pick);
         }

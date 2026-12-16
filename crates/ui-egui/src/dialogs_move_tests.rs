@@ -4312,3 +4312,32 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(y.as_str(), crate::length_input::model(&app.session.doc, delta.y));
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
+
+/// Toolhead > Extruder > Nozzle: a Move with Object on Components moves the innermost component
+/// that owns the body picked, not the whole top-level one.
+fn toolhead_move() -> (crate::scenario::Harness, u64, u64, String) {
+    let mut h = crate::scenario::Harness::new();
+    let head = h.app.run("component.create", json!({"name": "Toolhead", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let ext = h.app.run("component.create", json!({"name": "Extruder", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Nozzle"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nozzle = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Nozzle")).unwrap();
+    (h, head, ext, nozzle)
+}
+
+#[test]
+fn move_components_by_a_click_takes_the_innermost_component() {
+    let (mut h, head, ext, nozzle) = toolhead_move();
+    h.app.start("solid.move");
+    h.app.dialog.as_mut().unwrap().extra.insert("object".into(), json!(OBJECT_COMPONENTS));
+    let hit = crate::viewport::Hit::Face { body: nozzle.clone(), index: 0, point: Vec3::ZERO };
+    assert_eq!(component_pick(&h.app, &hit, Sel::Body { name: nozzle.clone() }), Sel::Occurrence { path: vec![head, ext] });
+    // A body handed over, not clicked, stands for the component under the active one.
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: nozzle.clone() }];
+    switch_object(&h.app, &mut d, OBJECT_COMPONENTS);
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![head] }]);
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![head, ext] }];
+    assert_eq!(admit(&h.app.session, &mut d, Sel::Body { name: nozzle }), Some(Sel::Occurrence { path: vec![head] }));
+}
