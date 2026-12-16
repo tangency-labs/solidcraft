@@ -231,6 +231,9 @@ fn a_doubled_scale_is_an_exact_pair() {
         assert_eq!(s.doubled().unwrap().factor(), s.factor() * 2.0, "{parent}");
     }
     assert!("1000:1".parse::<Scale>().unwrap().doubled().is_err(), "past the largest scale");
+    // A pair whose doubled paper side is past the largest side is written from the factor.
+    let wide: Scale = "600000:600001".parse().unwrap();
+    assert!((wide.doubled().unwrap().factor() - wide.factor() * 2.0).abs() < 1e-12);
 }
 
 /// A scale may also be typed as one number, paper millimetres per model millimetre, which reads as

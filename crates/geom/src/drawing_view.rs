@@ -258,19 +258,23 @@ impl Scale {
     /// The doubled scale past [`MAX_SCALE`] or a side past [`MAX_PART`], as [`Scale::new`].
     pub fn doubled(self) -> Result<Scale> {
         let (paper, model) = (self.paper * 2.0, self.model);
+        let factor = paper / model;
+        let by_factor = || Scale::new(factor.max(1.0), (1.0 / factor).max(1.0));
         if self.paper == 1.0 || self.model == 1.0 {
-            let factor = paper / model;
-            return Scale::new(factor.max(1.0), (1.0 / factor).max(1.0));
+            return by_factor();
         }
         let whole = |v: f64| v.fract() == 0.0 && v <= 1e15;
+        let mut divisor = 1.0;
         if whole(paper) && whole(model) {
             let (mut a, mut b) = (paper, model);
             while b != 0.0 {
                 (a, b) = (b, a % b);
             }
-            return Scale::new(paper / a, model / a);
+            divisor = a;
         }
-        Scale::new(paper, model)
+        // A pair whose doubled side is past MAX_PART (600000:600001 is 1200000:600001) is
+        // written from the factor, as before.
+        Scale::new(paper / divisor, model / divisor).or_else(|_| by_factor())
     }
 
     /// The largest preset at which a view `size_mm` wide and high (in model millimetres) fits
