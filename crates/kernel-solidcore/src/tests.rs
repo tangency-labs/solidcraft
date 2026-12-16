@@ -2840,10 +2840,12 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         match boolean(&cut1, &ramp, BoolOp::Cut) {
             Err(e) => {
                 let reason = e.to_string();
-                // The free seam changes which topology check encounters the tangent
-                // contact first. Each names the unresolved contact; unrelated errors fail.
+                // The free seam changes which check meets the tangent contact first: the disc's wall
+                // hugging the groove's cylinders past half a turn (`screw_edge_run`), a loop left
+                // open, or an edge with no sector. Each names that contact; other errors fail.
                 assert!(
-                    reason.contains("the intersection loop is left open across the cut")
+                    reason.contains("screw-swept wall")
+                        || reason.contains("the intersection loop is left open across the cut")
                         || reason.contains("the radial sector search at a common edge found no face use of the other operand")
                         || (reason.contains("topology::brep::p6: no radial sector of the edge takes the new edge use")
                             && reason.contains("caused by topology::edge: no radial sector lies between the faces")),
