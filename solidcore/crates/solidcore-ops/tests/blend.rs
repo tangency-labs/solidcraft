@@ -7761,6 +7761,219 @@ fn a_pocket_floor_with_rounded_corners_is_rounded_as_before() {
     assert!(rel(v, want) < 1e-11, "{v} {want}");
 }
 
+/// At the corner radius, the four floor arcs offset to points. The resulting ball pieces
+/// join the four straight cylindrical bands and leave a rectangular floor.
+#[test]
+fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
+
+    all_fixes();
+    let radius = 5.0_f64;
+    let corner = radius * std::f64::consts::FRAC_1_SQRT_2;
+    let inside = [
+        [0.0, 45.0],
+        [20.0 + corner, 40.0 + corner],
+        [-20.0 - corner, 40.0 + corner],
+        [25.0, 0.0],
+        [-25.0, 0.0],
+        [20.0 + corner, -40.0 - corner],
+        [-20.0 - corner, -40.0 - corner],
+        [0.0, -45.0],
+    ];
+    for turned in [false, true] {
+        let body = make_box([-30.0, -50.0, 0.0], [60.0, 100.0, 15.0]).unwrap();
+        let upright = [[-30.0, -50.0], [30.0, -50.0], [30.0, 50.0], [-30.0, 50.0]]
+            .map(|[x, y]| edge_at(&body, [x, y, 7.5]));
+        blend(&body, Blend::Round, &upright, &[10.0], &[], Corners::Filled).unwrap();
+        let (_, order) = body.to_record().unwrap();
+        let top = {
+            let k = Kernel::default();
+            let brep = body.kernel();
+            order
+                .faces
+                .iter()
+                .position(|&id| {
+                    let bounds = face_bounding_box(&k, &brep, id, true).unwrap();
+                    (bounds.min.z - 15.0).abs() < 1e-9
+                })
+                .unwrap()
+        };
+        solidcore_ops::offset::shell(&body, &order, &[top], -radius).unwrap();
+        let rim = inside.map(|[x, y]| edge_at(&body, [x, y, 15.0]));
+        blend(&body, Blend::Chamfer, &rim, &[4.0], &[], Corners::Filled).unwrap();
+
+        let mut picks = inside.map(|[x, y]| [x, y, radius]);
+        // Each corner's ball sits on the floor (z = radius) inside the wall's
+        // corner cylinder of the same radius, so its centre is on that axis.
+        let mut centres = [[20.0, 40.0], [-20.0, 40.0], [20.0, -40.0], [-20.0, -40.0]]
+            .map(|[x, y]| Vec3::new(x, y, 2.0 * radius));
+        if turned {
+            // Compose two 3-4-5 rotations, tipping the floor off every coordinate plane.
+            let motion = solidcore::Transform {
+                m: [
+                    [0.6, 0.8, 0.0, 0.0],
+                    [-0.48, 0.36, 0.8, 0.0],
+                    [0.64, -0.48, 0.6, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            };
+            body.transform(&motion.m).unwrap();
+            picks = picks.map(|p| motion.transform_point(Vec3::from_array(p)).to_array());
+            centres = centres.map(|c| motion.transform_point(c));
+        }
+        let floor = picks.map(|p| edge_at(&body, p));
+        assert_eq!(
+            floor
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            8
+        );
+        let before = volume(&body);
+        let old_faces = body
+            .kernel()
+            .face_list()
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let rounded = blend(&body, Blend::Round, &floor, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned={turned}: {e:?}"));
+        assert_eq!(rounded.dropped, vec![false; 8]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "turned={turned}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        // The chamfered tray has 27 faces, 64 edges and 40 vertices. The old
+        // floor loop is replaced by eight wall rails, four floor rails and eight
+        // seams between bands. The wall rails and the floor leave 12 vertices
+        // where the old loop had eight.
+        assert_eq!(body.counts().unwrap(), [35, 76, 44]);
+
+        // The four straight bands add a square minus a quarter disc per unit
+        // length (two 40 mm runs and two 80 mm runs). In each corner a slice
+        // at height h above the floor adds a quarter disc of area pi*(r-h)^2/4.
+        let added = 240.0 * (1.0 - PI / 4.0) * radius.powi(2) + PI * radius.powi(3) / 3.0;
+        let actual = volume(&body) - before;
+        assert!((actual - added).abs() < 1e-4, "{actual} vs {added}");
+
+        let seams = {
+            let (k, _) = kernel_copy(&body);
+            let brep = body.kernel();
+            let mut cylinders = 0;
+            let mut at_corner = Vec::new();
+            // The new rounds: four cylinders along the straight runs and, where
+            // each floor arc offsets to its corner axis, a circle spine of zero
+            // radius about that axis, a piece of the ball (class Circle, #2403).
+            // The shell's four corner cylinders also have radius 5 and are old.
+            let rounds = brep
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|id| !old_faces.contains(id))
+                .filter(|&id| {
+                    let surface = face::surface(&brep, id).unwrap().unwrap();
+                    let Some(BlendRef::Exact { round, .. }) = surface.procedural_blend() else {
+                        return false;
+                    };
+                    if !matches!(round.class, ExactClass::Line | ExactClass::Circle) {
+                        return false;
+                    }
+                    assert!(
+                        (round.radius() - radius).abs() <= 1e-12 * radius,
+                        "turned={turned} {id:?}: radius {}",
+                        round.radius()
+                    );
+                    match round.class {
+                        ExactClass::Line => cylinders += 1,
+                        ExactClass::Circle => {
+                            // A 5 x 5 grid over the face's domain lies on one
+                            // corner's ball.
+                            let d = face::uv_domain(&brep, id).unwrap();
+                            let grid = (0..5).flat_map(|a| {
+                                (0..5).map(move |e| {
+                                    Point2::new(
+                                        d.u_min() + (d.u_max() - d.u_min()) * f64::from(a) / 4.0,
+                                        d.v_min() + (d.v_max() - d.v_min()) * f64::from(e) / 4.0,
+                                    )
+                                })
+                            });
+                            let points = grid
+                                .map(|uv| surface.evaluate_point(&k, uv).unwrap())
+                                .collect::<Vec<_>>();
+                            let corner = centres
+                                .iter()
+                                .position(|&c| (points[12].distance(c) - radius).abs() <= 1e-9)
+                                .unwrap_or_else(|| panic!("turned={turned} {id:?} off every ball"));
+                            for p in &points {
+                                let off = (p.distance(centres[corner]) - radius).abs();
+                                assert!(
+                                    off <= 1e-9,
+                                    "turned={turned} {id:?}: {off:e} off its ball"
+                                );
+                            }
+                            at_corner.push(corner);
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .collect::<Vec<_>>();
+            at_corner.sort_unstable();
+            assert_eq!(cylinders, 4, "turned={turned}");
+            assert_eq!(
+                at_corner,
+                [0, 1, 2, 3],
+                "turned={turned}: one ball per corner"
+            );
+            order
+                .edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &id)| {
+                    let faces = edge::faces(&brep, id, None).unwrap();
+                    faces.iter().any(|f| rounds.contains(f)).then_some(i)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seams.len(), 20);
+        let continuity = body
+            .continuity_report(
+                &order,
+                &seams,
+                5,
+                ContinuityTolerances {
+                    gap_mm: 1e-6,
+                    angle_rad: 1e-5,
+                    curvature_per_mm: 0.0,
+                    curvature_change_per_mm2: 0.0,
+                    curvature_change_rate_per_mm3: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(continuity.unmeasured.is_empty(), "{continuity:?}");
+        assert_eq!(continuity.seams.len(), 20);
+        for seam in continuity.seams {
+            // A pole can make its endpoint normal undefined. The three
+            // interior stations on each seam must all return a measurement.
+            let interior = seam
+                .stations
+                .iter()
+                .filter(|s| 0.0 < s.edge_fraction && s.edge_fraction < 1.0)
+                .count();
+            assert_eq!(interior, 3, "{seam:?}");
+            assert_ne!(seam.g1_all_along, G1AllAlong::NotTangent, "{seam:?}");
+            assert!(
+                seam.order_at_stations.is_some_and(|order| order >= 1),
+                "{seam:?}"
+            );
+        }
+    }
+}
+
 /// The rounded pocket's floor loop rounded at 7, past the walls' height 6, is refused as
 /// before: too large, its rail leaving the wall it rolls on over the pocket's rim (a concave
 /// round adding material, never built as the Roll-over's trimmed cliff overflow), with a
