@@ -570,8 +570,9 @@ fn shell_meeting_walk(
             }
         }
     }
+    meet.count_asked(asked);
     let mut turns: VecDeque<usize> = (0..meet.walks.len()).collect();
-    while !meet.all_joined(asked) {
+    while !meet.all_joined(asked.len()) {
         let Some(w) = turns.pop_front() else { break };
         if let Err(e) = meet.step(k, b, shell, w) {
             if w == 0 {
@@ -633,6 +634,10 @@ impl Walk {
 struct Meeting {
     walks: Vec<Walk>,
     parent: Vec<usize>,
+    /// For each walk that roots its set, the asked vertices held by the walks of that set
+    /// (`count_asked`, then moved to the root by each `join`): whether all are joined to
+    /// `start` is one read, not a scan of them on every turn.
+    asked_in: Vec<usize>,
     vertexuses: BTreeMap<VertexuseId, usize>,
     vertices: BTreeMap<VertexId, usize>,
     faces: BTreeMap<FaceId, usize>,
@@ -643,6 +648,7 @@ impl Meeting {
         let w = self.walks.len();
         self.walks.push(Walk::default());
         self.parent.push(w);
+        self.asked_in.push(0);
         w
     }
 
@@ -660,18 +666,34 @@ impl Meeting {
         let (ra, rb) = (self.root(a), self.root(b));
         // the lower walk stays the root, so `start`'s walk (0) roots every walk it met
         let (keep, moved) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        if ra == rb {
+            return;
+        }
         if let Some(p) = self.parent.get_mut(moved) {
             *p = keep;
         }
+        let moved_asked = self.asked_in.get_mut(moved).map_or(0, std::mem::take);
+        if let Some(n) = self.asked_in.get_mut(keep) {
+            *n += moved_asked;
+        }
     }
 
-    fn all_joined(&self, asked: &BTreeSet<VertexId>) -> bool {
-        let joined = self.root(0);
-        asked.iter().all(|v| {
-            self.vertices
-                .get(v)
-                .is_some_and(|&w| self.root(w) == joined)
-        })
+    /// Counts each asked vertex against the root of the walk that holds it (each is held by
+    /// one walk once the walks from them are made, and stays with it).
+    fn count_asked(&mut self, asked: &BTreeSet<VertexId>) {
+        for v in asked {
+            if let Some(&w) = self.vertices.get(v) {
+                let root = self.root(w);
+                if let Some(n) = self.asked_in.get_mut(root) {
+                    *n += 1;
+                }
+            }
+        }
+    }
+
+    /// Whether the `asked` vertices counted by `count_asked` are all in `start`'s set.
+    fn all_joined(&self, asked: usize) -> bool {
+        self.asked_in.get(self.root(0)).is_some_and(|&n| n == asked)
     }
 
     fn reach_vertexuse(&mut self, w: usize, vu: VertexuseId) {
