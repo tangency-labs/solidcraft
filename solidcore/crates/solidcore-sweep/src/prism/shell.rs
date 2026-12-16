@@ -142,6 +142,20 @@ pub(crate) fn route(
         return Ok(Err("the inner floor on no one face of the cut prism"));
     };
     targets.push(g);
+    // Each inner wall and the floor on the same kind of surface as the face it is the offset of
+    // (a cylinder's a cylinder, never a spline put in its place): else the general shell.
+    for (&f, &g) in sources.iter().zip(&targets) {
+        let kind = |b: &Brep,
+                    f: FaceId|
+         -> crate::Result<Option<std::mem::Discriminant<SurfaceKind>>> {
+            Ok(crate::topology::face::p2::surface(b, f)?.map(|s| std::mem::discriminant(s.kind())))
+        };
+        if kind(b, f)?.is_none() || kind(b, f)? != kind(&tool, g)? {
+            return Ok(Err(
+                "the cut prism's walls are not on the body's kinds of surface",
+            ));
+        }
+    }
     for (&f, &g) in sources.iter().zip(&targets) {
         let carried: Vec<_> = b
             .entity_attributes(EntityRef::Face(f))
@@ -324,6 +338,8 @@ mod tests {
     /// volume `A(w, d, r) h - A(w - 2t, d - 2t, r - t)(h - t)`, `A` the rounded rectangle's area.
     fn shelled(w: f64, d: f64, h: f64, r: f64, t: f64) -> (usize, usize, f64) {
         let mut k = Kernel::default();
+        // (as SolidCraft's kernel runs: an arc swept square to its plane is a cylinder)
+        k.fixes.linear_sweep_arc_is_cylinder = true;
         let mut b = extrude_region(&mut k, &xy(), &section(w, d, r), 0.0, h).unwrap();
         let faces = b.face_list().len();
         let top = only_face(&k, &mut b, Vec3::new(w / 2.0, d / 2.0, h), 1e-6)
@@ -367,6 +383,7 @@ mod tests {
     #[test]
     fn a_wall_the_route_does_not_cover_falls_through() {
         let mut k = Kernel::default();
+        k.fixes.linear_sweep_arc_is_cylinder = true;
         let mut b = extrude_region(&mut k, &xy(), &section(20.0, 20.0, 3.0), 0.0, 10.0).unwrap();
         let top = only_face(&k, &mut b, Vec3::new(10.0, 10.0, 10.0), 1e-6)
             .unwrap()
