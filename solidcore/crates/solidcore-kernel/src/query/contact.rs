@@ -874,8 +874,8 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     for &normal in &normals {
         k.check_cancelled(OP)?;
         let (Some((a0, a1)), Some((b0, b1))) = (
-            depth_extent_along(k, &a, &pa, normal)?,
-            depth_extent_along(k, &b, &pb, normal)?,
+            depth_extent_along(k, &mut a, &pa, normal)?,
+            depth_extent_along(k, &mut b, &pb, normal)?,
         ) else {
             continue;
         };
@@ -1277,49 +1277,43 @@ fn prepared_extent_along(
     }
 }
 
-/// The exact trim of a planar solid reaches its projection extrema at the
-/// edges. Straight edges reach them at their endpoints, within the longest
-/// tolerance from the face to an edge and from the edge to its vertices.
+/// On a plane, a projection has its extrema on the trimming loops. Map the
+/// corners of their certified UV box through the affine plane instead of using
+/// the face's wider stored parameter box or the toleranced 3D edge records.
 fn depth_extent_along(
     k: &Kernel,
-    body: &Brep,
+    body: &mut Brep,
     prep: &Prepared,
     n: Vec3,
 ) -> Result<Option<(f64, f64)>> {
-    if prep
-        .faces
-        .iter()
-        .any(|f| !matches!(f.surface.kind(), SurfaceKind::Plane(_)))
-    {
-        return prepared_extent_along(Some(k), prep, n);
-    }
+    use crate::topology::face::p1::certified_uv_trim_domain;
+    use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
+
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut face_tol: f64 = 0.0;
     for face in &prep.faces {
         k.check_cancelled("query::contact::penetration")?;
-        let tol = crate::topology::face::p2::tolerance(body, face.face)?;
-        if !tol.is_finite() {
-            return prepared_extent_along(Some(k), prep, n);
-        }
-        face_tol = face_tol.max(tol.abs());
-    }
-    for &id in body.edge_list() {
-        k.check_cancelled("query::contact::penetration")?;
-        let edge = body.edge(id)?;
-        let Some(CurveKind::Line(_)) = edge.curve.as_ref().map(|curve| curve.kind()) else {
+        let SurfaceKind::Plane(plane) = face.surface.kind() else {
             return prepared_extent_along(Some(k), prep, n);
         };
-        for vertex in [edge::start_vertex(body, id)?, edge::end_vertex(body, id)?] {
-            let Some(vertex) = vertex else {
+        if !face_uv_curves_present(body, face.face)? {
+            if let Err(error) = create_uv_trim_curves(k, body, face.face) {
+                if error.is_cancelled() {
+                    return Err(error);
+                }
                 return prepared_extent_along(Some(k), prep, n);
-            };
-            let vertex = body.vertex(vertex)?;
-            let v = vertex.point - prep.origin;
-            let d = v.dot(n);
-            let pad = face_tol
-                + vertex.tolerance.abs()
-                + 2.0 * edge.tolerance.abs()
-                + gamma(12) * v.length();
+            }
+        }
+        let Some(uv) = certified_uv_trim_domain(k, body, face.face)? else {
+            return prepared_extent_along(Some(k), prep, n);
+        };
+        for (u, v) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            let uv = uv.evaluate(u, v);
+            let [p, du, dv] = plane.first_partials(uv);
+            let d = (p - prep.origin).dot(n);
+            let scale = (plane.position().origin() - prep.origin).length()
+                + du.length() * uv.x.abs()
+                + dv.length() * uv.y.abs();
+            let pad = gamma(32) * scale;
             if !d.is_finite() || !pad.is_finite() {
                 return prepared_extent_along(Some(k), prep, n);
             }
@@ -1327,11 +1321,7 @@ fn depth_extent_along(
             hi = hi.max(cad_geom::interval::round_up(d + pad));
         }
     }
-    if lo <= hi && lo.is_finite() && hi.is_finite() {
-        Ok(Some((lo, hi)))
-    } else {
-        prepared_extent_along(Some(k), prep, n)
-    }
+    Ok((lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
 
 /// Whether a planar face normal of `a` or `b` strictly separates the certified Bézier hulls
