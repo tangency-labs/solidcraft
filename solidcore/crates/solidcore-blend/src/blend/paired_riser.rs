@@ -427,8 +427,10 @@ pub fn apply(
             {
                 continue;
             }
-            let prev = (i + count - 1) % count;
-            let next = (i + 1) % count;
+            // The neighbours around the closed loop.
+            let last = count.saturating_sub(1);
+            let prev = i.checked_sub(1).unwrap_or(last);
+            let next = if i == last { 0 } else { i + 1 };
             let (Some(before), Some(after)) =
                 (lp.segs.get(prev).copied(), lp.segs.get(next).copied())
             else {
@@ -445,18 +447,16 @@ pub fn apply(
                 pair.rounds[1],
                 pair.treads[1],
             ];
-            let mut out = Vec::new();
-            for j in 0..count {
-                let q = (prev + j) % count;
-                if j == 0 {
-                    out.extend(new);
-                }
-                if q != prev && q != i && q != next {
-                    if let Some(s) = lp.segs.get(q) {
-                        out.push(*s);
-                    }
-                }
-            }
+            // The new corner, then every other segment in loop order from the one after `next`.
+            let mut out = new.to_vec();
+            out.extend(
+                lp.segs
+                    .iter()
+                    .cycle()
+                    .skip(next + 1)
+                    .take(count.saturating_sub(3))
+                    .copied(),
+            );
             if profile::loop_crosses(&out, &vec![0; out.len()], precision) {
                 return Ok(None);
             }
