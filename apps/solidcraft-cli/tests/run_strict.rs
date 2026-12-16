@@ -194,6 +194,71 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
+/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
+/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
+/// read and on a reused import alike. The reader takes this block as it is, and the check fails
+/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+#[test]
+fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
+    let dir = Scratch::new();
+    let part = dir.0.join("block.step");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_vertex_off_its_edges.step"), &part).unwrap();
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+    let needs_repair = "block.step: warning: solid 'GapVertex_b01': needs repair before it can be modelled: SMLib's check fails it: ";
+    let kept_imports = |cache: &PathBuf| match std::fs::read_dir(cache) {
+        Ok(entries) => entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count(),
+        Err(_) => 0,
+    };
+
+    // The reader has no warning for the block: its reply alone lets the import through.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
+
+    // By default the command goes on with the part, and keeps the import for the next run.
+    let kept = dir.0.join("kept-imports");
+    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
+    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+
+    for mode in ["run", "eval", "inspect"] {
+        for with_script in [false, true] {
+            for reused in [false, true] {
+                let cache = if reused { kept.clone() } else { dir.0.join(format!("fresh-imports-{mode}-{with_script}")) };
+                assert_eq!(kept_imports(&cache), usize::from(reused), "{mode}, with_script={with_script}: the imports there are to reuse");
+                let mut command = cli();
+                command.args([mode, "--fail-on-import-warnings"]).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &cache);
+                if with_script {
+                    command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+                }
+                command.arg(&part).arg("--json-out").arg(&report);
+                if mode == "run" {
+                    command.arg("--save").arg(&save).arg("--out").arg(&export);
+                    if with_script {
+                        command.arg("--results");
+                    }
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, with_script={with_script}, reused={reused}: {stderr}");
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert_eq!(stderr.matches(needs_repair).count(), 1, "{case}");
+                assert!(stderr.contains("block.step: stopping on import warnings (--fail-on-import-warnings)"), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                for path in [&save, &export, &report, &marker] {
+                    assert!(!path.exists(), "{case} wrote {path:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();

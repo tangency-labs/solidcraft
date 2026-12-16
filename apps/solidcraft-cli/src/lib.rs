@@ -822,6 +822,11 @@ enum Next {
 fn load_with(path: &str, options: InputOptions, next: Next) -> Result<Session, String> {
     let mut s = read_input(path, options)?;
     settle_import_checks_before(&mut s, next);
+    // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
+    // ends only here, after the read: a part it fails or healed is an import warning too.
+    if options.fail_on_import_warnings && is_import_file(path) && print_import_check_warnings(path, &s) {
+        return Err(import_warnings_stop(path));
+    }
     Ok(s)
 }
 
@@ -869,11 +874,11 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
     let mut s = Session::default();
     s.param_check = check;
     s.set_validation(validation);
-    if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path) {
+    if is_import_file(path) {
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
         if warned && fail_on_import_warnings {
-            return Err(format!("{path}: stopping on import warnings (--fail-on-import-warnings)"));
+            return Err(import_warnings_stop(path));
         }
         return Ok(s);
     }
@@ -938,11 +943,37 @@ fn warn_if_open_elsewhere(path: &str) {
     }
 }
 
+/// A STEP, mesh or point cloud file: the inputs `--fail-on-import-warnings` is about.
+fn is_import_file(path: &str) -> bool {
+    solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path)
+}
+
+/// The error `--fail-on-import-warnings` stops the load of `path` with, after its warnings.
+fn import_warnings_stop(path: &str) -> String {
+    format!("{path}: stopping on import warnings (--fail-on-import-warnings)")
+}
+
 fn print_file_warnings(path: &str, reply: &Value) -> bool {
     let mut warned = false;
     for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         solidcraft_engine::note!("{path}: warning: {warning}");
         warned = true;
+    }
+    warned
+}
+
+/// What the imports' checks found once they ended, on stderr as the reader's own warnings are
+/// ([`print_file_warnings`]): each part that needs repair or was repaired. `doc.open`'s reply
+/// holds none of this, for a file it read as for an import reused from an earlier run. Returns
+/// whether there was one.
+fn print_import_check_warnings(path: &str, s: &Session) -> bool {
+    use solidcraft_engine::kernel::IssueKind;
+    let mut warned = false;
+    for report in s.model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+        for issue in report.current().issues.iter().filter(|issue| matches!(issue.kind, IssueKind::NeedsRepair | IssueKind::Repaired)) {
+            solidcraft_engine::note!("{path}: warning: {}", issue.detail);
+            warned = true;
+        }
     }
     warned
 }
@@ -2956,6 +2987,38 @@ mod tests {
         assert!(!reply.to_string().contains("Model cache not saved"), "{reply}");
         let bytes = std::fs::read(&design.0).unwrap();
         assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "saved with its model cache");
+    }
+
+    /// `--fail-on-import-warnings` reads what an import's check of its parts found once it ended:
+    /// a part the check repaired is a warning as one that still needs repair is, and a part it
+    /// passes is none.
+    #[test]
+    fn a_part_the_import_check_repaired_or_fails_is_an_import_warning() {
+        use solidcraft_engine::kernel::{ImportIssue, IssueKind};
+        let step = Temp(std::env::temp_dir().join(format!("solidcraft-check-warnings-{}.step", std::process::id())));
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = solidcraft_engine_app::session();
+        built.execute("solid.box", &json!({"length": 12, "width": 22, "height": 32})).unwrap();
+        built.execute("file.export", &json!({"path": step.0.to_string_lossy()})).unwrap();
+        let file = step.0.to_string_lossy().into_owned();
+        for kind in [None, Some(IssueKind::Repaired), Some(IssueKind::NeedsRepair)] {
+            let mut s = solidcraft_engine_app::session();
+            let id = s.execute("file.insert_step", &json!({"path": file})).unwrap()["feature"].as_u64().unwrap();
+            // A check of the import that ends with what `kind` says of its part.
+            let end = s.model.running_import_check_for_tests(id);
+            let found = |kind| ImportIssue {
+                kind,
+                item: None,
+                part: "Box".into(),
+                paths: Vec::new(),
+                faces: 0,
+                times: 1,
+                detail: "solid 'Box': found".into(),
+            };
+            end(kind.map(found).into_iter().collect());
+            super::settle_import_checks(&mut s);
+            assert_eq!(super::print_import_check_warnings(&file, &s), kind.is_some(), "{kind:?}");
+        }
     }
 
     /// A body left out of an export is named on its own line, with why, and the line is the same
