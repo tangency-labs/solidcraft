@@ -12745,9 +12745,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     app.dialog = Some(dialog);
                 }
-            } else if !add && crate::feature_dims::click(app, p) {
+            } else if !key_add && crate::feature_dims::click(app, p) {
                 // Edit Dimensions: a feature's value, its arrowhead or one of its sketch's
-                // dimensions opens the box to type the value in; the selection stays.
+                // dimensions opens the box to type the value in; the selection stays. The keys
+                // as held: the value is no selection pick, so Add mode alone still opens it.
             } else if picks_joint_glyphs(app)
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
             {
@@ -12812,7 +12813,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             select(app, sel.clone(), add, allow_toggle);
                             if !add {
                                 // A click on a face shows the dimensions that made it, one on a
-                                // finished sketch that sketch's dimensions (#6642).
+                                // finished sketch that sketch's dimensions (#6642). Not in Add
+                                // mode, as not with Shift: a click there builds the selection.
                                 let sketch = picked.as_ref().and_then(|(hit, _)| match hit {
                                     Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
                                     _ => None,
