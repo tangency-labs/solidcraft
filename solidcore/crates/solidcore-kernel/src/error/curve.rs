@@ -800,7 +800,7 @@ impl CurveFailure {
     /// failure, the kind the status it replaced had ([`ErrorKind::Failed`],
     /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]), named per variant;
     /// [`ErrorKind::StageFailed`] for a stage that failed, reviewed or not, a defect;
-    /// [`ErrorKind::PortInvariant`] for a piece outside its span, a port invariant broken;
+    /// [`ErrorKind::StageFailed`] for a piece outside its span, a stage the kernel got wrong;
     /// [`ErrorKind::InvalidInput`] for a check of the caller's argument or curve,
     /// [`ErrorKind::Unsupported`] for what the routine does not do,
     /// [`ErrorKind::Degenerate`] for a curve, arc or offset with no extent to work on,
@@ -886,7 +886,7 @@ impl CurveFailure {
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::PieceOutsideSpan { .. } => ErrorKind::PortInvariant,
+            Self::PieceOutsideSpan { .. } => ErrorKind::StageFailed,
             Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
             Self::TargetDidNotDrop => ErrorKind::NotFound,
         }

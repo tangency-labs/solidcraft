@@ -1512,9 +1512,9 @@ impl OffsetFailure {
             | Self::Inconsistent(_)
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
             Self::Folds { .. }
-            | Self::NotCertified { .. }
             | Self::TubeFolds { .. }
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
+            Self::NotCertified { .. } => ErrorKind::Unsupported,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
             Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
@@ -2832,7 +2832,7 @@ mod tests {
                     face,
                     distance: 2.0,
                 },
-                ErrorKind::OffsetFolds,
+                ErrorKind::Unsupported,
                 false,
                 false,
                 false,

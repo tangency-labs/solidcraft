@@ -2153,6 +2153,24 @@ mod tests {
         }
     }
 
+    /// Each `(cause, kind)`: the typed cause's class is `kind` whatever status it is recorded
+    /// with (#25047 audit corrections). Its sites still record the status that upstream used,
+    /// so `kind_of_status` of that status need not match `kind`.
+    pub(in crate::error) fn assert_reviewed_class<R>(cases: &[(R, ErrorKind)])
+    where
+        R: Into<Reason> + Clone + core::fmt::Debug,
+    {
+        for (cause, kind) in cases {
+            for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+                let e = Failure::new("op", cause.clone())
+                    .with_status(status)
+                    .into_error();
+                assert_eq!(e.kind(), *kind, "{cause:?} recorded with {status}");
+                assert_eq!(e.sm_status(), Some(status), "{cause:?}");
+            }
+        }
+    }
+
     /// A stage failure described by a phrase ([`Reason::Failed`]) is of kind `Failed`
     /// whatever status it is recorded with, as every other cause: a failure's kind is a
     /// function of its cause alone. Its one library constructor,
@@ -3016,7 +3034,7 @@ mod tests {
                     max: 17,
                 },
                 "degree 1 is outside [2, 17]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 SM_ERR,
             ),
             (
@@ -3049,7 +3067,7 @@ mod tests {
                 entity: None,
             };
             assert_eq!(error.kind(), kind, "{error}");
-            assert_eq!(error.kind(), before.kind(), "{error}");
+            assert_eq!(error.kind(), failure.kind(), "{error}");
             assert_eq!(error.sm_status(), before.sm_status(), "{error}");
             assert_eq!(error.upstream_status(), Some(status), "{error}");
             assert_eq!(error.is_port_failure(), before.is_port_failure());
