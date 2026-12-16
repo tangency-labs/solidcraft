@@ -52,6 +52,25 @@ pub struct DescribeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Which commands' TypeScript declarations to write.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScriptTypesParams {
+    /// Command ids or families (`solid.box`, `sketch`); the declarations of these only, with the
+    /// runtime's own. Left out: every command a script can call (large: over a megabyte).
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+}
+
+/// What `engine.script_types` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScriptTypesResult {
+    /// The `.d.ts` text: the globals of a TypeScript code-mode script.
+    pub declarations: String,
+    /// How many commands it declares.
+    pub commands: usize,
+}
+
 /// List a body's edges or faces, with what picks each one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

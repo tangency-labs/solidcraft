@@ -716,103 +716,24 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     }
 }
 
-/// What SMLib's check of a body found ([`failing_check`], [`failing_check_local`]): it passed,
-/// it failed, or it did not run on the body at all. A check that did not run says nothing for
-/// or against the body: a step that keeps a result only once its check passes takes
-/// [`Checked::NotChecked`] as not verified ([`Checked::gate`]), and what reports the check says
-/// "not checked" (or "not applicable"), never "valid".
-#[derive(Clone, Debug, PartialEq)]
-pub enum Checked {
-    /// The check ran and passed.
-    Passed,
-    /// The check ran and failed: what it found.
-    Failed(CheckFailure),
-    /// The check did not run on the body: why.
-    NotChecked(NotChecked),
+/// What SMLib's check of a body found: kernel-api's [`Checked`], so the stub build names it too.
+pub use solidcraft_kernel_api::{Checked, NotChecked};
+
+/// The check of `body` that does not run: a mesh body, or one SMLib refuses outright.
+fn not_run(body: &Body) -> Option<Checked> {
+    if body.is_mesh() {
+        return Some(Checked::NotChecked(NotChecked::Mesh));
+    }
+    #[cfg(test)]
+    if FORCED_REFUSAL.get() {
+        return Some(Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
+    }
+    body.smlib_refusal().map(|r| Checked::NotChecked(NotChecked::Refused(r.why.clone())))
 }
 
-/// Why SMLib's check did not run on a body ([`Checked::NotChecked`]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum NotChecked {
-    /// A mesh body: SMLib's check is of a B-rep, and does not apply.
-    Mesh,
-    /// SMLib refuses the body outright ([`Body::smlib_refusal`]): why, as it words it. The body
-    /// may still be a valid solidcore body that SMLib cannot take.
-    Refused(String),
-}
-
-impl std::fmt::Display for NotChecked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NotChecked::Mesh => write!(f, "not applicable: a mesh body has no B-rep for SMLib's check"),
-            NotChecked::Refused(why) => write!(f, "not checked: SMLib refuses the body ({why})"),
-        }
-    }
-}
-
-impl std::fmt::Display for Checked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Checked::Passed => write!(f, "SMLib's check passes it"),
-            Checked::Failed(failure) => write!(f, "SMLib's check fails it: {failure}"),
-            Checked::NotChecked(why) => write!(f, "{why}"),
-        }
-    }
-}
-
-impl Checked {
-    /// The check's failure, when it ran and failed.
-    pub fn failure(&self) -> Option<&CheckFailure> {
-        match self {
-            Checked::Failed(failure) => Some(failure),
-            Checked::Passed | Checked::NotChecked(_) => None,
-        }
-    }
-
-    /// [`Checked::failure`], taken.
-    pub fn into_failure(self) -> Option<CheckFailure> {
-        match self {
-            Checked::Failed(failure) => Some(failure),
-            Checked::Passed | Checked::NotChecked(_) => None,
-        }
-    }
-
-    /// Whether the check ran and passed. A check that did not run did not pass.
-    pub fn passed(&self) -> bool {
-        matches!(self, Checked::Passed)
-    }
-
-    /// The check as a step that keeps a result only once it passes reads it: `None` when it
-    /// passed, the failure when it failed, and the error why when it did not run on a B-rep
-    /// (SMLib refuses the body), so the step does not take an unchecked result as verified. A
-    /// mesh body reads as it always has, `None`: SMLib's check does not apply to it.
-    ///
-    /// # Errors
-    /// SMLib refuses the body, so its check did not run.
-    pub fn gate(self) -> Result<Option<CheckFailure>> {
-        match self {
-            Checked::Passed | Checked::NotChecked(NotChecked::Mesh) => Ok(None),
-            Checked::Failed(failure) => Ok(Some(failure)),
-            Checked::NotChecked(why @ NotChecked::Refused(_)) => Err(KernelError::Failed(format!("SMLib's check did not run: {why}"))),
-        }
-    }
-
-    /// The check of `body` that does not run: a mesh body, or one SMLib refuses outright.
-    fn not_run(body: &Body) -> Option<Checked> {
-        if body.is_mesh() {
-            return Some(Checked::NotChecked(NotChecked::Mesh));
-        }
-        #[cfg(test)]
-        if FORCED_REFUSAL.get() {
-            return Some(Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
-        }
-        body.smlib_refusal().map(|r| Checked::NotChecked(NotChecked::Refused(r.why.clone())))
-    }
-
-    /// The check whose failure, if any, is `failure`: it ran.
-    fn ran(failure: Option<CheckFailure>) -> Checked {
-        failure.map_or(Checked::Passed, Checked::Failed)
-    }
+/// The check whose failure, if any, is `failure`: it ran.
+fn ran(failure: Option<CheckFailure>) -> Checked {
+    failure.map_or(Checked::Passed, Checked::Failed)
 }
 
 #[cfg(test)]
@@ -845,20 +766,20 @@ pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
 /// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
 pub fn failing_check(body: &Body) -> Result<Checked> {
-    if let Some(not_run) = Checked::not_run(body) {
+    if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }
     // Known already, unless the work is stopped: a stopped check says so, as it always has.
     if !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
         && let Some(known) = known_check(body)
     {
-        return Ok(Checked::ran(check_failure_of(&known)));
+        return Ok(ran(check_failure_of(&known)));
     }
     let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
     let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     let failure = check_failure_of(&check);
     know(body, |k| k.check = Some(check));
-    Ok(Checked::ran(failure))
+    Ok(ran(failure))
 }
 
 /// What is known of a body's record, made once and shared by the body's clones
@@ -982,7 +903,7 @@ pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
 /// cannot run on a body SMLib takes is the error why. Where SMLib numbers the body unlike its
 /// record, it is the whole check.
 pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize]) -> Result<Checked> {
-    if let Some(not_run) = Checked::not_run(body) {
+    if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }
     let (brep, order) = crate::native::smlib_operand_ordered(body)?;
@@ -998,7 +919,7 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
     let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
-    Ok(Checked::ran(check_failure_of(&check)))
+    Ok(ran(check_failure_of(&check)))
 }
 
 /// What SMLib's check failed in a body, shown in a line: the interface's.
