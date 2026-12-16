@@ -675,13 +675,17 @@ fn projected(c: CPoint, origin: Point3, axis: Vec3) -> ((f64, f64), f64) {
         coordinates,
         [axis.x.into(), axis.y.into(), axis.z.into()],
     );
+    (mid_and_error(value), weight)
+}
+
+fn mid_and_error(value: Ivl) -> (f64, f64) {
     let mid = value.mid();
     let error =
         crate::blend::fillet_section::interval::round_up((value.hi - mid).max(mid - value.lo));
-    ((mid, error), weight)
+    (mid, error)
 }
 
-/// The derivative of coordinate `axis` of a cubic Hermite curve
+/// The derivative of a coordinate of a cubic Hermite curve
 /// `x(u) = a + b u + c u^2 + d u^3` over `[lo, hi]`, as one piece: with `u = lo + s h`,
 /// `dx/ds = h (b + 2 c u + 3 d u^2)`, whose degree 2 Bernstein coefficients follow from
 /// its power coefficients `e0 + e1 s + e2 s^2` as `e0`, `e0 + e1 / 2` and `e0 + e1 + e2`.
@@ -691,9 +695,10 @@ fn projected(c: CPoint, origin: Point3, axis: Vec3) -> ((f64, f64), f64) {
 /// rounding. The cubic's control points follow from the hodograph,
 /// `P_0 = x(lo)` (Horner, six operations of terms bounded by `scale`) and
 /// `P_{k+1} = P_k + c_k / 3` (two roundings each).
-fn hermite_pieces(coef: [f64; 4], lo: f64, hi: f64) -> Option<Vec<Piece>> {
+/// `errors` bounds any projection error in the three nonconstant power coefficients.
+fn hermite_pieces(coef: [f64; 4], errors: [f64; 3], lo: f64, hi: f64) -> Option<Vec<Piece>> {
     let [a, b, c, d] = coef;
-    if b == 0.0 && c == 0.0 && d == 0.0 {
+    if b == 0.0 && c == 0.0 && d == 0.0 && errors == [0.0; 3] {
         return None;
     }
     let h = hi - lo;
@@ -702,15 +707,20 @@ fn hermite_pieces(coef: [f64; 4], lo: f64, hi: f64) -> Option<Vec<Piece>> {
     let e2 = h * h * h * (3.0 * d);
     let coefs = vec![e0, e0 + 0.5 * e1, e0 + e1 + e2];
     let u = lo.abs().max(hi.abs());
-    let mag = |hh: f64| hh * (b.abs() + u * (2.0 * c.abs() + 3.0 * d.abs() * u));
-    let big = mag(h.abs())
-        + h.abs() * h.abs() * (2.0 * c.abs() + 6.0 * d.abs() * u)
-        + det::powi(h.abs(), 3) * 3.0 * d.abs();
+    let derivative_bound = |[b, c, d]: [f64; 3]| {
+        let h = h.abs();
+        h * (b + u * (2.0 * c + 3.0 * d * u))
+            + h * h * (2.0 * c + 6.0 * d * u)
+            + det::powi(h, 3) * 3.0 * d
+    };
+    let big = derivative_bound([b.abs(), c.abs(), d.abs()]);
     let scale = a.abs() + u * (b.abs() + u * (c.abs() + u * d.abs()));
-    let err = gamma(12) * big;
+    let [eb, ec, ed] = errors;
+    let start_error = u * (eb + u * (ec + u * ed));
+    let err = gamma(12) * big + derivative_bound(errors) * (1.0 + gamma(16));
     let mut x = Bern {
         v: vec![a + lo * (b + lo * (c + lo * d))],
-        e: vec![gamma(8) * scale],
+        e: vec![gamma(8) * scale + start_error * (1.0 + gamma(8))],
     };
     for &ck in &coefs {
         let (Some(&pk), Some(&ek)) = (x.v.last(), x.e.last()) else {
@@ -813,7 +823,7 @@ impl Curve {
                         1 => v.y,
                         _ => v.z,
                     };
-                    hermite_pieces([pick(a), pick(b), pick(c), pick(d)], lo, hi)
+                    hermite_pieces([pick(a), pick(b), pick(c), pick(d)], [0.0; 3], lo, hi)
                 }
                 _ => match self.b_spline_base() {
                     Some(b) => match b.nurb.as_ref() {
@@ -866,34 +876,49 @@ impl Curve {
             }
         };
         include(self.evaluate_point(k, interval.max())?);
-        if let CurveKind::BSpline(spline) = self.kind() {
-            let nl = spline
-                .nurb
-                .as_ref()
-                .ok_or_else(|| SolidError::invalid_input(OP, "the spline has no control points"))?;
-            let (lo, hi) = (interval.min(), interval.max());
-            let past = spline.is_out_of_bounds_enabled().then_some((lo, hi));
-            for &t in nl.knots().iter().filter(|&&t| t > lo && t < hi) {
-                k.check_cancelled(OP)?;
-                include(self.evaluate_point(k, t)?);
-            }
-            let mut ranges = Vec::new();
-            let mut nodes = 0;
-            for piece in bspline_pieces(nl, past, |p| Some(projected(p, first, axis)))?
-                .iter()
-                .flatten()
-            {
-                k.check_cancelled(OP)?;
-                isolate(k, piece, lo, hi, &mut nodes, &mut ranges)?;
-            }
-            for (a, b) in ranges {
-                for t in [a, b] {
+        let (lo, hi) = (interval.min(), interval.max());
+        let pieces = match self.kind() {
+            CurveKind::BSpline(spline) => {
+                let nl = spline.nurb.as_ref().ok_or_else(|| {
+                    SolidError::invalid_input(OP, "the spline has no control points")
+                })?;
+                let past = spline.is_out_of_bounds_enabled().then_some((lo, hi));
+                for &t in nl.knots().iter().filter(|&&t| t > lo && t < hi) {
+                    k.check_cancelled(OP)?;
                     include(self.evaluate_point(k, t)?);
                 }
+                bspline_pieces(nl, past, |p| Some(projected(p, first, axis)))?
             }
-        } else if !matches!(self.kind(), CurveKind::Line(_)) {
-            let mut point = first;
-            self.add_perpendicular_points(k, interval, axis, &mut point, &mut include)?;
+            CurveKind::Hermite(h) => {
+                // Translate the start to zero. The constant term cannot affect
+                // the turning parameters and a large offset would mask small changes.
+                let (c, d) = h.power_basis();
+                let axis = axis.to_array().map(Ivl::from);
+                let [(b, eb), (c, ec), (d, ed)] = [h.start_derivative(), c, d].map(|v| {
+                    mid_and_error(crate::geom::interval_vector::dot(
+                        v.to_array().map(Ivl::from),
+                        axis,
+                    ))
+                });
+                hermite_pieces([0.0, b, c, d], [eb, ec, ed], lo, hi)
+            }
+            CurveKind::Line(_) => None,
+            _ => {
+                let mut point = first;
+                self.add_perpendicular_points(k, interval, axis, &mut point, &mut include)?;
+                None
+            }
+        };
+        let mut ranges = Vec::new();
+        let mut nodes = 0;
+        for piece in pieces.iter().flatten() {
+            k.check_cancelled(OP)?;
+            isolate(k, piece, lo, hi, &mut nodes, &mut ranges)?;
+        }
+        for (a, b) in ranges {
+            for t in [a, b] {
+                include(self.evaluate_point(k, t)?);
+            }
         }
         Ok([low, high])
     }
