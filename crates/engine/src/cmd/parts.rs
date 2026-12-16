@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrence.move's to_matrix} (one component placed once per pose, no joints: many copies in one undo step and one evaluation); \
          parent?: component id|name the new part goes inside (default: the active component; point and placements are in its frame); \
          flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point and placements, a matrix turned about its x axis); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -2780,25 +2780,16 @@ const MAX_HOLES: usize = 1000;
 /// `dir` so its +x is `x_axis`'s part across `dir`, or, with none, by the shortest turn from +z.
 /// `None` when `x_axis` has no part across `dir`.
 fn pose_at(pt: Vec3, dir: Vec3, x_axis: Option<Vec3>) -> Option<solidcraft_doc::Mat> {
-    let mut m = match x_axis {
-        None => solidcraft_doc::rigid(
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
-        ),
-        Some(x) => {
-            // Its part across `dir`, which must be more than rounding (within 1e-6 rad of `dir`).
-            let across = x - dir * x.dot(dir);
-            let x = Some(across).filter(|a| a.dot(*a) > 1e-12 * x.dot(x)).and_then(|a| a.normalized())?;
-            let y = dir.cross(x);
-            let mut m = solidcraft_doc::IDENTITY;
-            for (column, v) in m.iter_mut().zip([x, y, dir]) {
-                *column = [v.x, v.y, v.z, 0.0];
-            }
-            m
-        }
-    };
+    // With an x axis, the joints' own frame builder (strict: an x along `dir` is refused).
+    if let Some(x) = x_axis {
+        return solidcraft_doc::joints::frame_of_strict(pt, dir, x);
+    }
+    let mut m = solidcraft_doc::rigid(
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
+        Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
+    );
     m[3] = [pt.x, pt.y, pt.z, 1.0];
     Some(m)
 }
@@ -2834,23 +2825,14 @@ fn placement_poses(p: &Value, flip: bool, cmd: &str) -> Result<Option<Vec<solidc
             if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "point" | "direction" | "x_axis" | "matrix")) {
                 return Err(at(format!("unknown key `{k}` (point, direction, x_axis, matrix)")));
             }
-            let m = if let Some(matrix) = given(item, "matrix") {
+            let mut m = if let Some(matrix) = given(item, "matrix") {
                 if let Some(k) = ["point", "direction", "x_axis"].into_iter().find(|k| given(item, k).is_some()) {
                     return Err(at(format!("give either `matrix` or `{k}`, not both")));
                 }
-                let mut m = super::component::matrix::rigid(&matrix, super::component::matrix::TOLERANCE, cmd).map_err(|e| match e {
+                super::component::matrix::rigid(&matrix, super::component::matrix::TOLERANCE, cmd).map_err(|e| match e {
                     EngineError::BadParams { msg, .. } => at(msg),
                     other => other,
-                })?;
-                if flip {
-                    // Turned over about its own x axis: +z and +y the other way.
-                    for column in &mut m[1..3] {
-                        for v in &mut column[..3] {
-                            *v = -*v;
-                        }
-                    }
-                }
-                m
+                })?
             } else {
                 let pt = given(item, "point").as_ref().and_then(vec3).ok_or_else(|| at("needs a `point` [x, y, z] or a `matrix`".into()))?;
                 let dir = match given(item, "direction") {
@@ -2867,9 +2849,17 @@ fn placement_poses(p: &Value, flip: bool, cmd: &str) -> Result<Option<Vec<solidc
                             .ok_or_else(|| at("`x_axis` must be a finite, non-zero [x, y, z]".into()))?,
                     ),
                 };
-                let dir = if flip { dir * -1.0 } else { dir };
                 pose_at(pt, dir, x_axis).ok_or_else(|| at("`x_axis` lies along `direction`: give one across it".into()))?
             };
+            if flip {
+                // Turned over about its own x axis, whichever way the pose was given: +z and +y
+                // the other way, +x kept.
+                for column in &mut m[1..3] {
+                    for v in &mut column[..3] {
+                        *v = -*v;
+                    }
+                }
+            }
             if !solidcraft_doc::is_placement(&m) {
                 return Err(at("the pose must be within 1e9 mm".into()));
             }
@@ -4693,6 +4683,33 @@ mod tests {
         assert_eq!(s.undo.len(), undo + 1, "the placements are one undo step");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc, before);
+    }
+
+    /// `flip` turns each placement over about its own x axis, however the pose is given: the +x
+    /// it has unflipped stays, and +y and +z turn the other way.
+    #[test]
+    fn flipped_placements_keep_their_x_axis() {
+        let poses = json!([
+            {"point": [0, 0, 0], "direction": [1, 0, 0]},
+            {"point": [0, 0, 0], "direction": [0, 1, 0], "x_axis": [1, 0, 1]},
+            {"matrix": [[0, -1, 0, 0], [1, 0, 0, 0], [0, 0, 1, 0]]},
+        ]);
+        let place = |flip: bool| {
+            let mut s = Session::default();
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "flip": flip, "placements": poses});
+            let out = run(&mut s, "parts.insert", p);
+            out["occurrences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| solidcraft_doc::joints::occurrence_world(&s.doc, o.as_u64().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for (plain, flipped) in place(false).iter().zip(place(true)) {
+            for (column, sign) in [(0, 1.0), (1, -1.0), (2, -1.0), (3, 1.0)] {
+                assert!((0..3).all(|i| (flipped[column][i] - sign * plain[column][i]).abs() < 1e-12), "{plain:?} {flipped:?}");
+            }
+        }
     }
 
     /// `placements` refuses, before anything is made, a call that mixes it with another way of

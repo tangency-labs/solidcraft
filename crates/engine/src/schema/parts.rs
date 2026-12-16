@@ -71,7 +71,8 @@ pub struct PartsInsertParams {
     #[serde(default)]
     pub name: Option<String>,
     /// Turn the part over from the way it is placed: with `at`, head into the material and shank
-    /// out of the face; with `point`, its +Z against `direction` (default false).
+    /// out of the face; with `point`, its +Z against `direction`; with `placements`, each turned
+    /// over about its own X axis, its +X kept (default false).
     #[serde(default)]
     pub flip: Option<bool>,
     /// Physical material for the generated solid (default: "Steel").
