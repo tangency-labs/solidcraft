@@ -49,6 +49,9 @@ macro_rules! appearance_preferences {
             /// The 3D view's colours: the theme's own, or the Light or Dark theme's whatever the window
             /// uses (#4146).
             viewport_theme: crate::theme::ViewportTheme = crate::theme::ViewportTheme::Theme, PAGE_APPEARANCE;
+            /// The colour of weld beads without one of their own (#24180 W68), or `None` (the
+            /// default) for weld blue.
+            weld_bead_colour: Option<[u8; 3]> = None, PAGE_APPEARANCE;
         }
     };
 }

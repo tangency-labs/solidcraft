@@ -185,7 +185,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            let look = record.settings.symbol_look.unwrap_or_default();
+            let look = record.settings.symbol_look.clone().unwrap_or_default();
             Some(Shown {
                 id: record.id,
                 name,
@@ -406,13 +406,13 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     // the symbol is laid out at the body font's height and scaled to its look's font size
     let base = f64::from(t.font_body).clamp(1.0, 20.0);
-    let design = app.session.doc.weld_symbol_look.unwrap_or_default();
+    let design = app.session.doc.weld_symbol_look.clone().unwrap_or_default();
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
         Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
             // a colour still being typed shows the saved one
-            let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or(state.panel.symbol_look);
+            let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
             (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)
         }),
         _ => None,
@@ -423,8 +423,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             continue;
         }
         let (symbol, convention, look) = match &live {
-            Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.or(design)),
-            _ => (&w.symbol, w.convention, w.look.or(design)),
+            Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.clone().or(design.clone())),
+            _ => (&w.symbol, w.convention, w.look.clone().or(design.clone())),
         };
         // W79: the font size scales the whole symbol; one line width for the arrow line, the
         // reference line and the symbol (ISO 2553:2019 4.1), else a tenth of the lettering height
@@ -434,7 +434,12 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let style = weld::Style { height_mm: base, width_mm: width };
         let pixels_per_mm = PIXELS_PER_UNIT * scale as f32;
         let ink = look.colour.map_or(t.text, |[r, g, b]| Color32::from_rgb(r, g, b));
-        let family = if look.font == Some(Font::Monospace) { FontFamily::Monospace } else { FontFamily::Proportional };
+        let family = match &look.font {
+            Some(Font::Monospace) => FontFamily::Monospace,
+            // an installed font, the view's own until it is read or where this computer has none
+            Some(Font::Named(name)) => crate::fonts::installed_family(painter.ctx(), name).unwrap_or(FontFamily::Proportional),
+            Some(Font::Proportional) | None => FontFamily::Proportional,
+        };
         // each spot its own symbol, unless the weld labels its row once (its spot sides counted)
         let grouped = [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(|s| s.kind.is_spot() && s.intermittent.is_some());
         let places: Vec<Stand> = if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() };

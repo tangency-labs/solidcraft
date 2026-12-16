@@ -93,17 +93,26 @@ fn hostile_ties_and_placements_are_refused_and_a_default_saves_nothing() {
 fn a_symbol_s_look_takes_the_design_s_default_where_it_sets_nothing_and_hostile_looks_are_refused() {
     let own = Look { colour: Some([200, 30, 30]), font_size: Some(20.0), ..Default::default() };
     let design = Look { colour: Some([0, 0, 0]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: None };
-    assert_eq!(own.or(design), Look { colour: Some([200, 30, 30]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: Some(20.0) });
+    assert_eq!(
+        own.clone().or(design),
+        Look { colour: Some([200, 30, 30]), line_width: Some(2.0), font: Some(Font::Monospace), font_size: Some(20.0) }
+    );
     for bad in [
         Look { font_size: Some(f64::NAN), ..Default::default() },
         Look { font_size: Some(1000.0), ..Default::default() },
         Look { line_width: Some(0.0), ..Default::default() },
         Look { line_width: Some(f64::INFINITY), ..Default::default() },
+        Look { font: Some(Font::Named(" ".into())), ..Default::default() },
+        Look { font: Some(Font::Named("x".repeat(1000))), ..Default::default() },
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
     }
     assert_eq!(serde_json::to_string(&Look::default()).unwrap(), "{}");
     assert_eq!(serde_json::to_string(&Look { font: Some(Font::Monospace), ..Default::default() }).unwrap(), r#"{"font":"monospace"}"#);
+    let arial = Look { font: Some(Font::Named("Arial".into())), ..Default::default() };
+    arial.validate().unwrap();
+    assert_eq!(serde_json::to_string(&arial).unwrap(), r#"{"font":{"named":"Arial"}}"#);
+    assert_eq!(serde_json::from_str::<Look>(r#"{"font":{"named":"Arial"}}"#).unwrap(), arial);
     assert!(serde_json::from_str::<Look>(r#"{"glow":1}"#).is_err());
     // saved on the weld: refused when out of range (the design's: doc's tests)
     let mut settings = WeldSettings { symbol_look: Some(own), ..Default::default() };
@@ -216,6 +225,13 @@ fn spots_have_a_symbol_each_unless_an_even_row_is_grouped() {
     };
     let even = [20.0, 45.0, 70.0, 95.0, 120.0];
     assert_eq!(spot_ties(&row(&even, false)).len(), 5);
+    // a click on the other sheet of a spot names that sheet: one spot, one symbol
+    let clicks = |bodies: &[&str]| WeldSettings {
+        picks: [("point".to_owned(), bodies.iter().map(|b| pick(None, Some([1.0, 2.0, 3.0]), Some(b), Some(0))).collect())].into(),
+        ..row(&even, false)
+    };
+    assert_eq!(spot_ties(&clicks(&["upper", "lower"])).len(), 1);
+    assert_eq!(spot_ties(&clicks(&["upper", "lower", "upper"])).len(), 2);
     assert!(spot_ties(&WeldSettings { weld_type: "fillet".into(), ..row(&even, false) }).is_empty());
     let counted = |s: &WeldSettings| s.symbol().unwrap().arrow_side.and_then(|side| side.intermittent);
     assert_eq!(counted(&row(&even, false)), None, "one symbol per spot by default");

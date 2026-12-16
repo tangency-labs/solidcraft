@@ -6,9 +6,10 @@
 //! parts changed both come here.
 //!
 //! The record's types are fillet, butt, edge, plug, spot, seam, stud, surfacing and tack. The ISO
-//! 4063 process picks among the welds a spot or a seam can be: none or 2x a resistance weld, 23 a
-//! projection weld, 1x (arc), 51 (electron beam) and 52 (laser) a fusion weld, tapered for the
-//! beams and straight for arc (Q132–Q134); a fusion seam on a skin over a web is a stake weld.
+//! 4063 process picks among the welds a spot or a seam can be: none, 2x or 41 (ultrasonic) a
+//! resistance weld, 23 a projection weld (spots only), 1x (arc), 43 (friction stir), 51 (electron
+//! beam) and 52 (laser) a fusion weld, tapered for the beams and the friction stir pin and straight
+//! for arc (Q132–Q134); a fusion seam on a skin over a web is a stake weld.
 //! Passes are shown on straight grooves, on fillet beads along straight joints (in lengths, on
 //! both sides, the far side all around) and on fillet rings round a tube or a stud; on other
 //! welds the weld builds with [`WeldNotice::PassesNotShown`]. A weld taller than
@@ -2938,7 +2939,9 @@ fn fillet_apart(
             (used, built) = (fits, Ok(f));
         }
         let f = match (built, options.face) {
-            (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked }) if height > 0.0 && height < asked => {
+            (Err(crate::weld_fillet_apart::FilletRefusal::Fill { fit: Some(height), .. }), Contour::Convex { height: asked })
+                if height > 0.0 && height < asked =>
+            {
                 let notice = WeldNotice::FaceHeightReduced { asked, height };
                 if !notices.contains(&notice) {
                     notices.push(notice);
@@ -4082,7 +4085,8 @@ fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) 
     let [p, q] = joint.path;
     let d = vsub(q, p);
     // each end's plane facing the other end: the side kept
-    let (Some(start), Some(end)) = (Plane::from_normal(Vec3::from(p), Vec3::from(d)), Plane::from_normal(Vec3::from(q), Vec3::from(vscale(d, -1.0)))) else {
+    let (Some(start), Some(end)) = (Plane::from_normal(Vec3::from(p), Vec3::from(d)), Plane::from_normal(Vec3::from(q), Vec3::from(vscale(d, -1.0))))
+    else {
         return Err(STRETCH_GONE);
     };
     let mut bodies = Vec::new();
@@ -4631,8 +4635,8 @@ fn heat(s: &WeldSettings) -> Result<Heat> {
     match s.process.as_deref() {
         None => Ok(Heat::Resistance),
         Some(p) if p.starts_with("23") => Ok(Heat::Projection),
-        Some(p) if p.starts_with('2') => Ok(Heat::Resistance),
-        Some(p) if p.starts_with("51") || p.starts_with("52") => Ok(Heat::Fusion(FusionShape::Tapered)),
+        Some(p) if p.starts_with('2') || p.starts_with("41") => Ok(Heat::Resistance),
+        Some(p) if ["43", "51", "52"].iter().any(|beam| p.starts_with(beam)) => Ok(Heat::Fusion(FusionShape::Tapered)),
         Some(p) if p.starts_with('1') => Ok(Heat::Fusion(FusionShape::Straight)),
         Some(_) => Err(WeldBuildRefusal::NotBuiltYet("a spot or seam weld of this process")),
     }
@@ -4880,7 +4884,8 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         }
         Heat::Fusion(shape) => {
             for &(face, at) in &places {
-                let (site, order) = match on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| Ok(spot_site(sheets, 0, face, at, d)?)) {
+                let (site, order) = match on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| Ok(spot_site(sheets, 0, face, at, d)?))
+                {
                     Ok(found) => found,
                     Err(_) if mark_only(face, at) => {
                         built.bodies.push(spot_mark(body, face, at, d)?);
@@ -5071,9 +5076,9 @@ fn seam_path(body: &Body, face: usize, click: [f64; 3], from_edge: Option<usize>
     Some(([start[0] + off[0], start[1] + off[1], start[2] + off[2]], [end[0] + off[0], end[1] + off[1], end[2] + off[2]]))
 }
 
-/// A seam weld, and the start its From/To chose afresh.
-fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    let _span = solidcraft_profile::span("weld", "seam");
+/// The corners of a seam's path on its sheet, as picked or worked out from one pick, and the picks
+/// naming the other sheets.
+fn seam_line(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>, Vec<Picked>)> {
     let all = picked(s, "line", parts)?;
     let mut area = picked(s, "area", parts)?;
     let w = size(s, "w")?;
@@ -5115,14 +5120,38 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
             .ok_or(WeldBuildRefusal::Picks("no straight run found for the seam: click its start and its end on the top sheet"))?;
         vec![Picked { part: lead.part, index: face, at: Some(from), edge: false }, Picked { part: lead.part, index: face, at: Some(to), edge: false }]
     };
+    Ok((line, area))
+}
+
+/// Where a seam weld runs, for its symbol and its texture: the corners of its path on the sheet it
+/// is picked on, a straight one cut to its From/To, and the way out of that sheet. None where its
+/// picks give no path.
+pub fn seam_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<[f64; 3]>, [f64; 3])> {
+    let (line, _) = seam_line(s, parts).ok()?;
+    let first = line.first()?;
+    let mut path = line.iter().map(|p| at(p).ok()).collect::<Option<Vec<_>>>()?;
+    let up = parts.get(first.part)?.1.face_normal_at(first.index, (*path.first()?).into()).ok().flatten()?;
+    if let [start, end] = path[..]
+        && let Ok(Some(extent)) = extent_on(s, parts, &[first.part], [start, end])
+    {
+        let along = vsub(end, start);
+        path = extent.hull().map(|t| vadd(start, vscale(along, t))).to_vec();
+    }
+    Some((path, [up.x, up.y, up.z]))
+}
+
+/// A seam weld, and the start its From/To chose afresh.
+fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let _span = solidcraft_profile::span("weld", "seam");
+    let (line, area) = seam_line(s, parts)?;
     let [first, rest @ ..] = &line[..] else {
         return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
     };
     let mut start = at(first)?;
     let mut path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
-    // From/To on a straight seam: its path cut to it; intermittent lengths: the seam built from
-    // the first to the last, then cut to each (shortcut: one straight piece only; a seam through
-    // several points builds whole until From/To runs over corners)
+    // From/To on a straight seam: its path cut to it; intermittent lengths: each a seam of its own
+    // with both its ends (shortcut: one straight piece only; a seam through several points builds
+    // whole until From/To runs over corners)
     let mut told = Vec::new();
     let mut chosen = None;
     // the lengths within the path cut to the first and last, as fractions of it
@@ -5155,10 +5184,10 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
     let w = size(s, "w")?;
     // no sheet lapped under the path, a web standing under the skin instead: a stake weld into
     // it, whatever the process chosen (`None` where the two parts are no skin on a web)
-    let stake = |shape: FusionShape| -> Option<Result<BuiltWeld>> {
+    let stake = |shape: FusionShape, start: [f64; 3], path: &[SeamPiece]| -> Option<Result<BuiltWeld>> {
         let [one, other] = sheets[..] else { return None };
         let (skin, web) = if picked_sheet == 0 { (one, other) } else { (other, one) };
-        let site = stake_site(skin, first.index, web, start, &path, w, StakeTolerances::DEFAULT).ok()?;
+        let site = stake_site(skin, first.index, web, start, path, w, StakeTolerances::DEFAULT).ok()?;
         // the depth into the web as set (s), else the skin's thickness (Q145)
         let depth = s.size.get("s").copied().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(site.skin);
         let weld = StakeWeld { start: site.start, path: site.path, normal: site.normal, skin: site.skin, depth, width: w, shape };
@@ -5170,14 +5199,14 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
             Err(e) => Err(e.into()),
         })
     };
-    let built = || -> Result<BuiltWeld> {
+    let run = |start: [f64; 3], path: &[SeamPiece]| -> Result<BuiltWeld> {
         match heat(s)? {
             Heat::Resistance => {
                 // as found (W24) on flat sheets, on curved sheets (T343) where a face under it is
                 // not flat; no sheet lapped under it: a stake weld
-                let found = match seam_site_as_found(&sheets, picked_sheet, first.index, start, &path, w) {
+                let found = match seam_site_as_found(&sheets, picked_sheet, first.index, start, path, w) {
                     Ok(found) => found,
-                    Err(e) => return stake(FusionShape::Tapered).unwrap_or(Err(e.into())),
+                    Err(e) => return stake(FusionShape::Tapered, start, path).unwrap_or(Err(e.into())),
                 };
                 let seam = seam_weld_fitted(&sheets, &found, w, seam_shows(s))?;
                 let fit = found.notices.iter().map(|&n| fit_up(n, None, &order, parts));
@@ -5186,7 +5215,7 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
                     notices: seam.notices.into_iter().map(WeldNotice::Seam).chain(fit).collect(),
                 })
             }
-            Heat::Fusion(shape) => match fusion_seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
+            Heat::Fusion(shape) => match fusion_seam_site(&sheets, picked_sheet, first.index, start, path, w) {
                 Ok(site) => {
                     let thicknesses = site.sheets.iter().map(|x| x.thickness).collect();
                     let weld =
@@ -5197,15 +5226,30 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
                         notices: f.notices.into_iter().map(WeldNotice::Seam).collect(),
                     })
                 }
-                Err(e) => stake(shape).unwrap_or(Err(e.into())),
+                Err(e) => stake(shape, start, path).unwrap_or(Err(e.into())),
             },
             Heat::Projection => Err(WeldBuildRefusal::NotBuiltYet("a projection weld along a seam's path")),
         }
     };
-    let mut built = built()?;
-    if let (Some(lengths), [SeamPiece::Line { to }]) = (&lengths, &path[..]) {
-        built.bodies = cut_to_spans(std::mem::take(&mut built.bodies), [start, *to], lengths)?;
-    }
+    let mut built = match (&lengths, &path[..]) {
+        (Some(lengths), [SeamPiece::Line { to }]) => {
+            let along = vsub(*to, start);
+            let on = |t: f64| vadd(start, vscale(along, t));
+            let mut all = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+            for &[from, end] in lengths {
+                let one = run(on(from), &[SeamPiece::Line { to: on(end) }])?;
+                all.bodies.extend(one.bodies);
+                // (what is told of the sheets is the same for every length: told once)
+                for notice in one.notices {
+                    if !all.notices.contains(&notice) {
+                        all.notices.push(notice);
+                    }
+                }
+            }
+            all
+        }
+        _ => run(start, &path)?,
+    };
     built.notices.extend(told);
     Ok((built, chosen))
 }
@@ -6267,7 +6311,11 @@ fn read_plate_afresh(body: &Body, other: &Body) -> Option<PlateRead> {
         .iter()
         .map(|(_, pts)| {
             let n = pts.len();
-            if n <= EDGE_SAMPLES { pts.clone() } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
+            if n <= EDGE_SAMPLES {
+                pts.clone()
+            } else {
+                (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect()
+            }
         })
         .collect();
     let mut distances = other.nearest_distances(&picked.concat()).into_iter();

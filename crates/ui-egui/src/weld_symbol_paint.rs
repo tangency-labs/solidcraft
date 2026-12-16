@@ -36,7 +36,7 @@ pub fn fit_into_rect(drawing: &weld::Drawing, rect: Rect, painter: &Painter) -> 
     if !rect.is_finite() || !rect.is_positive() {
         return None;
     }
-    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional));
+    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional, 1.0));
     if !bounds.is_finite() || !bounds.is_positive() {
         return None;
     }
@@ -49,7 +49,7 @@ pub fn centre_in_rect(drawing: &weld::Drawing, rect: Rect, pixels_per_mm: f32, p
     if !rect.is_finite() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
         return None;
     }
-    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional));
+    let bounds = bounds(&shapes(painter, drawing, Color32::PLACEHOLDER, &FontFamily::Proportional, 1.0));
     if !bounds.is_finite() || !bounds.is_positive() {
         return None;
     }
@@ -127,7 +127,7 @@ fn placed(
     if !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 || !opacity.is_finite() {
         return None;
     }
-    let mut shapes = shapes(painter, drawing, ink.gamma_multiply(opacity.clamp(0.0, 1.0)), family);
+    let mut shapes = shapes(painter, drawing, ink.gamma_multiply(opacity.clamp(0.0, 1.0)), family, pixels_per_mm);
     let place = |point: Pos2| map([f64::from(point.x), -f64::from(point.y)]);
     for shape in &mut shapes {
         match shape {
@@ -148,17 +148,16 @@ fn placed(
                 path.stroke.width *= pixels_per_mm;
             }
             Shape::Text(text) => {
-                // Glyphs keep a uniform screen height; the mapping owns baseline placement.
+                // Glyphs are laid out at their screen height; the mapping owns baseline placement.
                 let baseline = text.galley.rows.first().and_then(|r| r.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(0.0);
-                let local = text.pos + egui::vec2(0.0, baseline);
+                let local = text.pos + egui::vec2(0.0, baseline / pixels_per_mm);
                 let at = place(local);
                 let direction = place(local + egui::vec2(1.0, 0.0)) - at;
                 if !at.is_finite() || !direction.is_finite() {
                     return None;
                 }
                 let angle = direction.angle();
-                text.transform(egui::emath::TSTransform::from_scaling(pixels_per_mm));
-                text.pos = at - egui::emath::Rot2::from_angle(angle) * egui::vec2(0.0, baseline * pixels_per_mm);
+                text.pos = at - egui::emath::Rot2::from_angle(angle) * egui::vec2(0.0, baseline);
                 text.angle = angle;
             }
             _ => {}
@@ -231,7 +230,9 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
     shapes
 }
 
-fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &FontFamily) -> Vec<Shape> {
+/// The drawing's shapes in paper mm (y down), its text laid out `text_scale` times its size: at the
+/// size it is shown, as glyphs shaped small and scaled up are blurred.
+fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &FontFamily, text_scale: f32) -> Vec<Shape> {
     let mut shapes = Vec::new();
     for item in &drawing.items {
         match item {
@@ -255,9 +256,9 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
         }
     }
     for label in &drawing.text {
-        let galley = painter.layout_no_wrap(label.text.clone(), FontId::new(label.height_mm as f32, family.clone()), color);
+        let galley = painter.layout_no_wrap(label.text.clone(), FontId::new(label.height_mm as f32 * text_scale, family.clone()), color);
         let baseline = galley.rows.first().and_then(|r| r.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(0.0);
-        let at = pos2(label.baseline.x as f32, -label.baseline.y as f32 - baseline);
+        let at = pos2(label.baseline.x as f32, -label.baseline.y as f32 - baseline / text_scale);
         shapes.push(Shape::galley(at, galley, color));
     }
     shapes

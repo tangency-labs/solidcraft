@@ -124,6 +124,7 @@ mod tests {
                 "add_fillet",
                 "all_around",
                 "angle",
+                "bead_colour",
                 "blend_toes",
                 "both_sides",
                 "corners",
@@ -152,6 +153,7 @@ mod tests {
                 "penetration",
                 "penetration_shown",
                 "picks",
+                "plain_texture",
                 "position",
                 "process",
                 "quality",
@@ -898,6 +900,12 @@ pub struct WeldCreateParams {
     #[serde(default)]
     #[schemars(with = "Option<SymbolLookSchema>")]
     pub symbol_look: Option<solidcraft_doc::weld_symbol_place::Look>,
+    /// The colour of its beads, sRGB, each 0 to 255. Omitted: weld blue with the process's tints.
+    #[serde(default)]
+    pub bead_colour: Option<[u8; 3]>,
+    /// The beads without their process's texture. Default: false.
+    #[serde(default)]
+    pub plain_texture: Option<bool>,
 }
 
 /// How a weld symbol looks in the 3D view (W79); a part left out takes the design's default, then
@@ -923,6 +931,8 @@ pub struct SymbolLookSchema {
 pub enum SymbolFont {
     Proportional,
     Monospace,
+    /// An installed font by its family name; a computer without it draws the proportional one.
+    Named(String),
 }
 
 /// Non-destructive testing of one weld.

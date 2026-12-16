@@ -907,6 +907,30 @@ pub fn swatch_grid<T>(ui: &mut Ui, values: &[T], mut each: impl FnMut(&mut Ui, &
     });
 }
 
+/// `count` samples in rows as even as they go, each row in the middle of the width; `each` draws
+/// the sample of a place.
+pub fn centred_swatch_grid(ui: &mut Ui, count: usize, mut each: impl FnMut(&mut Ui, usize)) {
+    let t = Tokens::get();
+    let width = super::metrics::dimension(ui.available_width());
+    let (side, gap) = (t.control_height + t.space_6, t.space_2);
+    let fit = ((width + gap) / (side + gap)).floor().clamp(1.0, 64.0) as usize;
+    let columns = count.div_ceil(count.div_ceil(fit).max(1)).max(1);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for from in (0..count).step_by(columns) {
+            let row = from..(from + columns).min(count);
+            let used = row.len() as f32 * (side + gap) - gap;
+            ui.horizontal(|ui| {
+                // (the spacing after it is the gap every item has)
+                ui.add_space(((width - used) / 2.0).max(0.0));
+                for place in row {
+                    each(ui, place);
+                }
+            });
+        }
+    });
+}
+
 /// A completion/suggestion entry; text and detail are application-supplied data.
 pub struct PopupOption<'a> {
     pub text: &'a str,

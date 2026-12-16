@@ -122,7 +122,13 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
             WeldType::Spot => {
                 &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")]
             }
-            WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam", "141"), ("Stake weld (beam seam over a web)", "52")],
+            WeldType::Seam => &[
+                ("Resistance seam", "22"),
+                ("Ultrasonic seam", "41"),
+                ("Friction stir seam", "43"),
+                ("Fusion lap seam", "141"),
+                ("Stake weld (beam seam over a web)", "52"),
+            ],
             WeldType::Stud => &[("Drawn arc", "78"), ("Short-cycle drawn arc", "784"), ("Tip ignition", "786")],
             _ => &[],
         };
@@ -144,6 +150,8 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 kinds.len() - 1
             } else if p.starts_with('1') {
                 kinds.len() - 2
+            } else if state.weld_type == WeldType::Seam && (p.starts_with("41") || p.starts_with("43")) {
+                kinds.iter().position(|(_, process)| p.starts_with(process)).unwrap_or(0)
             } else {
                 0
             };
@@ -617,12 +625,28 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !state.extent_built() {
         return;
     }
-    let path = state.path_length.map(|l| format!("{l:.1} mm"));
     group_titled(host, "length", "Length", |sink| {
-        if let Some(path) = &path {
-            render(sink, [Field::value("path_length", "Path length", path)]);
+        if let Some(path) = state.path_length.filter(|l| l.is_finite() && *l > 0.0) {
+            // how much of the path is welded: typed shorter it is a From/To from the same start,
+            // and the whole path again it is none
+            let covered = state.covered_length(path);
+            let mut length = covered;
+            render(sink, [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1)..=path, 1.0, " mm"))]);
+            if (length - covered).abs() > 1e-9 {
+                state.cover_length(path, length);
+            }
         }
+        let whole = !state.extent;
         render(sink, [Field::toggle("extent", "From/To length", &mut state.extent)]);
+        // switched on it covers what the weld covers now, the whole path: nothing moves until one
+        // of its boxes or arrows does
+        if whole
+            && state.extent
+            && let Some(path) = state.path_length.filter(|l| l.is_finite() && *l > 0.0)
+        {
+            state.extent_start = "0".into();
+            state.cover_length(path, path);
+        }
         if state.extent {
             render(
                 sink,
@@ -640,12 +664,17 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // From/To start), as many as fit unless a count is typed
         render(sink, [Field::toggle("spans", "Intermittent", &mut state.spans)]);
         if state.spans {
+            let spaced = state.span_by_gap;
             render(sink, [Field::choice("span_by_gap", "Spacing", &mut state.span_by_gap, &["Pitch (centre to centre)", "Gap (end to start)"])]);
+            if state.span_by_gap != spaced {
+                state.respaced();
+            }
             let (key, label, text) = if state.span_by_gap == 1 {
                 ("span_gap", "Gap, mm", &mut state.span_gap)
             } else {
                 ("span_pitch", "Pitch, mm", &mut state.span_pitch)
             };
+            let count = state.span_count.clone();
             render(
                 sink,
                 [
@@ -654,8 +683,19 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
                 ],
             );
+            // a count typed is built: the gap gives way where it is too wide for it
+            if state.span_count != count {
+                state.fit_spans();
+            }
+            if let Some(why) = state.spans_problem().or_else(|| state.spans_short()) {
+                render(sink, [Field::warning("spans_why", &why)]);
+            }
             if state.staggered_shown() {
+                let staggered = state.staggered;
                 render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
+                if state.staggered != staggered {
+                    state.fit_spans();
+                }
             }
             section_rows(sink, state);
         } else {
@@ -1127,7 +1167,8 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     // how it looks and how it is made, last (the symbol has a window of its own)
     look::show(host, state);
     look::process(host, state);
-    look::symbol(host, state, &mut event);
+    look::bead(host, state);
+    look::symbol(host, state);
     // a box asked for that this pass did not show is not waited for
     state.focus_dimension = None;
     event

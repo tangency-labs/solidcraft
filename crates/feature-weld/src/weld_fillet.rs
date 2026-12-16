@@ -861,8 +861,9 @@ pub(crate) fn row_spans(row: &Row, length: f64, joint: usize, notices: &mut Vec<
         })
         .collect();
     lengths.sort_by(|x, y| x.0.total_cmp(&y.0));
-    // a length ending within a hair of the joint's end ends there
-    let slack = length * 1e-9;
+    // a length ending within a hair of the joint's end ends there (the panel writes lengths to a
+    // millionth of a millimetre)
+    let slack = (length * 1e-9).max(1e-5_f64.min(length * 1e-3));
     let stop = row.reach.map_or(length, |r| r.min(length));
     let mut laid: Vec<Laid> = Vec::new();
     let mut cut = false;
@@ -873,7 +874,7 @@ pub(crate) fn row_spans(row: &Row, length: f64, joint: usize, notices: &mut Vec<
         }
         let to = to.min(row.reach.unwrap_or(f64::INFINITY));
         cut |= to > length + slack && !own.skip;
-        let span = [from / length, to.min(length) / length];
+        let span = [from / length, if to >= length - slack { 1.0 } else { to / length }];
         // built lengths set on their own that overlap the one before are built with it
         if !own.skip
             && let Some(last) = laid.iter_mut().rev().find(|l| !l.skip)

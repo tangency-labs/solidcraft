@@ -153,9 +153,63 @@ fn take<T>(slot: &Slot<T>) -> Option<T> {
 #[derive(Clone, Default)]
 pub(crate) struct Preview(Arc<Mutex<PreviewBeads>>);
 
+/// How the previewed beads look: the colour chosen for them (W68; none: ghost white) and their
+/// process's texture (W73), with the colour of their own again, which the texture tints.
+type Style = (Option<[u8; 3]>, Option<(solidcraft_engine::doc::weld_process::Look, Option<[u8; 3]>)>);
+
+fn style_of(p: &WeldPanelState) -> Style {
+    let colour = crate::weld_panel::symbol::bead_colour(p).unwrap_or(None).or(p.standard_bead);
+    let kind = p.weld_type.info().label.strip_prefix("ui.weld.type.").unwrap_or_default();
+    let look = (!p.plain_texture).then(|| solidcraft_engine::doc::weld_process::look_for(kind, &p.process)).flatten();
+    (colour, look.map(|look| (look, colour)))
+}
+
+/// `bead` in the colour a preview in `style` has.
+fn preview_coloured(bead: Body, style: &Style) -> Body {
+    bead.with_color(Some(style.0.map_or(PREVIEW_WHITE, |c| c.map(|v| f32::from(v) / 255.0))))
+}
+
+/// Give the beads already previewed the look the panel has now: no weld is built again for it.
+fn restyle(state: &mut WeldDialog) {
+    let style = style_of(&state.panel);
+    if let Ok(mut held) = state.preview.0.lock()
+        && held.style != style
+    {
+        for bead in &mut held.beads {
+            bead.body = preview_coloured(bead.body.clone(), &style);
+        }
+        held.style = style;
+        held.generation = held.generation.wrapping_add(1);
+        held.shown = None;
+    }
+}
+
+/// The texture of the open Weld panel's preview bead `name`, and the colour of its own it has; none for any other body.
+pub(crate) fn preview_look(app: &SolveApp, name: &str) -> Option<(solidcraft_engine::doc::weld_process::Look, Option<[u8; 3]>)> {
+    if !name.contains(" preview ") {
+        return None;
+    }
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
+    state.preview.0.lock().ok()?.style.1
+}
+
+/// The path the texture of the open Weld panel's preview bead `name` runs along
+/// ([`solidcraft_engine::Session::weld_course`]).
+pub(crate) fn preview_course(app: &SolveApp, name: &str) -> Option<Arc<solidcraft_engine::weld_beads::Course>> {
+    if !name.contains(" preview ") {
+        return None;
+    }
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
+    state.preview.0.lock().ok()?.course.clone()
+}
+
 #[derive(Default)]
 struct PreviewBeads {
     beads: Vec<ModelBody>,
+    /// How they look.
+    style: Style,
+    /// The path their texture runs along, for a seam's several bodies.
+    course: Option<Arc<solidcraft_engine::weld_beads::Course>>,
     /// The ghost corners (pg2 W2): the bead a click on each corner would give there, drawn see
     /// through with its edges dashed, and those edges.
     ghosts: Vec<(ModelBody, Vec<Vec<[f64; 3]>>)>,
@@ -236,7 +290,8 @@ pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
     name.contains(" preview ") && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
 }
 
-/// `world` with the bead the open Weld panel would place, if it has one.
+/// `world` with the bead the open Weld panel would place, if it has one, in the place of the beads
+/// the weld it edits has now.
 pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelState> {
     let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return world };
     let Ok(mut held) = state.preview.0.lock() else { return world };
@@ -250,6 +305,10 @@ pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelS
         return shown.clone();
     }
     let mut st = (*world).clone();
+    if let Some(id) = state.editing {
+        let placed = app.session.weld_bead_names(&[id]);
+        st.bodies.retain(|b| !placed.contains(&b.name));
+    }
     st.bodies.extend(held.beads.iter().cloned());
     st.bodies.extend(held.ghosts.iter().map(|(ghost, _)| ghost.clone()));
     let shown = Arc::new(st);
@@ -387,7 +446,7 @@ fn tell_key(items: &[Sel]) -> String {
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
 fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_beads::WeldPreview, String>) {
-    let beads = match built {
+    let (beads, course) = match built {
         Ok(built) => {
             state.why = None;
             state.notes = built.notes;
@@ -396,32 +455,37 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
             state.panel.preview_corners = built.corners;
-            built.beads
+            (built.beads, built.course)
         }
         Err(why) => {
             state.why = Some(why);
             state.notes.clear();
-            state.panel.path_length = None;
+            // (the path's length is kept: how many lengths fit is worked out from it, and with
+            // none no other number typed could be tried)
             state.panel.path_run = None;
             state.panel.path_course.clear();
             state.panel.section_runs.clear();
             state.panel.preview_corners.clear();
-            Vec::new()
+            (Vec::new(), None)
         }
     };
-    show_beads(state, beads);
+    show_beads(state, beads, course);
 }
 
-/// `beads` as the preview drawn in the view, ghost white.
-fn show_beads(state: &WeldDialog, beads: Vec<Body>) {
+/// `beads` as the preview drawn in the view, in the look the panel has ([`style_of`]), their
+/// texture along `course` for a seam's several bodies.
+fn show_beads(state: &WeldDialog, beads: Vec<Body>, course: Option<Arc<solidcraft_engine::weld_beads::Course>>) {
+    let style = style_of(&state.panel);
     if let Ok(mut held) = state.preview.0.lock() {
         // the ghosts were of the corners before: those of these come with their own build
         held.ghosts.clear();
         held.beads = beads
             .into_iter()
             .enumerate()
-            .map(|(k, bead)| ModelBody::new(format!("{} preview {}", state.panel.number, k + 1), bead.with_color(Some(PREVIEW_WHITE)), 0))
+            .map(|(k, bead)| ModelBody::new(format!("{} preview {}", state.panel.number, k + 1), preview_coloured(bead, &style), 0))
             .collect();
+        held.style = style;
+        held.course = course;
         held.generation = held.generation.wrapping_add(1);
         held.shown = None;
     }
@@ -446,6 +510,11 @@ fn read_closed(state: &mut WeldDialog, closed: bool) {
 fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let items: Vec<Sel> = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     let Kind::Weld(state) = &mut d.kind else { return false };
+    state.panel.standard_bead = app.preferences.weld_bead_colour;
+    // what it says stands under its boxes: the bead stays as last drawn until they are right
+    if state.panel.spans_problem().is_some() {
+        return false;
+    }
     if state.editing.is_some() {
         state.type_chosen = true;
     }
@@ -529,10 +598,14 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 fields.remove("groove");
             }
             fields.remove("symbol");
+            // (nor its colour or texture: the beads previewed take those as they are)
+            fields.remove("bead_colour");
+            fields.remove("plain_texture");
         }
         asked.to_string()
     };
     let Kind::Weld(state) = &mut d.kind else { return false };
+    restyle(state);
     // one preview is worked out at a time: a newer one starts when the one running is done
     let waiting = key != state.previewed && state.jobs.build.is_some();
     if key != state.previewed && state.jobs.build.is_none() {
@@ -569,7 +642,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Err(why) => show_preview(state, Err(why)),
         }
     }
-    let quick =state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    let quick = state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
     if let Some((key, quick)) = quick {
         state.jobs.stand_in = None;
         // only while the exact build it stands in for still runs
@@ -577,7 +650,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             && state.jobs.build.as_ref().is_some_and(|(building, _)| *building == key)
             && let Some(beads) = quick
         {
-            show_beads(state, beads);
+            show_beads(state, beads, None);
         }
     }
     // (read before the result: a thread that has ended leaves its slot to this panel alone)
@@ -950,7 +1023,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     // past serde_json's macro recursion limit for one json!: the rest is added key by key
     if let Some(object) = result.as_object_mut() {
         // a colour still being typed does not stop the preview: Done refuses it
-        object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or(p.symbol_look)));
+        object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or_else(|_| p.symbol_look.clone())));
         object.insert("reference_plane".into(), json!("sketch"));
         object.insert("different_halves".into(), json!(p.different_halves));
         object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
@@ -964,6 +1037,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         (!text.is_empty()).then(|| text.to_owned())
     }
     if let Some(object) = result.as_object_mut() {
+        // the beads' look; a colour still being typed does not stop the preview: Done refuses it
+        object.insert("bead_colour".into(), json!(crate::weld_panel::symbol::bead_colour(p).unwrap_or(None)));
+        object.insert("plain_texture".into(), json!(p.plain_texture));
         for (key, text) in [("position", &p.position), ("quality", &p.quality), ("wps", &p.wps), ("tail_text", &p.tail_text), ("filler", &p.filler)] {
             if let Some(text) = line(text) {
                 object.insert(key.into(), json!(text));
@@ -1233,6 +1309,8 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
     if let Some(d) = opened_on(app, id) {
         app.dialog = Some(d);
+        // the click that opened it selected the weld, which would stay lit after Done or Cancel
+        crate::browser::let_go_of_welds(app);
     }
 }
 
@@ -1259,9 +1337,11 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.spots_grouped = s.spots_grouped;
-    let look = s.symbol_look.unwrap_or_default();
+    let look = s.symbol_look.clone().unwrap_or_default();
     p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
     p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
+    p.bead_colour = s.bead_colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
+    p.plain_texture = s.plain_texture;
     // the other side's own weld, in a panel of its own
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();
@@ -1315,8 +1395,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // intermittent lengths as saved: count, length and pitch (6b)
     p.spans = s.spans.is_some();
     if let Some(r) = &s.spans {
-        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), r.length_mm.to_string(), r.pitch_mm.to_string(), 0);
-        p.span_gap = (r.pitch_mm - r.length_mm).to_string();
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), r.length_mm.to_string(), r.pitch_mm.to_string(), 1);
+        p.respaced();
     }
     p.staggered = s.staggered;
     state.editing = Some(id);
@@ -1613,6 +1693,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             let result = request(d).and_then(|p| {
                 if let Kind::Weld(state) = &d.kind {
                     crate::weld_panel::symbol::look(&state.panel)?;
+                    crate::weld_panel::symbol::bead_colour(&state.panel)?;
                 }
                 app.run("weld.create", p)
             });
@@ -1653,17 +1734,6 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
-        // W79: the panel's symbol look as the design's default, one undo step of its own
-        WeldPanelEvent::SymbolLookDefault => {
-            let look = match &d.kind {
-                Kind::Weld(state) => crate::weld_panel::symbol::look(&state.panel),
-                _ => return true,
-            };
-            match look.and_then(|look| app.run("weld.symbol.look", json!({ "look": look }))) {
-                Ok(_) => d.error = None,
-                Err(error) => d.refuse(app, error),
-            }
-        }
         // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
         // made yet has none to reset)
         WeldPanelEvent::SymbolPlaceReset => {

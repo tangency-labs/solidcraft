@@ -53,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
     CommandSpec::new("weld.symbol.look", "Weld Symbol Look", crate::checked!("weld.symbol.look", symbol_look))
         .icon("weld").contract(&SYMBOL_LOOK).output(output_schema_for::<WeldSymbolLooked>)
-        .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace, font_size?: screen points 4..72, scales the whole symbol}, replacing the look there; left out or {}: back to the default → id?, look?"),
+        .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace|{named: an installed font's family name}, font_size?: screen points 4..72, scales the whole symbol}, replacing the look there; left out or {}: back to the default → id?, look?"),
 ];
 /// What a symbol drawing saves with a weld.
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
@@ -577,10 +577,10 @@ fn symbol_look(s: &mut Session, p: &Value) -> Result<Value> {
         Some(id) => {
             let index = s.doc.welds.iter().position(|w| w.id == id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
             if s.doc.welds[index].settings.symbol_look != look {
-                s.doc_mut().welds[index].settings.symbol_look = look;
+                s.doc_mut().welds[index].settings.symbol_look = look.clone();
             }
         }
-        None if s.doc.weld_symbol_look != look => s.doc_mut().weld_symbol_look = look,
+        None if s.doc.weld_symbol_look != look => s.doc_mut().weld_symbol_look = look.clone(),
         None => {}
     }
     serde_json::to_value(WeldSymbolLooked { id: params.id, look, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))

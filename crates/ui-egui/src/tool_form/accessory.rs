@@ -258,6 +258,23 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .backing_on_hover_text(&item.tip);
             });
         }
+        Accessory::ColourGrid { items, chosen, own, own_selected, own_tip } => {
+            kit::centred_swatch_grid(ui, items.len() + 1, |ui, place| {
+                let Some(item) = items.get(place) else {
+                    kit::color_field_swatch(ui, own, own_selected, own_tip);
+                    return;
+                };
+                let [r, g, b, a] = item.rgba;
+                let color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                let response = kit::color_swatch(ui, ui.make_persistent_id(&item.key), color, item.selected, &item.tip, item.key.clone());
+                if let Some(target) = &item.target {
+                    crate::scenario::publish_target(target, response.rect);
+                }
+                if response.clicked() {
+                    *chosen = Some(item.key.clone());
+                }
+            });
+        }
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),

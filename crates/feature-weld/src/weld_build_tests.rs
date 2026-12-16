@@ -1277,6 +1277,38 @@ fn a_fusion_seam_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fusion seam");
 }
 
+/// An ultrasonic seam (41) is the resistance seam's shape, a friction stir one (43) the beam's; a
+/// projection weld (23) is spots, never a seam.
+#[test]
+fn a_seam_made_by_41_or_43_builds_and_one_by_23_does_not() {
+    let volumes = |process| -> Vec<f64> {
+        let built = on_sheets("seam", process, &[("w", 3.0)], "line", &SEAM, false);
+        built.iter().map(|b| b.volume_at(1e-9).unwrap()).collect()
+    };
+    assert_eq!(volumes(Some("41")), volumes(None));
+    assert_eq!(volumes(Some("43")), volumes(Some("52")));
+    let [lower, upper] = sheets(false);
+    let picks = SEAM.iter().map(|&p| face("upper", face_at(&upper, UP, p), p)).collect();
+    let s = saved("seam", &[("w", 3.0)], vec![("line", picks)], |s| s.process = Some("23".into()));
+    let refused = build_weld(&s, &[("lower", &lower), ("upper", &upper)]);
+    assert!(matches!(refused, Err(WeldBuildRefusal::NotBuiltYet(_))));
+}
+
+/// A stake weld's symbol stands on the skin over the web's middle, mid-run, however far beside it
+/// the skin was clicked.
+#[test]
+fn a_stake_weld_s_symbol_stands_over_its_web_mid_run() {
+    let (skin, web) = (sheet(0.0, 1.0), block([-0.6, -15.0, -10.0], [0.6, 15.0, 0.0]));
+    let click = [0.4, -12.0, 1.0];
+    let s = saved("seam", &[("w", 2.4)], vec![("line", vec![face("skin", face_at(&skin, UP, click), click)])], |s| {
+        s.process = Some("52".into());
+    });
+    let tie = crate::weld_symbol_place::weld_tie(&s, &[("skin", &skin), ("web", &web)]).unwrap().unwrap();
+    let (at, want) = (tie.at(0.5), [0.0, 0.0, 1.0]);
+    assert!((0..3).all(|k| (at[k] - want[k]).abs() < 1e-6), "{at:?}");
+    assert_eq!(tie.side, UP);
+}
+
 #[test]
 fn a_stake_weld_builds_from_its_record() {
     let build = |there: bool| {
@@ -2400,7 +2432,8 @@ fn an_intermittent_fillet_all_around_is_laid_over_the_corners() {
     // start on the foot, built again the record keeps it; a start saved half way along the web's
     // x = 4 side lays the first length from there
     let parts = [("web", &web), ("base", &base)];
-    let mut here = WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
+    let mut here =
+        WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
     super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
     let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
     assert!(matches!(start.as_slice(), [one] if one.face.is_some_and(|p| (p[2] - 8.0).abs() < 1e-6)), "on the foot: {start:?}");
@@ -2874,6 +2907,27 @@ fn a_seam_weld_s_from_to_shortens_its_path_from_its_first_click() {
     assert!(near2(got, [whole[0] + 5.0, whole[1] - 5.0]), "{got:?} of {whole:?}");
 }
 
+/// A seam's intermittent lengths are each a seam of its own, both its ends as a whole seam's: not
+/// one seam cut up, whose lengths had a cut face where the next one should have had its round end.
+#[test]
+fn a_seam_s_intermittent_lengths_have_both_their_ends() {
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [120.0, 40.0, 1.5]), block([0.0, 0.0, 1.5], [120.0, 40.0, 3.0]));
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let seam = |from: f64, to: f64, spans: Option<WeldSpans>| {
+        let picks = [from, to].map(|x| face("upper", face_at(&upper, UP, [x, 20.0, 3.0]), [x, 20.0, 3.0]));
+        let s = saved("seam", &[("w", 6.0)], vec![("line", picks.to_vec())], |s| {
+            s.process = Some("141".into());
+            s.spans = spans;
+        });
+        build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}")).bodies
+    };
+    let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let one = seam(10.0, 20.0, None);
+    let row = seam(10.0, 110.0, Some(WeldSpans { count: 3, length_mm: 10.0, pitch_mm: 40.0 }));
+    assert_eq!(row.len(), 3 * one.len());
+    assert!((volume(&row) - 3.0 * volume(&one)).abs() < 1e-6 * volume(&row), "{} of {}", volume(&row), volume(&one));
+}
+
 #[test]
 fn passes_asked_on_a_weld_that_shows_none_are_a_notice() {
     let [lower, upper] = sheets(false);
@@ -3169,7 +3223,8 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
                 let x = if shape == "uu" { 0.0 } else { 1.0 };
                 let round = |y: f64| solidcraft_kernel::cylinder([x, y, -1.0].into(), [0.0, 0.0, 1.0].into(), 4.0, 62.0).unwrap();
                 let walls = |y0: f64, y1: f64| block([if shape == "uu" { -4.0 } else { 1.0 }, y0, -1.0], [x + 4.0, y1, 61.0]);
-                let thick = |side: f64| if side < 0.0 { block([-41.0, -20.0, 0.0], [-1.0, 0.0, 60.0]) } else { block([1.0, -20.0, 0.0], [41.0, 0.0, 60.0]) };
+                let thick =
+                    |side: f64| if side < 0.0 { block([-41.0, -20.0, 0.0], [-1.0, 0.0, 60.0]) } else { block([1.0, -20.0, 0.0], [41.0, 0.0, 60.0]) };
                 let both_faces = |p: Body| cut(cut(cut(cut(p, &round(-4.0)), &walls(-4.0, 1.0)), &round(-16.0)), &walls(-21.0, -16.0));
                 if shape == "uu" { (both_faces(thick(-1.0)), both_faces(thick(1.0))) } else { (thick(-1.0), both_faces(thick(1.0))) }
             }
@@ -3523,7 +3578,8 @@ fn a_plate_with_several_holes_takes_the_hole_nearest_the_click() {
     let got = filled(vec![face("top", wall.face, wall.point)]);
     assert!((got - 15.0).abs() < 1e-6, "the wall of the hole at 15: the hole at {got}");
     // the plate's face with no point picked on it does not say which hole
-    let bare = WeldPick { point: None, edge: None, face: None, body: Some("top".into()), index: Some(up), name: None, from_edges: None, source: None };
+    let bare =
+        WeldPick { point: None, edge: None, face: None, body: Some("top".into()), index: Some(up), name: None, from_edges: None, source: None };
     let got = plugged(&parts, vec![bare]);
     assert!(matches!(got, Err(WeldBuildRefusal::Picks(_))), "{got:?}");
 }
@@ -3626,7 +3682,8 @@ fn weld_timing_probe() {
         cases.push(("fillet T, two parts, one click on the web's foot edge, a3", s, vec![("web", web), ("base", base)]));
     }
     cases.extend(risky("fillet in one part's inside corner, 40 mm, a3", &|| {
-        let one = solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
+        let one =
+            solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
         let edge = edge_pick("part", 0, [4.0, 0.0, 8.0]);
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         (s, vec![("part", one)])
