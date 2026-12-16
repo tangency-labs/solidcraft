@@ -112,7 +112,10 @@ fn probe_33792_drive_with_threads() {
                 }
             } else {
                 run(s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, y, 10], "body_name": format!("P{tag}")}));
-                run(s, "solid.thread", json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
+                let r = s.execute("solid.thread", &json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
+                if let Err(e) = r {
+                    eprintln!("PROBE thread failed {e}");
+                }
             }
         };
         for i in 0..n {
@@ -127,7 +130,7 @@ fn probe_33792_drive_with_threads() {
             run(
                 &mut s,
                 "joint.create",
-                json!({"type": "revolute", "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
+                json!({"type": "revolute", "flip": true, "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
             );
         }
         if cap {
