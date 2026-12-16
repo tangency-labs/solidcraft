@@ -612,6 +612,15 @@ constraint in one undo step. Both constraints can be selected and deleted indepe
 either keeps the point. After a fillet or chamfer, its Midpoint constraint refers to the original
 full side, retained as construction geometry, just like a manually constrained midpoint.
 
+Before starting a tool, select two or more points to align them together. To select a line's
+midpoint, hover over its middle until **MID** appears, then click. Shift-click to add more
+midpoints or ordinary points. Choose **Horizontal Constraint** or **Vertical Constraint** from
+the right-click menu. Every selected point shares the same height or the same x coordinate.
+For N independent points, each direction removes N−1 degrees of freedom in one undo step.
+Applying both directions places all the points together while keeping them distinct.
+Midpoints stay attached to their edges. A conflicting or refused redundant relation cancels
+the whole operation.
+
 **Horizontal** and **Vertical**, in the Constrain drop-down, take the same picks but always go the
 way they say, whichever way the line or the points run now; a line running the other way is turned
 keeping its length. While either is on, a thin dashed guide runs along its direction through the
@@ -624,7 +633,9 @@ Scripts use the same command, with a midpoint reference in the `points` array:
 {"command":"sketch.constraint.horizontal_vertical","params":{"points":[{"midpoint":"l1"},"c1.center"],"mode":"vertical"}}
 ```
 
-`mode` can be `horizontal` or `vertical`; omitting it chooses from the current positions.
+`points` accepts 2 to 200 distinct references. Each point after the first is aligned with the first.
+`mode` can be `horizontal` or `vertical`; omitting it chooses from the first two points' current
+positions and uses that direction for the whole list.
 
 The solver is SolidCraft's own (damped Gauss–Newton with degree-of-freedom analysis). Constraints:
 coincident, horizontal/vertical, parallel, perpendicular, tangent, equal, concentric, collinear,
@@ -731,8 +742,8 @@ distinct straight lines. Two lines join their closest pair of endpoints; the fir
 picked line stays in place when the existing constraints allow it. Pick endpoints
 explicitly when you want to connect a different pair.
 
-Horizontal/Vertical also applies immediately to one selected line or two distinct selected
-points. Shift-click to add the second point before choosing the constraint.
+Horizontal/Vertical also applies immediately to one selected line or two or more distinct
+selected points. Shift-click to add the remaining points before choosing the constraint.
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.

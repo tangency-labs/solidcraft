@@ -72,8 +72,8 @@ pub(crate) fn holds_body(session: &solidcraft_engine::Session, body: &str) -> bo
     })
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub(crate) fn alignment_points(selection: &[Sel]) -> Option<[serde_json::Value; 2]> {
+/// Distinct point intents for the alignment command, without creating sketch points.
+pub(crate) fn alignment_points(selection: &[Sel]) -> Option<Vec<serde_json::Value>> {
     solidcraft_engine::sketch_selection::alignment_points(selection)
 }
 

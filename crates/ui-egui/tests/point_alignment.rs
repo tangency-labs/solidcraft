@@ -1,4 +1,4 @@
-//! Horizontal/Vertical accepts either one line or two distinct sketch points.
+//! Horizontal/Vertical accepts either one line or two or more distinct sketch points.
 
 use crate::raster;
 
@@ -502,7 +502,7 @@ fn context_menu_explicitly_aligns_two_points_and_removes_one_freedom() {
 }
 
 #[test]
-fn context_menu_alignment_requires_exactly_two_points_and_preserves_conflicts() {
+fn context_menu_alignment_requires_points_only_and_preserves_conflicts() {
     use solidcraft_engine::Sel;
     use solidcraft_ui_egui::context_menu::{self, Target};
     let mut h = Harness::new();
@@ -734,6 +734,160 @@ fn selected_midpoints_can_take_both_axes_and_reuse_the_same_helpers() {
 }
 
 #[test]
+fn selected_multiple_midpoints_align_both_axes_in_single_undo_steps() {
+    use solidcraft_engine::Sel;
+    use solidcraft_ui_egui::{
+        context_menu::{self, Target},
+        viewport::Hit,
+    };
+    let edges = [[[10, 10], [50, 20]], [[25, 35], [65, 55]], [[60, 65], [100, 85]], [[105, 95], [145, 115]]];
+    let midpoints = [[30, 15], [45, 45], [80, 75], [125, 105]];
+    for count in [3, 4] {
+        for horizontal_first in [true, false] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            for edge in edges.iter().take(count) {
+                h.app.run("sketch.line", json!({"points":edge,"infer":false,"connect":false})).unwrap();
+            }
+            h.app.run("sketch.constraint.fix", json!({"entity":"l1"})).unwrap();
+            h.call("ui.view", json!({"view":"top"}));
+            h.app.fit_view();
+            h.frames(3);
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            for (i, point) in midpoints.iter().take(count).enumerate() {
+                h.step(&json!({"move":{"sketch":point}})).unwrap();
+                assert!(matches!(h.app.viewport.hover, Some(Hit::SketchMidpoint { .. })));
+                h.step(&json!({"click":{"sketch":point},"shift":i > 0})).unwrap();
+            }
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.len(), count);
+            assert!(selected.iter().all(|s| matches!(s, Sel::SketchMidpoint { .. })));
+            assert_eq!(h.app.session.doc.to_json(), before, "picking virtual MID does not create points");
+            assert_eq!(h.app.session.undo.len(), undo);
+            let dof = h.app.session.model.state().sketches[0].report.dof;
+            let mut after_first = String::new();
+            for (axis, horizontal) in [horizontal_first, !horizontal_first].into_iter().enumerate() {
+                let menu = if horizontal { "ui.horizontalConstraint" } else { "ui.verticalConstraint" };
+                if axis == 0 {
+                    h.step(&json!({"click":{"sketch":midpoints[count - 1]},"button":"right"})).unwrap();
+                } else {
+                    context_menu::open_for(&mut h.app, egui::pos2(600.0, 400.0), Target::Viewport);
+                }
+                context_menu::pick(&mut h.app, menu).unwrap();
+                assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+                assert_eq!(h.app.session.selection, selected, "all MID selections remain for the second axis");
+                let ss = &h.app.session.model.state().sketches[0];
+                let first = line_midpoint(&ss.sketch, "l1");
+                for i in 2..=count {
+                    let point = line_midpoint(&ss.sketch, &format!("l{i}"));
+                    assert!((if horizontal { first.y - point.y } else { first.x - point.x }).abs() < 1e-6);
+                }
+                assert_eq!(ss.report.dof, dof - (axis + 1) * (count - 1));
+                assert_eq!(ss.sketch.points.len(), 1 + count * 3, "one helper per selected edge, reused for both axes");
+                let helpers: std::collections::BTreeSet<_> = ss
+                    .sketch
+                    .constraints
+                    .iter()
+                    .filter_map(|c| if let ConstraintKind::Midpoint { p, .. } = c.kind { Some(p) } else { None })
+                    .collect();
+                assert_eq!(helpers.len(), count, "coincident positions retain distinct point identities");
+                assert_eq!(h.app.session.undo.len(), undo + axis + 1);
+                if axis == 0 {
+                    after_first = h.app.session.doc.to_json();
+                }
+            }
+            let after = h.app.session.doc.to_json();
+            let sk = &h.app.session.model.state().sketches[0].sketch;
+            for i in 2..=count {
+                assert!(line_midpoint(sk, "l1").dist(line_midpoint(sk, &format!("l{i}"))) < 1e-6);
+            }
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), after_first);
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before);
+            h.app.run("edit.redo", json!({})).unwrap();
+            h.app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), after);
+        }
+    }
+}
+
+#[test]
+fn context_menu_aligns_multiple_ordinary_and_mixed_points() {
+    use solidcraft_engine::Sel;
+    use solidcraft_ui_egui::context_menu::{self, Target};
+    for mixed in [false, true] {
+        for horizontal in [true, false] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            for (id, point) in [("a", [10, 10]), ("b", [35, 25]), ("c", [70, 50])] {
+                h.app.run("sketch.point", json!({"point":point,"id":id,"connect":false})).unwrap();
+            }
+            h.app.run("sketch.line", json!({"points":[[20,40],[60,60]],"infer":false,"connect":false})).unwrap();
+            h.app.session.selection = ["a", "b", "c"].into_iter().map(|id| Sel::SketchPoint { id: id.into() }).collect();
+            if mixed {
+                h.app.session.selection.push(Sel::SketchMidpoint { id: "l1".into() });
+            }
+            let selected = h.app.session.selection.clone();
+            let count = selected.len();
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            let dof = h.app.session.model.state().sketches[0].report.dof;
+            let id = if horizontal { "ui.horizontalConstraint" } else { "ui.verticalConstraint" };
+            let item = context_menu::items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == id).unwrap();
+            assert_eq!(item.params.as_ref().unwrap()["points"].as_array().unwrap().len(), count);
+            context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+            let ss = &h.app.session.model.state().sketches[0];
+            let mut points: Vec<_> = ["a", "b", "c"].iter().map(|id| ss.sketch.point(ss.sketch.resolve_point(id).unwrap()).unwrap()).collect();
+            if mixed {
+                points.push(line_midpoint(&ss.sketch, "l1"));
+                assert_eq!(h.app.session.selection, selected);
+            }
+            for p in &points[1..] {
+                assert!((if horizontal { p.y - points[0].y } else { p.x - points[0].x }).abs() < 1e-6);
+            }
+            assert_eq!(ss.report.dof, dof - count + 1);
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            let after = h.app.session.doc.to_json();
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before);
+            h.app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), after);
+        }
+    }
+}
+
+#[test]
+fn horizontal_and_vertical_tools_consume_multiple_preselected_points() {
+    use solidcraft_engine::Sel;
+    for (tool, horizontal) in
+        [("sketch.constraint.horizontal_vertical", true), ("sketch.constraint.horizontal", true), ("sketch.constraint.vertical", false)]
+    {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        for (id, point) in [("a", [10, 10]), ("b", [35, 15]), ("c", [60, 70])] {
+            h.app.run("sketch.point", json!({"point":point,"id":id,"connect":false})).unwrap();
+        }
+        h.app.session.selection = ["a", "b", "c"].into_iter().map(|id| Sel::SketchPoint { id: id.into() }).collect();
+        let undo = h.app.session.undo.len();
+        let dof = h.app.session.model.state().sketches[0].report.dof;
+        h.step(&json!({"start":tool})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{tool}: {:?}", h.app.status);
+        assert!(h.app.tool.is_none());
+        let ss = &h.app.session.model.state().sketches[0];
+        let first = ss.sketch.point(ss.sketch.resolve_point("a").unwrap()).unwrap();
+        for id in ["b", "c"] {
+            let point = ss.sketch.point(ss.sketch.resolve_point(id).unwrap()).unwrap();
+            assert!((if horizontal { first.y - point.y } else { first.x - point.x }).abs() < 1e-6, "{tool}");
+        }
+        assert_eq!(ss.report.dof, dof - 2);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+}
+
+#[test]
 fn midpoint_menu_aligns_rectangle_sides_and_refuses_conflicts_atomically() {
     use solidcraft_ui_egui::context_menu;
     for horizontal in [true, false] {
@@ -848,6 +1002,104 @@ fn midpoint_selection_review_images() {
                 std::fs::write(dir.join(format!("{prefix}-both-model.png")), solidcraft_ui_egui::control::view_png(&h.app, 1000, 900).unwrap())
                     .unwrap();
             }
+        }
+    }
+    solidcraft_theme::set_dark(previous);
+}
+
+/// Three idle MID picks, the existing menu, each axis on its own, then both axes. The small
+/// window repeats the same picks and menu; every picture uses the app's actual egui meshes.
+#[test]
+#[ignore = "writes multi-point alignment review images; run explicitly for visual verification"]
+fn multipoint_alignment_review_images() {
+    use solidcraft_engine::Sel;
+    use solidcraft_ui_egui::{
+        context_menu::{self, Target},
+        fonts,
+        viewport::Hit,
+    };
+    fn screenshot(h: &mut Harness, dir: &std::path::Path, name: &str, size: egui::Vec2) {
+        // Start a fresh atlas for each picture, including glyphs first drawn by the pick steps.
+        h.ctx = egui::Context::default();
+        fonts::setup_fonts_for(&h.ctx, "en", "");
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        for _ in 0..8 {
+            raster::paint_at(h, &mut textures, vec![], size);
+        }
+        let output = raster::paint_at(h, &mut textures, vec![], size);
+        let picture = raster::raster(h, &textures, output);
+        assert_eq!([picture.width(), picture.height()], [size.x as u32, size.y as u32]);
+        picture.save(dir.join(name)).unwrap();
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/multipoint-alignment-review");
+    std::fs::create_dir_all(&dir).unwrap();
+    let previous = solidcraft_theme::is_dark();
+    for (size, horizontal, small) in
+        [(egui::vec2(1280.0, 720.0), true, false), (egui::vec2(1280.0, 720.0), false, false), (egui::vec2(960.0, 600.0), true, true)]
+    {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        h.call("ui.resize", json!({"width":size.x,"height":size.y}));
+        h.call("ui.set", json!({"dark":true}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        for edge in [[[10, 10], [50, 20]], [[25, 35], [65, 55]], [[60, 85], [100, 65]]] {
+            h.app.run("sketch.line", json!({"points":edge,"infer":false,"connect":false})).unwrap();
+        }
+        h.app.run("sketch.constraint.fix", json!({"entity":"l1"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.fit_view();
+        h.frames(8);
+        for (i, point) in [[30, 15], [45, 45], [80, 75]].into_iter().enumerate() {
+            h.step(&json!({"move":{"sketch":point}})).unwrap();
+            assert!(matches!(h.app.viewport.hover, Some(Hit::SketchMidpoint { .. })));
+            h.step(&json!({"click":{"sketch":point},"shift":i > 0})).unwrap();
+        }
+        let selected = h.app.session.selection.clone();
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().all(|s| matches!(s, Sel::SketchMidpoint { .. })));
+        let before = h.app.session.doc.to_json();
+        let dof = h.app.session.model.state().sketches[0].report.dof;
+        h.step(&json!({"click":{"sketch":[80,75]},"button":"right"})).unwrap();
+        for id in ["ui.horizontalConstraint", "ui.verticalConstraint"] {
+            let item = context_menu::items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == id).unwrap();
+            assert!(item.enabled);
+            assert_eq!(item.params.as_ref().unwrap()["points"].as_array().unwrap().len(), 3);
+        }
+        if horizontal {
+            screenshot(&mut h, &dir, if small { "menu-960x600.png" } else { "before-menu-1280x720.png" }, size);
+        }
+        context_menu::pick(&mut h.app, if horizontal { "ui.horizontalConstraint" } else { "ui.verticalConstraint" }).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        assert_eq!(h.app.session.selection, selected);
+        let ss = &h.app.session.model.state().sketches[0];
+        let first = line_midpoint(&ss.sketch, "l1");
+        for id in ["l2", "l3"] {
+            let point = line_midpoint(&ss.sketch, id);
+            assert!((if horizontal { point.y - first.y } else { point.x - first.x }).abs() < 1e-6);
+        }
+        assert_eq!(ss.report.dof, dof - 2);
+        if small {
+            continue;
+        }
+        screenshot(&mut h, &dir, if horizontal { "horizontal-1280x720.png" } else { "vertical-1280x720.png" }, size);
+        if horizontal {
+            context_menu::open_for(&mut h.app, egui::pos2(700.0, 400.0), Target::Viewport);
+            context_menu::pick(&mut h.app, "ui.verticalConstraint").unwrap();
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+            let ss = &h.app.session.model.state().sketches[0];
+            let first = line_midpoint(&ss.sketch, "l1");
+            for id in ["l2", "l3"] {
+                assert!(first.dist(line_midpoint(&ss.sketch, id)) < 1e-6);
+            }
+            assert_eq!(ss.report.dof, dof - 4);
+            assert_eq!(ss.sketch.points.len(), 10);
+            assert_eq!(h.app.session.selection, selected);
+            screenshot(&mut h, &dir, "both-1280x720.png", size);
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before);
         }
     }
     solidcraft_theme::set_dark(previous);
