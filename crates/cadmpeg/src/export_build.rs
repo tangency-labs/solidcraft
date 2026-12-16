@@ -850,7 +850,30 @@ impl<'a> Builder<'a> {
                     return Err(format!("{}: its placement is not a finite number", o.name));
                 };
                 let nested = children.get(&o.component).is_some_and(|c| !c.is_empty());
-                let target = if nested && paths.get(&o.component).copied().unwrap_or(0) > 1 {
+                // The base frame: the placement's link sits at the point, its part placed back from
+                // it inside a definition of its own, so nothing moves in the world.
+                let shift = self
+                    .model
+                    .physics
+                    .as_ref()
+                    .and_then(|p| p.base_frame.as_ref())
+                    .filter(|(path, _)| self.physics && *path == placed)
+                    .map(|(_, at)| *at);
+                if shift.is_some() && nested {
+                    self.warnings
+                        .push(format!("{}: `base_frame` moves the frame of a part with no parts inside it: written at its own frame", o.name));
+                }
+                let shift = shift.filter(|_| !nested);
+                let target = if let Some([x, y, z]) = shift {
+                    let name = keys.get(&o.component).and_then(|k| names.get(*k)).cloned().unwrap_or_default();
+                    let wrapper = self.definition(names.len() + wrappers, &name, Vec::new(), false)?;
+                    wrappers += 1;
+                    let back = Transform::affine([[1.0, 0.0, 0.0, -x], [0.0, 1.0, 0.0, -y], [0.0, 0.0, 1.0, -z]])
+                        .ok_or_else(|| format!("{}: its base frame is not a finite point", o.name))?;
+                    self.occurrence(made, definition, &wrapper, back, None)?;
+                    made += 1;
+                    wrapper
+                } else if nested && paths.get(&o.component).copied().unwrap_or(0) > 1 {
                     let name = keys.get(&o.component).and_then(|k| names.get(*k)).cloned().unwrap_or_default();
                     let wrapper = self.definition(names.len() + wrappers, &name, Vec::new(), false)?;
                     wrappers += 1;
@@ -867,6 +890,12 @@ impl<'a> Builder<'a> {
                     Some(component) if self.component_names && paths.get(&o.component).copied().unwrap_or(0) == 1 => Some(component.clone()),
                     _ => clean(&o.name),
                 };
+                let placement = match shift {
+                    Some([x, y, z]) => placement
+                        .compose(Transform::affine([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]]).unwrap_or_else(Transform::identity))
+                        .map_err(|e| format!("{}: {e:?}", o.name))?,
+                    None => placement,
+                };
                 let id = self.occurrence(made, &target, &owner, placement, name)?;
                 made += 1;
                 if structure.hidden_placements.contains(&placed)
@@ -877,7 +906,12 @@ impl<'a> Builder<'a> {
                 // The occurrences along the path, outermost first, and where the path puts its part.
                 let mut ids = placed_ids.get(&path).map(|(ids, _)| ids.clone()).unwrap_or_default();
                 ids.push(id);
-                let at = solidcraft_doc::mat_mul(&world, &o.transform);
+                let mut at = solidcraft_doc::mat_mul(&world, &o.transform);
+                if let Some([x, y, z]) = shift {
+                    let mut t = solidcraft_doc::IDENTITY;
+                    t[3] = [x, y, z, 1.0];
+                    at = solidcraft_doc::mat_mul(&at, &t);
+                }
                 placed_ids.insert(placed.clone(), (ids, at));
                 stack.push((o.component, placed, target, at));
             }

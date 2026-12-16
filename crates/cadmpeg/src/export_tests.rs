@@ -302,7 +302,7 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     structure.walked.insert(vec![second_frame_at]);
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
@@ -639,7 +639,7 @@ fn a_grounded_part_is_fixed_where_it_is_placed() {
     }
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();

@@ -625,6 +625,10 @@ pub struct ExportJoint {
 pub struct ExportPhysics {
     pub joints: Vec<ExportJoint>,
     pub links: Vec<solidcraft_doc::joints::MotionLink>,
+    /// A placement (its path) whose link frame is moved to a point of its component's frame (mm):
+    /// its meshes, mass and joint frames are written about that point, its axes kept, so nothing
+    /// moves in the world.
+    pub base_frame: Option<(Vec<u64>, [f64; 3])>,
 }
 
 /// A design as [`export`] takes it.

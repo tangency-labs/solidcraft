@@ -5088,13 +5088,15 @@ fn physics_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 #[derive(Clone, Default)]
 struct UsdChoices {
     simulation: solidcraft_io::Simulation,
+    /// The named joint origin the link of its part is written about.
+    base_frame: Option<String>,
     root_name: Option<String>,
     component_names: bool,
 }
 
-fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<UsdChoices> {
+fn usd_choices(s: &Session, p: &Value, cmd: &str, format: Format, physics: bool) -> Result<UsdChoices> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let physics_keys = ["floating_base", "physics_scene", "couplings", "follower_margin", "self_collision"];
+    let physics_keys = ["floating_base", "physics_scene", "couplings", "base_frame", "follower_margin", "self_collision"];
     for key in physics_keys.iter().chain(&["link_names"]) {
         if given(key) && format != Format::Usd {
             return Err(bad(cmd, format!("`{key}` is for OpenUSD")));
@@ -5143,7 +5145,27 @@ fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<Us
         Some(Value::String(n)) if !n.trim().is_empty() => Some(n.trim().to_string()),
         Some(_) => return Err(bad(cmd, "`name` must be text")),
     };
-    Ok(UsdChoices { simulation, root_name, component_names })
+    // A named joint origin on a part placed in the design itself, whose point the part's link is
+    // written about.
+    let base_frame = match p.get("base_frame") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let origin = s
+                .doc
+                .assembly
+                .origins
+                .iter()
+                .find(|o| o.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| bad(cmd, format!("`base_frame`: no joint origin is named `{name}`")))?;
+            let placed = s.doc.occurrences.iter().find(|o| o.id == origin.origin.occurrence);
+            if !placed.is_some_and(|o| o.parent == 0) {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` is not on a part placed in the design itself")));
+            }
+            Some(origin.name.clone())
+        }
+        Some(_) => return Err(bad(cmd, "`base_frame` must name a joint origin")),
+    };
+    Ok(UsdChoices { simulation, base_frame, root_name, component_names })
 }
 
 /// `render_setup` as `file.export` reads it: the saved render setup whose image textures an
@@ -5483,7 +5505,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let exact_brep = usd_flag("exact_brep")?;
-    let usd = usd_choices(p, cmd, format, physics)?;
+    let usd = usd_choices(s, p, cmd, format, physics)?;
     // STEP and IGES: SolidCraft's own writer unless `writer: cadmpeg` asks for cadmpeg's.
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
@@ -6174,6 +6196,7 @@ fn export_cadmpeg(
         simulation: usd.simulation,
         root_name: usd.root_name,
         component_names: usd.component_names,
+        base_frame: usd.base_frame,
     };
     let (bytes, written) =
         solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;

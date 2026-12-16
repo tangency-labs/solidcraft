@@ -612,6 +612,9 @@ pub struct CadmpegOptions {
     pub root_name: Option<String>,
     /// OpenUSD: each placement of a component placed once is named after the component.
     pub component_names: bool,
+    /// OpenUSD physics: the named joint origin whose point the link of its placement is written
+    /// about (`base_frame`).
+    pub base_frame: Option<String>,
 }
 
 pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};

@@ -1050,6 +1050,59 @@ fn physics_writes_a_materials_contact_as_a_physics_material() {
     assert!(!std::fs::read_to_string(&path).unwrap().contains("PhysicsMaterialAPI"));
 }
 
+/// The last four numbers of the first `xformOp:transform` after `from` in `text`: its translation (m).
+fn translation_after(text: &str, from: usize) -> [f64; 3] {
+    let m = value_after(text, from, "matrix4d xformOp:transform = ");
+    assert_eq!(m.len(), 16, "{m:?}");
+    [m[12], m[13], m[14]]
+}
+
+/// `base_frame` names a joint origin on a part: that part's link is written about the origin's
+/// point with its own axes, its part placed back from it inside, so nothing moves in the world.
+/// The link's centre of mass and its joints' frames are written about the point: here the base's
+/// 10 mm cube centred at (5, 5, 5) mm, and the point at (5, 5, 12) mm.
+#[test]
+fn physics_writes_a_link_about_its_base_frame() {
+    let dir = temp_dir("base-frame");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    run(&mut s, "joint.origin", json!({"occurrence": "Base", "point": [5, 5, 12], "z": [0, 0, 1], "name": "IMU"}));
+    let export = |s: &mut Session, name: &str, base_frame: Value| {
+        let path = dir.join(name);
+        let options = json!({"path": path.to_string_lossy(), "physics": true, "link_names": "component", "base_frame": base_frame});
+        run(s, "file.export", options);
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let plain = export(&mut s, "plain.usda", Value::Null);
+    let moved = export(&mut s, "moved.usda", json!("IMU"));
+    let base = moved.find("\"Base\"").unwrap_or_else(|| panic!("{moved}"));
+    let near = |got: [f64; 3], want: [f64; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    let at = translation_after(&moved, base);
+    assert!(near(at, [0.005, 0.005, 0.012]), "{at:?}\n{moved}");
+    // The part inside, placed back from the point.
+    let inside = moved[base..].find("matrix4d xformOp:transform").unwrap() + base + 10;
+    let back = translation_after(&moved, inside);
+    assert!(near(back, [-0.005, -0.005, -0.012]), "{back:?}\n{moved}");
+    let com = value_after(&moved, base, "point3f physics:centerOfMass = ");
+    assert!(near([com[0], com[1], com[2]], [0.0, 0.0, -0.007]), "{com:?}");
+    // J_K1's side on the base: its position about the point is the plain file's less the point.
+    let side = |text: &str| -> [f64; 3] {
+        let joint = prim_block(text, "PhysicsRevoluteJoint", "J_K1");
+        let on_base = joint.lines().position(|l| l.contains("rel physics:body") && l.contains("/Base>")).unwrap_or_else(|| panic!("{joint}"));
+        let which = joint.lines().nth(on_base).unwrap().split("physics:body").nth(1).unwrap().chars().next().unwrap();
+        let p = value_after(joint, 0, &format!("point3f physics:localPos{which} = "));
+        [p[0], p[1], p[2]]
+    };
+    let (was, now) = (side(&plain), side(&moved));
+    assert!(near(now, [was[0] - 0.005, was[1] - 0.005, was[2] - 0.012]), "{was:?} {now:?}");
+    // A name no origin has is refused.
+    let e = s
+        .execute("file.export", &json!({"path": dir.join("x.usda").to_string_lossy(), "physics": true, "base_frame": "Nothing"}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no joint origin"), "{e}");
+}
+
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
 /// the grounded base is on: here B of one hinge and A of the other.
 #[test]

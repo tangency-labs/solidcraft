@@ -9,7 +9,7 @@ use solidcraft_doc::{Document, Mat, ModelState, mat_inverse, mat_mul};
 
 /// The joints (with the rigid groups') and motion links of `doc`; `model` is the model before
 /// placing, holding each component's bodies in its frame.
-pub(super) fn physics(doc: &Document, model: &ModelState) -> ExportPhysics {
+pub(super) fn physics(doc: &Document, model: &ModelState, base_frame: Option<&str>) -> ExportPhysics {
     let linked: std::collections::HashSet<u64> = doc.assembly.links.iter().flat_map(|l| [l.a, l.b]).collect();
     let side = |occurrence: u64| Side { occurrence, path: if occurrence == 0 { Vec::new() } else { crate::urdf::canonical(doc, occurrence) } };
     let joints = doc
@@ -24,7 +24,15 @@ pub(super) fn physics(doc: &Document, model: &ModelState) -> ExportPhysics {
             moving: if linked.contains(&j.id) { side(joints::cam::moving_occurrence(doc, j)) } else { Side::default() },
         })
         .collect();
-    ExportPhysics { joints, links: doc.assembly.links.clone() }
+    // The named origin's point, in its placement's component frame.
+    let base_frame = base_frame
+        .and_then(|name| doc.assembly.origins.iter().find(|o| o.name.eq_ignore_ascii_case(name)))
+        .filter(|o| o.origin.occurrence != 0)
+        .and_then(|o| {
+            let frame = joints::resolve_origin(doc, model, &o.origin).ok()?;
+            Some((crate::urdf::canonical(doc, o.origin.occurrence), [frame[3][0], frame[3][1], frame[3][2]]))
+        });
+    ExportPhysics { joints, links: doc.assembly.links.clone(), base_frame }
 }
 
 /// The two connector frames of `j`, each in its placement's component frame: A's frame with its
