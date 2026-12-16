@@ -564,7 +564,7 @@ pub(crate) fn facet_inside(b: &solidcraft_doc::ModelBody, facet: u32) -> Option<
     if !b.body.is_mesh() {
         return None;
     }
-    cad_geom::retained_triangle::facet_interior_point(b.mesh(), facet)
+    cad_geom::retained_triangle::facet_interior_point(&b.mesh(), facet)
 }
 
 /// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
