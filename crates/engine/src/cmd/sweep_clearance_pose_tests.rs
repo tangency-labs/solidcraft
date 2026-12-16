@@ -570,6 +570,52 @@ fn seeded_random_sweeps_match_the_reference_to_the_bit() {
     assert!(total_after < total_before, "expected random sweeps to prune measurements ({total_before} -> {total_after})");
 }
 
+/// Sliding a grounded occurrence (`BA`) can carry another occurrence (`BB`) along via joints (`Rail`):
+/// `BB`'s moved world box must be read from each posed state so the pair is never wrongly pruned.
+#[test]
+fn a_slide_that_carries_a_joined_part_matches_the_reference() {
+    let mut s = slider();
+    let a = occurrence(&s, "A");
+
+    let two_step = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BB"]});
+    let (o, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, &two_step, false);
+    assert_eq!(after_poses, before_poses);
+    assert_eq!(after_m, before_m);
+    let reply = o.expect("parity sweep ok");
+    let intervals = reply["pairs"][0]["overlap_intervals"].as_array().unwrap();
+    assert_eq!(intervals.len(), 1, "{reply}");
+    assert_eq!(intervals[0][0], 0.0, "{reply}");
+    assert_eq!(intervals[0][1], 100.0, "{reply}");
+
+    let multi_step = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 25, "clearance": 12, "against": ["BB"]});
+    let (o, bp, ap, bm, am) = parity_measurements(&mut s, &multi_step, true);
+    assert_eq!((ap, am), (bp, bm));
+    let reply = o.unwrap();
+    assert_eq!(reply["pairs"][0]["overlap_intervals"], json!([[0.0, 100.0]]), "{reply}");
+
+    let refined = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 25, "clearance": 12, "contact_tolerance": 0.5, "against": ["BB"]});
+    let (o, bp, ap, bm, am) = parity_measurements(&mut s, &refined, false);
+    assert_eq!((ap, am), (bp, bm));
+    assert!(o.is_ok());
+}
+
+/// A joint sweep whose `positions * bodies` exceeds the kept-box cap stops storing rows beyond
+/// the cap and measures remaining positions without pruning, preserving bit-for-bit parity.
+#[test]
+fn joint_sweep_past_kept_box_limit_keeps_exact_parity_without_pruning() {
+    let mut s = slider();
+    let b = occurrence(&s, "B");
+    // Two bodies take part (`BB` moves, against `BA`): with a limit of 4 boxes, 2 rows fit (steps 0 and 1).
+    let _guard = pose_counts::BoxLimitGuard::set(4);
+    let p = json!({"occurrence": b, "joint": "Rail", "from": -10, "to": 50, "step": 10, "against": ["BA"], "clearance": 12});
+    let (o, _, _, before_m, after_m) = parity_measurements(&mut s, &p, false);
+    assert!(o.is_ok());
+    assert_eq!(pose_counts::take_kept_rows(), 2, "must cap kept rows at 4 / 2 = 2");
+    // Step 0 (-10, min=0), step 1 (0, min=0), step 2 (10, min=0, row absent), step 3 (20, absent)... -> all 7 steps measured.
+    assert_eq!(after_m, 7, "positions past kept box cap must be measured without pruning");
+    assert_eq!(before_m, 7);
+}
+
 /// Positions posed, before and after: `cargo test -p solidcraft-engine --lib
 /// cmd::sweep_clearance::pose_tests -- --ignored --nocapture`.
 #[test]

@@ -59,6 +59,16 @@ const BOX_SLACK: f64 = 1e-6;
 /// copies posed for the boxes are measured rather than posed again, while they stay within this
 /// (each holds its own design and placed bodies); the positions past them are posed again.
 const MAX_KEPT_PLACEMENTS: usize = 64;
+/// Most per-step world boxes (`positions * bodies`) kept across a joint sweep (~96 MB at 48 B each).
+const MAX_KEPT_BOXES: usize = 2_000_000;
+
+fn kept_box_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = pose_counts::kept_box_limit() {
+        return limit;
+    }
+    MAX_KEPT_BOXES
+}
 
 /// How the occurrence moves.
 enum Motion {
@@ -248,42 +258,32 @@ fn world_box(b: &solidcraft_doc::ModelBody) -> Aabb3 {
     b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds())
 }
 
-/// Per-position world boxes for the relevant bodies, kept from the box pass so the measurement
-/// pass can skip pairs whose boxes at a position are already farther apart than `threshold` and
-/// the least distance measured for the pair.
-enum StepBoxes {
-    Slide { boxes: Vec<Aabb3>, direction: Vec3 },
-    Joint { rows: Vec<Vec<Aabb3>> },
+/// True when the boxes of `(a, b)` in `row` are finite, non-empty, within `MAX_CLEARANCE`
+/// (so `inspect.clearance` would measure the pair rather than dropping it as out of range),
+/// and strictly farther apart than `max(threshold, least) + BOX_SLACK`.
+fn box_prunes(row: &[Aabb3], (a, b): (usize, usize), min: Option<(f64, f64)>, threshold: f64) -> bool {
+    let Some((least, _)) = min.filter(|(d, _)| d.is_finite()) else { return false };
+    let (Some(ba), Some(bb)) = (row.get(a), row.get(b)) else { return false };
+    if ba.is_empty() || bb.is_empty() {
+        return false;
+    }
+    let gap = box_gap(ba, bb);
+    if !gap.is_finite() || gap <= threshold.max(least) + BOX_SLACK {
+        return false;
+    }
+    let u = ba.union(bb);
+    let diag = box_gap(&Aabb3 { min: u.min, max: u.min }, &Aabb3 { min: u.max, max: u.max });
+    diag.is_finite() && diag < MAX_CLEARANCE - 1.0
 }
 
-impl StepBoxes {
-    fn pair_boxes(&self, step: usize, x: f64, (a, b): (usize, usize)) -> Option<(Aabb3, Aabb3)> {
-        match self {
-            Self::Slide { boxes, direction } => Some((shifted(boxes.get(a)?, *direction * x), *boxes.get(b)?)),
-            Self::Joint { rows } => {
-                let r = rows.get(step)?;
-                Some((*r.get(a)?, *r.get(b)?))
-            }
+fn state_row(at: &solidcraft_doc::ModelState, relevant: &HashSet<&str>, body_index: &HashMap<String, usize>, body_count: usize) -> Vec<Aabb3> {
+    let mut row = vec![Aabb3::EMPTY; body_count];
+    for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
+        if let (Some(&id), Ok(eb)) = (body_index.get(&b.name), b.body.exact_bounds()) {
+            row[id] = eb;
         }
     }
-
-    /// True when the boxes of `(a, b)` at `step` are finite, non-empty, within `MAX_CLEARANCE`
-    /// (so `inspect.clearance` would measure the pair rather than dropping it as out of range),
-    /// and strictly farther apart than `max(threshold, least) + BOX_SLACK`.
-    fn prunes(&self, step: usize, x: f64, pair: (usize, usize), min: Option<(f64, f64)>, threshold: f64) -> bool {
-        let Some((least, _)) = min.filter(|(d, _)| d.is_finite()) else { return false };
-        let Some((ba, bb)) = self.pair_boxes(step, x, pair) else { return false };
-        if ba.is_empty() || bb.is_empty() {
-            return false;
-        }
-        let gap = box_gap(&ba, &bb);
-        if !gap.is_finite() || gap <= threshold.max(least) + BOX_SLACK {
-            return false;
-        }
-        let u = ba.union(&bb);
-        let diag = box_gap(&Aabb3 { min: u.min, max: u.min }, &Aabb3 { min: u.max, max: u.max });
-        diag.is_finite() && diag < MAX_CLEARANCE - 1.0
-    }
+    row
 }
 
 /// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
@@ -455,16 +455,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // which the boxes do not touch), and the world the measurement reads is the one the box pass
     // placed with the same function.
     let mut kept: Vec<Session> = Vec::new();
-    let step_boxes = match &motion {
+    let box_limit = kept_box_limit();
+    let is_slide = matches!(motion, Motion::Slide { .. });
+    let joint_rows: Vec<Vec<Aabb3>> = match &motion {
         Motion::Slide { direction, .. } => {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            let mut base_boxes = vec![Aabb3::EMPTY; body_count];
             for b in scene.solid().filter(|b| relevant.contains(b.name.as_str())) {
-                let exact = b.body.exact_bounds().ok();
-                if let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
-                    base_boxes[id] = eb;
-                }
-                let bx = exact.unwrap_or_else(|| b.outline_bounds());
+                let bx = world_box(b);
                 let reach = if moving_set.contains(b.name.as_str()) {
                     shifted(&bx, *direction * lowest).union(&shifted(&bx, *direction * highest))
                 } else {
@@ -472,35 +469,40 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 swept.insert(b.name.clone(), reach);
             }
-            StepBoxes::Slide { boxes: base_boxes, direction: *direction }
+            Vec::new()
         }
         Motion::Joint { .. } => {
             let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
-            let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len());
+            let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
             for &x in &positions {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
                 let t = pose(s, &motion, x, &cache)?;
                 let at = t.world_state()?;
-                let mut row = vec![Aabb3::EMPTY; body_count];
+                let keep_row = (rows.len() + 1).saturating_mul(body_count) <= box_limit;
+                let mut row = if keep_row { vec![Aabb3::EMPTY; body_count] } else { Vec::new() };
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
                     let exact = b.body.exact_bounds().ok();
-                    if let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
+                    if keep_row && let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
                         row[id] = eb;
                     }
                     let bx = exact.unwrap_or_else(|| b.outline_bounds());
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
                 }
-                rows.push(row);
+                if keep_row {
+                    rows.push(row);
+                }
                 if kept.len() < keep {
                     kept.push(t);
                 }
             }
-            StepBoxes::Joint { rows }
+            rows
         }
     };
+    #[cfg(test)]
+    pose_counts::record_kept_rows(joint_rows.len());
     let mut tested: Vec<(String, String)> = Vec::new();
     for a in &moving {
         for b in &candidates {
@@ -544,30 +546,44 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "cancelled"));
         }
         let kept_pose = kept.next();
-        let mut live_count = 0usize;
+        let live_count = states.iter().filter(|st| !st.frozen).count();
+        if live_count == 0 {
+            break;
+        }
+        budget += live_count;
+        // For `Slide`, pose the position first and read its world boxes from the posed state so
+        // parts carried along by joints, pattern copies, or mirrors are never pruned using stale
+        // start-pose boxes; measure any unpruned pairs on that same pose.
+        let mut slide_pose: Option<Session> = None;
+        let slide_row: Vec<Aabb3> = if is_slide {
+            let t = pose(s, &motion, x, &cache)?;
+            let row = if states.iter().any(|st| !st.frozen && st.min.is_some_and(|(d, _)| d.is_finite())) {
+                let at = t.world_state()?;
+                state_row(&at, &relevant, &body_index, body_count)
+            } else {
+                Vec::new()
+            };
+            slide_pose = Some(t);
+            row
+        } else {
+            Vec::new()
+        };
+        let row_ref: Option<&[Aabb3]> =
+            if is_slide { (!slide_row.is_empty()).then_some(slide_row.as_slice()) } else { joint_rows.get(step).map(Vec::as_slice) };
         let mut to_measure: Vec<usize> = Vec::new();
         for (p, (st, &pair)) in states.iter().zip(&pair_ids).enumerate() {
             if st.frozen {
                 continue;
             }
-            live_count += 1;
-            if !step_boxes.prunes(step, x, pair, st.min, threshold) {
+            if !row_ref.is_some_and(|row| box_prunes(row, pair, st.min, threshold)) {
                 to_measure.push(p);
             }
         }
-        if live_count == 0 {
-            break;
-        }
-        budget += live_count;
         let seen = if to_measure.is_empty() {
-            // A slide has no box-pass pose: still pose it so a held occurrence is refused here.
-            if matches!(step_boxes, StepBoxes::Slide { .. }) {
-                let _ = pose(s, &motion, x, &cache)?;
-            }
             HashMap::new()
         } else {
             let live: Vec<(String, String)> = to_measure.iter().map(|&p| (states[p].a.clone(), states[p].b.clone())).collect();
-            let mut t = match kept_pose {
+            let mut t = match slide_pose.or(kept_pose) {
                 Some(t) => t,
                 None => pose(s, &motion, x, &cache)?,
             };
@@ -940,6 +956,8 @@ mod pose_counts {
 
     thread_local! {
         static POSES: Cell<usize> = const { Cell::new(0) };
+        static BOX_LIMIT: Cell<usize> = const { Cell::new(0) };
+        static KEPT_ROWS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record() {
@@ -948,6 +966,36 @@ mod pose_counts {
 
     pub(super) fn take() -> usize {
         POSES.with(|c| c.replace(0))
+    }
+
+    pub(super) fn kept_box_limit() -> Option<usize> {
+        BOX_LIMIT.with(|c| {
+            let v = c.get();
+            (v > 0).then_some(v)
+        })
+    }
+
+    pub(super) fn record_kept_rows(n: usize) {
+        KEPT_ROWS.with(|c| c.set(n));
+    }
+
+    pub(super) fn take_kept_rows() -> usize {
+        KEPT_ROWS.with(|c| c.replace(0))
+    }
+
+    pub(super) struct BoxLimitGuard(usize);
+
+    impl BoxLimitGuard {
+        pub(super) fn set(limit: usize) -> Self {
+            let prev = BOX_LIMIT.with(|c| c.replace(limit));
+            Self(prev)
+        }
+    }
+
+    impl Drop for BoxLimitGuard {
+        fn drop(&mut self) {
+            BOX_LIMIT.with(|c| c.set(self.0));
+        }
     }
 }
 
