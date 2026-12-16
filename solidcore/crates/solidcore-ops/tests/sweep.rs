@@ -773,8 +773,10 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
 /// ∫ ρ acos(a / ρ) dρ = ρ² acos(a / ρ) / 2 - a √(ρ² - a²) / 2.
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
-/// a joined half turn, joined walls at three quarters of a turn, 1, 3, 6 and 22 turns, and 3
-/// turns with the annulus turned a radian about the axis (its seams elsewhere). The flank's
+/// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
+/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the
+/// axis (its seams elsewhere; on main a radian left the bodies with sliver faces the check
+/// refuses). The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -862,6 +864,11 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 6.0, ScrewWalls::Joined, 0.0),
         ("fine", &fine, fine_turn, 22.0, ScrewWalls::Joined, 0.0),
         ("fine", &fine, fine_turn, 3.0, ScrewWalls::Joined, 1.0),
+        ("fine", &fine, fine_turn, 1.0, ScrewWalls::Joined, 1.0),
+        ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
+        ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
+        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
+        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
