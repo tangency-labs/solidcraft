@@ -26946,6 +26946,11 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     };
     let fst = face_point_state(doc, state, &f.kind, f.component)?;
     let normal = extrude_normal(doc, state, &f.kind, f.component);
+    // An Offset Faces list that picked every piece of a split face saved the face's own name
+    // (`name_whole_split_faces`): that pick stands for every piece the face has now. A list saved
+    // the plain way keeps meaning the one piece at its point.
+    let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names;
+    let mut whole: Vec<(usize, Vec<(usize, usize, Vec3)>)> = Vec::new();
     for (k, (p, n)) in g.kind.face_points_mut().into_iter().zip(&f.face_names).enumerate() {
         if n.is_empty() {
             continue;
@@ -26958,6 +26963,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         } else {
             &fst
         };
+        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, n, from) {
+            whole.push((k, pieces));
+            continue;
+        }
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
         let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
@@ -27076,6 +27085,33 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             }
             None => return Err(DocError::reselect(n.as_str())),
         }
+    }
+    if !whole.is_empty()
+        && let FeatureKind::OffsetFace { faces, .. } = &mut g.kind
+    {
+        // Each piece once, however many picks name its face.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut picks = Vec::with_capacity(faces.len());
+        let mut names = Vec::with_capacity(faces.len());
+        for (k, pick) in faces.iter().enumerate() {
+            let name = f.face_names.get(k).cloned().unwrap_or_default();
+            match whole.iter().find(|(slot, _)| *slot == k) {
+                Some((_, pieces)) => {
+                    for &(body, face, point) in pieces {
+                        if seen.insert((body, face)) {
+                            picks.push(crate::FacePick(point));
+                            names.push(name.clone());
+                        }
+                    }
+                }
+                None => {
+                    picks.push(*pick);
+                    names.push(name);
+                }
+            }
+        }
+        *faces = picks;
+        g.face_names = names;
     }
     Ok(Some((g, notes)))
 }
@@ -36293,7 +36329,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             _ => vec![String::new(); pts.len()],
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
-        return Ok(on_named
+        let mut names: Vec<String> = on_named
             .into_iter()
             .zip(&pts)
             .enumerate()
@@ -36304,7 +36340,14 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                 let name = slot_face_name(kind, slot, &own, *p);
                 if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
             })
-            .collect());
+            .collect();
+        // Offset Faces on every piece of a split face names the face itself, so the list follows
+        // it when an edit changes its pieces (#29170).
+        if matches!(kind, FeatureKind::OffsetFace { .. }) {
+            let scope = named.as_ref().filter(|one| !one.bodies.is_empty()).unwrap_or(st);
+            crate::name_lookup::name_whole_split_faces(scope, &mut names);
+        }
+        return Ok(names);
     }
     let fst = face_point_state(doc, st, kind, comp)?;
     let normal = extrude_normal(doc, st, kind, comp);
