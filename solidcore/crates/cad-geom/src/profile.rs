@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::rigid::{Rigid2, Rigid3};
 use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
@@ -279,6 +280,135 @@ fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
         }
     }
     best.0
+}
+
+/// Total area of disjoint profiles, subtracting each profile's holes.
+#[must_use]
+pub fn total_area(regions: &[Region2]) -> f64 {
+    regions.iter().map(|r| r.area().abs()).sum()
+}
+
+/// Whether the area change matches `expected` to relative tolerance `tol`.
+/// For changes below one square unit, `tol` sets the absolute tolerance.
+#[must_use]
+pub fn area_change_matches(before: &[Region2], after: &[Region2], expected: f64, tol: f64) -> bool {
+    let delta = total_area(after) - total_area(before);
+    expected.is_finite() && (delta - expected).abs() <= tol * expected.abs().max(1.0)
+}
+
+/// The footprint and area added to a profile by extending a rectangular side of its prism.
+///
+/// The prism runs from zero to `depth` along the z axis of `frame`. The side is a loop
+/// in `plane`. The ordered limits `span` along its normal must touch zero at one
+/// end and extend out of `outline` at the other.
+/// The side must span the full depth and rest on a continuous straight part of the
+/// outline, within the length tolerance `tol`. Either winding of each loop is accepted.
+/// Returns the strip in profile coordinates, or `None` if these conditions fail.
+#[must_use]
+pub fn exterior_strip(
+    outline: &Loop2,
+    frame: &Rigid3,
+    depth: f64,
+    side: &Loop2,
+    plane: &cad_values::Plane,
+    span: (f64, f64),
+    tol: f64,
+) -> Option<(Region2, f64)> {
+    let (lo, hi) = span;
+    let distance = hi - lo;
+    if !(tol.is_finite()
+        && tol > 0.0
+        && depth.is_finite()
+        && depth > 0.0
+        && distance.is_finite()
+        && distance > tol
+        && (lo.abs() <= tol || hi.abs() <= tol))
+    {
+        return None;
+    }
+    let local = frame.inverse();
+    let normal = local.vector(plane.normal());
+    // Bound both the tilt and its accumulated drift over the entire extension.
+    if normal.z.abs() * (distance + 1.0) > 1e-9 {
+        return None;
+    }
+    let xy = |p: cad_values::Vec3| Vec2::new(p.x, p.y);
+    let outward = if hi > tol { xy(normal) } else { -xy(normal) };
+    let rim = Rigid2::onto(
+        xy(local.point(plane.origin)),
+        outward.perp(),
+        Vec2::ZERO,
+        Vec2::X,
+    )?;
+    let mut bounds = Aabb2::EMPTY;
+    for segment in &side.segs {
+        let Seg2::Line { a, .. } = segment else {
+            return None;
+        };
+        let p = local.point(plane.to_world(*a));
+        bounds.add(Vec2::new(rim.point(xy(p)).x, p.z));
+    }
+    if bounds.is_empty() || bounds.min.y.abs() > tol || (bounds.max.y - depth).abs() > tol {
+        return None;
+    }
+    // An inset or tapered side can span the same box. Its area must also
+    // fill that rectangle to relative precision, regardless of its size.
+    let width = bounds.size().x;
+    let expected = width * depth;
+    let area = side.signed_area().abs();
+    if !expected.is_finite()
+        || width <= tol
+        || !area.is_finite()
+        || (area - expected).abs() > 1e-8 * expected
+    {
+        return None;
+    }
+
+    // In this frame the oriented exterior runs left to right with the
+    // interior above it. Collinear edges can cover the side together.
+    let mut spans = Vec::new();
+    let ccw = outline.is_ccw();
+    for segment in &outline.segs {
+        let Seg2::Line { a, b } = segment else {
+            continue;
+        };
+        let (a, b) = if ccw {
+            (rim.point(*a), rim.point(*b))
+        } else {
+            (rim.point(*b), rim.point(*a))
+        };
+        if a.y.abs() <= tol && b.y.abs() <= tol && b.x > a.x {
+            spans.push((a.x, b.x));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = bounds.min.x;
+    for (a, b) in spans {
+        if a > end + tol {
+            break;
+        }
+        end = end.max(b);
+    }
+    if end < bounds.max.x - tol {
+        return None;
+    }
+
+    let chart = rim.inverse();
+    let [a, b] = [bounds.min.x, bounds.max.x].map(|x| chart.point(Vec2::new(x, 0.0)));
+    let step = outward * distance;
+    // The step points to the right of a -> b, so this order is counter-clockwise.
+    let outer = Loop2::polygon(&[a, a + step, b + step, b]);
+    let added = outer.signed_area();
+    if !added.is_finite() || added <= 0.0 {
+        return None;
+    }
+    Some((
+        Region2 {
+            outer,
+            holes: Vec::new(),
+        },
+        added,
+    ))
 }
 
 /// Most boundary segment pairs [`regions_apart`] compares before it gives up (and says no).
@@ -1458,6 +1588,7 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::{Plane, Vec3};
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
         Loop2::polygon(&[
@@ -1473,6 +1604,92 @@ mod tests {
             outer: l,
             holes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn exterior_strip_spans_collinear_edges_in_either_winding() {
+        let profile = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 2.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ]);
+        let side = square(1.0, 0.0, 2.0);
+        for outline in [&profile, &profile.reversed()] {
+            for (x, offset) in [(4.0, 3.0), (0.0, -3.0)] {
+                let plane = Plane {
+                    origin: Vec3::new(x, 0.0, 0.0),
+                    x: Vec3::Y,
+                    y: Vec3::Z,
+                };
+                let extend = |span| {
+                    exterior_strip(outline, &Rigid3::IDENTITY, 2.0, &side, &plane, span, 1e-7)
+                };
+                let interval = |d: f64| (d.min(0.0), d.max(0.0));
+                let (strip, area) = extend(interval(offset)).unwrap();
+                assert_eq!(area, 6.0);
+                assert_eq!(strip.outer.signed_area(), area);
+                assert!(strip.contains(Vec2::new(x + offset / 2.0, 2.0)));
+                assert!(extend(interval(-offset)).is_none());
+                assert!(extend((-1.0, 2.0)).is_none());
+                assert!(extend((0.0, 0.0)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn exterior_strip_rejects_a_gap_or_an_incomplete_side() {
+        let notched = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 1.5),
+            Vec2::new(3.0, 1.5),
+            Vec2::new(3.0, 2.5),
+            Vec2::new(4.0, 2.5),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ]);
+        let plane = Plane {
+            origin: Vec3::new(4.0, 0.0, 0.0),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let extend = |outline: &Loop2, side: &Loop2| {
+            exterior_strip(
+                outline,
+                &Rigid3::IDENTITY,
+                2.0,
+                side,
+                &plane,
+                (0.0, 3.0),
+                1e-7,
+            )
+        };
+        assert!(extend(&notched, &square(1.0, 0.0, 2.0)).is_none());
+        let tapered = Loop2::polygon(&[
+            Vec2::new(1.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(3.0, 1.0),
+            Vec2::new(1.0, 2.0),
+        ]);
+        assert!(extend(&square(0.0, 0.0, 4.0), &tapered).is_none());
+    }
+
+    #[test]
+    fn exterior_strip_area_counts_holes_and_rejects_overlap() {
+        let before = Region2 {
+            outer: square(0.0, 0.0, 4.0),
+            holes: vec![square(1.0, 1.0, 1.0).reversed()],
+        };
+        let after = Region2 {
+            outer: square(0.0, 0.0, 5.0),
+            holes: before.holes.clone(),
+        };
+        assert_eq!(total_area(std::slice::from_ref(&before)), 15.0);
+        let (original, extended) = ([before], [after]);
+        assert!(area_change_matches(&original, &extended, 9.0, 1e-6));
+        assert!(!area_change_matches(&original, &extended, 10.0, 1e-6));
     }
 
     /// A similarity undone takes each point back where it came from, turned or not.

@@ -3387,7 +3387,6 @@ pub(super) fn surface_sheet_join(
         [body] if body != "*" => Some(body.as_str()),
         _ => None,
     };
-    let flat_area = |rs: &[Region2]| rs.iter().map(|r| r.area().abs()).sum::<f64>();
     let rim_candidate = single.is_some()
         && matches!(f.kind, FeatureKind::Extrude { thin: None, .. })
         && matches!(profiles, ProfileSel::LinkedFaces { links } if !links.is_empty()
@@ -3413,7 +3412,7 @@ pub(super) fn surface_sheet_join(
             if let Some((mut grown, added)) = sk.join_rims(&panels, &local, (lo, hi), &regions)? {
                 let prev = std::mem::take(&mut grown.parts);
                 let solid = grown.build()?;
-                if (flat_area(&grown.regions) - flat_area(&sk.regions) - added).abs() > 1e-6 * added.max(1.0) {
+                if !cad_geom::profile::area_change_matches(&sk.regions, &grown.regions, added, 1e-6) {
                     return Err(DocError::Invalid(
                         "Press Pull cannot add the full strip to the blank. Check for overlap with a bend, cut or another panel.".into(),
                     ));

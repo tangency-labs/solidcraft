@@ -25,69 +25,21 @@ pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Optio
     solidcraft_kernel::affine::region_extent_along(region, direction, eps)
 }
 
-/// The strip added by pulling an outer wall along one flat panel (#4713).
-/// In the panel chart use the wall as the horizontal axis. The face must fill
-/// its width by the full stock thickness. A bounding box alone would also
-/// accept a recessed or tapered wall, silently putting missing material back.
+/// Only an unperforated wall pulled from the selected face can extend a
+/// single free edge through the stock thickness (#4713).
 #[must_use]
-pub fn rim_strip(face: &Region2, plane: &cad_values::Plane, span: (f64, f64), panel: &Rigid3, thickness: f64, material: &Region2) -> Option<Region2> {
-    use solidcraft_math::prelude::*;
-
-    const TOL: f64 = 1e-7;
-    let (lo, hi) = span;
-    if !face.holes.is_empty() || (lo.abs() > TOL && hi.abs() > TOL) || hi - lo <= TOL {
+pub fn rim_strip(
+    face: &Region2,
+    plane: &cad_values::Plane,
+    span: (f64, f64),
+    panel: &Rigid3,
+    thickness: f64,
+    material: &Region2,
+) -> Option<(Region2, f64)> {
+    if !face.holes.is_empty() {
         return None;
     }
-    let local = panel.inverse();
-    let normal = local.vector(plane.normal());
-    // Reject an oblique pull, including a small tilt over a long distance.
-    if normal.z.abs() * (hi - lo + 1.0) > 1e-9 {
-        return None;
-    }
-    let xy = |p: Vec3| Vec2::new(p.x, p.y);
-    let outward = if hi > TOL { xy(normal) } else { -xy(normal) };
-    let rim = Rigid2::onto(xy(local.point(plane.origin)), outward.perp(), Vec2::ZERO, Vec2::X)?;
-    let mut bounds = cad_geom::Aabb2::EMPTY;
-    for segment in &face.outer.segs {
-        let Seg2::Line { a, .. } = segment else { return None };
-        let p = local.point(plane.to_world(*a));
-        bounds.add(Vec2::new(rim.point(xy(p)).x, p.z));
-    }
-    if bounds.is_empty() || bounds.min.y.abs() > TOL || (bounds.max.y - thickness).abs() > TOL {
-        return None;
-    }
-    let expected = bounds.size().x * thickness;
-    if !expected.is_finite() || bounds.size().x <= TOL || (face.area().abs() - expected).abs() > 1e-8 * expected {
-        return None;
-    }
-
-    // In this frame an exterior edge runs left to right with the metal above
-    // it. Require continuous support, even if the wall has several co-linear
-    // edges. A hole or a gap between two edges must never count as support.
-    let mut spans = Vec::new();
-    let ccw = material.outer.is_ccw();
-    for segment in &material.outer.segs {
-        let Seg2::Line { a, b } = segment else { continue };
-        let (a, b) = if ccw { (rim.point(*a), rim.point(*b)) } else { (rim.point(*b), rim.point(*a)) };
-        if a.y.abs() <= TOL && b.y.abs() <= TOL && b.x > a.x {
-            spans.push((a.x, b.x));
-        }
-    }
-    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut end = bounds.min.x;
-    for (a, b) in spans {
-        if a > end + TOL {
-            break;
-        }
-        end = end.max(b);
-    }
-    if end < bounds.max.x - TOL {
-        return None;
-    }
-    let chart = rim.inverse();
-    let [a, b] = [bounds.min.x, bounds.max.x].map(|x| chart.point(Vec2::new(x, 0.0)));
-    let step = outward * (hi - lo);
-    Some(Region2 { outer: Loop2::polygon(&[a, a + step, b + step, b]).ccw(), holes: Vec::new() })
+    cad_geom::profile::exterior_strip(&material.outer, panel, thickness, &face.outer, plane, span, 1e-7)
 }
 
 impl Fold {

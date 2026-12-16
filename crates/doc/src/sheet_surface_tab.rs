@@ -4,6 +4,7 @@
 //! they took (#22259): the panel lays flat with it, the flat pattern and the DXF follow, and no
 //! joint changes.
 
+use cad_geom::profile::total_area as area;
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Cut, Development, JointKind, Rigid3, Surface};
 use solidcraft_geom::prelude::*;
@@ -23,16 +24,12 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 const FAR: f64 = 1e7;
 
 fn profile_in_range(r: &Region2) -> bool {
-    let finite = |p: Vec2| p.x.is_finite() && p.y.is_finite() && p.x.abs() < FAR && p.y.abs() < FAR;
-    std::iter::once(&r.outer).chain(&r.holes).all(|l| (&l.polyline(1e-3)).into_iter().all(|p| finite(*p)))
+    let finite = |p: Vec2| p.is_finite() && p.x.abs() < FAR && p.y.abs() < FAR;
+    r.loops().all(|l| (&l.polyline(1e-3)).into_iter().all(|p| finite(*p)))
 }
 
 fn finite_plane(plane: &Plane) -> bool {
-    [plane.origin, plane.x, plane.y].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
-}
-
-fn area(r: &[Region2]) -> f64 {
-    r.iter().map(|g| g.area().abs()).sum()
+    [plane.origin, plane.x, plane.y].into_iter().all(Vec3::is_finite)
 }
 
 /// `r` with its outer loop counter-clockwise and its holes clockwise.
@@ -55,12 +52,12 @@ impl SurfaceSheet {
         if !span.0.is_finite() || !span.1.is_finite() || !finite_plane(plane) {
             return err("Press Pull needs a finite distance and face plane.");
         }
-        let mut strips = std::collections::BTreeMap::<usize, Vec<Region2>>::new();
+        let mut strips = std::collections::BTreeMap::<usize, (Vec<Region2>, f64)>::new();
         for face in regions {
             let mut matches = panels.iter().filter_map(|(p, frame, own)| {
                 solidcraft_feature_sheet_metal::route::rim_strip(face, plane, span, frame, self.thickness, own).map(|strip| (*p, strip))
             });
-            let Some((p, strip)) = matches.next() else { return Ok(None) };
+            let Some((p, (strip, area))) = matches.next() else { return Ok(None) };
             if matches.next().is_some() {
                 return err("Press Pull found more than one matching sheet edge. Select one free end face.");
             }
@@ -69,7 +66,9 @@ impl SurfaceSheet {
             if !profile_in_range(&strip) {
                 return err("Press Pull exceeds the sheet coordinate limit of 10,000,000 mm. Shorten the extension.");
             }
-            strips.entry(p).or_default().push(strip);
+            let (profiles, total) = strips.entry(p).or_default();
+            profiles.push(strip);
+            *total += area;
         }
         if strips.is_empty() {
             return Ok(None);
@@ -78,8 +77,8 @@ impl SurfaceSheet {
         // Check clearance in the folded part even when the edit was made unfolded.
         out.unfolded = false;
         let mut added = 0.0;
-        for (p, strip) in strips {
-            added += area(&strip);
+        for (p, (strip, area)) in strips {
+            added += area;
             out.tab_on(p, &strip).map_err(|e| DocError::Invalid(format!("Press Pull cannot extend this sheet edge: {e}")))?;
         }
         if out.sheet.cuts != self.sheet.cuts {
