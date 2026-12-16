@@ -920,7 +920,7 @@ mod smlib {
             let wall = crate::blend::trimmed_mm(t);
             assert!(
                 e.contains(&format!(
-                    "shell: a wall of {wall} mm does not fit: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                    "shell: the kernel refused a wall of {wall} mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
                      meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
                 )),
                 "{t}: {e}"
