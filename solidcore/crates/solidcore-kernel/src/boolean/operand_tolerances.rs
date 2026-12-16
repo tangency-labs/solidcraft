@@ -198,6 +198,7 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         return Ok(smallest);
     }
     for (center, rims) in circular_rims(k, a)? {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
         let Some(other_rims) = b_rims.get(&center) else {
             continue;
         };
@@ -611,6 +612,28 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rim_search_polls_even_when_the_centres_are_all_distinct() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        // The build of the two lookups consumes one poll per edge. The next poll
+        // must come from the search, even though no centre has a partner.
+        let edges = a.edges().ids().count() + b.edges().ids().count();
+        k.set_cancel_token(CancelToken::with_fuel(u64::try_from(edges).unwrap()));
+        assert!(matches!(
+            distinct_circular_rims(&k, &a, &b),
+            Err(SolidError::OutOfFuel {
+                operation: OP_DISTINCT_RIMS,
+                ..
+            })
+        ));
+    }
 
     /// Only the displaced diagonal corner has two distinct interior feet within
     /// the wide search band. A point on a single edge or its end keeps that contact.
