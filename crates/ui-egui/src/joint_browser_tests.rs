@@ -644,6 +644,13 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
         h.frames(3);
         assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
     }
+    // A link to the design's Bolt (an assistant's answer) still shows its row while X is edited
+    // in place: in A1's "Joints in <design>" folder, as the top row lists A2's joints.
+    assert_eq!(rows("Bolt"), 0);
+    let bolt = id(&h, "Bolt");
+    crate::browser::reveal_joint(&mut h.app, bolt);
+    h.frames(3);
+    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt; the top row still lists A2's XY");
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");

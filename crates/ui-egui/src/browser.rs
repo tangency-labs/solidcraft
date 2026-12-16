@@ -147,11 +147,24 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it.
+/// one of the subassembly that holds both its parts, with the placements above it. While a
+/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
+/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
-    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    let doc = app.session.doc.clone();
+    let joint = doc.assembly.joints.iter().find(|j| j.id == id);
+    let path = joint.map(|j| j.owner_path(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
+        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
+            && let Some(at) = joint.and_then(|j| {
+                let (a, b) = j.side_paths(&doc);
+                a.first().or(b.first()).copied()
+            })
+        {
+            set_open(app, &occurrence_key(&[at]), true, true);
+            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
+        }
         return;
     }
     for depth in 1..=path.len() {
