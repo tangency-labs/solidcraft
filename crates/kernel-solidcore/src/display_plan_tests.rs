@@ -603,7 +603,9 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
 /// coarser angle, their chords sagged up to the 0.6 mm chord, past the band's other side, and its
 /// triangles turned over onto each other (stacked, shaded the wrong way, flickering): 1023 of
 /// its 2052 triangles faced against the surface. Every triangle must face the way the surface
-/// does at its corners. The band's inner helix leads the outer by 11.25 degrees, so the nodes of
+/// does on average at its corners (the sum of its corners' normals): near the band's run-out,
+/// where its surface has a pole, the normal turns by more than a right angle within one triangle,
+/// so one corner's normal alone does not tell a turned triangle. The band's inner helix leads the outer by 11.25 degrees, so the nodes of
 /// its two sides fall at different angles, as on a real screw's lands.
 #[test]
 fn a_long_narrow_thread_band_s_display_triangles_all_face_the_surface_s_way() {

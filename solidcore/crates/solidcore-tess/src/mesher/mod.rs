@@ -2780,7 +2780,9 @@ fn keep_narrow_faces_open(
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
             match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
-                Ok(n) if n.points.len() >= slot.points.len() => *slot = n,
+                // A pass a bound stopped left part of the edge at its top-level spans, coarser
+                // there than the first sampling: the edge keeps its first nodes.
+                Ok(n) if n.capped.is_none() && n.points.len() >= slot.points.len() => *slot = n,
                 Ok(_) => {}
                 Err(why) => kept.push(crate::RefusedEdge {
                     edge: e,
