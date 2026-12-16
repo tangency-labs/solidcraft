@@ -472,27 +472,9 @@ pub(crate) struct RemovedLaterCache {
 }
 
 impl Session {
-    /// Hidden names and the bodies the selection names follow the same body and exact
-    /// occurrence path through a rename (#9737: a selected body stays selected under its new
-    /// name, so Delete hits the body the user actually selected, never one that later takes
-    /// the old name). Undo history restores visibility separately. Never parse display labels:
-    /// ambiguous labels and names containing slashes use the document's canonical naming.
-    pub(crate) fn remap_hidden_bodies(
-        &mut self,
-        previous: &solidcraft_doc::Document,
-        state: &solidcraft_doc::ModelState,
-        rename: Option<(&str, &str)>,
-    ) {
-        let mut renames = std::collections::BTreeMap::new();
-        if let Some((old, new)) = rename {
-            renames.insert(old.to_string(), new.to_string());
-        }
-        self.remap_hidden_bodies_map(previous, state, &renames);
-    }
-
     /// Simultaneous batch variant for `rename_import_bodies_batch`: updates hidden/isolated bodies,
-    /// opacity, selection, locked bodies, and control-net faces in a single pass so chains and
-    /// cycles never clobber or swap entries.
+    /// opacity, selection, locked bodies, and control-net faces by placed world name in a single
+    /// pass so chains and cycles never clobber or swap entries.
     pub(crate) fn follow_body_renames_batch(
         &mut self,
         previous: &solidcraft_doc::Document,
@@ -503,44 +485,40 @@ impl Session {
             return;
         }
         self.remap_hidden_bodies_map(previous, state, renames);
-        for b in &mut self.visibility.locked_bodies {
-            if let Some(new) = renames.get(b.as_str()) {
-                b.clone_from(new);
-            }
-        }
-        for k in &mut self.control_nets {
-            if let Some(new) = renames.get(k.body.as_str()) {
-                k.body.clone_from(new);
-            }
-        }
     }
 
-    fn remap_hidden_bodies_map(
+    pub(crate) fn remap_control_nets(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
-        // The bodies Unisolate will hide again follow renames too (#8120).
-        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
-        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
-        if self.visibility.hidden_bodies.is_empty()
-            && before_isolate.is_empty()
-            && shown_before.is_none_or(|s| s.is_empty())
-            && selected.is_empty()
-            && self.visibility.opacity.bodies().is_empty()
-            && self.opacity_base.bodies().is_empty()
-        {
+        if self.control_nets.is_empty() {
             return;
         }
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
+            }
+        }
+    }
+
+    fn placed_body_renames(
+        &self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+        wanted: &std::collections::BTreeSet<&str>,
+    ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
         if renames.is_empty() {
             if previous.occurrences == self.doc.occurrences {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
             let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
             if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
         }
         let mut renamed = state.clone();
@@ -551,8 +529,6 @@ impl Session {
                 }
             }
         }
-        let hidden: std::collections::BTreeSet<_> =
-            self.visibility.hidden_bodies.iter().chain(before_isolate).chain(shown_before.into_iter().flatten()).map(String::as_str).collect();
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
         let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
@@ -569,14 +545,48 @@ impl Session {
                 if old != new {
                     destinations.insert(new.clone());
                 }
-                if hidden.contains(old.as_str())
-                    || selected.contains(old.as_str())
-                    || self.visibility.opacity.bodies().contains_key(&old)
-                    || self.opacity_base.bodies().contains_key(&old)
-                {
+                if wanted.contains(old.as_str()) {
                     names.insert(old, new);
                 }
             }
+        }
+        (names, destinations)
+    }
+
+    /// Hidden names and the bodies the selection names follow the same body and exact
+    /// occurrence path through a rename (#9737: a selected body stays selected under its new
+    /// name, so Delete hits the body the user actually selected, never one that later takes
+    /// the old name). Undo history restores visibility separately. Never parse display labels:
+    /// ambiguous labels and names containing slashes use the document's canonical naming.
+    pub(crate) fn remap_hidden_bodies_map(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
+        // The bodies Unisolate will hide again follow renames too (#8120).
+        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
+        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
+        let mut wanted: std::collections::BTreeSet<&str> = self
+            .visibility
+            .hidden_bodies
+            .iter()
+            .chain(before_isolate)
+            .chain(shown_before.into_iter().flatten())
+            .chain(self.visibility.opacity.bodies().keys())
+            .chain(self.opacity_base.bodies().keys())
+            .chain(self.visibility.locked_bodies.iter())
+            .chain(self.control_nets.iter().map(|k| &k.body))
+            .map(String::as_str)
+            .collect();
+        wanted.extend(selected);
+        if wanted.is_empty() {
+            return;
+        }
+        let (names, destinations) = self.placed_body_renames(previous, state, renames, &wanted);
+        if names.is_empty() && destinations.is_empty() {
+            return;
         }
         let remap = |hidden: &mut String| {
             if let Some(new) = names.get(hidden) {
@@ -610,6 +620,16 @@ impl Session {
             };
             if let Some(new) = names.get(name.as_str()) {
                 name.clone_from(new);
+            }
+        }
+        for b in &mut self.visibility.locked_bodies {
+            if let Some(new) = names.get(b.as_str()) {
+                b.clone_from(new);
+            }
+        }
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
             }
         }
     }

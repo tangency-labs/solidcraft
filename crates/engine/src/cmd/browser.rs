@@ -3262,6 +3262,10 @@ fn apply_feature_body_renames(
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
+    let mut logged: Vec<(String, String)> = Vec::with_capacity(pairs.len() + renamed_copies.len());
+    logged.extend(pairs.iter().cloned());
+    logged.extend(renamed_copies);
+    d.note_body_renames(logged);
     Ok(())
 }
 
@@ -3500,9 +3504,6 @@ pub(super) fn rename_import_bodies_batch(
         if let Some(why) = clash {
             warnings.push(numbered_note(old, name, target, why));
         }
-    }
-    for (old, target) in &pairs {
-        s.remember_body_rename(&before_doc, old, target);
     }
     s.follow_body_renames_batch(&before_doc, &st, &renames_btree);
     s.refresh();

@@ -1615,6 +1615,11 @@ impl Drawing {
         for m in self.centre_marks.iter_mut() {
             name(&mut Arc::make_mut(m).edge.body, renames);
         }
+        for c in self.centre_circles.iter_mut() {
+            for hole in &mut Arc::make_mut(c).holes {
+                name(&mut hole.body, renames);
+            }
+        }
         for l in self.centre_lines.iter_mut() {
             let l = Arc::make_mut(l);
             point(&mut l.a, renames);
