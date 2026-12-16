@@ -211,8 +211,8 @@ fn moves_of_held_points_rational_surfaces_and_bad_input_are_refused() {
         (5, 2),
         (3, 0),
         (3, 1),
-        (3, 4),
-        (3, 3),
+        (3, 6),
+        (3, 5),
     ] {
         assert!(
             OffsetField::from_moves(&s, &[(at, Vec3::new(0.0, 0.0, 1.0))], locks).is_err(),

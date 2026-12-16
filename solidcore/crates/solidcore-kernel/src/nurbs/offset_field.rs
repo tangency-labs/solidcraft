@@ -248,7 +248,7 @@ impl OffsetField {
                     "a moved point is held by a locked side",
                 ));
             }
-            *cell = *cell + by;
+            *cell += by;
         }
         let u_knots = base
             .u_knots()
