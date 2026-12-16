@@ -259,6 +259,40 @@ fn edit_gear_names_a_hole_it_cannot_keep_and_changes_nothing() {
     }
 }
 
+/// A sketch elsewhere that projects the tooth outline holds a curve of the profile by its id, or
+/// a tooth's edge by a name made of that id. With a hole kept, the outline is redrawn under the
+/// same ids: `l60`, the root that closes 30 teeth, is then the root after the 30th of 32 teeth.
+/// The edit is refused with the sketch named, in place of moving its projection there.
+#[test]
+fn edit_gear_refuses_to_keep_a_hole_under_a_sketch_that_projects_the_tooth_outline() {
+    for edge in [false, true] {
+        let mut s = crate::session();
+        let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "face_width": 20}));
+        let comp = gear["component"].as_u64().unwrap();
+        let profile = s.doc.features.iter().find(|f| f.component == comp).unwrap().id;
+        let outline = s.doc.sketch(profile).unwrap();
+        let root = outline.curves.len() - 1;
+        let ends = outline.polyline(root);
+        let (a, b) = (ends[0], ends[1]);
+        // The same root, as the profile's curve or as the edge the extrusion made of it at z = 0.
+        let source = if edge {
+            json!({"edge": [(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, 0]})
+        } else {
+            json!({"sketch": profile, "curve": outline.curves[root].id})
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+        run(&mut s, "sketch.project", json!({"refs": [source], "projection_link": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": comp}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": "10 mm", "name": "Axle"}));
+        let (doc, undo, revision) = (s.doc.clone(), s.undo.len(), s.revision);
+        let why = s.execute("gear.edit", &json!({"component": comp, "teeth": 32})).unwrap_err().to_string();
+        assert!(why.contains("Trace"), "{why}");
+        assert_eq!(s.doc, doc);
+        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    }
+}
+
 #[test]
 fn edit_gear_refuses_when_the_component_holds_features_that_are_not_the_gears() {
     let mut s = crate::session();

@@ -347,8 +347,18 @@ fn check_tooth_picks(s: &Session, profile: u64, solid: u64, cmd: &str) -> Result
     use solidcraft_doc::joints::{Coupling, JointOrigin, Size};
     let side = format!("F{solid}:side");
     let blocked = |name: &str| bad(cmd, format!("`{name}` refers to this gear's tooth outline, whose numbering may change"));
+    // A sketch's projection holds a curve or point of the outline by its id (alone, or inside an
+    // intersection or a face offset), or a tooth's edge or face by a name made of that id.
+    let projected = |kind: &FeatureKind| {
+        let FeatureKind::Sketch { sketch, .. } = kind else { return false };
+        sketch.links.iter().any(|l| {
+            let mut names = l.face_name.iter().chain(&l.edge_name).chain(&l.vertex_name).chain(&l.curve_edges).chain(&l.omit_edges);
+            solidcraft_doc::project::source_sketches(&l.source).map_or(true, |read| read.contains(&profile)) || names.any(|n| n.contains(&side))
+        })
+    };
     for f in &s.doc.features {
-        if f.id != solid && (f.kind.input_sketches().contains(&profile) || f.face_names.iter().chain(&f.edge_names).any(|n| n.contains(&side))) {
+        let picks = f.kind.input_sketches().contains(&profile) || f.face_names.iter().chain(&f.edge_names).any(|n| n.contains(&side));
+        if f.id != solid && (picks || projected(&f.kind)) {
             return Err(blocked(&f.name));
         }
     }
