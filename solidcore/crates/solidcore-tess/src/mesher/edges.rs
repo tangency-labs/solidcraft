@@ -451,7 +451,7 @@ pub(crate) fn snap(ei: usize, nodes: &mut Nodes, add: &[(f64, Vec3)]) -> Result<
 pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
     let unit = |v: Vec3| {
         let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
-        (m > 0.0 && m.is_finite()).then(|| v * (1.0 / m))
+        (m > 0.0 && m.is_finite()).then(|| Vec3::new(v.x / m, v.y / m, v.z / m))
     };
     let (Some(a), Some(b)) = (unit(a), unit(b)) else {
         return 0.0;
@@ -474,6 +474,8 @@ mod tests {
         assert!((quarter - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{quarter}");
         let tiny = turn(Vec3::new(1e-300, 1e-300, 0.0), x);
         assert!((tiny - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{tiny}");
+        let subnormal = turn(Vec3::new(1e-310, 0.0, 0.0), x);
+        assert_eq!(subnormal, 0.0, "a subnormal direction is still a direction");
         assert_eq!(turn(Vec3::new(f64::INFINITY, 0.0, 0.0), x), 0.0);
     }
 

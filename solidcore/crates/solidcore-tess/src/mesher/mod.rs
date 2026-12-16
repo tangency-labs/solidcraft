@@ -2725,10 +2725,11 @@ fn relax_crowded_faces(
 const NARROW_SHARE: f64 = 1.0 / 2.0;
 
 /// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
-/// [`keep_narrow_faces_open`]). A chord's sag on an arc grows with the square of its length, so
-/// an edge sampled at a sixteenth of the tolerance has at most four times its segments: the bound
-/// on the work a narrow band may add (it also bounds a crowded face's relaxed tolerance in
-/// [`relax_crowded_faces`]). A gap narrower than twice this (a pinch, or a sliver where a
+/// [`keep_narrow_faces_open`]). A chord's sag on a small arc grows with the square of its length,
+/// so a sixteenth of the tolerance asks about four times the segments, and the sampler's halving
+/// can round that up to eight (a 45° arc that is one segment at the tolerance takes eight): an
+/// estimate of the work a narrow band may add, not a proved bound (it also bounds a crowded
+/// face's relaxed tolerance in [`relax_crowded_faces`]). A gap narrower than twice this (a pinch, or a sliver where a
 /// chamfer meets a floor as deep as itself) cannot be kept open by any sampling this fine: the
 /// edge keeps its first nodes, which mesh that sliver as the faces around it always did.
 const NARROW_FLOOR: f64 = 1.0 / 16.0;
