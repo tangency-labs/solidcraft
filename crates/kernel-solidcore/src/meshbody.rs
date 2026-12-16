@@ -435,3 +435,26 @@ mod reduction_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod point_inside_tests {
+    use super::*;
+
+    /// A mesh body's face is a facet of its display mesh: the point inside it is the centroid of
+    /// its largest triangle, in the body's own frame, so a placed (moved) copy answers placed.
+    #[test]
+    fn a_mesh_facets_inside_point_is_its_largest_triangles_centroid_where_the_body_is_placed() {
+        // One flat square facet fanned from (1, 2): the triangle (4,0) (4,4) (1,2) is the largest.
+        let points =
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 0.0), Vec3::new(0.0, 4.0, 0.0), Vec3::new(1.0, 2.0, 0.0)];
+        let body = mesh_body(&points, &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]).unwrap();
+        let near = |p: Vec3, q: Vec3| (p - q).len() < 1e-12;
+        let inside = body.point_inside_face(0).unwrap();
+        assert!(near(inside, Vec3::new(3.0, 2.0, 0.0)), "{inside:?}");
+        let shift = Vec3::new(10.0, 0.0, 5.0);
+        let placed = crate::ops::transform(&body, shift, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let moved = placed.point_inside_face(0).unwrap();
+        assert!(near(moved, Vec3::new(13.0, 2.0, 5.0)), "the placed copy's point is placed: {moved:?}");
+        assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
+    }
+}

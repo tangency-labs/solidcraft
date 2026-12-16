@@ -16,35 +16,6 @@ pub fn area_and_signed_volume6([a, b, c]: [Vec3; 3], origin: Vec3) -> (f64, f64)
     )
 }
 
-/// Centroid of the largest supplied triangle, comparing twice-area in input order.
-/// Equal areas select the last triangle, as `Iterator::max_by` does. An empty
-/// iterator has no centroid. Coordinates and winding are kept unchanged.
-#[must_use]
-pub fn largest_triangle_centroid(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Option<Vec3> {
-    triangles
-        .into_iter()
-        .max_by(|[a, b, c], [x, y, z]| {
-            let left_area = (*b - *a).cross(*c - *a).len();
-            let right_area = (*y - *x).cross(*z - *x).len();
-            left_area.total_cmp(&right_area)
-        })
-        .map(|[a, b, c]| (a + b + c) / 3.0)
-}
-
-/// Interior point of a mesh-body facet: the centroid of its largest triangle.
-/// Invalid triangle indices are skipped; equal areas select the last triangle.
-/// This query is for mesh bodies, never for a B-rep's display tessellation.
-#[must_use]
-pub fn mesh_facet_inside(mesh: &cad_mesh::Mesh, facet: u32) -> Option<Vec3> {
-    largest_triangle_centroid(
-        mesh.triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, face)| **face == facet)
-            .filter_map(|(triangle, _)| mesh.tri(triangle)),
-    )
-}
-
 /// Boundary polylines of a mesh-body facet in edge order, excluding seams.
 /// Missing seam flags mean non-seam edges; missing edge polylines are skipped.
 #[must_use]
@@ -174,24 +145,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn largest_triangle_centroid_preserves_area_order_and_ties() {
-        // Right triangles have areas 1/2 and 9/2; the latter's centroid
-        // is ((0 + 3 + 0)/3, (0 + 0 + 3)/3, 0) = (1, 1, 0).
-        let small = [Vec3::ZERO, Vec3::X, Vec3::Y];
-        let large = [Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 3.0];
-        let centre = Vec3::new(1.0, 1.0, 0.0);
-        assert_eq!(largest_triangle_centroid([large, small]), Some(centre));
-        assert_eq!(largest_triangle_centroid([small, large]), Some(centre));
-        let moved = large.map(|p| p + Vec3::Z);
-        assert_eq!(
-            largest_triangle_centroid([large, moved]),
-            Some(centre + Vec3::Z)
-        );
-        assert_eq!(largest_triangle_centroid([]), None);
-    }
-
-    #[test]
-    fn mesh_facet_queries_keep_face_labels_and_skip_missing_data() {
+    fn mesh_facet_edges_keep_face_labels_and_skip_seams_and_missing_data() {
         let boundary = vec![Vec3::ZERO, Vec3::X];
         let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 3.0, Vec3::Z],
@@ -202,14 +156,9 @@ mod tests {
             seams: vec![false, true],
             ..Default::default()
         };
-        // Facet 7 has one valid labelled triangle: (0,0,0), (3,0,0), (0,3,0).
-        // Its centroid is the coordinate sum divided by three, (1,1,0).
-        assert_eq!(mesh_facet_inside(&mesh, 7), Some(Vec3::new(1.0, 1.0, 0.0)));
-        assert_eq!(mesh_facet_inside(&mesh, 9), None);
         assert_eq!(mesh_facet_edges(&mesh, 7), vec![boundary]);
         assert_eq!(mesh_facet_edges(&mesh, 8), vec![vec![Vec3::Z]]);
         assert!(mesh_facet_edges(&mesh, 9).is_empty());
-        assert_eq!(mesh_facet_inside(&cad_mesh::Mesh::default(), 7), None);
     }
 
     fn widen(p: Packed) -> Vec3 {
