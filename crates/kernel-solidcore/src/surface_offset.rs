@@ -357,10 +357,15 @@ mod tests {
         assert_eq!(note.faces, all, "{note}");
         assert!(note.defect.contains("collapsed"), "{note}");
         assert_eq!(note.stage.as_deref(), Some("the raw offset surface (S2)"), "{note}");
-        assert!(note.cause.is_some(), "{note}");
+        let cause = note.cause.as_deref().unwrap_or_else(|| panic!("a cause: {note}"));
+        // the readable words, then the construction's own defect and the kernel error's kind
+        // (#33080: the stage and the cause are said)
         assert_eq!(
             note.to_string(),
-            "faces 0, 1, 2, 3, 4, 5 kept apart: the joined offset could not be closed: a face closes to nothing there (in the raw offset surface (S2))"
+            format!(
+                "faces 0, 1, 2, 3, 4, 5 kept apart: the joined offset could not be closed: a face closes to nothing there (in the raw offset surface (S2): {}, {cause})",
+                note.defect
+            )
         );
     }
 

@@ -249,6 +249,9 @@ pub struct OffsetKeptApart {
     /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
     /// none for a gap S2's closedness check found, or a face left with nothing.
     pub cause: Option<String>,
+    /// Beside a gap S2's closedness check found: the failure (its operation and kind) that
+    /// left an unmoved copy of a face there unextended. Context, not the gap's proved cause.
+    pub unextended: Option<String>,
     /// A face of the body beside the gap (the face trimmed away), where the construction names
     /// one.
     pub face: Option<usize>,
@@ -280,7 +283,8 @@ impl std::fmt::Display for OffsetKeptApart {
             (None, None) => {}
         }
         // the construction's own name for what it found, in the user's words where it has
-        // some, with the step; else the step, the kernel error's kind and where it came from
+        // some, with the step, its own name and the kernel error's kind; else the step, the
+        // kernel error's kind and where it came from
         let found = match self.defect.as_str() {
             "CurveOffSheet" => Some("an edge could not be proved to lie on its faces"),
             "EndpointMismatch" => Some("an edge does not reach its corner"),
@@ -291,9 +295,14 @@ impl std::fmt::Display for OffsetKeptApart {
         };
         let stage = self.stage.as_deref().unwrap_or("the construction");
         match (found, &self.cause) {
-            (Some(words), _) => write!(f, ": {words} (in {stage})"),
-            (None, Some(kind)) => write!(f, ": {stage} stopped ({kind}, in {})", self.defect),
-            (None, None) => write!(f, ": {stage} found {}", self.defect),
+            (Some(words), Some(kind)) => write!(f, ": {words} (in {stage}: {}, {kind})", self.defect)?,
+            (Some(words), None) => write!(f, ": {words} (in {stage}: {})", self.defect)?,
+            (None, Some(kind)) => write!(f, ": {stage} stopped ({kind}, in {})", self.defect)?,
+            (None, None) => write!(f, ": {stage} found {}", self.defect)?,
+        }
+        match &self.unextended {
+            Some(failure) => write!(f, "; beside it a face's unmoved copy was not extended ({failure})"),
+            None => Ok(()),
         }
     }
 }
@@ -576,4 +585,38 @@ pub trait Modelling: Backend {
     /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
     /// where its two faces meet; with none otherwise.
     fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept-apart note the construction's defect is recognised for keeps the readable words
+    /// and adds the defect itself and the kernel error's kind (#33080: the stage and the cause
+    /// are reported), and a failure found beside the gap as context after them.
+    #[test]
+    fn a_recognised_kept_apart_note_keeps_its_defect_cause_and_context() {
+        let note = |defect: &str, cause: Option<&str>, unextended: Option<&str>| OffsetKeptApart {
+            faces: vec![0, 1],
+            defect: defect.to_owned(),
+            stage: Some("the raw offset surface (S2)".to_owned()),
+            cause: cause.map(str::to_owned),
+            unextended: unextended.map(str::to_owned),
+            face: Some(1),
+            edge: Some(4),
+        };
+        assert_eq!(
+            note("trim_curve_between_points collapsed a line onto a zero-length span", Some("failed"), None).to_string(),
+            "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: a face closes to nothing there \
+             (in the raw offset surface (S2): trim_curve_between_points collapsed a line onto a zero-length span, failed)"
+        );
+        let mut gap = note("CurveOffSheet", None, Some("offset::reach::extended_by_margin, not_certified"));
+        gap.stage = Some("the closedness check (S2)".to_owned());
+        assert_eq!(
+            gap.to_string(),
+            "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: an edge could not be proved to \
+             lie on its faces (in the closedness check (S2): CurveOffSheet); beside it a face's unmoved copy was not extended \
+             (offset::reach::extended_by_margin, not_certified)"
+        );
+    }
 }

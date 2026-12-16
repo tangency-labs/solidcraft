@@ -7592,6 +7592,212 @@ fn s6_sheet_slanted_lamina_corner_keeps_the_free_segment() {
     }
 }
 
+/// The joined offset resolves a distance as long as the sheet's tolerance, as the offset
+/// executive does and as ops' remedy (at least the tolerance) says: the L at 90° by its
+/// tolerance and just past it is not refused as unresolved; just short of it, it is.
+#[test]
+fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
+    let unresolved = |r: &solidcore::Result<Brep>| {
+        matches!(
+            r.as_ref().err().and_then(|e| e.offset_failure()),
+            Some(OffsetFailure::DistanceUnresolved { .. })
+        )
+    };
+    let mut k = Kernel::default();
+    let tol = s6_l(&mut k, 90.0).tolerance();
+    assert!(tol > 0.0);
+    let past = f64::from_bits(tol.to_bits() + 1);
+    let short = f64::from_bits(tol.to_bits() - 1);
+    for d in [tol, -tol, past, -past] {
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, 90.0);
+        let r = s6_offset(&mut k, &mut l, d);
+        eprintln!("L by {d:e}: {:?}", r.as_ref().map(|b| b.face_list().len()));
+        assert!(!unresolved(&r), "L by {d:e}: {r:?}");
+    }
+    for d in [short, -short, 0.0] {
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, 90.0);
+        let r = s6_offset(&mut k, &mut l, d);
+        assert!(unresolved(&r), "L by {d:e}: {r:?}");
+    }
+}
+
+/// A step of the joined construction that fails as the kernel's fault is not joined with that
+/// failure kept as its cause, whose class and status it takes: the block 100 × 60 × 20 moved
+/// in by 10, where a mitre line collapses in S2 (a defect).
+#[test]
+fn s6_sheet_not_joined_keeps_the_failed_steps_error_as_its_cause() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, -10.0).unwrap_err();
+    let Some(OffsetFailure::SheetNotJoined {
+        cause: Some(kind), ..
+    }) = e.offset_failure()
+    else {
+        panic!("block by -10: {e:?}");
+    };
+    let inner = e
+        .cause()
+        .unwrap_or_else(|| panic!("block by -10, a cause: {e:?}"));
+    assert!(
+        matches!(inner.offset_failure(), Some(OffsetFailure::Defect { .. })),
+        "{e:?}"
+    );
+    assert_eq!(*kind, inner.kind(), "{e:?}");
+    assert!(e.is_defect(), "{e:?}");
+    assert_eq!(e.sm_status(), inner.sm_status(), "{e:?}");
+}
+
+/// A face whose neighbours' mitres meet past every edge of it is trimmed away whole, though
+/// its loop through its vertices' images, reflected through its middle, encloses its area the
+/// same way round: the cube 10 moved in by 6 (each face's square, 10 wide, comes back 2 wide
+/// and turned half a turn) is refused naming a face, not an edge turned over.
+#[test]
+fn s6_sheet_a_face_whose_loop_is_reflected_through_its_middle_vanishes() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    cube.refresh_cached_topology();
+    let faces = cube.face_list().to_vec();
+    let e = s6_offset(&mut k, &mut cube, -6.0).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetFaceVanishes { face, distance })
+                if faces.contains(face) && *distance == -6.0
+        ),
+        "cube 10 by -6: {e:?}"
+    );
+}
+
+/// The ruled B-spline sheet from the parabola y = 5 - x²/20 (x from -10 to 10) at z = 0 to
+/// the same parabola scaled by 1/2 about the z axis at z = 10, offset by `d0` towards the
+/// parabolas' centres of curvature (certified, keeping its offset definition), as a sheet of
+/// one face, with the face's `d0` (on its surface's normal) and the side it faces (1 along
+/// its surface's normal, else -1). Its apex radius is 10 at z = 0 and 5 at z = 10, and goes on
+/// shrinking past z = 10, where a ruled extension continues the rulings.
+fn s6_tapered_offset_sheet(k: &mut Kernel, d0: f64) -> (Brep, f64, f64) {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::offset::offset_executive::p1::certified_offset_surface;
+    use solidcore::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    use solidcore::topology::face;
+    let pw: Vec<Vec<CPoint>> = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+        .iter()
+        .map(|&(x, y)| {
+            vec![
+                CPoint::new(x, y, 0.0, 1.0),
+                CPoint::new(x / 2.0, y / 2.0, 10.0, 1.0),
+            ]
+        })
+        .collect();
+    let uk = [0., 0., 0., 1., 1., 1.];
+    let base = Surface::from(
+        BSplineSurface::from_data(2, 1, 2, 1, uk.len() - 1, 3, &pw, &uk, &[0., 0., 1., 1.])
+            .unwrap(),
+    );
+    let dom = base.natural_uv_domain_with_nurb(k).unwrap();
+    let n = base
+        .evaluate_normal(k, dom.evaluate(0.5, 0.5), Side::Right, Side::Right)
+        .unwrap();
+    // the centres of curvature lie on the parabolas' -y side
+    let d0 = if n.y < 0.0 { d0 } else { -d0 };
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    let off = OffsetSurface::new(k, d0, base, true, SS_UNKNOWN).unwrap();
+    let (surface, _) = certified_offset_surface(k, &off, b.tolerance()).unwrap();
+    assert!(surface.offset_definition().is_some());
+    let dom = surface.natural_uv_domain_with_nurb(k).unwrap();
+    {
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(k, &mut b, Some(surface), &dom, &mut fenv).unwrap();
+    }
+    b.refresh_cached_topology();
+    let f = b.face_list()[0];
+    let fu = face::p2::outer_faceuse(&b, f)
+        .unwrap()
+        .or(b.face(f).unwrap().faceuse)
+        .unwrap();
+    let facing = if b.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    (b, d0, facing)
+}
+
+/// A thicken's unmoved copy of a face whose extension's offset cannot be certified keeps its
+/// face's own domain, as one whose extension fails does, and the build goes on: the tapered
+/// sheet ([`s6_tapered_offset_sheet`], offset 4 towards its centres, its least radius 5)
+/// thickened by 3.5 back towards the parabolas. The unmoved copy is the sheet at 4, extended
+/// by 3.5 past z = 10 where the apex radius falls below 4; the moved one at 0.5 certifies.
+/// The joined offset of the same sheet by 3.5 then builds, or where S2's closedness check
+/// finds a gap at the unmoved copy, is not joined naming the gap, with the failure beside it.
+#[test]
+fn s6_sheet_an_unmoved_copy_whose_extension_is_not_certified_keeps_its_face() {
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
+    let mut k = Kernel::default();
+    let (mut sheet, d0, facing) = s6_tapered_offset_sheet(&mut k, 4.0);
+    let d = -d0.signum() * facing * 3.5;
+    let plan = build_offset_sheets(
+        &k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: 0.0, d2: d },
+        &MitreOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("tapered sheet by {d}: {e:?}"));
+    let face = sheet.face_list()[0];
+    let unmoved = if d > 0.0 {
+        SheetSide::Reversed
+    } else {
+        SheetSide::Forward
+    };
+    let (kind, operation) = plan
+        .unextended
+        .get(&(face, unmoved))
+        .copied()
+        .unwrap_or_else(|| panic!("tapered sheet by {d}: unextended {:?}", plan.unextended));
+    eprintln!("tapered sheet by {d}: unmoved copy kept, {operation}, {kind:?}");
+    assert_eq!(plan.sheets.len(), 2);
+
+    let mut k = Kernel::default();
+    let (mut sheet, _, _) = s6_tapered_offset_sheet(&mut k, 4.0);
+    let r = s6_offset(&mut k, &mut sheet, d);
+    eprintln!("tapered sheet joined by {d}: {r:?}");
+    match &r {
+        Ok(_) => {}
+        Err(e) => match e.offset_failure() {
+            Some(OffsetFailure::SheetNotJoined {
+                defect,
+                stage,
+                unextended,
+                ..
+            }) => {
+                assert!(stage.contains("closedness"), "{e:?}");
+                assert!(
+                    ["CurveOffSheet", "EndpointMismatch"].contains(defect),
+                    "the gap stays what was found: {e:?}"
+                );
+                assert_eq!(*unextended, Some((kind, operation)), "{e:?}");
+            }
+            _ => panic!("tapered sheet joined by {d}: {e:?}"),
+        },
+    }
+}
+
 #[test]
 fn s5_ring_torus_outward_offset_refuses_fold_past_major_radius() {
     use solidcore::curve::curve::Curve;

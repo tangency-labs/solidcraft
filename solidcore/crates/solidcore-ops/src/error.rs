@@ -1229,7 +1229,7 @@ pub enum OffsetRefusal {
     /// instead, saying so). `defect` is what it found there (a gap's kind, a failed step's
     /// words, or the operation a kernel error came from), `stage` the step, `cause` the kernel
     /// error's kind; `edge` the edge at the gap by its record index, where the call's order
-    /// holds it (the face beside it is the error's).
+    /// holds it (the face beside it is the error's); `unextended` a failure found beside a gap.
     SheetNotJoined {
         /// What the construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
         /// ...), a failed step's words, or the operation a kernel error came from.
@@ -1240,6 +1240,10 @@ pub enum OffsetRefusal {
         cause: Option<solidcore::error::ErrorKind>,
         /// The edge at the gap, by its record index.
         edge: Option<usize>,
+        /// Beside a gap the closedness check found: the kind and the operation of the failure
+        /// that left a thicken's unmoved copy at the gap unextended. Context, not the gap's
+        /// proved cause.
+        unextended: Option<(solidcore::error::ErrorKind, &'static str)>,
     },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
@@ -1459,12 +1463,17 @@ impl std::fmt::Display for OffsetRefusal {
                 stage,
                 cause,
                 edge,
+                unextended,
             } => write!(
                 f,
-                "the joined offset could not be closed beside it{} in {stage} ({defect}{}), so \
+                "the joined offset could not be closed beside it{} in {stage} ({defect}{}{}), so \
                  the faces are not joined; corners \"apart\" moves each face on its own",
                 edge.map_or_else(String::new, |e| format!(" at edge {e}")),
-                cause.map_or_else(String::new, |k| format!(", {}", k.name()))
+                cause.map_or_else(String::new, |k| format!(", {}", k.name())),
+                unextended.map_or_else(String::new, |(k, operation)| format!(
+                    "; beside it a face's unmoved copy was not extended: {operation}, {}",
+                    k.name()
+                ))
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -3578,6 +3587,7 @@ mod remedy_tests {
                     stage: "the closedness check (S2)",
                     cause: None,
                     edge: Some(2),
+                    unextended: None,
                 }),
                 UNSUPPORTED,
             ),

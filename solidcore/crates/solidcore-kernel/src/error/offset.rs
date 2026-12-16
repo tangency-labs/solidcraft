@@ -614,8 +614,9 @@ pub enum OffsetFailure {
     /// offset turns over, or a step of S2, S3, S4 or the extraction that failed as the
     /// kernel's fault), so the faces are not joined. `stage` names the step, `defect` what it
     /// found, `cause` the kind of the kernel error it stopped on; `face` and `edge` where, of
-    /// the operation's input, where the step names them. The caller moves the faces apart
-    /// instead, saying so; the joined offset is not built.
+    /// the operation's input, where the step names them; `unextended` a failure found beside a
+    /// gap. The caller moves the faces apart instead, saying so; the joined offset is not
+    /// built.
     SheetNotJoined {
         /// What was found: a closedness defect's kind (`CurveOffSheet`, `EndpointMismatch`,
         /// ...), a failed step's own words, or the operation the kernel error came from.
@@ -630,6 +631,10 @@ pub enum OffsetFailure {
         face: Option<FaceId>,
         /// The input edge at the gap, where S2 names one.
         edge: Option<EdgeId>,
+        /// Beside a gap S2's closedness check found: the kind and the operation of the failure
+        /// that left a thicken's unmoved copy at the gap unextended (on its face's own
+        /// domain). Context, not the gap's proved cause.
+        unextended: Option<(ErrorKind, &'static str)>,
     },
     /// A sheet's faces offset joined across their sharp edges (#32027): the offset of `face`
     /// by `distance` vanishes, trimmed away by its neighbours' offsets (an inward offset past
@@ -2195,6 +2200,7 @@ impl core::fmt::Display for OffsetFailure {
                 cause,
                 face,
                 edge,
+                unextended,
             } => {
                 write!(f, "the joined offset could not be closed")?;
                 match (face, edge) {
@@ -2208,6 +2214,13 @@ impl core::fmt::Display for OffsetFailure {
                 write!(f, " in {stage} ({defect}")?;
                 if let Some(kind) = cause {
                     write!(f, ", {}", kind.name())?;
+                }
+                if let Some((kind, operation)) = unextended {
+                    write!(
+                        f,
+                        "; beside it a face's unmoved copy was not extended: {operation}, {}",
+                        kind.name()
+                    )?;
                 }
                 write!(f, "), so the faces are moved apart")
             }
@@ -3065,6 +3078,7 @@ mod tests {
                     cause: None,
                     face: Some(face),
                     edge: Some(EdgeId::from_index(2)),
+                    unextended: None,
                 },
                 ErrorKind::Unsupported,
                 false,

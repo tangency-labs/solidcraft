@@ -165,8 +165,9 @@ fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
 ///
 /// # Errors
 ///
-/// [`OffsetFailure::DistanceUnresolved`] for a `distance` that is not finite or within the
-/// model tolerance of zero (the two sides of the thicken would not part);
+/// [`OffsetFailure::DistanceUnresolved`] for a `distance` that is not finite or shorter than
+/// the model tolerance (the two sides of the thicken would not part; the tolerance itself is
+/// resolved, as the offset executive and ops' remedy take it);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
 /// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from,
@@ -183,7 +184,7 @@ pub fn construct_offset_sheet(
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
     let resolution = source.tolerance();
-    if !distance.is_finite() || distance.abs() <= resolution {
+    if !(distance.is_finite() && distance.abs() >= resolution) {
         return Err(failed(OffsetFailure::DistanceUnresolved {
             distance: distance.abs(),
             resolution,
@@ -266,6 +267,7 @@ fn thicken_and_extract(
                 cause: None,
                 face: Some(face),
                 edge,
+                unextended: None,
             }));
         }
         None => {}
@@ -280,6 +282,7 @@ fn thicken_and_extract(
             cause: Some(corner.cause.kind()),
             face: None,
             edge: None,
+            unextended: None,
         }));
     }
     let report = raw
@@ -287,8 +290,10 @@ fn thicken_and_extract(
         .map_err(|e| not_joined(S2_CHECK, None, e))?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
-        // a gap on an unmoved sheet whose extension failed (it kept its face's own domain)
-        // names that failure as its cause: its kind and the operation it came from
+        // the gap stays what was found; an unmoved sheet at it whose extension failed (it kept
+        // its face's own domain) is said beside it, its failure's kind and operation, as
+        // context: the check does not prove that failure caused the gap (an edge it cannot
+        // prove may be off another sheet at it, and an endpoint mismatch tests no surface)
         let unextended = defect_sheets(&raw, defect).iter().find_map(|sid| {
             let Some(SheetRole::OffsetFace {
                 source: of, side, ..
@@ -301,16 +306,13 @@ fn thicken_and_extract(
                 .find(|(f, s, _, _)| f == of && s == side)
                 .map(|&(_, _, kind, operation)| (kind, operation))
         });
-        let (found, cause) = match unextended {
-            Some((kind, operation)) => (operation, Some(kind)),
-            None => (defect_kind(defect), None),
-        };
         return Err(failed(OffsetFailure::SheetNotJoined {
-            defect: found,
+            defect: defect_kind(defect),
             stage: S2_CHECK,
-            cause,
+            cause: None,
             face,
             edge,
+            unextended,
         }));
     }
     // S3 and S4 are the construction's own steps too: what they cannot do is its limit, said
@@ -350,11 +352,12 @@ const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitr
 /// A failure `e` of the step `stage` of the joined construction as
 /// [`OffsetFailure::SheetNotJoined`]: the step, the kind of `e`, what it found (a defect's own
 /// words, else the operation `e` came from) and, given the `source` its entities name (S2's),
-/// where, best-effort. Work given up (a cancellation, a
-/// spent work budget, an unported call: [`SolidError::is_unported_or_cancelled`]) stays as it
-/// is, as every fallback leaves it. So does a refusal of the input: from S2 (`source` given)
-/// any offset failure that is not a defect (a face that folds, ...); after it, whose entities
-/// are the arrangement's, only the extraction's own answers (a face vanishing, nothing left).
+/// where, best-effort. `e` is kept as its cause, so its class (a defect stays one) and its
+/// status are `e`'s. Work given up (a cancellation, a spent work budget, an unported call:
+/// [`SolidError::is_unported_or_cancelled`]) stays as it is, as every fallback leaves it. So
+/// does a refusal of the input: from S2 (`source` given) any offset failure that is not a
+/// defect (a face that folds, ...); after it, whose entities are the arrangement's, only the
+/// extraction's own answers (a face vanishing, nothing left).
 fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> SolidError {
     let refusal = e.offset_failure().is_some_and(|o| match source {
         Some(_) => !o.is_defect(),
@@ -382,13 +385,21 @@ fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> Soli
         Some(OffsetFailure::Defect { why }) => *why,
         _ => e.operation(),
     };
-    failed(OffsetFailure::SheetNotJoined {
-        defect,
-        stage,
-        cause: Some(e.kind()),
-        face,
-        edge,
-    })
+    let status = e.sm_status().unwrap_or(SM_ERR);
+    Failure::new(
+        OP,
+        OffsetFailure::SheetNotJoined {
+            defect,
+            stage,
+            cause: Some(e.kind()),
+            face,
+            edge,
+            unextended: None,
+        },
+    )
+    .with_status(status)
+    .caused_by(e)
+    .into_error()
 }
 
 /// What [`turned_over`] finds in a face's `d`-side sheet.
@@ -410,7 +421,9 @@ enum TurnedOver {
 /// edge's seam), or from input vertices within the tolerance of each other, say nothing and
 /// are skipped. The face is trimmed away whole ([`TurnedOver::Face`]) when its sheet's outer
 /// loop, taken through its vertices, encloses the area of its input loop through theirs the
-/// other way round; otherwise the turned edge is named ([`TurnedOver::Edge`]).
+/// other way round, or runs back along every edge of it (the loop reflected through its
+/// middle: a cube's face moved in past its half-width, whose loop encloses its area the same
+/// way round); otherwise the turned edge is named ([`TurnedOver::Edge`]).
 ///
 /// # Errors
 ///
@@ -453,10 +466,12 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
         let Some((va, vb)) = turned else {
             continue;
         };
-        // the outer loop through its vertices' images, and through their input vertices
+        // the outer loop through its vertices' images, and through their input vertices, with
+        // its edges between two input vertices apart, and how many of those run back
         let mut images = Vec::new();
         let mut inputs = Vec::new();
         let mut decided = true;
+        let (mut chords, mut back) = (0_usize, 0_usize);
         for oe in sheet
             .loops
             .iter()
@@ -467,17 +482,30 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
                 decided = false;
                 break;
             };
-            let (start, _) = e.ends(oe.direction);
+            let (start, end) = e.ends(oe.direction);
             let Some((of, at)) = input_vertex(start) else {
                 decided = false;
                 break;
             };
             images.push(at);
-            inputs.push(source.vertex(of)?.point);
+            let was_at = source.vertex(of)?.point;
+            inputs.push(was_at);
+            if let Some((to, to_at)) = input_vertex(end) {
+                let chord = to_at - at;
+                let along = source.vertex(to)?.point - was_at;
+                let tol = raw.tolerance.max(e.tolerance);
+                if to != of && chord.length() > tol && along.length() > tol {
+                    chords += 1;
+                    if chord.dot(along) < 0.0 {
+                        back += 1;
+                    }
+                }
+            }
         }
         let (now, was) = (vector_area(&images), vector_area(&inputs));
         let tol = raw.tolerance;
-        if decided && was.length() > tol * tol && now.dot(was) <= 0.0 {
+        let reflected = chords >= 2 && back == chords;
+        if decided && was.length() > tol * tol && (now.dot(was) <= 0.0 || reflected) {
             return Ok(Some(TurnedOver::Face(face)));
         }
         if edge_turned.is_none() {

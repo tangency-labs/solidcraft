@@ -810,24 +810,25 @@ fn moved_face_reach(
     Ok(r.unwrap_or(0.0) + d.abs())
 }
 
-/// `extended` (an extension of `base`), or `base` itself where the extension failed and the
-/// sheet is a thicken's unmoved copy (`unmoved_twin`), whose extension is only an aid to the
-/// proof and the trims: then with the failure's kind and operation, which the plan keeps
+/// `extended` (an extension of the sheet's `base`, with what it carries: a general sheet's certified
+/// bound), or `base` itself where the extension, or the certification of its offset, failed
+/// and the sheet is a thicken's unmoved copy (`unmoved_twin`), whose extension is only an aid
+/// to the proof and the trims: then with the failure's kind and operation, which the plan keeps
 /// ([`SheetPlan::unextended`]). Work given up (a cancellation, a spent budget, an unported
 /// call), and any failure for another sheet, stays an error.
 ///
 /// # Errors
 ///
 /// `extended`'s error, but for an unmoved copy's that is not work given up.
-fn kept_if_unmoved(
-    base: &Surface,
-    extended: Result<Surface>,
+fn kept_if_unmoved<T>(
+    base: impl FnOnce() -> T,
+    extended: Result<T>,
     unmoved_twin: bool,
-) -> Result<(Surface, Option<(ErrorKind, &'static str)>)> {
+) -> Result<(T, Option<(ErrorKind, &'static str)>)> {
     match extended {
-        Ok(surface) => Ok((surface, None)),
+        Ok(extended) => Ok((extended, None)),
         Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
-            Ok((base.clone(), Some((e.kind(), e.operation()))))
+            Ok((base(), Some((e.kind(), e.operation()))))
         }
         Err(e) => Err(e),
     }
@@ -1036,7 +1037,7 @@ pub fn build_offset_sheets(
                 continue;
             };
             let (extended, failed) = kept_if_unmoved(
-                &base,
+                || base.clone(),
                 extend_analytic_surface(k, &base, reach_dist),
                 unmoved_twin,
             )?;
@@ -1055,7 +1056,7 @@ pub fn build_offset_sheets(
                         RevolvedOffset::Exact { surface, class } => {
                             let base = *surface;
                             let (extended, failed) = kept_if_unmoved(
-                                &base,
+                                || base.clone(),
                                 extend_analytic_surface(k, &base, reach_dist),
                                 unmoved_twin,
                             )?;
@@ -1075,24 +1076,23 @@ pub fn build_offset_sheets(
                 let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
                 let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
                 // Extend the base surface BEFORE certifying so `extended_surface` preserves a
-                // proved `OffsetDefinition` rather than stripping its certificate.
+                // proved `OffsetDefinition` rather than stripping its certificate. An unmoved
+                // copy whose extension, or the certification of the extension's offset, fails
+                // keeps its face's own domain (`kept_if_unmoved`), the failure kept for the
+                // closedness check to name.
                 let (extended, final_tol) = if reach_dist > 0.0 {
-                    match reach::extended_by_margin(k, &def_base, reach_dist) {
-                        Ok(ext_base) => {
-                            let (ext_off, ext_bound) =
-                                certify_general_offset(k, face, &ext_base, total_d, tol)?;
-                            (ext_off, base_bound.max(ext_bound))
-                        }
-                        Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
-                        // an unmoved copy keeps its face's own domain (`kept_if_unmoved`), the
-                        // failure kept for the closedness check to name
-                        Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
-                            plan.unextended
-                                .insert((face, side), (e.kind(), e.operation()));
-                            (base.clone(), base_bound)
-                        }
-                        Err(e) => return Err(e),
+                    let extended = match reach::extended_by_margin(k, &def_base, reach_dist) {
+                        Ok(ext_base) => certify_general_offset(k, face, &ext_base, total_d, tol)
+                            .map(|(ext_off, ext_bound)| (ext_off, base_bound.max(ext_bound))),
+                        Err(SolidError::ExtendRefused { .. }) => Ok((base.clone(), base_bound)),
+                        Err(e) => Err(e),
+                    };
+                    let (extended, failed) =
+                        kept_if_unmoved(|| (base.clone(), base_bound), extended, unmoved_twin)?;
+                    if let Some(failed) = failed {
+                        plan.unextended.insert((face, side), failed);
                     }
+                    extended
                 } else {
                     (base.clone(), base_bound)
                 };

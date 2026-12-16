@@ -382,12 +382,14 @@ fn offset_refused(
             stage,
             cause,
             edge,
+            unextended,
             ..
         } => OffsetRefusal::SheetNotJoined {
             defect,
             stage,
             cause,
             edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
+            unextended,
         },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
