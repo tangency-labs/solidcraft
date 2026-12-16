@@ -41,6 +41,13 @@ fn contact_set_uses_the_contact_tolerance() {
         }
     }
 
+    // Both cubes have a diagonal below 1 mm, so the contact tolerance is 1e-4 mm.
+    // Measuring from x = 0 makes the overlap exactly that tolerance in the stored coordinates.
+    let a_small = cube(-0.25, 0.0, 0.0, 0.25);
+    let b_small = cube(-1e-4, 0.0, 0.0, 0.25);
+    let (pairs, _) = collide_set(&[(1, &a_small), (2, &b_small)]);
+    assert!(pairs.is_empty(), "contact tolerance itself: {pairs:?}");
+
     // Coincident boundaries have no point strictly inside either body.
     assert_eq!(collide_set(&[(1, &a), (2, &a)]), (Vec::new(), Vec::new()));
 }
@@ -141,16 +148,22 @@ mod exact_boxes_first {
     }
 
     #[test]
-    fn distant_and_touching_bodies_need_no_depth_query() {
+    fn only_the_near_pair_needs_a_depth_query() {
         let shapes = shapes();
         let mut bodies: Vec<Body> = (0..24)
             .map(|k| solidcraft_kernel::transform_matrix(&shapes[k % 4], placement([100.0 * k as f64, 0.0, 0.0], k % 8 >= 4)).unwrap())
             .collect();
         // A plate under the filleted cube at x = 300, face to face: apart.
-        bodies.extend(box_solid(Vec3::new(295.0, -5.0, -10.0), Vec3::new(315.0, 15.0, 0.0)).ok());
+        bodies.push(box_solid(Vec3::new(295.0, -5.0, -10.0), Vec3::new(315.0, 15.0, 0.0)).unwrap());
         let tagged: Vec<_> = (0..).zip(&bodies).collect();
         DEPTH_QUERIES.with(|count| count.set(0));
         assert_eq!(collide_set(&tagged), (Vec::new(), Vec::new()));
         assert_eq!(DEPTH_QUERIES.with(Cell::get), 0);
+
+        // A second tilted cylinder through the first must pass the same filter.
+        bodies.push(solidcraft_kernel::transform_matrix(&shapes[0], placement([1.0, 0.0, 0.0], false)).unwrap());
+        let tagged: Vec<_> = (0..).zip(&bodies).collect();
+        collide_set(&tagged);
+        assert_eq!(DEPTH_QUERIES.with(Cell::get), 1);
     }
 }
