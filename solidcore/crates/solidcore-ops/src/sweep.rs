@@ -102,6 +102,7 @@ use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
 use crate::{Error, Result};
+use solidcore::sweep::loft_crossing::sections_may_cross;
 
 /// A call's own refusal, else the value: as the kernel's calls answer inside [`run`].
 type Out<T> = std::result::Result<T, Error>;
@@ -2375,7 +2376,6 @@ fn skinned_loft(
     }
     let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
-    let suspect = sections_may_cross(sections, cap);
     making_held("loft", |k| {
         let made = parsed!(parse(k, &all));
         if sections
@@ -2385,6 +2385,7 @@ fn skinned_loft(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let suspect = sections_may_cross(k, &counts, &made.curves, cap)?;
         if ends == [SkinEnd::Free; 2] {
             if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
                 return Ok(planar.map(|b| (b, None)));
@@ -2407,9 +2408,10 @@ fn skinned_loft(
     })
 }
 
-/// A loft's skin as its result. Where its sections may make it cross or fold
-/// ([`sections_may_cross`]), the skin is checked at level 2 (and a solid's volume sign read)
-/// before it is returned, and refused by name where it fails: a loft through four squares whose
+/// A loft's skin as its result. Where its sections may make it cross or fold (`suspect`, the
+/// kernel's `sweep::loft_crossing::sections_may_cross`), the skin is checked at level 2 (and a
+/// solid's volume sign read) before it is returned, and refused by name where it fails: a loft
+/// through four squares whose
 /// walls come back through its last section, a sheet between two lines running opposite ways
 /// (found by SCX's truth catalogue). A solid that passes keeps the proof the check makes
 /// ([`level2_verdict`]), so no later operation proves it again. Other skins are returned as
@@ -2446,175 +2448,6 @@ fn skin_finished(
             reason: "the loft comes out inside out: its sections turn back across each other",
         }),
     })
-}
-
-/// Points along a section's curves in their order: a line's ends, an arc every 1/16 turn
-/// (its ends included), a NURBS curve's control points (its hull, which holds it). `None` for
-/// a curve whose numbers are not finite.
-fn section_points(section: &[Curve]) -> Option<Vec<[f64; 3]>> {
-    let mut points = Vec::new();
-    for c in section {
-        match c {
-            Curve::Line { start, end } => {
-                points.push(*start);
-                points.push(*end);
-            }
-            Curve::Arc {
-                center,
-                axis,
-                reference,
-                radius,
-                start,
-                end,
-            } => {
-                let y = cross3(*axis, *reference);
-                let steps = (((end - start).abs() / (std::f64::consts::PI / 8.0)).ceil() as usize)
-                    .clamp(1, 64);
-                for i in 0..=steps {
-                    let a = start + (end - start) * i as f64 / steps as f64;
-                    let (sa, ca) = a.sin_cos();
-                    points.push(
-                        [0, 1, 2].map(|d| center[d] + radius * (ca * reference[d] + sa * y[d])),
-                    );
-                }
-            }
-            Curve::Nurbs { points: net, .. } => {
-                points.extend(net.iter().map(|p| [p[0], p[1], p[2]]));
-            }
-        }
-    }
-    points
-        .iter()
-        .all(|p| p.iter().all(|x| x.is_finite()))
-        .then_some(points)
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Whether a loft through `sections` may cross itself or fold, the cheap test in front of the
-/// validity check ([`skin_finished`]); `true` where it cannot tell. Each section is read as the
-/// polygon of [`section_points`] and each pair of neighbouring sections is projected onto the
-/// plane of the first (its Newell normal). Closed sections (`cap`): the pair is suspect where
-/// their outlines cross there or wind opposite ways. Open sections: where they run opposite
-/// ways (their end-to-end chords point apart). A section that does not run end to end (one
-/// with holes) or spans no plane is suspect. Sections stacked without crossing, as most lofts
-/// are, are not: their skin is returned unchecked, as before.
-fn sections_may_cross(sections: &[Vec<Curve>], cap: bool) -> bool {
-    let mut polygons = Vec::new();
-    for s in sections {
-        let Some(p) = section_points(s) else {
-            return true;
-        };
-        if p.len() < 2 {
-            return true;
-        }
-        polygons.push(p);
-    }
-    for pair in polygons.windows(2) {
-        let [a, b] = pair else {
-            return true;
-        };
-        if !cap {
-            let (Some(a0), Some(a1), Some(b0), Some(b1)) =
-                (a.first(), a.last(), b.first(), b.last())
-            else {
-                return true;
-            };
-            if dot3(sub3(*a1, *a0), sub3(*b1, *b0)) <= 0.0 {
-                return true;
-            }
-            continue;
-        }
-        if outlines_cross_or_turn(a, b) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether the closed polygons `a` and `b`, projected onto `a`'s plane, cross each other or wind
-/// opposite ways; `true` where `a` spans no plane or a polygon does not close.
-fn outlines_cross_or_turn(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
-    let size = a
-        .iter()
-        .chain(b)
-        .flat_map(|p| p.iter().map(|x| x.abs()))
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let closes = |p: &[[f64; 3]]| {
-        let (Some(f), Some(l)) = (p.first(), p.last()) else {
-            return false;
-        };
-        let d = sub3(*l, *f);
-        dot3(d, d).sqrt() <= 1e-6 * size
-    };
-    if !closes(a) || !closes(b) {
-        return true;
-    }
-    // Newell normal of `a`
-    let mut n = [0.0; 3];
-    for w in a.windows(2) {
-        let [p, q] = [w[0], w[1]];
-        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
-        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
-        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
-    }
-    let len = dot3(n, n).sqrt();
-    if !(len > 1e-12 * size * size) {
-        return true;
-    }
-    let n = n.map(|x| x / len);
-    let helper = if n[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = cross3(n, helper);
-    let ul = dot3(u, u).sqrt();
-    let u = u.map(|x| x / ul);
-    let v = cross3(n, u);
-    let flat = |p: &[[f64; 3]]| -> Vec<[f64; 2]> {
-        p.iter().map(|q| [dot3(*q, u), dot3(*q, v)]).collect()
-    };
-    let (pa, pb) = (flat(a), flat(b));
-    let area = |p: &[[f64; 2]]| {
-        p.windows(2)
-            .map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1])
-            .sum::<f64>()
-    };
-    let (aa, ab) = (area(&pa), area(&pb));
-    let eps = 1e-9 * size * size;
-    if aa.abs() <= eps || ab.abs() <= eps || (aa > 0.0) != (ab > 0.0) {
-        return true;
-    }
-    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
-    for s in pa.windows(2) {
-        for t in pb.windows(2) {
-            let (p, q, r, w) = (s[0], s[1], t[0], t[1]);
-            let (o1, o2) = (orient(p, q, r), orient(p, q, w));
-            let (o3, o4) = (orient(r, w, p), orient(r, w, q));
-            if o1 * o2 < -eps * eps && o3 * o4 < -eps * eps {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// A loft of two sections of lines in equal number (three or more), each one closed loop,
@@ -2909,7 +2742,6 @@ fn skinned_sheet(
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
-    let suspect = sections_may_cross(sections, false);
     let made = run(
         "loft_sheet",
         |k| -> solidcore::Result<Out<(Brep, Traced)>> {
@@ -2921,6 +2753,7 @@ fn skinned_sheet(
                 }
             }
             let counts = vec![n; sections.len()];
+            let suspect = sections_may_cross(k, &counts, &made.curves, false)?;
             let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
@@ -4257,73 +4090,6 @@ mod tests {
 
     use super::*;
     use solidcore_record::profile::Seg2;
-
-    /// The square of side `s` from `(x, y)` in the plane z = `z`.
-    fn square_at(x: f64, y: f64, s: f64, z: f64) -> Vec<Curve> {
-        let p = [[x, y, z], [x + s, y, z], [x + s, y + s, z], [x, y + s, z]];
-        (0..4)
-            .map(|i| Curve::Line {
-                start: p[i],
-                end: p[(i + 1) % 4],
-            })
-            .collect()
-    }
-
-    /// The cheap test in front of a loft's check: stacked sections that neither cross nor turn
-    /// are not suspect (their skin goes unchecked, as before); outlines that cross, a section
-    /// wound the other way and open sections running opposite ways are.
-    #[test]
-    fn sections_that_cross_or_turn_are_suspect_and_stacked_ones_are_not() {
-        let stacked = [
-            square_at(0.0, 0.0, 10.0, 0.0),
-            square_at(1.0, 1.0, 8.0, 5.0),
-            square_at(-2.0, -2.0, 14.0, 9.0),
-        ];
-        assert!(!sections_may_cross(&stacked, true));
-        let circle = vec![Curve::Arc {
-            center: [5.0, 5.0, 4.0],
-            axis: [0.0, 0.0, 1.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: 4.0,
-            start: 0.0,
-            end: std::f64::consts::TAU,
-        }];
-        assert!(!sections_may_cross(
-            &[square_at(0.0, 0.0, 10.0, 0.0), circle],
-            true
-        ));
-        let crossing = [
-            square_at(0.0, 0.0, 10.0, 0.0),
-            square_at(8.0, 1.0, 8.0, 2.0),
-        ];
-        assert!(sections_may_cross(&crossing, true));
-        let mut turned = square_at(0.0, 0.0, 10.0, 5.0);
-        turned.reverse();
-        for c in &mut turned {
-            if let Curve::Line { start, end } = c {
-                std::mem::swap(start, end);
-            }
-        }
-        assert!(sections_may_cross(
-            &[square_at(0.0, 0.0, 10.0, 0.0), turned],
-            true
-        ));
-        let line = |a: [f64; 3], b: [f64; 3]| vec![Curve::Line { start: a, end: b }];
-        assert!(sections_may_cross(
-            &[
-                line([0.0; 3], [10.0, 0.0, 0.0]),
-                line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])
-            ],
-            false
-        ));
-        assert!(!sections_may_cross(
-            &[
-                line([0.0; 3], [10.0, 0.0, 0.0]),
-                line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])
-            ],
-            false
-        ));
-    }
 
     /// A 60 x 40 rounded rectangle (corner radius 8), closed, from the middle of its bottom
     /// line: Pappus' length 2 (44 + 24) + 4 (pi/2) 8.
