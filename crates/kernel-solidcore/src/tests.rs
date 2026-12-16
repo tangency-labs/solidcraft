@@ -2841,10 +2841,12 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
             Err(e) => {
                 let reason = e.to_string();
                 // The free seam changes which topology check encounters the tangent
-                // contact first. Both name the unresolved contact; unrelated errors fail.
+                // contact first. Each names the unresolved contact; unrelated errors fail.
                 assert!(
                     reason.contains("the intersection loop is left open across the cut")
-                        || reason.contains("the radial sector search at a common edge found no face use of the other operand"),
+                        || reason.contains("the radial sector search at a common edge found no face use of the other operand")
+                        || (reason.contains("topology::brep::p6: no radial sector of the edge takes the new edge use")
+                            && reason.contains("caused by topology::edge: no radial sector lies between the faces")),
                     "wall {wall}: {e}"
                 );
             }
