@@ -4529,7 +4529,7 @@ fn carried(signs: &[Option<f64>], turned: &[bool]) -> Vec<Option<f64>> {
 }
 
 fn turned_lines(from: &[Option<Vec2>], to: &[Option<Vec2>]) -> Vec<bool> {
-    from.iter().zip(to).map(|(a, b)| a.zip(*b).is_some_and(|(a, b)| a.dot(b) < -0.5)).collect()
+    from.iter().zip(to).map(|(a, b)| a.zip(*b).is_some_and(|(a, b)| a.dot(b) < 0.0)).collect()
 }
 
 /// One component's driving values changed by an edit, and the orientations of the stored
