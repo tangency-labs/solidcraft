@@ -65,13 +65,13 @@ impl GridSource for Rows<'_> {
         // The other texts are fixed at their content (weight 0: the larger of the heading and the
         // floor). Description is the one flexible column, so it takes all the width they leave.
         columns.extend(Field::ALL.iter().zip(&self.headings).zip(self.floors).map(|((field, heading), floor)| {
-            let column = match field {
-                Field::Description => GridColumn::new(field.key(), heading, 1.0, CellKind::Text).flex(),
-                // A date is picked from a calendar, or typed above it.
-                Field::Date => GridColumn::new(field.key(), heading, 0.0, CellKind::Custom),
-                _ => GridColumn::new(field.key(), heading, 0.0, CellKind::Text),
-            };
-            column.min_content_width(floor).edit_on_click()
+            match field {
+                Field::Description => GridColumn::new(field.key(), heading, 1.0, CellKind::Text).flex().min_content_width(floor).edit_on_click(),
+                // A date is text, typed (F2 or typing), pasted and filled as before; a click opens its
+                // calendar ([`GridSource::draw`]) instead of the editor.
+                Field::Date => GridColumn::new(field.key(), heading, 0.0, CellKind::Text).min_content_width(floor),
+                _ => GridColumn::new(field.key(), heading, 0.0, CellKind::Text).min_content_width(floor).edit_on_click(),
+            }
         }));
         columns.push(GridColumn::new("actions", "", 0.0, CellKind::Custom).min_content_width(ui_kit::table_row_height() * 1.2));
         columns
@@ -210,12 +210,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     let edited = match &steps[..] {
         [] => Ok(()),
         // One row: its answer may warn that an issued revision's copy keeps what it read.
-        [(command, params)] => app.run(command, params.clone()).map(|reply| {
-            let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if !warnings.is_empty() {
-                app.set_status(warnings.join("; "), false);
-            }
-        }),
+        [(command, params)] => app.run(command, params.clone()).map(|reply| show_warnings(app, &reply)),
         _ => app.run_as_one(&steps),
     };
     if let Err(error) = &edited {
@@ -226,7 +221,8 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         if out.add_row {
             app.run("drawing.revision.add", json!({"set": crate::revision_dialog::new_row(app, None)})).map(|_| ())
         } else if let Some((row, date)) = dated {
-            app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|_| ())
+            // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
+            app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|reply| show_warnings(app, &reply))
         } else if let Some(row) = removed {
             app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
         } else {
@@ -242,4 +238,13 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         app.set_status(notice, false);
     }
     overflow
+}
+
+/// A row edit's warnings, if it gave any, on the status line: an issued revision's copy keeps what
+/// it read.
+fn show_warnings(app: &mut SolveApp, reply: &Value) {
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !warnings.is_empty() {
+        app.set_status(warnings.join("; "), false);
+    }
 }

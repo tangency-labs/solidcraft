@@ -252,7 +252,8 @@ fn shown(app: &SolveApp, window: &AddRevision) -> bool {
 /// Esc closes the window before anything else takes the key, when it is shown. True when it did.
 pub fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let open = app.revision_dialog.as_ref().is_some_and(|window| shown(app, window));
-    if open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // With its date's calendar open, Esc is the calendar's: it closes that, not the window.
+    if open && !ui_kit::calendar::was_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.revision_dialog = None;
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         return true;

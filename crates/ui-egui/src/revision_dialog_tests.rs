@@ -95,6 +95,33 @@ fn a_typed_date_is_read_in_the_regions_order() {
     }
 }
 
+/// With the Date's calendar open, Esc closes the calendar and leaves the window and what was typed in
+/// it; a second Esc closes the window. A date typed while the calendar is open moves it to that month.
+#[test]
+fn esc_closes_the_calendar_first_and_a_typed_date_moves_its_month() {
+    let mut h = drawing();
+    open_on(&mut h.app, DAY);
+    h.frames(3);
+    let at = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at).expect("the Date field");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:31").is_some(), "open on December 2026");
+    let locale = solidcraft_ui_text::system_locale();
+    if let Some(w) = h.app.revision_dialog.as_mut() {
+        w.date = date_for(locale.as_deref(), Date { year: 2027, month: 2, day: 14 });
+    }
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:28").is_some(), "now on February 2027");
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:29").is_none(), "February 2027 has 28 days");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:28").is_none(), "Esc closes the calendar");
+    assert!(h.app.revision_dialog.is_some(), "and leaves the window open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.revision_dialog.is_none(), "a second Esc closes the window");
+}
+
 /// The window's Date opens a calendar on the month of the date it reads: a day picked there is
 /// written as the region writes dates, and the window stays open with it.
 #[test]

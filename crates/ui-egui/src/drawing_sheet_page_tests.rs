@@ -1033,6 +1033,29 @@ fn a_parts_lists_browser_row_and_the_sheet_menu_open_its_tool_card() {
     assert!(parts_list_card_open(), "the menu's Edit opens its tool card");
 }
 
+/// A row's Date is still text in the grid with its calendar: a date pasted into it, or typed after
+/// F2, is the row's date, as before.
+#[test]
+fn a_revision_rows_date_still_takes_a_paste_or_typing() {
+    let (mut h, table) = sheet_with_revision_table(2);
+    crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
+    h.frames(4);
+    let state = crate::ui_kit::Grid::state_of("drawing_revision_rows");
+    let keys = revision_rows(&h).1;
+    let dates = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows().iter().map(|r| r.date.clone()).collect::<Vec<_>>();
+    // Shown, Revision, Description, Drawn, Checked, then Date: column 5.
+    crate::ui_kit::Grid::select(&h.ctx, state, &keys[0], 0, 5);
+    h.frames(3);
+    h.app.synthetic.push(egui::Event::Paste("03/03/2027".into()));
+    h.frames(3);
+    assert_eq!(dates(&h)[0], "03/03/2027", "a paste writes the date");
+    crate::ui_kit::Grid::select(&h.ctx, state, &keys[1], 1, 5);
+    h.frames(3);
+    h.run(&json!([{"key": "F2"}, {"key": "A", "cmd": true}, {"text": "04/04/2027"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[1], "04/04/2027", "F2 then typing writes the date");
+}
+
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes
 /// both rows back. A two-line revision is refused by the record's rule: nothing changes, and the
 /// status line says why.

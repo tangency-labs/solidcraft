@@ -2100,12 +2100,15 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
+        let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         app.preferences = self.prefs;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.revision_drawn_last = revision_drawn_last;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2183,6 +2186,7 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held == app.preferences
         };
         same_prefs
@@ -2224,6 +2228,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -6174,6 +6179,21 @@ mod tests {
             h.call("ui.prefs", json!({"button": button}));
             assert_eq!(h.app.preferences.library_open, button == "ok");
         }
+    }
+
+    /// The Drawn name Add Drawing Revision remembers is written outside Preferences: one written
+    /// while Preferences is open stays when it is cancelled, and a save while it is open writes it.
+    #[test]
+    fn cancel_keeps_the_drawn_name_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
     }
 
     #[test]

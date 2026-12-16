@@ -24,3 +24,16 @@ fn months_have_their_days_and_step_across_years() {
     assert_eq!(Day::new(2026, 2, 29), None);
     assert_eq!(Day::new(2024, 2, 29), Some(Day { year: 2024, month: 2, day: 29 }));
 }
+
+/// The calendar's years are 1 to 9999: a date outside them isn't a day it shows, and its arrows
+/// stop at either end instead of stepping past it.
+#[test]
+fn years_stay_within_the_calendars_range() {
+    assert_eq!(Day::new(0, 1, 1), None);
+    assert_eq!(Day::new(10_000, 1, 1), None);
+    assert_eq!(Day::new(1_000_000_000_000_000_000, 12, 1), None);
+    assert_eq!(Day::new(9999, 12, 31), Some(Day { year: 9999, month: 12, day: 31 }));
+    assert_eq!(step_month(9999, 12, 1), (9999, 12));
+    assert_eq!(step_month(1, 1, -1), (1, 1));
+    assert_eq!(step_month(9999, 11, 1), (9999, 12));
+}
