@@ -1596,7 +1596,7 @@ fn build_to(
         })();
         match copy {
             Ok(mut copy) => {
-                copy.id = scratch.doc_mut().allocate_id()?;
+                copy.id = scratch.doc_mut().new_object_id()?;
                 copy.name = unique(&image.name, &mut used_images, origin.other_design);
                 scratch.doc_mut().canvases.push(copy);
             }
