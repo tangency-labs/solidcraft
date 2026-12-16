@@ -301,11 +301,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "count1; ",
             "spacing1; ",
             "dir2?, count2?, spacing2?; ",
-            "distance1?, distance2?: count_spacing|count_extent|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "distance1?, distance2?: count_spacing|count_extent|count_total|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "count_total: count<k> and extent<k>, occupied length including seed width; ",
             "count_extent: count<k> and extent<k>, the distance from the first copy to the last, spacing = extent / (count - 1); ",
             "spacing_extent: spacing<k> and extent<k>, as many copies as fit, none past the extent's end; ",
             "count_list: count<k> and spacing_list<k>); ",
-            "extent1?, extent2?: expr (greater than zero); ",
+            "extent1?, extent2?: expr (greater than zero; count_total includes seed width); ",
             "reference1?, reference2?: To Object for features and bodies (straight edge, planar face or plane) with quantity; ",
             "offset1?, offset2?: length back from the reference along the direction (default zero); ",
             "copy_at_end1?, copy_at_end2?: bool (spacing_extent: one more copy exactly at the extent's end when the spacing doesn't divide it, so only the last gap is shorter); ",
@@ -1596,10 +1597,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // them here would give a skipped copy the next copy's name on a fresh evaluation.
     if names.first().is_some_and(|n| !n.trim().is_empty()) && !keep_removed && s.model.state().pattern_body_layout(id).is_none() {
         let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
-        if made.len() > names.len()
-            && let Some(f) = s.doc_mut().feature_mut(id)
-        {
-            f.body_names = made;
+        if made.len() > names.len() {
+            // The names stored are the ones the evaluation just gave the bodies: no result
+            // changes, so the results keep their fingerprints and the refresh after the command
+            // builds nothing again (as `Session::pin_body_names` stores names). A multi-profile
+            // extrude used to be built, and its bodies checked, twice.
+            let keep = s.model.pinned_prefix(&s.doc, &[id]);
+            if let Some(f) = s.doc_mut().feature_mut(id) {
+                f.body_names = made;
+            }
+            s.model.refingerprint_shared(&s.doc, keep);
         }
     }
     feature_reply(s, id, &before, false)
@@ -3656,8 +3663,29 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
+        // Store the accepted edge point, not the nearby cursor position. In particular a
+        // cursor outside the body's box must not make its freshly captured name untrusted.
+        // Preserve in-bounds points bit for bit, as for index picks. Re-projecting a point
+        // already on a curve can shift it by the numerical search's last bits.
+        // Only a single, verified named edge may move an out-of-bounds pick.
+        let point = st
+            .bodies
+            .get(row.body)
+            .and_then(|b| {
+                if b.outline_bounds().contains(hit.q) {
+                    return None;
+                }
+                let edge = hit.edge.filter(|_| chains == 1)?;
+                let (_, foot) = edge_foot(&b.body, edge, hit.q)?;
+                let names = solidcraft_doc::naming::edge_names(b);
+                let name = names.get(edge)?;
+                let resolved = solidcraft_doc::naming::locate_edge(b, name, foot).ok()?;
+                (resolved.edge == edge && resolved.verified && resolved.on_point).then_some(foot)
+            })
+            .unwrap_or(hit.q);
+        // The ghost window comes from the cursor distance, so test that same cursor.
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
-        out.push(hit.q);
+        out.push(point);
     }
     if given.is_some() {
         return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
@@ -5141,6 +5169,12 @@ fn finish_pattern(
 ) -> Result<Value> {
     let comps = string_list(UNKNOWN_COMMAND, p, "components")?;
     let paths = pattern_occurrences(p, "pattern (components)")?;
+    if (!comps.is_empty() || !paths.is_empty())
+        && matches!(&pattern, solidcraft_doc::PatternKind::Rectangular { distance1, distance2, .. }
+            if *distance1 == solidcraft_doc::PatternDistance::CountTotal || *distance2 == solidcraft_doc::PatternDistance::CountTotal)
+    {
+        return Err(bad(RECTANGULAR_PATTERN, "Total Length is available for body and feature seeds, not components or placement paths"));
+    }
     // `components` copies each component from its first placement and `occurrences` the
     // placements picked: given both, the picked placements were dropped without a word.
     if !comps.is_empty() && !paths.is_empty() {
@@ -5223,7 +5257,9 @@ fn finish_pattern(
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { .. }, .. } => CIRCULAR_PATTERN,
             _ => PATH_PATTERN,
         };
-        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true)?;
+        // an edited Pattern's Moves end at its own place in the timeline, as replay's do
+        let copier = s.redefining.and_then(|id| s.doc.feature_index(id));
+        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true, copier)?;
         let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);
@@ -5433,7 +5469,9 @@ const PATH_PATTERN: &str = "solid.pattern.path";
 type PatternInput = (Vec<solidcraft_doc::FeatureId>, solidcraft_doc::PatternKind, ResolvedBodies);
 
 /// Resolve command selectors against the unskipped source catalogue. Existing dormant
-/// identities survive an edit, but a new selection must identify a current copy.
+/// identities survive an edit, but a new selection must identify a current copy. `copier` is the
+/// edited Pattern's timeline index (`None` for a new one), which bounds the Moves its seed follows.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn normalize_pattern_exclusions(
     s: &Session,
     kind: &mut FeatureKind,
@@ -5442,6 +5480,7 @@ pub(super) fn normalize_pattern_exclusions(
     previous: Option<&FeatureKind>,
     command: &str,
     world: bool,
+    copier: Option<usize>,
 ) -> Result<()> {
     use solidcraft_doc::{PatternAddress, PatternKind, PatternMember, PatternMemberKey};
     fn exclusions(pattern: &PatternKind) -> (&[PatternAddress], &[PatternMember]) {
@@ -5477,7 +5516,7 @@ pub(super) fn normalize_pattern_exclusions(
     let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &local else {
         return Err(bad(command, "the selection is not a pattern"));
     };
-    let catalogue = solidcraft_doc::pattern_member_catalogue(&s.doc, state, component, pattern, features, bodies, placements)?;
+    let catalogue = solidcraft_doc::pattern_member_catalogue_at(&s.doc, state, component, pattern, features, bodies, placements, copier)?;
     use std::collections::{BTreeMap, BTreeSet};
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Placement<'a> {
@@ -5722,8 +5761,18 @@ impl Session {
         let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
+        // An edited Pattern's feature copies are planned on the model as it is just before it, with
+        // only the Moves before it, as its replay places them; the end of the timeline holds what
+        // comes after it (a body moved into a component). Copied bodies stay on the model the
+        // bodies and their placements were resolved in, the current one (#32379 review): a body
+        // moved into a component later is found there by its placement, and not before.
+        let copier = editing.filter(|_| bodies.is_empty()).and_then(|id| self.doc.feature_index(id));
+        let state = match editing {
+            Some(id) if copier.is_some() => self.model.state_before(id),
+            _ => self.model.state(),
+        };
         let mut info =
-            solidcraft_doc::pattern_marker_info(&self.doc, &self.model.state(), self.active_component, pattern, features, bodies, placements)?;
+            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
         for marker in &mut info.markers {
             marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
         }
@@ -5793,17 +5842,18 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
     let alignment = super::alignment_param(p, if k == "1" { "alignment" } else { "alignment2" }, cmd).unwrap_or_default();
     let distance = match p.get(key("distance").as_str()) {
         None | Some(Value::Null) => PatternDistance::default(),
-        Some(v) => v
-            .as_str()
-            .and_then(PatternDistance::from_word)
-            .ok_or_else(|| bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent or count_list", key("distance"))))?,
+        Some(v) => v.as_str().and_then(PatternDistance::from_word).ok_or_else(|| {
+            bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent, count_list or count_total", key("distance")))
+        })?,
     };
     let copy_at_end = match p.get(key("copy_at_end").as_str()) {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{}` must be true or false", key("copy_at_end"))))?,
     };
     // A second direction set by count and spacing is left out without either, as it always was.
-    let used = used && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
+    let used = used
+        && !(k == "2" && distance == PatternDistance::CountTotal && (expr(p, &key("count")).is_none() || expr(p, &key("extent")).is_none()))
+        && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
     let given = |what: &str, needed: bool| -> Result<Option<Expr>> {
         let name = key(what);
         if used && needed { req_expr(cmd, p, &name).map(Some) } else { Ok(expr(p, &name)) }
@@ -5842,7 +5892,8 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         return Ok(direction);
     }
     let given = solidcraft_doc::PatternRowValues {
-        distance,
+        // The evaluator subtracts the measured seed width from the positive total.
+        distance: if distance == PatternDistance::CountTotal { PatternDistance::CountExtent } else { distance },
         count: direction.count.as_deref(),
         spacing: direction.spacing.as_deref(),
         extent: direction.extent.as_deref(),

@@ -2478,7 +2478,7 @@ impl Dialog {
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
         // A spacing list is no single length to drag or type on the canvas.
-        let pattern_list = pattern_distance(&self.extra, 0) == PatternDistance::CountList;
+        let pattern_list = matches!(pattern_distance(&self.extra, 0), PatternDistance::CountList | PatternDistance::CountTotal);
         Some(match &mut self.kind {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
@@ -6220,6 +6220,9 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
     (PatternDistance::CountList, "ui.pattern_count_list"),
 ];
 
+pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
+    [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
+
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
 pub(crate) fn pattern_distance(extra: &serde_json::Map<String, Value>, index: usize) -> PatternDistance {
@@ -9935,8 +9938,7 @@ pub struct SectionDraft {
 
 /// The same cut, up to rounding.
 fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
-    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+    cad_geom::plane_geom::same_cut(a, b)
 }
 
 /// Placement used to edit a definition in the selected authoring occurrence.

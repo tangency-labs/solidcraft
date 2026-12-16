@@ -18,10 +18,11 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::PI;
+use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv};
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -29,6 +30,7 @@ use crate::topology::brep::p1 as bp1;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{Brep, FaceId, RegionId};
 
 use super::p1::OffsetExecutive;
@@ -82,38 +84,39 @@ fn detect_breakthrough(
         return Ok(false);
     }
 
-    // Two original faces are edge-adjacent if they share any edge in `original`.
-    let mut adjacent: BTreeSet<(FaceId, FaceId)> = BTreeSet::new();
-    for e in bp1::edges(original, None)? {
-        let mut incident: Vec<FaceId> = Vec::new();
-        for u in edge::edgeuses(original, e, None, None)? {
-            if let Some(f) = eu::face(original, u)? {
-                if !incident.contains(&f) {
-                    incident.push(f);
+    // Collect only the edge-neighbours of `exec.moved_faces` (not every edge of `original`).
+    let mut moved_adjacent: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for &orig_m in &exec.moved_faces {
+        kernel.check_cancelled(OP_DETECT)?;
+        let entry = moved_adjacent.entry(orig_m).or_default();
+        entry.insert(orig_m);
+        for e in face_edges(original, orig_m)? {
+            for u in edge::edgeuses(original, e, None, None)? {
+                if let Some(f) = eu::face(original, u)? {
+                    entry.insert(f);
                 }
             }
         }
-        for (i, &a) in incident.iter().enumerate() {
-            for &b in incident.iter().skip(i + 1) {
-                adjacent.insert((a, b));
-                adjacent.insert((b, a));
-            }
+    }
+
+    // Compute bounding boxes up front only for moved faces; candidate faces are filtered by
+    // O(1) analytic surface-vs-box separation before any bounding box or SSI is computed.
+    let mut bboxes: BTreeMap<FaceId, Extent3d> = BTreeMap::new();
+    for &m in &moved_offset {
+        kernel.check_cancelled(OP_DETECT)?;
+        if let Some(bx) = ignored(face_bounding_box(kernel, built, m, false))? {
+            bboxes.insert(m, bx);
         }
     }
 
     let all_built = bp1::faces(built, None)?;
-    let mut bboxes: BTreeMap<FaceId, Extent3d> = BTreeMap::new();
-    for &f in &all_built {
-        kernel.check_cancelled(OP_DETECT)?;
-        if let Some(bx) = ignored(face_bounding_box(kernel, built, f, false))? {
-            bboxes.insert(f, bx);
-        }
-    }
-
     let tol = original.tolerance().max(built.tolerance());
     for &m in &moved_offset {
         kernel.check_cancelled(OP_DETECT)?;
-        let Some(bm) = bboxes.get(&m) else { continue };
+        let Some(&bm) = bboxes.get(&m) else { continue };
+        let Some(s1) = built.face(m)?.surface.clone() else {
+            continue;
+        };
         let orig_ms = orig_of.get(&m).map_or(&[][..], Vec::as_slice);
         for &u in &all_built {
             kernel.check_cancelled(OP_DETECT)?;
@@ -122,18 +125,38 @@ fn detect_breakthrough(
             }
             let orig_us = orig_of.get(&u).map_or(&[][..], Vec::as_slice);
             let is_neighbour = orig_ms.iter().any(|&om| {
-                orig_us
-                    .iter()
-                    .any(|&ou| om == ou || adjacent.contains(&(om, ou)))
+                moved_adjacent
+                    .get(&om)
+                    .is_some_and(|nbrs| orig_us.iter().any(|ou| nbrs.contains(ou)))
             });
             if is_neighbour {
                 continue;
             }
-            let Some(bu) = bboxes.get(&u) else { continue };
-            if !boxes_overlap(bm, bu, tol) {
+            let Some(s2) = built.face(u)?.surface.as_ref() else {
+                continue;
+            };
+            // Cheap O(1) analytic checks reject non-crossing faces before building `u`'s bbox
+            // or running any surface-surface intersection.
+            if !surfaces_can_cross_transversally(&s1, s2, tol)
+                || !surface_can_meet_box(s2, &bm, tol)
+            {
                 continue;
             }
-            if faces_cross_transversally_inside(kernel, built, m, u, tol)? {
+            let bu = if let Some(&cached) = bboxes.get(&u) {
+                cached
+            } else {
+                let Some(bx) = ignored(face_bounding_box(kernel, built, u, false))? else {
+                    continue;
+                };
+                bboxes.insert(u, bx);
+                bx
+            };
+            if !boxes_overlap(&bm, &bu, tol) || !surface_can_meet_box(&s1, &bu, tol) {
+                continue;
+            }
+            let s2_owned = s2.clone();
+            if faces_cross_transversally_inside(kernel, built, m, &s1, &bm, u, &s2_owned, &bu, tol)?
+            {
                 return Ok(true);
             }
         }
@@ -141,23 +164,204 @@ fn detect_breakthrough(
     Ok(false)
 }
 
-fn boxes_overlap(a: &Extent3d, b: &Extent3d, tol: f64) -> bool {
-    let (amin, amax) = (a.min(), a.max());
-    let (bmin, bmax) = (b.min(), b.max());
-    let valid = |lo: crate::math::Point3, hi: crate::math::Point3| {
-        lo.x.is_finite()
-            && lo.y.is_finite()
-            && lo.z.is_finite()
-            && hi.x.is_finite()
-            && hi.y.is_finite()
-            && hi.z.is_finite()
-            && lo.x <= hi.x
-            && lo.y <= hi.y
-            && lo.z <= hi.z
+fn valid_box(a: &Extent3d) -> Option<(Point3, Point3)> {
+    let (lo, hi) = (a.min(), a.max());
+    let ok = lo.x.is_finite()
+        && lo.y.is_finite()
+        && lo.z.is_finite()
+        && hi.x.is_finite()
+        && hi.y.is_finite()
+        && hi.z.is_finite()
+        && lo.x <= hi.x
+        && lo.y <= hi.y
+        && lo.z <= hi.z;
+    ok.then_some((lo, hi))
+}
+
+fn box_corners(lo: Point3, hi: Point3) -> [Point3; 8] {
+    [
+        Point3::new(lo.x, lo.y, lo.z),
+        Point3::new(hi.x, lo.y, lo.z),
+        Point3::new(lo.x, hi.y, lo.z),
+        Point3::new(hi.x, hi.y, lo.z),
+        Point3::new(lo.x, lo.y, hi.z),
+        Point3::new(hi.x, lo.y, hi.z),
+        Point3::new(lo.x, hi.y, hi.z),
+        Point3::new(hi.x, hi.y, hi.z),
+    ]
+}
+
+fn box_dist2_range(c: Point3, lo: Point3, hi: Point3) -> (f64, f64) {
+    let cx = c.x.max(lo.x).min(hi.x);
+    let cy = c.y.max(lo.y).min(hi.y);
+    let cz = c.z.max(lo.z).min(hi.z);
+    let min_d2 = (c.x - cx) * (c.x - cx) + (c.y - cy) * (c.y - cy) + (c.z - cz) * (c.z - cz);
+    let dx = (c.x - lo.x).abs().max((c.x - hi.x).abs());
+    let dy = (c.y - lo.y).abs().max((c.y - hi.y).abs());
+    let dz = (c.z - lo.z).abs().max((c.z - hi.z).abs());
+    (min_d2, dx * dx + dy * dy + dz * dz)
+}
+
+fn plane_unit_normal(p: &crate::surface::plane::Plane) -> Option<(Point3, Vec3)> {
+    let pos = p.position();
+    let n = pos.x_axis().cross(pos.y_axis());
+    let len = n.length();
+    (len.is_finite() && len > 1.0e-12).then_some((pos.origin(), n / len))
+}
+
+/// Conservative O(1) test for whether `surface` can come within `tol` of any point in `bx`.
+/// Returns `true` for non-analytic kinds or degenerate data so no breakthrough is ever missed.
+fn surface_can_meet_box(surface: &Surface, bx: &Extent3d, tol: f64) -> bool {
+    let Some((lo, hi)) = valid_box(bx) else {
+        return true;
     };
-    valid(amin, amax)
-        && valid(bmin, bmax)
-        && amin.x <= bmax.x + tol
+    let corners = box_corners(lo, hi);
+    match surface.kind() {
+        SurfaceKind::Plane(p) => {
+            let Some((origin, n)) = plane_unit_normal(p) else {
+                return true;
+            };
+            let mut d_min = f64::INFINITY;
+            let mut d_max = f64::NEG_INFINITY;
+            for pt in corners {
+                let d = (pt - origin).dot(n);
+                d_min = d_min.min(d);
+                d_max = d_max.max(d);
+            }
+            !(d_min > tol || d_max < -tol)
+        }
+        SurfaceKind::Sphere(sp) => {
+            let c = sp.base.position.origin();
+            let r = sp.radius.abs();
+            if !r.is_finite() {
+                return true;
+            }
+            let (min_d2, max_d2) = box_dist2_range(c, lo, hi);
+            let outer = r + tol;
+            if min_d2 > outer * outer {
+                return false;
+            }
+            let inner = r - tol;
+            !(inner > 0.0 && max_d2 < inner * inner)
+        }
+        SurfaceKind::Cone(co) if co.cylinder => {
+            let pos = &co.rev.position;
+            let origin = pos.origin();
+            let (x_ax, y_ax) = (pos.x_axis(), pos.y_axis());
+            let r = co.base_radius().abs();
+            if !r.is_finite() {
+                return true;
+            }
+            let mut x_lo = f64::INFINITY;
+            let mut x_hi = f64::NEG_INFINITY;
+            let mut y_lo = f64::INFINITY;
+            let mut y_hi = f64::NEG_INFINITY;
+            let mut max_r2 = 0.0_f64;
+            for pt in corners {
+                let v = pt - origin;
+                let px = v.dot(x_ax);
+                let py = v.dot(y_ax);
+                x_lo = x_lo.min(px);
+                x_hi = x_hi.max(px);
+                y_lo = y_lo.min(py);
+                y_hi = y_hi.max(py);
+                max_r2 = max_r2.max(px * px + py * py);
+            }
+            let cx = 0.0_f64.max(x_lo).min(x_hi);
+            let cy = 0.0_f64.max(y_lo).min(y_hi);
+            let min_r2 = cx * cx + cy * cy;
+            let outer = r + tol;
+            if min_r2 > outer * outer {
+                return false;
+            }
+            let inner = r - tol;
+            !(inner > 0.0 && max_r2 < inner * inner)
+        }
+        SurfaceKind::Torus(t) => {
+            let pos = &t.base.position;
+            let c = pos.origin();
+            let z_ax = pos.z_axis();
+            let major = t.major_radius().abs();
+            let minor = t.minor_radius().abs();
+            if !(major.is_finite() && minor.is_finite()) {
+                return true;
+            }
+            let mut z_lo = f64::INFINITY;
+            let mut z_hi = f64::NEG_INFINITY;
+            for pt in corners {
+                let z = (pt - c).dot(z_ax);
+                z_lo = z_lo.min(z);
+                z_hi = z_hi.max(z);
+            }
+            if z_lo > minor + tol || z_hi < -(minor + tol) {
+                return false;
+            }
+            let (min_d2, max_d2) = box_dist2_range(c, lo, hi);
+            let outer = major + minor + tol;
+            if min_d2 > outer * outer {
+                return false;
+            }
+            let inner = major - minor - tol;
+            !(inner > 0.0 && max_d2 < inner * inner)
+        }
+        _ => true,
+    }
+}
+
+/// Conservative O(1) analytic test rejecting pairs that cannot cross transversally (parallel
+/// planes, disjoint/nested spheres, parallel disjoint/nested cylinders).
+fn surfaces_can_cross_transversally(s1: &Surface, s2: &Surface, tol: f64) -> bool {
+    match (s1.kind(), s2.kind()) {
+        (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) => {
+            let (Some((_, n1)), Some((_, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2))
+            else {
+                return true;
+            };
+            n1.cross(n2).length() > 1.0e-3
+        }
+        (SurfaceKind::Sphere(a), SurfaceKind::Sphere(b)) => {
+            let d = a.base.position.origin().distance(b.base.position.origin());
+            let (ra, rb) = (a.radius.abs(), b.radius.abs());
+            if !(d.is_finite() && ra.is_finite() && rb.is_finite()) {
+                return true;
+            }
+            if d > ra + rb + tol {
+                return false;
+            }
+            if d + ra.min(rb) < ra.max(rb) - tol {
+                return false;
+            }
+            !(d <= tol && (ra - rb).abs() <= tol)
+        }
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) if a.cylinder && b.cylinder => {
+            let (za, zb) = (a.rev.position.z_axis(), b.rev.position.z_axis());
+            if za.cross(zb).length() > 1.0e-3 {
+                return true;
+            }
+            let delta = b.rev.position.origin() - a.rev.position.origin();
+            let perp = delta - za * delta.dot(za);
+            let d = perp.length();
+            let (ra, rb) = (a.base_radius().abs(), b.base_radius().abs());
+            if !(d.is_finite() && ra.is_finite() && rb.is_finite()) {
+                return true;
+            }
+            if d > ra + rb + tol {
+                return false;
+            }
+            if d + ra.min(rb) < ra.max(rb) - tol {
+                return false;
+            }
+            !(d <= tol && (ra - rb).abs() <= tol)
+        }
+        _ => true,
+    }
+}
+
+fn boxes_overlap(a: &Extent3d, b: &Extent3d, tol: f64) -> bool {
+    let (Some((amin, amax)), Some((bmin, bmax))) = (valid_box(a), valid_box(b)) else {
+        return false;
+    };
+    amin.x <= bmax.x + tol
         && bmin.x <= amax.x + tol
         && amin.y <= bmax.y + tol
         && bmin.y <= amax.y + tol
@@ -165,32 +369,33 @@ fn boxes_overlap(a: &Extent3d, b: &Extent3d, tol: f64) -> bool {
         && bmin.z <= amax.z + tol
 }
 
+#[allow(clippy::too_many_arguments)]
 fn faces_cross_transversally_inside(
     kernel: &Kernel,
     built: &mut Brep,
     m: FaceId,
+    s1: &Surface,
+    bm: &Extent3d,
     u: FaceId,
+    s2: &Surface,
+    bu: &Extent3d,
     tol: f64,
 ) -> Result<bool> {
-    let (s1, dom1) = {
-        let f = built.face(m)?;
-        let Some(s) = f.surface.as_ref() else {
-            return Ok(false);
-        };
-        (s.clone(), f.uv_domain)
-    };
-    let (s2, dom2) = {
-        let f = built.face(u)?;
-        let Some(s) = f.surface.as_ref() else {
-            return Ok(false);
-        };
-        (s.clone(), f.uv_domain)
-    };
+    let dom1 = built.face(m)?.uv_domain;
+    let dom2 = built.face(u)?.uv_domain;
+    // Fast exact analytic plane-plane intersection clipped to `bm ∩ bu`, avoiding SSI entirely.
+    if let (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) = (s1.kind(), s2.kind()) {
+        if let Some(crossed) = plane_plane_cross_inside(
+            kernel, built, m, s1, p1, &dom1, bm, u, s2, p2, &dom2, bu, tol,
+        )? {
+            return Ok(crossed);
+        }
+    }
     let angle_tol = 20.0 * PI / 180.0;
     let Some(ssi) = ignored(s1.global_surface_intersect(
         kernel,
         &dom1,
-        &s2,
+        s2,
         &dom2,
         [false, false],
         Some(tol),
@@ -227,10 +432,10 @@ fn faces_cross_transversally_inside(
             let Some(p3) = ignored(curve.evaluate_point(kernel, t))? else {
                 continue;
             };
-            let Some(uv1) = curve_uv(kernel, uv_c1, &s1, &dom1, t, p3)? else {
+            let Some(uv1) = curve_uv(kernel, uv_c1, s1, &dom1, t, p3)? else {
                 continue;
             };
-            let Some(uv2) = curve_uv(kernel, uv_c2, &s2, &dom2, t, p3)? else {
+            let Some(uv2) = curve_uv(kernel, uv_c2, s2, &dom2, t, p3)? else {
                 continue;
             };
             let (Some(n1), Some(n2)) = (
@@ -255,13 +460,101 @@ fn faces_cross_transversally_inside(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn plane_plane_cross_inside(
+    kernel: &Kernel,
+    built: &mut Brep,
+    m: FaceId,
+    s1: &Surface,
+    p1: &crate::surface::plane::Plane,
+    dom1: &crate::geom::extent2d::Extent2d,
+    bm: &Extent3d,
+    u: FaceId,
+    s2: &Surface,
+    p2: &crate::surface::plane::Plane,
+    dom2: &crate::geom::extent2d::Extent2d,
+    bu: &Extent3d,
+    tol: f64,
+) -> Result<Option<bool>> {
+    let (Some((o1, n1)), Some((o2, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2)) else {
+        return Ok(None);
+    };
+    let dir_raw = n1.cross(n2);
+    let dir_len = dir_raw.length();
+    if dir_len <= 1.0e-3 {
+        return Ok(Some(false));
+    }
+    let dir = dir_raw / dir_len;
+    let n12 = n1.dot(n2);
+    let denom = 1.0 - n12 * n12;
+    if denom <= 1.0e-12 {
+        return Ok(None);
+    }
+    let d1 = n1.dot(o1);
+    let d2 = n2.dot(o2);
+    let p0 = n1 * ((d1 - n12 * d2) / denom) + n2 * ((d2 - n12 * d1) / denom);
+    let (Some((lo1, hi1)), Some((lo2, hi2))) = (valid_box(bm), valid_box(bu)) else {
+        return Ok(None);
+    };
+    let lo = Point3::new(
+        lo1.x.max(lo2.x) - tol,
+        lo1.y.max(lo2.y) - tol,
+        lo1.z.max(lo2.z) - tol,
+    );
+    let hi = Point3::new(
+        hi1.x.min(hi2.x) + tol,
+        hi1.y.min(hi2.y) + tol,
+        hi1.z.min(hi2.z) + tol,
+    );
+    let mut t_lo = f64::NEG_INFINITY;
+    let mut t_hi = f64::INFINITY;
+    for (o, d, b_lo, b_hi) in [
+        (p0.x, dir.x, lo.x, hi.x),
+        (p0.y, dir.y, lo.y, hi.y),
+        (p0.z, dir.z, lo.z, hi.z),
+    ] {
+        if d.abs() <= 1.0e-15 {
+            if o < b_lo || o > b_hi {
+                return Ok(Some(false));
+            }
+        } else {
+            let a = (b_lo - o) / d;
+            let b = (b_hi - o) / d;
+            t_lo = t_lo.max(a.min(b));
+            t_hi = t_hi.min(a.max(b));
+            if t_lo > t_hi {
+                return Ok(Some(false));
+            }
+        }
+    }
+    if !(t_lo.is_finite() && t_hi.is_finite()) || t_hi - t_lo <= 2.0 * tol {
+        return Ok(Some(false));
+    }
+    for frac in [0.17_f64, 0.37, 0.61, 0.83] {
+        let p3 = p0 + dir * (t_lo + (t_hi - t_lo) * frac);
+        let Some(uv1) = curve_uv(kernel, None, s1, dom1, 0.0, p3)? else {
+            continue;
+        };
+        let Some(uv2) = curve_uv(kernel, None, s2, dom2, 0.0, p3)? else {
+            continue;
+        };
+        if ignored(face_classify_uv(kernel, built, m, uv1))? != Some(PointClassType::Face) {
+            continue;
+        }
+        if ignored(face_classify_uv(kernel, built, u, uv2))? == Some(PointClassType::Face) {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
 fn curve_uv(
     kernel: &Kernel,
     uv_curve: Option<&crate::curve::curve::Curve>,
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
     t: f64,
-    p3: crate::math::Point3,
+    p3: Point3,
 ) -> Result<Option<Point2>> {
     if let Some(c) = uv_curve {
         if let Some(p) = ignored(c.evaluate_point(kernel, t))? {
