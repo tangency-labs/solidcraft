@@ -446,23 +446,33 @@ fn linked_sketch_pasted_into_the_root_follows_the_joint() {
 }
 
 #[test]
-fn root_sketch_drops_the_picked_copy_its_stored_placement_had_replaced() {
+fn root_sketch_follows_the_picked_copy_of_a_part_placed_twice() {
     // A link to a sketch of a part placed twice names the copy it reads. A move into another part
-    // also stores the source placement, which is then what the link reads. In the root neither holds.
-    for paste in [false, true] {
+    // also stores the source placement. In the root the link reads the copy that was picked, live.
+    for (through_part, paste) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut s = route_linked_to_a_hinged_arm();
         let arm = occ(&s, "Arm");
         run(&mut s, "component.activate", json!({"component":"root"}));
         let copy = run(&mut s, "occurrence.copy", json!({"occurrence":arm}))["occurrence"].as_u64().unwrap();
-        run(&mut s, "occurrence.move", json!({"occurrence":copy, "translate":[0,0,50], "capture":true}));
+        run(&mut s, "occurrence.move", json!({"occurrence":copy, "translate":[0,30,0], "capture":true}));
+        let base = occ(&s, "Base");
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type":"revolute", "name":"CopyHinge", "a":base, "b":copy,
+            "at":{"occurrence":"Base", "point":[0,30,0], "z":[0,0,1]}}),
+        );
         run(&mut s, "component.activate", json!({"component":"Harness"}));
         let mut id = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Picked"}))["sketch"].as_u64().unwrap();
-        run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[arm]}], "projection_link":true}));
+        run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[copy]}], "projection_link":true}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "component.create", json!({"name":"Part", "parent":"root", "grounded":true}));
-        run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"Part"}));
+        if through_part {
+            run(&mut s, "component.create", json!({"name":"Part", "parent":"root", "grounded":true}));
+            run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"Part"}));
+        }
         let link = s.doc.sketch(id).unwrap().links[0].clone();
-        assert!(link.placement.is_some() && link.sketch_placements.len() == 1, "{link:?}");
+        assert_eq!(link.placement.map(|p| p.source), Some(vec![copy]));
+        assert_eq!(link.sketch_placements.len(), usize::from(through_part));
         if paste {
             run(&mut s, "timeline.copy", json!({"features":["Picked"]}));
             run(&mut s, "timeline.paste", json!({"component":"root"}));
@@ -470,8 +480,46 @@ fn root_sketch_drops_the_picked_copy_its_stored_placement_had_replaced() {
         } else {
             run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"root"}));
         }
-        assert!(!s.model.state().sketch(id).unwrap().sketch.links[0].lost, "paste={paste}");
-        check_route_follows_the_hinge(s, id);
+        let check = |s: &Session, expected: Vec3| {
+            let (center, pins) = route_circle(s, id);
+            assert_eq!(pins, 0, "through_part={through_part} paste={paste}");
+            assert!(!s.model.state().sketch(id).unwrap().sketch.links[0].lost, "through_part={through_part} paste={paste}");
+            assert!(near(center, expected), "through_part={through_part} paste={paste}: {center:?}");
+        };
+        check(&s, Vec3::new(10., 30., 0.));
+        run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":90}));
+        check(&s, Vec3::new(10., 30., 0.));
+        run(&mut s, "joint.drive", json!({"joint":"CopyHinge", "value":180}));
+        check(&s, Vec3::new(-10., 30., 0.));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, Vec3::new(-10., 30., 0.));
+        run(&mut reopened, "joint.drive", json!({"joint":"CopyHinge", "value":90}));
+        check(&reopened, Vec3::new(0., 40., 0.));
+    }
+}
+
+#[test]
+fn linked_sketch_pasted_into_the_root_of_another_design_reads_the_pasted_source() {
+    let mut s = route_linked_to_a_hinged_arm();
+    let arm = occ(&s, "Arm");
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence":arm}));
+    run(&mut s, "component.activate", json!({"component":"Harness"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Picked"}));
+    run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[arm]}], "projection_link":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.copy", json!({"features":["Source", "Route", "Picked"]}));
+    let mut target = Session { foreign_copy: s.foreign_copy.clone(), ..Session::default() };
+    let pasted = run(&mut target, "timeline.paste", json!({"from_design":true, "component":"root"}));
+    // The source came along into the root: neither the stored placement nor the other design's
+    // occurrence path means anything here.
+    for made in &pasted["pasted"].as_array().unwrap()[1..] {
+        let id = made["id"].as_u64().unwrap();
+        let (center, pins) = route_circle(&target, id);
+        assert!(near(center, Vec3::new(10., 0., 0.)), "{center:?}");
+        assert_eq!(pins, 0);
+        let link = target.model.state().sketch(id).unwrap().sketch.links[0].clone();
+        assert!(!link.lost && link.placement.is_none(), "{link:?}");
     }
 }
 

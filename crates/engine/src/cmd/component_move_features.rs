@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
+use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::explicit_planes;
 use super::*;
@@ -146,7 +147,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let author_delta = delta(f.id);
                 if authored_here && dest == 0 {
                     // In the root the links read their sources live, so they follow the joints.
-                    solidcraft_doc::project::release_link_sketch_placements(sketch);
+                    solidcraft_doc::project::release_link_sketch_placements(sketch, &author_delta, |link| match &link.source {
+                        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => moving.contains(sketch),
+                        LinkSource::Body { body }
+                        | LinkSource::Face { body, .. }
+                        | LinkSource::Edge { body, .. }
+                        | LinkSource::Vertex { body, .. } => moved_bodies.contains(body),
+                        _ => false,
+                    });
                 } else {
                     solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
                 }

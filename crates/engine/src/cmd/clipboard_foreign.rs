@@ -350,7 +350,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
             // A copy in the root reads its sources live, like any root sketch.
             if component == 0 {
-                solidcraft_doc::project::release_link_sketch_placements(sketch);
+                // Every source is copied with it, so no link names a placement of the other design.
+                solidcraft_doc::project::release_link_sketch_placements(sketch, transform, |_| true);
             } else {
                 solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
             }

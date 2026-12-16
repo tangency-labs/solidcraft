@@ -163,13 +163,20 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
 }
 
 /// A sketch in the root reads every source at its live placement. A sketch that is moved or pasted
-/// there gives up the relationships captured in the part it came from. While a link holds them,
-/// its occurrence `placement` is not read and can name a part the sketch has left, so it goes
-/// with them. A link that holds only an occurrence placement is left as it is.
-pub fn release_link_sketch_placements(sketch: &mut Sketch) {
-    for link in sketch.links.iter_mut().filter(|link| !link.sketch_placements.is_empty()) {
-        link.sketch_placements.clear();
-        link.placement = None;
+/// there gives up the relationships captured in the part it came from. A link made on one placement
+/// of a part keeps reading that placement, now from the root. `author` takes the sketch's old frame
+/// to the root, and `came_along` tells the links whose source is now in the root too: that source
+/// has left the placement the link names.
+pub fn release_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, came_along: impl Fn(&Link) -> bool) {
+    for link in &mut sketch.links {
+        // While a link holds captured frames, its geometry was last read with them.
+        let pins = std::mem::take(&mut link.sketch_placements);
+        if came_along(link) {
+            link.placement = None;
+        } else if let Some(placement) = &mut link.placement {
+            placement.author.clear();
+            placement.seen = pins.first().map(|pin| pin.placement).or(placement.seen).map(|seen| crate::mat_mul(author, &seen));
+        }
     }
 }
 
