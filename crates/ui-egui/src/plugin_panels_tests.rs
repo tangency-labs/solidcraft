@@ -93,3 +93,15 @@ fn a_panel_shader_whose_plugin_is_off_or_removed_falls_back_quietly_and_stays_ch
     assert_eq!(h.app.preferences.panel_shader, "liquid-craft/glass", "the choice stays for when the plugin is back");
     assert!(!h.app.blur.panel_hook_active(), "panels draw the plain blur");
 }
+
+#[test]
+fn managed_partial_completion_discards_old_shader_load() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
+    h.app.plugin_panels.loading = Some(("gears/same-id".into(), crate::plugin_shaders::Pending::default()));
+    let state = h.app.session.plugin_state.clone();
+    let baseline = state.grants.clone();
+    let changed = ["gears".to_owned()].into_iter().collect();
+    crate::managed_plugins::adopt(&mut h.app, state, &baseline, &changed, Err("later package failed".into()));
+    assert!(h.app.plugin_panels.loading.is_none());
+}

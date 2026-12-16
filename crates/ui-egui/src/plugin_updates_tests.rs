@@ -505,3 +505,121 @@ fn managed_plugins_failures_keep_current() {
     }
     assert_eq!(solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "1.0.0");
 }
+
+#[test]
+fn managed_completion_keeps_new_hash_and_concurrent_consent() {
+    for edit in ["none", "revoke", "edit"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
+        let first = package("gears", "1.0.0");
+        crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&first, "1.0.0"), &|_, _, _| Ok(first.clone())).unwrap();
+        crate::plugins::persist_grants(&mut h.app).unwrap();
+        let baseline = h.app.session.plugin_state.grants.clone();
+        let mut worker = h.app.session.scratch();
+        let next = package("gears", "2.0.0");
+        let mut changed = std::collections::BTreeSet::new();
+        crate::managed_plugins::reconcile_changes(&mut worker, &managed_entry(&next, "2.0.0"), &|_, _, _| Ok(next.clone()), &mut changed).unwrap();
+        let new_hash = worker.plugin_state.grants["gears"].package_hash.clone();
+        assert_ne!(new_hash, baseline["gears"].package_hash);
+        match edit {
+            "revoke" => {
+                h.app.preferences.plugin_grants.remove("gears");
+            }
+            "edit" => {
+                h.app.preferences.plugin_grants.get_mut("gears").unwrap().command_groups.insert("file".into());
+            }
+            _ => {}
+        }
+        let live = h.app.preferences.plugin_grants.clone();
+        h.app.plugin_menu.loaded = true;
+        crate::managed_plugins::adopt(&mut h.app, worker.plugin_state, &baseline, &changed, Ok(()));
+        assert!(!h.app.plugin_menu.loaded, "ribbon discovery must refresh without opening the menu");
+        if edit == "none" {
+            assert_eq!(h.app.session.plugin_state.grants["gears"].package_hash, new_hash);
+            assert_eq!(h.app.preferences.plugin_grants, h.app.session.plugin_state.grants);
+        } else {
+            assert_eq!(h.app.session.plugin_state.grants, live);
+            assert_eq!(h.app.preferences.plugin_grants, live);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn managed_budgets_do_not_depend_on_package_order() {
+    let mib = 1024 * 1024;
+    for sizes in [[(10, 70), (2, 3)], [(2, 3), (10, 70)]] {
+        let mut budget = crate::managed_plugins::Budget::default();
+        for (compressed, unpacked) in sizes {
+            budget.add(compressed * mib, 0).unwrap();
+            budget.add(0, unpacked * mib).unwrap();
+        }
+    }
+    let mut budget = crate::managed_plugins::Budget::default();
+    budget.add(80 * mib, 256 * mib).unwrap();
+    assert!(budget.add(1, 0).unwrap_err().contains("download"));
+    let mut budget = crate::managed_plugins::Budget::default();
+    assert!(budget.add(0, 256 * mib + 1).unwrap_err().contains("unpacked"));
+}
+
+#[test]
+fn managed_removal_scans_past_leftover_directories() {
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join("plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..1100 {
+        std::fs::create_dir(dir.join(std::format!(".replaced-{i}"))).unwrap();
+    }
+    h.app.session.plugin_state.plugins_dir = Some(dir.clone());
+    let bytes = package("gears", "1.0.0");
+    crate::managed_plugins::reconcile(&mut h.app.session, &managed_entry(&bytes, "1.0.0"), &|_, _, _| Ok(bytes.clone())).unwrap();
+    crate::managed_plugins::reconcile(&mut h.app.session, &json!([]), &|_, _, _| Err("no fetch".into())).unwrap();
+    assert!(!dir.join("gears").exists());
+    assert!(dir.join(".replaced-0").exists());
+}
+
+#[test]
+fn managed_failure_text_allows_partial_changes_in_every_locale() {
+    let texts: Value = serde_json::from_str(include_str!("../../../assets/locales/pending/managed-plugins.json")).unwrap();
+    assert_eq!(texts.as_object().unwrap().len(), 8);
+    for messages in texts.as_object().unwrap().values() {
+        let text = messages["managed.failed"].as_str().unwrap();
+        assert!(text.contains("{reason}"));
+    }
+    assert!(texts["en"]["managed.failed"].as_str().unwrap().contains("some changes may already have been applied"));
+}
+
+#[test]
+fn managed_failure_after_install_keeps_completed_change() {
+    use crate::policy::document::*;
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join("plugins");
+    h.app.session.plugin_state.plugins_dir = Some(dir.clone());
+    let baseline = h.app.session.plugin_state.grants.clone();
+    let first = package("gears", "1.0.0");
+    let second = package("wheels", "1.0.0");
+    let section = json!([
+        {ID:"gears", VERSION:"1.0.0", URL:"https://example.org/first.zip", SHA256:sha256(&first)},
+        {ID:"wheels", VERSION:"1.0.0", URL:"https://example.org/second.zip", SHA256:sha256(&second)}
+    ]);
+    let mut worker = h.app.session.scratch();
+    let mut changed = std::collections::BTreeSet::new();
+    let result = crate::managed_plugins::reconcile_changes(&mut worker, &section, &|url, _, _| {
+        if url.ends_with("first.zip") {
+            Ok(first.clone())
+        } else {
+            // The second target appears after preflight but cannot be read as a package.
+            std::fs::create_dir_all(dir.join("wheels")).unwrap();
+            std::fs::write(dir.join("wheels").join(crate::managed_plugins::ORIGIN), b"invalid").unwrap();
+            Ok(second.clone())
+        }
+    }, &mut changed);
+    assert!(result.is_err());
+    assert_eq!(changed, ["gears".to_owned()].into_iter().collect());
+    h.app.plugin_menu.loaded = true;
+    crate::managed_plugins::adopt(&mut h.app, worker.plugin_state, &baseline, &changed, result);
+    assert!(dir.join("gears").exists());
+    assert!(!h.app.plugin_menu.loaded);
+    let installed = solidcraft_engine::plugin::read_package(&dir.join("gears").to_string_lossy()).unwrap();
+    assert_eq!(h.app.preferences.plugin_grants["gears"].package_hash.as_deref(), Some(installed.approval.as_str()));
+}

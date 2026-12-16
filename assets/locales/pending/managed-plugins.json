@@ -1,34 +1,34 @@
 {
   "en": {
     "managed.plugin_origin": "Installed by your configuration",
-    "managed.failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+    "managed.failed": "Managed configuration could not be fully updated: {reason}; some changes may already have been applied"
   },
   "de": {
     "managed.plugin_origin": "Durch Ihre Konfiguration installiert",
-    "managed.failed": "Die verwaltete Konfiguration konnte nicht aktualisiert werden: {reason}; die letzte gültige Kopie wird verwendet"
+    "managed.failed": "Die verwaltete Konfiguration konnte nicht vollständig aktualisiert werden: {reason}; einige Änderungen wurden möglicherweise bereits angewendet"
   },
   "ja": {
     "managed.plugin_origin": "構成によってインストールされています",
-    "managed.failed": "管理対象の構成を更新できませんでした: {reason}; 最後の正常なコピーを使用します"
+    "managed.failed": "管理対象の構成を完全には更新できませんでした: {reason}; 一部の変更は既に適用されている可能性があります"
   },
   "zh": {
     "managed.plugin_origin": "由您的配置安装",
-    "managed.failed": "无法更新托管配置：{reason}；使用上次有效的副本"
+    "managed.failed": "无法完全更新托管配置：{reason}；部分更改可能已应用"
   },
   "ko": {
     "managed.plugin_origin": "구성에 의해 설치됨",
-    "managed.failed": "관리 구성을 업데이트할 수 없습니다: {reason}; 마지막 정상 복사본을 사용합니다"
+    "managed.failed": "관리 구성을 완전히 업데이트할 수 없습니다: {reason}; 일부 변경 사항은 이미 적용되었을 수 있습니다"
   },
   "vi": {
     "managed.plugin_origin": "Được cài đặt bởi cấu hình của bạn",
-    "managed.failed": "Không thể cập nhật cấu hình được quản lý: {reason}; sử dụng bản sao hợp lệ gần nhất"
+    "managed.failed": "Không thể cập nhật đầy đủ cấu hình được quản lý: {reason}; một số thay đổi có thể đã được áp dụng"
   },
   "ar": {
     "managed.plugin_origin": "تم التثبيت بواسطة إعداداتك",
-    "managed.failed": "تعذر تحديث الإعدادات المُدارة: {reason}؛ جارٍ استخدام آخر نسخة سليمة"
+    "managed.failed": "تعذر تحديث الإعدادات المُدارة بالكامل: {reason}؛ ربما طُبّقت بعض التغييرات بالفعل"
   },
   "he": {
     "managed.plugin_origin": "הותקן על ידי התצורה שלך",
-    "managed.failed": "לא ניתן לעדכן את התצורה המנוהלת: {reason}; נעשה שימוש בעותק התקין האחרון"
+    "managed.failed": "לא ניתן לעדכן את התצורה המנוהלת במלואה: {reason}; ייתכן שחלק מהשינויים כבר הוחלו"
   }
 }
