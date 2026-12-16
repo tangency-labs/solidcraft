@@ -1293,6 +1293,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && pick(app, &proj, p).is_empty()
                         && (crate::render_workspace::active(app)
                             || (crate::dim_view::hit(p).is_none()
+                                && !crate::feature_dims::at(p)
                                 && crate::sketch_tools::glyph_at(p).is_none()
                                 && crate::sketch_group_canvas::glyph_at(p).is_none()))
                 })
@@ -3119,7 +3120,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ =
+        let mut out =
             ctx.run_ui(raw, |ui| {
                 assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |m| m.matches_exact(egui::Modifiers::ALT)), 1.5);
                 ui.input(|i| {
@@ -3130,9 +3131,11 @@ mod tests {
                     assert!(i.events.iter().any(|e| matches!(e, egui::Event::Zoom(f) if *f == 1.2)));
                 });
             });
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |_| true), 0.0, "no smoothed replay");
         });
+        out.textures_delta.clear();
     }
 
     use solidcraft_engine::geom::prelude::*;

@@ -2,8 +2,8 @@
 //! as their fit points and so exactly ([`solidcraft_geom::catmull_rom`]); curves it holds
 //! exactly as path segments (sketch curves, body edges: [`edge_path`]); and polylines (curves
 //! that reach it only as points: projected onto a face, intersection and iso curves). SMLib
-//! follows the path's segments ([`PointPath::segs`]), each free-form span exactly as a
-//! [`PathSeg::Bezier`] ([`SpaceBezier`]); [`PointPath::points`] is its polyline, for what takes
+//! follows the path's segments ([`path_segs`]), each free-form span exactly as a
+//! [`PathSeg::Bezier`] ([`SpaceBezier`]); [`point_path_points`] is its polyline, for what takes
 //! points (rails, curve networks).
 //!
 //! Reading a body edge's path as one straight line is here too ([`edge_line`]), since it is the
@@ -64,134 +64,98 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
     best.map(|(_, f)| f.clamp(0.0, 1.0))
 }
 
-/// One curve of a [`PointPath`], in the path's direction of travel.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PathPiece {
-    /// Points joined by straight lines.
-    Polyline(Vec<Vec3>),
-    /// A drawn 3D spline: the centripetal Catmull–Rom spline through `fit`, from its last fit
-    /// point back to its first when `reversed`.
-    Spline { fit: Vec<Vec3>, reversed: bool },
-    /// A curve the kernel holds exactly as path segments end to end: a sketch curve
-    /// ([`PathSeg::of_sketch`]) or a body edge ([`edge_path`]).
-    Segs(Vec<PathSeg>),
-}
+/// A sweep path through 3D sketch curves and its pieces: kernel-api's
+/// [`solidcraft_kernel_api::PointPath`] and [`solidcraft_kernel_api::PointPiece`] (a curve the
+/// kernel holds exactly is [`PathPiece::Spans`] of [`PathSeg`]s: a sketch curve,
+/// [`PathSeg::of_sketch`], or a body edge, [`edge_path`]).
+pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
 
-impl PathPiece {
-    /// The piece's points in its direction of travel: the polyline, or the spline's samples
-    /// ([`catmull_rom::samples`]).
-    pub fn points(&self) -> Vec<Vec3> {
-        match self {
-            PathPiece::Polyline(pts) => pts.clone(),
-            PathPiece::Spline { fit, reversed } => {
-                let mut pts = catmull_rom::samples(fit);
-                if *reversed {
-                    pts.reverse();
-                }
-                pts
-            }
-            PathPiece::Segs(segs) => {
-                let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
-                for s in segs {
-                    pts.extend(s.points_after_start(1e-2));
-                }
-                pts
-            }
-        }
-    }
-
-    /// The piece the other way round.
-    pub fn reversed(self) -> PathPiece {
-        match self {
-            PathPiece::Polyline(mut pts) => {
+/// The piece's points in its direction of travel: the polyline, or the spline's samples
+/// ([`catmull_rom::samples`]).
+pub fn piece_points(piece: &PathPiece) -> Vec<Vec3> {
+    match piece {
+        PathPiece::Polyline(pts) => pts.clone(),
+        PathPiece::Spline { fit, reversed } => {
+            let mut pts = catmull_rom::samples(fit);
+            if *reversed {
                 pts.reverse();
-                PathPiece::Polyline(pts)
             }
-            PathPiece::Spline { fit, reversed } => PathPiece::Spline { fit, reversed: !reversed },
-            PathPiece::Segs(segs) => PathPiece::Segs(segs.iter().rev().map(PathSeg::reversed).collect()),
+            pts
+        }
+        PathPiece::Spans(segs) => {
+            let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+            for s in segs {
+                pts.extend(s.points_after_start(1e-2));
+            }
+            pts
         }
     }
+}
 
-    /// The piece's exact segments in the direction of travel: a spline of three or more fit
-    /// points as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None`
-    /// for a polyline (and a spline of one or two points, a point or a line).
-    pub fn spans(&self) -> Result<Option<Vec<PathSeg>>> {
-        let (fit, reversed) = match self {
-            PathPiece::Spline { fit, reversed } => (fit, reversed),
-            PathPiece::Segs(segs) => return Ok(Some(segs.clone())),
-            PathPiece::Polyline(_) => return Ok(None),
-        };
-        let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
-        if spans.is_empty() {
-            return Ok(None);
-        }
-        let seg = |p: [Vec3; 4]| {
-            SpaceBezier::cubic(p).map(PathSeg::Bezier).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))
-        };
-        Ok(Some(if *reversed {
-            spans.into_iter().rev().map(|[a, b, c, d]| seg([d, c, b, a])).collect::<Result<_>>()?
+/// The piece's exact segments in the direction of travel: a spline of three or more fit points
+/// as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None` for a
+/// polyline (and a spline of one or two points, a point or a line).
+pub fn piece_spans(piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+    let (fit, reversed) = match piece {
+        PathPiece::Spline { fit, reversed } => (fit, reversed),
+        PathPiece::Spans(segs) => return Ok(Some(segs.clone())),
+        PathPiece::Polyline(_) => return Ok(None),
+    };
+    let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let seg =
+        |p: [Vec3; 4]| SpaceBezier::cubic(p).map(PathSeg::Bezier).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()));
+    Ok(Some(if *reversed {
+        spans.into_iter().rev().map(|[a, b, c, d]| seg([d, c, b, a])).collect::<Result<_>>()?
+    } else {
+        spans.into_iter().map(seg).collect::<Result<_>>()?
+    }))
+}
+
+/// The path as one polyline: the first piece's points, then each next piece's after its first
+/// (where the one before ended).
+pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    let mut chain: Vec<Vec3> = Vec::new();
+    for p in &path.pieces {
+        let pts = piece_points(p);
+        if chain.is_empty() {
+            chain = pts;
         } else {
-            spans.into_iter().map(seg).collect::<Result<_>>()?
-        }))
+            chain.extend(pts.into_iter().skip(1));
+        }
     }
+    chain
 }
 
-/// A sweep path through 3D sketch curves: its pieces end to end, each starting where the one
-/// before it ended.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PointPath {
-    pub pieces: Vec<PathPiece>,
+/// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
+/// lines between its points, starting where the piece before it ended (as
+/// [`point_path_points`] chains them).
+pub(crate) fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
+    Ok(path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect())
 }
 
-impl PointPath {
-    /// A path of one polyline.
-    pub fn polyline(pts: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![PathPiece::Polyline(pts)] }
-    }
-
-    /// The path as one polyline: the first piece's points, then each next piece's after its
-    /// first (where the one before ended).
-    pub fn points(&self) -> Vec<Vec3> {
-        let mut chain: Vec<Vec3> = Vec::new();
-        for p in &self.pieces {
-            let pts = p.points();
-            if chain.is_empty() {
-                chain = pts;
-            } else {
-                chain.extend(pts.into_iter().skip(1));
-            }
+/// [`path_segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
+pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize)>> {
+    let mut out: Vec<(PathSeg, usize)> = Vec::new();
+    for (k, piece) in path.pieces.iter().enumerate() {
+        if let Some(spans) = piece_spans(piece)? {
+            out.extend(spans.into_iter().map(|s| (s, k)));
+            continue;
         }
-        chain
-    }
-
-    /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
-    /// lines between its points, starting where the piece before it ended (as [`Self::points`]
-    /// chains them).
-    pub(crate) fn segs(&self) -> Result<Vec<PathSeg>> {
-        Ok(self.segs_by_piece()?.into_iter().map(|(s, _)| s).collect())
-    }
-
-    /// [`Self::segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
-    pub(crate) fn segs_by_piece(&self) -> Result<Vec<(PathSeg, usize)>> {
-        let mut out: Vec<(PathSeg, usize)> = Vec::new();
-        for (k, piece) in self.pieces.iter().enumerate() {
-            if let Some(spans) = piece.spans()? {
-                out.extend(spans.into_iter().map(|s| (s, k)));
-                continue;
-            }
-            let mut pts = piece.points();
-            // A point that is not finite is refused, as the points sweep refuses it: the length
-            // test below would drop the lines beside it and leave a shorter path.
-            if !pts.iter().all(|p| p.is_finite()) {
-                return Err(KernelError::Invalid("the sweep path has a bad point".into()));
-            }
-            if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
-                *first = end;
-            }
-            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
+        let mut pts = piece_points(piece);
+        // A point that is not finite is refused, as the points sweep refuses it: the length
+        // test below would drop the lines beside it and leave a shorter path.
+        if !pts.iter().all(|p| p.is_finite()) {
+            return Err(KernelError::Invalid("the sweep path has a bad point".into()));
         }
-        Ok(out)
+        if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
+            *first = end;
+        }
+        out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
     }
+    Ok(out)
 }
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
