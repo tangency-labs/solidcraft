@@ -3666,9 +3666,11 @@ fn cap_ring(
 /// (u, v)), and the last copy to the last segment. A run at several points (a stretch of the
 /// boundary within the reach of a collapsed side) is fanned the same way from each point in
 /// turn, each to an even share of the ring's inner nodes, the step from one point to the next
-/// a triangle on the inner node where they meet. `None` where a triangle has no area in (u, v)
-/// or turns against the cap's polygon (the fan would overlap itself), or a run at several points
-/// has a ring with no inner node.
+/// a triangle on the inner node where they meet. `None` where a triangle that has an area in 3D has
+/// none in (u, v) or turns against the cap's polygon (the fan would overlap itself), or a run at
+/// several points has a ring with no inner node. A triangle with two corners at one point (the
+/// copies of a node within the reach of the pole, a step apart in (u, v)) has no area in 3D and is
+/// left out of the plan: its turn in (u, v) is not asked.
 fn cap_fan(
     copies: &[usize],
     ring: &[usize],
@@ -3714,11 +3716,11 @@ fn cap_fan(
     }
     let last = *ring.get(inner_last)?;
     tris.push([cm, last, *ring.get(m)?]);
-    // Every triangle above runs the way the cap's polygon does (the ring from its start to its
-    // end, then the run back). The cap's polygon is simple, so triangles that all turn its way
-    // and share their sides as a fan does cover it exactly once: a triangle turning the other way
-    // (a run bending toward the ring past what its share of the ring can see) means an overlap,
-    // and the cap is not fanned.
+    // Every triangle above that has an area in 3D runs the way the cap's polygon does (the ring
+    // from its start to its end, then the run back). The cap's polygon is simple, so triangles
+    // that all turn its way and share their sides as a fan does cover it exactly once: a triangle
+    // turning the other way (a run bending toward the ring past what its share of the ring can
+    // see) means an overlap, and the cap is not fanned.
     let polygon: Vec<usize> = ring
         .iter()
         .copied()
@@ -3739,7 +3741,12 @@ fn cap_fan(
         .map(|[a, b, c]| {
             let (qa, qb, qc) = (*uv.get(a)?, *uv.get(b)?, *uv.get(c)?);
             let area = (qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0]);
-            if !(area * whole > 0.0) {
+            // A triangle with two corners at one point has no area in 3D and is left out of the
+            // plan: which way it turns in (u, v) says nothing of the cap (the two copies of a
+            // node within the reach of the pole are a step apart along the collapsed direction,
+            // and may lie against the ring's side).
+            let flat = pos.get(a) == pos.get(b) || pos.get(b) == pos.get(c) || pos.get(c) == pos.get(a);
+            if !flat && !(area * whole > 0.0) {
                 return None;
             }
             Some(if area > 0.0 {
