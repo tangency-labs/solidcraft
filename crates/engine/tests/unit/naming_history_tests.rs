@@ -2167,6 +2167,61 @@ fn the_piece_a_cut_gave_the_name_keeps_it_when_its_cut_face_is_named_anew() {
     assert!(has_volume(&s, "Plate (1)", 16.0), "{}", volume_of(&s, "Plate (1)"));
 }
 
+/// #29302: a cut's record holds one key for each body it split, and a body is matched against its
+/// own key only. The slab splits one plate (`Plate`, two posts, so its key has a `#[...]`) and records its piece. A second
+/// plate (`Other`) is split by the same slab only once its post is raised, after the record was
+/// stored: its pieces are of the same slab face as the first plate's, so the recorded key's stem
+/// is on one of them too, but the record says nothing of `Other`. It names its pieces by their
+/// faces, as the cut did before the record: the post's top (16 mm³) keeps `Other`.
+#[test]
+fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another_bodys_record() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [4, 4, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post1"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [14, 14, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post3"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [40, 0, 0], "length": 20, "width": 20, "height": 2, "operation": "new", "body_name": "Other", "name": "Other"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [44, 4, 1], "length": 2, "width": 2, "height": 1.2, "operation": "join", "targets": ["Other"], "name": "Post2"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-5, -5, 2.5], "length": 70, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate", "Other"], "name": "Slab"}),
+    );
+    let slab = s.doc.features.iter().find(|f| f.name == "Slab").unwrap();
+    let (slab, record) = (slab.id, slab.name_kept_by.clone().unwrap_or_default());
+    let [key] = record.as_slice() else { panic!("{record:?}") };
+    assert!(key.contains("#["), "{key}");
+    assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
+    assert!(has_volume(&s, "Other", 800.0 + 4.0 * 0.2), "{}", volume_of(&s, "Other"));
+    // The second plate's post now reaches through the slab.
+    run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "6"}}));
+    let now = s.model.state().name_kept_by(slab).to_vec();
+    assert_eq!(now, record.as_slice(), "the record of the cut is the first plate's alone: {key} {now:?}");
+    let faces = |name: &str| -> Vec<String> { solidcraft_doc::naming::face_names(s.model.state().body(name).unwrap()).iter().cloned().collect() };
+    let stem = solidcraft_doc::naming::strip_piece(key);
+    let on_other: Vec<String> =
+        ["Other", "Other (1)"].iter().flat_map(|n| faces(n)).filter(|f| solidcraft_doc::naming::strip_piece(f) == stem).collect();
+    assert!(!on_other.is_empty(), "the record's stem {stem} is on the second plate's pieces: {key} {on_other:?}");
+    assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
+    assert!(has_volume(&s, "Other", 16.0), "{}", volume_of(&s, "Other"));
+    assert!(has_volume(&s, "Other (1)", 802.0), "{}", volume_of(&s, "Other (1)"));
+}
+
 /// #21552: a feature mirror that saws a body into pieces also orders its pieces by the faces
 /// the mirrored cut made (`F<src>:<role>@F<mirror>.1`), so a renamed piece keeps its name when
 /// an upstream edit removes the face holding a piece's least face name.

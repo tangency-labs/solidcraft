@@ -2353,7 +2353,8 @@ impl ModelState {
             false => self.name_kept_by.insert(f.id, kept_by),
         };
         // What a cut that split a body says, with the pieces named as they are now (#29302).
-        let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
+        let names_before: Option<Vec<String>> =
+            (self.bodies.len() > before.bodies.len() && takes_material(doc, f, 0)).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
         match names_before.and_then(|names| kernel::guard(&f.name, || Ok(cut_split_note(&names, self))).ok().flatten()) {
             Some(note) => self.cut_splits.insert(f.id, note),
             None => self.cut_splits.remove(&f.id),

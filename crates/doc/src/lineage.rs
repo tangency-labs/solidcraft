@@ -1645,6 +1645,7 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             None => families.push((key, vec![i])),
         }
     }
+    let mut prepared: Vec<Prepared> = Vec::new();
     for (_, members) in families.into_iter().filter(|(_, m)| m.len() > 1) {
         let feature = members.first().and_then(|i| bodies.get(*i)).map(|b| b.feature);
         // A cut's pieces past the first belong to the cut itself (#10123), so its family spans
@@ -1662,15 +1663,17 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
-        if let Some(record) = record
-            && keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
-            && let Some(at) = if record.is_empty() {
-                largest_piece(bodies, &keys, &origin.feature.name)
-            } else {
-                recorded_piece(bodies, &keys, record, origin, had.as_ref())
-            }
-            && let Some(ahead) = keys.get_mut(..=at)
-        {
+        prepared.push(Prepared { members, had, keys });
+    }
+    // Which piece of each family takes the body's name, by the record: the whole feature's
+    // families are looked at together, so a family is matched against its own recorded key only.
+    let chosen: Vec<Option<usize>> = match record {
+        None => vec![None; prepared.len()],
+        Some([]) => prepared.iter().map(|p| p.eligible().then(|| largest_piece(bodies, &p.keys, &origin.feature.name)).flatten()).collect(),
+        Some(record) => recorded_pieces(bodies, &prepared, record, origin),
+    };
+    for (Prepared { members, mut keys, .. }, at) in prepared.into_iter().zip(chosen) {
+        if let Some(ahead) = at.and_then(|at| keys.get_mut(..=at)) {
             ahead.rotate_right(1);
             kept_by.extend(keys.first().and_then(|((_, made, _), _)| made.clone()));
         }
@@ -1721,28 +1724,84 @@ fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: 
     volumes.iter().position(|v| max > 0.0 && *v >= max * (1.0 - SAME_SIZE))
 }
 
-/// The place in `keys` of the piece a cut's `record` names: the one whose key it holds, else the
-/// only piece with a face the cut made on a face of the recorded stem (an upstream edit changed
-/// the faces that tell the pieces of that face apart, the `#[…]` of its name). `None` when no
-/// piece has it, or several do: then the face order stands. `had` is as for [`piece_key`].
-fn recorded_piece(
+/// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in
+/// `bodies`, the faces the body had before the feature (`None`: not known), and the pieces' keys
+/// in face order.
+struct Prepared {
+    members: Vec<usize>,
+    had: Option<std::collections::BTreeSet<String>>,
+    keys: Vec<(PieceKey, usize)>,
+}
+
+impl Prepared {
+    /// Whether every piece holds faces of the body and faces the feature cut on it, so that one
+    /// of them can be told to keep the body's name.
+    fn eligible(&self) -> bool {
+        self.keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
+    }
+}
+
+/// The place in each family's `keys` of the piece a cut's `record` names, `None` for a family
+/// whose piece it does not name (then the face order stands). A family's piece is the one whose
+/// key the record holds. Of the recorded keys no piece holds (an upstream edit changed the faces
+/// that tell the pieces of a face apart, the `#[…]` of its name), a stem (`naming::strip_piece`)
+/// names the piece of a family without an exact match when that piece is the only one of all the
+/// families with a face the cut made on a face of that stem; the other bodies the cut split have
+/// pieces of the same tool face, which says nothing of which piece this body's record meant.
+fn recorded_pieces(
     bodies: &[crate::ModelBody],
-    keys: &[(PieceKey, usize)],
+    families: &[Prepared],
     record: &[String],
     origin: &Arc<crate::naming::NamingOrigin>,
-    had: Option<&std::collections::BTreeSet<String>>,
-) -> Option<usize> {
-    if let Some(at) = keys.iter().position(|((_, made, _), _)| made.as_ref().is_some_and(|m| record.contains(m))) {
-        return Some(at);
+) -> Vec<Option<usize>> {
+    let mut chosen: Vec<Option<usize>> = families
+        .iter()
+        .map(|p| {
+            let exact = p.keys.iter().position(|((_, made, _), _)| made.as_ref().is_some_and(|m| record.contains(m)));
+            exact.filter(|_| p.eligible())
+        })
+        .collect();
+    let held = |k: &String| families.iter().any(|p| p.keys.iter().any(|((_, made, _), _)| made.as_ref() == Some(k)));
+    let stems: std::collections::BTreeSet<&str> = record.iter().filter(|k| !held(k)).map(|k| crate::naming::strip_piece(k)).collect();
+    if stems.is_empty() {
+        return chosen;
     }
-    let (had, stems): (_, std::collections::BTreeSet<&str>) = (had?, record.iter().map(|k| crate::naming::strip_piece(k)).collect());
-    let has_stem = |b: &crate::ModelBody| {
-        let names = named_faces(b, origin);
-        names.iter().map(|n| crate::naming::strip_piece(n)).any(|stem| !had.contains(stem) && stems.contains(stem))
-    };
-    let mut found = keys.iter().enumerate().filter(|(_, (_, i))| bodies.get(*i).is_some_and(has_stem)).map(|(at, _)| at);
-    let at = found.next()?;
-    found.next().is_none().then_some(at)
+    // The pieces, by family and place, that have a face of one of the stems the cut made.
+    let mut found: Vec<(&str, usize, usize)> = Vec::new();
+    for (f, p) in families.iter().enumerate() {
+        let Some(had) = &p.had else { continue };
+        for (at, (_, i)) in p.keys.iter().enumerate() {
+            let Some(b) = bodies.get(*i) else { continue };
+            let names = named_faces(b, origin);
+            for stem in names.iter().map(|n| crate::naming::strip_piece(n)) {
+                if !had.contains(stem)
+                    && let Some(s) = stems.get(stem)
+                    && !found.contains(&(s, f, at))
+                {
+                    found.push((s, f, at));
+                }
+            }
+        }
+    }
+    // Per family: the piece its stems name, `Some(None)` where they name different ones.
+    let mut by_stem: Vec<Option<Option<usize>>> = vec![None; families.len()];
+    for stem in &stems {
+        let mut of_stem = found.iter().filter(|(s, ..)| s == stem);
+        if let (Some(&(_, f, at)), None) = (of_stem.next(), of_stem.next())
+            && let Some(slot) = by_stem.get_mut(f)
+        {
+            *slot = Some(match slot {
+                Some(other) if *other != Some(at) => None,
+                _ => Some(at),
+            });
+        }
+    }
+    for ((slot, p), stem) in chosen.iter_mut().zip(families).zip(by_stem) {
+        if slot.is_none() && p.eligible() {
+            *slot = stem.flatten();
+        }
+    }
+    chosen
 }
 
 /// The face names of piece `b` as `origin`, the feature that made it, names them.
