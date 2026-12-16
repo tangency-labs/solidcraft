@@ -2793,7 +2793,7 @@ mod tests {
         .unwrap();
         let two = crate::boolean::api_brep::boolean_union(&mut k, block, ball).unwrap();
         for mut b in [cylinder, two] {
-            let tolerance = brep_zone_tol_3d(&k, &mut b, SmallTopoType::NormalSize);
+            let tolerance = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(&b);
             let mut checked = 0;
             for i in -6..=6 {
