@@ -11303,3 +11303,24 @@ fn a_suppressed_arc_length_lets_a_chamfer_shorten_the_arc_as_with_it_deleted() {
     assert_eq!(points.len(), deleted_points.len());
     assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
 }
+
+#[test]
+fn a_suppressed_width_lets_a_stretch_go_as_with_it_deleted() {
+    let after = |suppress: bool| {
+        let mut s = new_sketch();
+        let r = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 10]}));
+        let curves = ids(&r["curves"]);
+        let d = run(&mut s, "sketch.dimension", json!({"entities": [curves[0].clone()], "value": 40}));
+        let id = d["created"]["dimensions"][0].clone();
+        if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [id]}));
+        }
+        run(&mut s, "sketch.transform", json!({"entities": curves, "scale_x": 2, "scale_y": 1}));
+        sketch(&s).points.iter().map(|p| (p.pos.x, p.pos.y)).collect::<Vec<_>>()
+    };
+    let (points, deleted_points) = (after(true), after(false));
+    assert_eq!(points.len(), deleted_points.len());
+    assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
+}
