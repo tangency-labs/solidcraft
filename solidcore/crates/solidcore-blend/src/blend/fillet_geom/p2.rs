@@ -1359,11 +1359,6 @@ fn point_on_plane_solve(
     Ok((found, tsect))
 }
 
-/// How far from the corner's vertex, in the blend's offset distances, a Join's section looks
-/// for its foot on a plane (the factor by which `LoadInitialValues` bounds the section's
-/// radius).
-const FOOT_REACH: f64 = 10.0;
-
 /// The two contact points in the order of the shared section's vertices. The
 /// continued plane is evaluated beyond the cliff rim, and a curved support keeps
 /// the same extension that its solver used.
@@ -5215,9 +5210,6 @@ impl FilletBrep {
 
             // the ball's feet at the vertex, on each of the blend's faces
             let mut uvs = [Point2::new(0.0, 0.0); 2];
-            // (#32012) how far out on each plane the section's foot is looked for, past the
-            // plane's own extent where the blend runs past the face's edge
-            let mut reaches: [Option<Point2>; 2] = [None; 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
             let mut seam_rail = None;
             for (ii, slot) in uvs.iter_mut().enumerate() {
@@ -5287,19 +5279,6 @@ impl FilletBrep {
                 // from a vertex a few degrees off a pole the step crosses it onto the wrong
                 // meridian. The section solve then starts away from the ball and cannot reach it.
                 let domain = base.natural_uv_domain_with_nurb(k)?;
-                // Not the fork's (#32012): a plane goes on past its own extent, which may end at
-                // the face's edge (a box's side, a face read from a STEP file). A drop within it
-                // would pin the foot of a blend that runs past that edge to the edge.
-                if let SurfaceKind::Plane(plane) = base.kind() {
-                    let foot = plane.project_point_to_uv_domain(b.point + bin);
-                    if let Some(reach) = reaches.get_mut(ii) {
-                        *reach = Some(plane.project_point_to_uv_domain(b.point + bin * FOOT_REACH));
-                    }
-                    if !domain.contains_point(foot, 0.0) {
-                        *slot = foot;
-                        continue;
-                    }
-                }
                 let dropped = base.drop_point::<NoObject>(
                     k,
                     b.point + bin,
@@ -5354,12 +5333,6 @@ impl FilletBrep {
             if at_cliff {
                 domain1.add_point(uv0);
                 domain2.add_point(uv1);
-            }
-            let [reach0, reach1] = reaches;
-            for (domain, reach) in [(&mut domain1, reach0), (&mut domain2, reach1)] {
-                if let Some(reach) = reach {
-                    domain.add_point(reach);
-                }
             }
             // (#21940) the blend's rails never cross the seam that ends inside the band: its rail
             // ends' feet on that face keep their names in the domain (`c1_collect_points`). Set
@@ -5463,6 +5436,9 @@ impl FilletBrep {
                 let uv_other = tsect.uv_pos(other_srf(first, OP)?);
                 let foot_on_support = |face, uv| -> Result<Point3> {
                     let surface = face_surface(target, Some(face), OP)?;
+                    // (#32012) a plane's own extent may end at the face's edge (a box's side, a
+                    // face read from a STEP file): a foot past it is on the plane all the same,
+                    // not on that edge
                     let past_extent = matches!(surface.kind(), SurfaceKind::Plane(_))
                         && (at_cliff
                             || !surface
