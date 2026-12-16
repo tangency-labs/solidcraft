@@ -11663,6 +11663,110 @@ fn a_bored_balls_rim_conic_round_keeps_the_distances_asked() {
     }
 }
 
+/// What a two-distance round takes off the flat rim of a ball of radius 5 cut level at z =
+/// `top` (everything above it gone): `on_flat` in along the flat face and `down_ball` down the
+/// ball (the chord from the rim). In the half plane `(rho, z)` the rim is `A = (a, top)`, `a =
+/// sqrt(25 - top^2)`; the feet are `F1 = (a - on_flat, top)` and `F2` on the meridian
+/// `2 asin(down_ball / 10)` round the ball's centre below `A`; the offsets' meeting point lies on
+/// the flat face's normal through `F1` and the ball's through `F2` (its centre). The conic is the
+/// rational quadratic from `F1` to `F2` through the tangents' corner, middle weight
+/// `sqrt((1 + n1 . n2) / 2)`, as `tangent_conic` builds it. By Green's theorem
+/// (`V = |∮ π ρ² dz|`): nothing along the flat face, the conic by [`gauss`], and the meridian
+/// from `F2` back to `A` in closed form, `125 π [sin ψ - sin³ ψ / 3]`.
+fn ball_segment_rim_conic_takes(top: f64, on_flat: f64, down_ball: f64) -> f64 {
+    let a = (25.0 - top * top).sqrt();
+    let f1 = [a - on_flat, top];
+    let psi_a = det::atan2(top, a);
+    let psi_f = psi_a - 2.0 * det::asin(down_ball / 10.0);
+    let (sin_f, cos_f) = det::sin_cos(psi_f);
+    let f2 = [5.0 * cos_f, 5.0 * sin_f];
+    let centre = [f1[0], f1[0] * f2[1] / f2[0]];
+    let unit = |v: [f64; 2]| {
+        let l = v[0].hypot(v[1]);
+        [v[0] / l, v[1] / l]
+    };
+    let dot = |p: [f64; 2], q: [f64; 2]| p[0] * q[0] + p[1] * q[1];
+    let inward = |n: [f64; 2], towards: [f64; 2]| {
+        if dot(n, towards) < 0.0 {
+            [-n[0], -n[1]]
+        } else {
+            n
+        }
+    };
+    let n1 = inward(
+        unit([centre[0] - f1[0], centre[1] - f1[1]]),
+        [f2[0] - f1[0], f2[1] - f1[1]],
+    );
+    let n2 = inward(
+        unit([centre[0] - f2[0], centre[1] - f2[1]]),
+        [f1[0] - f2[0], f1[1] - f2[1]],
+    );
+    let t1 = [-n1[1], n1[0]];
+    let s = dot([f2[0] - f1[0], f2[1] - f1[1]], n2) / dot(t1, n2);
+    let corner = [f1[0] + s * t1[0], f1[1] + s * t1[1]];
+    let w = (0.5 * (1.0 + dot(n1, n2))).sqrt();
+    let moment = gauss(
+        &|t: f64| {
+            let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+            let (d0, d1, d2) = (-2.0 * (1.0 - t), 2.0 * w * (1.0 - 2.0 * t), 2.0 * t);
+            let den = b0 + b1 + b2;
+            let dden = d0 + d1 + d2;
+            let rho = (b0 * f1[0] + b1 * corner[0] + b2 * f2[0]) / den;
+            let z = b0 * f1[1] + b1 * corner[1] + b2 * f2[1];
+            let dz = d0 * f1[1] + d1 * corner[1] + d2 * f2[1];
+            rho * rho * (dz * den - z * dden) / (den * den)
+        },
+        0.0,
+        1.0,
+        20,
+        16,
+    );
+    let along = |psi: f64| det::sin(psi) - det::powi(det::sin(psi), 3) / 3.0;
+    let meridian = 125.0 * (along(psi_a) - along(psi_f));
+    (PI * (moment + meridian)).abs()
+}
+
+/// A two-distance round of a ball segment's flat rim (a plane and a sphere on a circle about
+/// the plane's normal), the rim picked whole as the app's tangent chain picks it: the ball of
+/// radius 5 cut at z = 3 (a rim of radius 4, more than half the ball), at 0 (a hemisphere) and
+/// at -2 (a cap), 0.5 and 0.5, and 1 and 1 at z = 3. The exact conic was built only between
+/// faces straight in the section; the sphere's section is exact, and its offsets are the ones
+/// whose feet are the sizes along its curve. Each is a valid solid that takes off
+/// [`ball_segment_rim_conic_takes`], to 1e-9 of the body.
+#[test]
+fn a_ball_segments_flat_rim_takes_a_two_distance_round_to_its_closed_form() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    for (top, on_flat, down_ball) in [
+        (3.0, 0.5, 0.5),
+        (3.0, 1.0, 1.0),
+        (0.0, 0.5, 0.5),
+        (-2.0, 0.5, 0.5),
+    ] {
+        let case = format!("cut at {top}, {on_flat} on the flat, {down_ball} down the ball");
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let above = make_box([-10.0, -10.0, top], [20.0, 20.0, 10.0]).unwrap();
+        let body = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let rim: Vec<usize> = (0..samples.len())
+            .filter(|&i| samples[i].iter().all(|p| (p[2] - top).abs() < 1e-6))
+            .collect();
+        let before = body.volume(1e-12).unwrap();
+        fillet_two_distances(&body, &rim, [on_flat, down_ball], false)
+            .unwrap_or_else(|e| panic!("{case}: the round does not build: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let (v, want) = (
+            body.volume(1e-12).unwrap(),
+            before - ball_segment_rim_conic_takes(top, on_flat, down_ball),
+        );
+        assert!(rel(v, want) <= 1e-9, "{case}: volume {v}, not {want}");
+    }
+}
+
 /// #32168 on balls of other sizes, as pockets and standing on the plate (the same section the
 /// other way up), their centre on the plate's face: a chamfer of the rim is refused at every
 /// size past the ball's radius `r`, where its line touches the ball at its foot there. Past it
