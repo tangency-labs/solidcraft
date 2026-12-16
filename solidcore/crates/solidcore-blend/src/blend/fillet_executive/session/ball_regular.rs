@@ -2274,11 +2274,6 @@ fn ball_is_regular_scan(
         if at.check == BallCheck::NotEnclosed {
             if lo > 0.0 && s_lo.fits < BIG_DOUBLE {
                 lo = s_lo.fits;
-            } else if lo == 0.0 && at.fits > 0.0 && at.fits < BIG_DOUBLE {
-                // A failed section solve at every trial radius establishes no building
-                // radius, but does not erase the focal bound measured on the support.
-                // Keep that geometric estimate for the refusal (not a claim it builds).
-                lo = at.fits;
             }
         }
         Ok(lo)

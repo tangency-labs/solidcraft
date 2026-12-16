@@ -5017,8 +5017,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let g = |x: f64| c_general(x, 0, 7);
         let works = if worst.works > 0.0 {
             format!(": a radius below {} fits", g(worst.works))
+        } else if worst.check == BallCheck::NotEnclosed
+            && worst.fits > 0.0
+            && worst.fits < BIG_DOUBLE
+        {
+            format!(
+                ": the geometry limits the radius to {}; a smaller size may still fail",
+                g(worst.fits)
+            )
         } else {
-            ": no smaller ball fits there either".to_string()
+            ": no smaller regular ball was found there".to_string()
         };
         let (why, reason) = if !worst.ball {
             (
@@ -5110,10 +5118,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     // Keep the exact geometric bound separately: validating the estimated
                     // size may refuse it without invalidating the ball's support limit.
                     if worst.check == BallCheck::NotEnclosed
-                        && worst.works > 0.0
-                        && worst.works < BIG_DOUBLE
+                        && worst.fits > 0.0
+                        && worst.fits < BIG_DOUBLE
                     {
-                        self.fit_open_limit = worst.works;
+                        self.fit_open_limit = if worst.works > 0.0 {
+                            worst.works
+                        } else {
+                            worst.fits
+                        };
                     }
                 }
             } else if !worst.ball
