@@ -79,50 +79,94 @@ fn an_angle_typed_as_an_expression_is_not_replaced_by_the_kept_turn() {
     assert!(s.doc.assembly.joints.last().is_some_and(|j| j.exprs.angle.as_deref() == Some("turn")));
 }
 
-/// Probe for #33792: which features a joint drive evaluates again, with modelled threads before
-/// and after the joints.
+/// Probe for #33792: which features a joint drive evaluates again, by variant.
 #[test]
 #[ignore = "probe"]
 fn probe_33792_drive_with_threads() {
+    use std::sync::Arc;
     let n: usize = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    let modeled = std::env::var("PROBE_MODELED").map_or(true, |v| v == "1");
-    let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
-    run(&mut s, "solid.box", json!({"length": 40.0 * n as f64, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "BaseBlock"}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    let thread = |s: &mut Session, body: &str, x: f64, y: f64| {
-        run(s, "solid.thread", json!({"faces": [{"body": body, "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
-    };
-    for i in 0..n {
-        let x = 40.0 * i as f64;
-        run(&mut s, "component.create", json!({"name": format!("Arm{i}")}));
-        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, 0, 10], "body_name": format!("Pin{i}")}));
-        thread(&mut s, &format!("Pin{i}"), x, 0.0);
+    // (label, captured position, hole instead of shaft, thread before joints, thread after joints, modelled)
+    let variants: [(&str, bool, bool, bool, bool, bool); 10] = [
+        ("shaft before  modelled", false, false, true, false, true),
+        ("shaft after   modelled", false, false, false, true, true),
+        ("shaft both    modelled", false, false, true, true, true),
+        ("hole  both    modelled", false, true, true, true, true),
+        ("shaft both    cosmetic", false, false, true, true, false),
+        ("CAP shaft before modelled", true, false, true, false, true),
+        ("CAP shaft after  modelled", true, false, false, true, true),
+        ("CAP shaft both   modelled", true, false, true, true, true),
+        ("CAP hole both    modelled", true, true, true, true, true),
+        ("CAP shaft both   cosmetic", true, false, true, true, false),
+    ];
+    for (label, cap, hole, before, after, modeled) in variants {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut s, "solid.box", json!({"length": 40.0 * n as f64, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "BaseBlock"}));
         run(&mut s, "component.activate", json!({"component": "root"}));
-        run(
-            &mut s,
-            "joint.create",
-            json!({"type": "revolute", "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
-        );
-        // A thread made after the joint, in the same part.
-        run(&mut s, "component.activate", json!({"component": format!("Arm{i}")}));
-        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, 20, 10], "body_name": format!("Late{i}")}));
-        thread(&mut s, &format!("Late{i}"), x, 20.0);
-        run(&mut s, "component.activate", json!({"component": "root"}));
-    }
-    for step in 0..4 {
-        let before: Vec<_> = s.model.results.iter().map(|r| (r.id, std::sync::Arc::as_ptr(&r.state))).collect();
-        let t = std::time::Instant::now();
-        run(&mut s, "joint.drive", json!({"joint": "J0", "value": 10.0 * (step + 1) as f64}));
-        let ms = t.elapsed().as_secs_f64() * 1e3;
-        let reran: Vec<String> = s
-            .model
-            .results
-            .iter()
-            .zip(&before)
-            .filter(|(r, (id, p))| r.id != *id || std::sync::Arc::as_ptr(&r.state) != *p)
-            .map(|(r, _)| s.doc.feature(r.id).map(|f| format!("{}:{}", f.name, f.component)).unwrap_or_default())
-            .collect();
-        eprintln!("PROBE step {step}: {ms:.0} ms, last_recomputed {}, restored {}, features {}, state changed for {}: {:?}", s.model.last_recomputed, s.model.last_restored, s.model.results.len(), reran.len(), reran);
+        let part = |s: &mut Session, tag: &str, x: f64, y: f64| {
+            if hole {
+                run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x - 10.0, y - 10.0, 10], "body_name": format!("P{tag}")}));
+                let r = s.execute("solid.hole", &json!({"position": [x, y, 20], "diameter": 6.8, "depth": 8, "thread": "M8", "modeled": modeled}));
+                if let Err(e) = r {
+                    eprintln!("PROBE hole failed {e}");
+                }
+            } else {
+                run(s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, y, 10], "body_name": format!("P{tag}")}));
+                run(s, "solid.thread", json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, 15]}], "designation": "M8", "modeled": modeled}));
+            }
+        };
+        for i in 0..n {
+            let x = 40.0 * i as f64;
+            run(&mut s, "component.create", json!({"name": format!("Arm{i}")}));
+            if before {
+                part(&mut s, &format!("{i}a"), x, 0.0);
+            } else {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [x - 5.0, -30, 10], "body_name": format!("Stub{i}")}));
+            }
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(
+                &mut s,
+                "joint.create",
+                json!({"type": "revolute", "name": format!("J{i}"), "a": {"occurrence": "Base", "point": [x, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": format!("Arm{i}"), "point": [x, 0, 10], "z": [0, 0, 1]}}),
+            );
+        }
+        if cap {
+            let r = s.execute("joint.drive", &json!({"joint": "J0", "value": 5}));
+            let c = s.execute("component.capture_position", &json!({}));
+            eprintln!("PROBE {label}: capture {:?} {:?}", r.is_ok(), c.map(|_| ()).map_err(|e| e.to_string()));
+        }
+        if after {
+            for i in 0..n {
+                let x = 40.0 * i as f64;
+                run(&mut s, "component.activate", json!({"component": format!("Arm{i}")}));
+                part(&mut s, &format!("{i}b"), x, 20.0);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+            }
+        }
+        let errs = s.model.results.iter().filter(|r| r.error.is_some()).count();
+        for step in 0..3 {
+            let before_ptrs: Vec<_> = s.model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
+            let t = std::time::Instant::now();
+            let r = s.execute("joint.drive", &json!({"joint": "J1", "value": 10.0 * (step + 1) as f64}));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let (mut reran, mut reran_ms, mut threads) = (0, 0.0, 0);
+            for (r, (id, p)) in s.model.results.iter().zip(&before_ptrs) {
+                if r.id != *id || Arc::as_ptr(&r.state) != *p {
+                    reran += 1;
+                    reran_ms += r.ms;
+                    if s.doc.feature(r.id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Thread { .. } | solidcraft_doc::FeatureKind::Hole { .. })) {
+                        threads += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "PROBE {label} step {step}: ok={} total {ms:.0} ms, features {} errs {errs}, states changed {reran} (thread/hole {threads}, their ms {reran_ms:.0}), last_recomputed {}, last_restored {}, evals {}",
+                r.is_ok(),
+                s.model.results.len(),
+                s.model.last_recomputed,
+                s.model.last_restored,
+                s.evaluation_count()
+            );
+        }
     }
 }
