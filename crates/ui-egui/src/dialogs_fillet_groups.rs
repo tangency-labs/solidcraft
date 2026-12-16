@@ -482,3 +482,24 @@ pub(crate) fn finish(d: &mut Dialog, s: &Session, asked: Asked) {
         d.fillet_groups.activate(g);
     }
 }
+
+/// Group `g`'s radius text, as the window shows it, for tests.
+#[cfg(test)]
+pub(crate) fn radius_text(d: &Dialog, g: usize) -> String {
+    match &d.kind {
+        Kind::Fillet { radius, .. } => d.fillet_groups.radius(g, radius).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Type `text` into group `g`'s radius field, for tests.
+#[cfg(test)]
+pub(crate) fn set_radius(d: &mut Dialog, g: usize, text: &str) {
+    if g == 0 {
+        if let Some(radius) = radius_mut(&mut d.kind) {
+            *radius = text.to_string();
+        }
+    } else if let Some(x) = d.fillet_groups.groups.get_mut(g) {
+        x.radius = text.to_string();
+    }
+}
