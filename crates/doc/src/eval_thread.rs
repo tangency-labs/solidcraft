@@ -702,7 +702,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let full_depth = (if ends[0] == End::Free { a + ease[0] } else { a }, if ends[1] == End::Free { b - ease[1] } else { b });
     if ask.modeled
         && !taper
-        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)
+        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)?
     {
         let m = &thread.designation;
         if !cyl.internal {
@@ -904,13 +904,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// (#29912), a tube's bore wider than a shaft's groove reaches in to. The deepest cut one when
 /// several are; `None` when the wall stands clear of the groove wherever it runs. Only faces round
 /// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
-/// it standing.
-fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Option<f64> {
+/// it standing. An uncertified candidate wall extent is refused: it cannot prove clearance.
+fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
-        return None;
+        return Ok(None);
     }
-    let region = body.exact_bounds().ok()?;
+    let region = body.exact_bounds()?;
     let tol = (body.size() * 1e-6).max(1e-6);
     let gap_tol = tol * 100.0;
     let arr = |v: Vec3| [v.x, v.y, v.z];
@@ -938,10 +938,7 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The same exact boundary query as the picked face: sampling the chart can miss
         // an extremum between its vertices and change whether the wall overlaps the groove.
         let Some(extent) = query.cylinder_axial_extent(f, body.tolerance()) else { continue };
-        if !extent.within_tolerance {
-            continue;
-        }
-        let [a, b] = extent.range;
+        let [a, b] = certified_wall_range(extent)?;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
         let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {
@@ -951,7 +948,16 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
             cut = Some(radius);
         }
     }
-    cut
+    Ok(cut)
+}
+
+/// A capped boundary query only covers the achieved range. It cannot prove a wall clear,
+/// even when that range misses the groove, so refuse before comparing axial overlap.
+fn certified_wall_range(extent: kernel::query::AxialExtent) -> Result<[f64; 2]> {
+    if !extent.within_tolerance {
+        return Err(DocError::Invalid("the wall's axial extent could not be certified, so a modelled thread could cut through it".into()));
+    }
+    Ok(extent.range)
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -2253,6 +2259,18 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uncertified_wall_range_cannot_clear_a_modelled_thread() {
+        // Certification is required regardless of whether the achieved range overlaps
+        // the thread: unseen extrema could extend into its run.
+        for range in [[0.0, 1.0], [10.0, 11.0]] {
+            let extent = kernel::query::AxialExtent { range, within_tolerance: false };
+            let error = certified_wall_range(extent).unwrap_err().to_string();
+            assert!(error.contains("could not be certified"), "{error}");
+            assert_eq!(certified_wall_range(kernel::query::AxialExtent { within_tolerance: true, ..extent }).unwrap(), range);
+        }
+    }
 
     /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
     /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A
