@@ -133,18 +133,54 @@ fn place_with_fixed_concave_round(
     r: f64,
     precision: f64,
 ) -> Option<Pair> {
+    let y = b - a;
+    let ta = tangent(before, true)?;
+    if profile::cross2(ta, y) < 0.0 {
+        place_oriented(before, after, a, b, r, precision, 1.0)
+    } else {
+        // The section frame follows an arbitrary axial edge direction. Reverse
+        // the walk to visit the concave corner first; its material is now on
+        // the right, so reflect the placement coordinates as well.
+        let pair = place_oriented(
+            after.reversed(),
+            before.reversed(),
+            b,
+            a,
+            r,
+            precision,
+            -1.0,
+        )?;
+        Some(Pair {
+            treads: [pair.treads[1].reversed(), pair.treads[0].reversed()],
+            rounds: [pair.rounds[1].reversed(), pair.rounds[0].reversed()],
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_oriented(
+    before: Seg2,
+    after: Seg2,
+    a: Point2,
+    b: Point2,
+    r: f64,
+    precision: f64,
+    orientation: f64,
+) -> Option<Pair> {
     let h = (b - a).length();
     if h <= precision {
         return None;
     }
     let y = (b - a) / h;
-    let x = Vec2::new(y.y, -y.x);
+    let x = Vec2::new(y.y, -y.x) * orientation;
     let into = |p: Point2| Vec2::new((p - a).dot(x), (p - a).dot(y));
     let world = |p: Point2| a + x * p.x + y * p.y;
     let ta = tangent(before, true)?;
     let tb = tangent(after, false)?;
     // Opposite concavity, on the original sides of the riser.
-    if profile::cross2(ta, y) >= 0.0 || profile::cross2(y, tb) <= 0.0 {
+    if orientation * profile::cross2(ta, y) >= 0.0
+        || orientation * profile::cross2(y, tb) <= 0.0
+    {
         return None;
     }
     let (c1, c2, p1, p2, t) = match (before, after) {
@@ -190,7 +226,11 @@ fn place_with_fixed_concave_round(
                 ..
             },
         ) => {
-            if sa <= 0.0 || sb <= 0.0 || o1.distance(o2) > precision || rb <= r {
+            if orientation * sa <= 0.0
+                || orientation * sb <= 0.0
+                || o1.distance(o2) > precision
+                || rb <= r
+            {
                 return None;
             }
             let o = into(o1);
@@ -245,7 +285,10 @@ fn place_with_fixed_concave_round(
             trimmed(before, p1, true, precision)?,
             trimmed(after, p2, false, precision)?,
         ],
-        rounds: [arc(c1, r, p1, t, false), arc(c2, r, t, p2, true)],
+        rounds: [
+            arc(c1, r, p1, t, orientation < 0.0),
+            arc(c2, r, t, p2, orientation > 0.0),
+        ],
     })
 }
 
@@ -592,4 +635,72 @@ pub fn apply(
         },
         Result::is_ok,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumed_riser_placement_is_independent_of_section_walk_direction() {
+        let o = Point2::new(0.0, 0.0);
+        let cases = [
+            (
+                Seg2::Line {
+                    a: Point2::new(20.0, 3.0),
+                    b: Point2::new(12.0, 3.0),
+                },
+                Seg2::Line {
+                    a: Point2::new(12.0, 4.5),
+                    b: Point2::new(0.0, 4.5),
+                },
+            ),
+            (
+                arc(o, 11.0, Point2::new(11.0, 0.0), Point2::new(0.0, 11.0), true),
+                arc(o, 12.5, Point2::new(0.0, 12.5), Point2::new(-12.5, 0.0), true),
+            ),
+        ];
+        let reflect_point = |p: Point2| Point2::new(p.x, -p.y);
+        let reflect = |s: Seg2| match s {
+            Seg2::Line { a, b } => Seg2::Line {
+                a: reflect_point(a),
+                b: reflect_point(b),
+            },
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Seg2::Arc {
+                center: reflect_point(center),
+                radius,
+                start: -start,
+                sweep: -sweep,
+            },
+            _ => unreachable!("line/arc fixtures"),
+        };
+        for (before, after) in cases {
+            let (a, b) = (before.end(), after.start());
+            let forward = place_with_fixed_concave_round(before, after, a, b, 1.0, 1e-10).unwrap();
+            let backward = place_with_fixed_concave_round(
+                reflect(after.reversed()),
+                reflect(before.reversed()),
+                reflect_point(b),
+                reflect_point(a),
+                1.0,
+                1e-10,
+            )
+            .unwrap();
+            for (left, right) in forward
+                .treads
+                .iter()
+                .zip(backward.treads.iter().rev())
+                .chain(forward.rounds.iter().zip(backward.rounds.iter().rev()))
+            {
+                for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    assert!(left.point_at(u).distance(reflect_point(right.point_at(1.0 - u))) < 1e-12);
+                }
+            }
+        }
+    }
 }
