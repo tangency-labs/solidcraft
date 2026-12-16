@@ -1176,6 +1176,57 @@ mod tests {
         assert!(cage.insert_edge_ring([usize::MAX, 0], 0.5).is_err());
     }
     #[test]
+    fn a_mirrored_ring_cuts_its_image_too_wherever_the_mirror_plane_lies() {
+        use super::super::symmetry::Symmetry;
+        let sheet = |points: &[[f64; 2]], faces: &[[usize; 4]]| Cage {
+            points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(),
+            faces: faces.iter().map(|f| f.to_vec()).collect(),
+            ..Default::default()
+        };
+        // The new points by position, and the seams between them by theirs.
+        let cut = |cage: &Cage, symmetry: &Symmetry, seed, fraction| {
+            let (out, seams) = cage.insert_mirrored_edge_ring(seed, fraction, symmetry).unwrap();
+            symmetry.rederive(&out).unwrap().validate_reflection(&out).unwrap();
+            assert_eq!(&out.points[..cage.points.len()], cage.points.as_slice());
+            let at = |id: usize| [out.points[id].x, out.points[id].y].map(|v| (v * 1e9).round() / 1e9);
+            let mut points: Vec<_> = (cage.points.len()..out.points.len()).map(at).collect();
+            let mut seams: Vec<_> = seams.iter().map(|&[a, b]| if at(a) < at(b) { [at(a), at(b)] } else { [at(b), at(a)] }).collect();
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            seams.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (points, seams)
+        };
+        // Two faces that meet on the plane: the ring is in one, its image in the other.
+        let pair = sheet(&[[-4.0, 0.0], [0.0, 0.0], [4.0, 0.0], [-4.0, 2.0], [0.0, 2.0], [4.0, 2.0]], &[[0, 1, 4, 3], [1, 2, 5, 4]]);
+        let symmetry = Symmetry::new(&pair, 0).unwrap();
+        // The two cuts round the sharpness 0.7 x 0.3 of the creased corners differently.
+        for pair in [pair.clone(), pair.with_creases(&[], &[0, 2], 0.7).unwrap()] {
+            let expected = (vec![[-1.2, 0.0], [-1.2, 2.0], [1.2, 0.0], [1.2, 2.0]], vec![[[-1.2, 0.0], [-1.2, 2.0]], [[1.2, 0.0], [1.2, 2.0]]]);
+            assert_eq!(cut(&pair, &symmetry, [1, 2], 0.3), expected);
+            assert_eq!(cut(&pair, &symmetry, [2, 1], 0.3), expected, "the fraction starts at the lower vertex ID in either order");
+        }
+        // One face across the plane: the ring runs against its image, so each crossed edge has two cuts.
+        let across = sheet(&[[-4.0, 0.0], [4.0, 0.0], [4.0, 2.0], [-4.0, 2.0]], &[[0, 1, 2, 3]]);
+        let symmetry = Symmetry::new(&across, 0).unwrap();
+        for fraction in [0.25, 0.75] {
+            let expected = (vec![[-2.0, 0.0], [-2.0, 2.0], [2.0, 0.0], [2.0, 2.0]], vec![[[-2.0, 0.0], [-2.0, 2.0]], [[2.0, 0.0], [2.0, 2.0]]]);
+            assert_eq!(cut(&across, &symmetry, [0, 1], fraction), expected);
+        }
+        let middle = (vec![[0.0, 0.0], [0.0, 2.0]], vec![[[0.0, 0.0], [0.0, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.5), middle, "the middle lies on the plane");
+        // A ring along the plane's normal direction is its own image at every fraction.
+        let along = (vec![[-4.0, 0.5], [4.0, 0.5]], vec![[[-4.0, 0.5], [4.0, 0.5]]]);
+        assert_eq!(cut(&across, &symmetry, [1, 2], 0.25), along);
+        // A plane through two opposite corners: the image crosses the ring and splits its seam.
+        let square = sheet(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], &[[0, 1, 2, 3]]);
+        let diagonal = cad_geom::symmetry::MirrorPlane::new(Vec3::new(1.0, -1.0, 0.0).normalized().unwrap(), 0.0).unwrap();
+        let symmetry = Symmetry::of(diagonal, vec![0, 3, 2, 1]);
+        let expected = (
+            vec![[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 4.0], [4.0, 1.0]],
+            vec![[[0.0, 1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]], [[1.0, 1.0], [1.0, 4.0]], [[1.0, 1.0], [4.0, 1.0]]],
+        );
+        assert_eq!(cut(&square, &symmetry, [0, 1], 0.25), expected);
+    }
+    #[test]
     fn quad_fill_modes_and_erasing_an_extrusion_preserve_unrelated_openings() {
         use super::super::topology_tools::FillMode;
         let cylinder =
