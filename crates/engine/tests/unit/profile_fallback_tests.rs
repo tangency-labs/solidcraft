@@ -2399,3 +2399,55 @@ fn a_zigzag_plate_older_files_keep_what_they_built_when_a_line_turns_round() {
     assert_eq!(error, None, "the older file builds");
     assert!(warning.is_some(), "and says the pick found no exact profile any more");
 }
+
+/// A pick of one piece of a circle cut by a chord keeps that piece when the chord's ends pass each
+/// other: "right of the line" was the large piece while the line pointed right, and stays the large
+/// piece once the line, the same points on the page, points left. The cap and the rest are told
+/// apart by their centres, and the sizes can be taken in one step, past the chord's no longer
+/// cutting the circle (at 120 it lies inside it and the pick builds the whole disc with a note), or
+/// with the design saved and opened again at that size, where the pick holds only its words.
+#[test]
+fn a_sided_chord_pick_keeps_its_piece_when_its_endpoints_exchange() {
+    let (r, h, depth) = (30.0_f64, 10.0_f64, 10.0);
+    let q = (r * r - h * h).sqrt();
+    let cap_area = r * r * (h / r).det_acos() - h * q;
+    let rest_area = std::f64::consts::PI * r * r - cap_area;
+    let moment = 2.0 * q * q * q / 3.0;
+    // `right` is the large piece below the chord while the line points right.
+    let pieces = [("right", rest_area * depth, 100.0 - moment / rest_area), ("left", cap_area * depth, 100.0 + moment / cap_area)];
+    let paths: [&[(&str, bool)]; 4] =
+        [&[("140", false)], &[("95", false), ("140", false)], &[("120", false), ("140", false)], &[("120", true), ("140", false)]];
+    let mut failures = Vec::new();
+    for (piece, volume_of_piece, y_of_piece) in pieces {
+        for path in paths {
+            let mut s = chord_held_by_distances("level", piece);
+            let name = format!("{piece} {path:?}");
+            assert!((volume(&s) - volume_of_piece).abs() < 5.0, "{name}: starts as {}", volume(&s));
+            let mut refused = None;
+            for (size, reopen) in path {
+                match s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")})) {
+                    Ok(_) if *reopen => reopened(&mut s),
+                    Ok(_) => {}
+                    Err(e) => {
+                        refused = Some(format!("{size} was refused: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(why) = refused {
+                failures.push(format!("{name}: {why}"));
+                continue;
+            }
+            let (error, _) = result(&s, "E1");
+            let (x, y) = middle(&s);
+            let right = error.is_none() && (volume(&s) - volume_of_piece).abs() < 5.0 && (x - 100.0).abs() < 1e-2 && (y - y_of_piece).abs() < 1e-2;
+            if !right {
+                failures.push(format!(
+                    "{name}: error {error:?}, volume {} (the piece is {volume_of_piece}), at ({x}, {y}) (not (100, {y_of_piece}))",
+                    volume(&s)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of 8 paths lose their piece:\n{}", failures.len(), failures.join("\n"));
+}
