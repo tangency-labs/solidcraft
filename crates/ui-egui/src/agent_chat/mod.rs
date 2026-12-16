@@ -718,6 +718,10 @@ pub struct AgentChat {
     /// Claude Code's plan folder for the running agent ([`acp::PLANS_FOLDER`] in its working
     /// folder): its writes there are allowed (see [`on_permission`]). `None` before it starts.
     plans: Option<std::path::PathBuf>,
+    /// Where Claude Code keeps the sessions it runs in its working folder
+    /// ([`acp::claude_project_dir`]): its reads of its own saved tool results there are allowed
+    /// (see [`on_permission`]). `None` before it starts.
+    results: Option<std::path::PathBuf>,
     /// Files still being read for the next message.
     pub(crate) loading: Vec<Loading>,
     /// Where the chat was drawn last frame (the panel, or its folded strip), for drops; `None`
@@ -1495,10 +1499,27 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
-            Event::Usage(usage) => {
+            Event::Usage(mut usage) => {
                 if !usage.is_empty() {
+                    let from_protocol = usage.compact_window.is_some();
+                    let is_claude = self.backend.as_ref().is_some_and(|b| b.claude_code());
+                    let model_win = usage.context_window.or_else(|| self.usage.and_then(|u| u.context_window));
+                    let claude_cap = if !from_protocol && is_claude {
+                        model_win.map(|win| acp::effective_compact_window(win, &acp::claude_compact_settings()))
+                    } else {
+                        None
+                    };
+                    if let Some(cap) = claude_cap {
+                        usage.compact_window = cap;
+                    }
                     match &mut self.usage {
-                        Some(current) => current.merge(usage),
+                        Some(current) => {
+                            current.merge(usage);
+                            // Clear a previously cached cap if the user removed it from Claude settings.
+                            if let Some(cap) = claude_cap {
+                                current.compact_window = cap;
+                            }
+                        }
                         None => self.usage = Some(usage),
                     }
                 }
@@ -1735,6 +1756,19 @@ fn working_dir() -> std::path::PathBuf {
     d
 }
 
+/// How long news from an agent may wait for its frame. A streamed answer comes in many small
+/// chunks, tens a second for minutes: one frame per chunk repaints the window for each of them.
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_WAKE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Wakes the window for news from an agent: one frame within [`AGENT_WAKE`]. egui keeps the soonest
+/// repaint asked for, so every chunk that arrives before that frame shares it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_wake(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
+    let ctx = ctx.clone();
+    Box::new(move || ctx.request_repaint_after(AGENT_WAKE))
+}
+
 /// Start the agent: the chat's control endpoint for its MCP bridge if needed, the process.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1806,12 +1840,12 @@ pub(crate) fn connect_on(
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
-    let wake = ctx.clone();
     let cwd = working_dir();
     let plans = cwd.join(acp::PLANS_FOLDER);
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
-    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake.request_repaint()) };
+    chat.results = acp::claude_dir().and_then(|claude| acp::claude_project_dir(&claude, &cwd));
+    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
@@ -1982,8 +2016,7 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 #[cfg(not(target_arch = "wasm32"))]
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
-    let wake = ctx.clone();
-    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: agent_wake(ctx) };
     match entry.kind {
         agents::Kind::Acp if !entry.argv.is_empty() => {
             acp_client::AcpBackend::start(&entry.argv, start).ok().map(|b| Box::new(b) as Box<dyn ChatBackend>)
@@ -3689,8 +3722,9 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// `ai_permissions` is not locked by organization policy) explicitly configured in
 /// Preferences → Assistant → Allowed Folders (`reads`, see [`acp::read_path`]), and
 /// Claude Code writing its plan in its plan folder (`writes`, see [`is_plan_file`]) or reading it
-/// back. Claude Code's read and write tools are on only for these: any other read or write of
-/// Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
+/// back, and Claude Code reading back a tool result it saved because it was too long to return
+/// whole ([`acp::is_tool_result`]). Claude Code's read and write tools are on only for these: any
+/// other read or write of Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
 /// is Claude Code's when its adapter names one of those tools (`claude_tool`, [`acp::ClaudeCalls`]),
 /// whatever command started it, or when the agent is that adapter. A question that brings a plan
 /// to approve always goes to the user. Otherwise the mode or an earlier "always allow" may answer;
@@ -3723,10 +3757,13 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
     let plans = chat.plans.as_deref().filter(|_| claude);
     let plan_file = writes.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
     let plan_read = writes.is_none() && reads.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
+    // Only Claude Code saves a long tool result to read back; it is the agent's own output.
+    let results = chat.results.as_deref().filter(|_| claude);
+    let result_read = writes.is_none() && reads.as_deref().zip(results).is_some_and(|(path, project)| acp::is_tool_result(project, path));
     let named = |tools: &[&str]| claude_tool.as_deref().is_some_and(|tool| tools.contains(&tool));
     let claude_read = named(acp::CLAUDE_ASK_TOOLS)
         || (matches!(kind.as_deref(), Some("read" | "search")) && !acp::is_bridge_tool(&title, kind.as_deref()) && claude);
-    if !attached && !allowed_folder && !plan_read && claude_read {
+    if !attached && !allowed_folder && !plan_read && !result_read && claude_read {
         let reject = options.iter().find(|o| o.kind == "reject_once").or_else(|| options.iter().find(|o| o.kind.starts_with("reject")));
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
@@ -3755,6 +3792,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         Some("in allowed folder")
     } else if plan_read {
         Some("plan read back")
+    } else if result_read {
+        Some("tool result read back")
     } else if plan_file {
         Some("plan file")
     } else if remembered {
