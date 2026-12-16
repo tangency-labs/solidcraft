@@ -651,8 +651,10 @@ fn editing_the_axis_of_a_top_level_circular_pattern_of_a_component_cut_moves_the
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [10, 10, 0]}));
     let m = standing(&s, part);
     assert_ring(&s, part, &m, (10.0, 0.0, 30.0, 0.0), 4, "edited, then moved");
+    // The move was the last step, then the edit.
     run(&mut s, "edit.undo", json!({}));
-    assert_part_ring(&mut s, part, 4, "edit undone");
+    run(&mut s, "edit.undo", json!({}));
+    assert_part_ring(&mut s, part, 4, "move and edit undone");
 }
 
 /// An axis origin written with a parameter keeps following it in the component's frame, whether the
