@@ -591,6 +591,24 @@ fn a_lost_placement_and_its_unanswered_prompt_are_listed() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("symbol", &on_edge)]);
 }
 
+/// A feature control frame the sheet leaves out, here one whose tolerance rounds to nothing at the
+/// frame's 4 decimals, is failed as a placed symbol the sheet can't draw is; the frame it draws isn't.
+#[test]
+fn a_frame_the_sheet_leaves_out_is_listed_as_failed() {
+    let (mut s, _) = plate();
+    let (_, view) = drawn(&mut s);
+    let add = |tolerance: f64| {
+        let controls = json!({"edge": [100, 30, 10]});
+        json!({"view": ids::encode(view), "controls": controls, "at": [10, 40], "characteristic": "flatness", "tolerance_mm": tolerance})
+    };
+    run(&mut s, "drawing.gdt.frame.add", add(0.05));
+    let left_out = run(&mut s, "drawing.gdt.frame.add", add(0.00001))["frame"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("feature_frame", &left_out)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["object"]["id"] == left_out).unwrap();
+    assert!(finding["why"].as_str().unwrap().contains("round to zero"), "{finding}");
+}
+
 /// A component, Bolt, of a 10 x 10 x 40 mm box called Shank, placed once; a drawing of the design,
 /// open, with a front view at 1:1 and a parts list on its sheet. The view, the list and the Bolt's
 /// occurrence.
@@ -733,7 +751,7 @@ fn what_leaves_the_sheet_is_listed_one_sheet_at_a_time() {
 }
 
 /// A dimension whose line is moved off the paper is outside the sheet, as a table is, whatever it
-/// lists: the check reads them from the sheet's objects, where images aren't.
+/// lists: the check reads their bounds from the sheet's objects.
 #[test]
 fn a_dimension_off_the_paper_is_listed() {
     let (mut s, _) = plate();

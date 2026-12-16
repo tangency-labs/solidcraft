@@ -5,8 +5,9 @@
 //! display side's path to it, so CPU, GPU and application evaluators share one implementation.
 //! A modelling application takes the same entry points from `solidcore_ops::bspline`.
 
-/// The kernel's 3D vector, which the evaluator takes and returns.
-pub use solidcore::Vec3;
+/// The plain value vector (`cad_values::Vec3`, the record's), which the evaluator takes and
+/// returns.
+pub use solidcore_record::Vec3;
 
 /// The highest polynomial degree the evaluator accepts in either direction.
 pub use solidcore::eval::plan::MAX_SPLINE_DEGREE;
@@ -142,7 +143,7 @@ mod tests {
         let unit = || vec![0.0, 0.0, 1.0, 1.0];
         let s = EvalSurface::nurbs([1, 1], [unit(), unit()], [2, 2], ctrl.clone());
         let d = s.partials(0.25, 0.5).unwrap();
-        assert!((d[1][1] - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-15);
+        assert!(solidcore::Vec3::from(d[1][1] - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-15);
         let dom = domain(&s);
         assert_eq!(
             closed([1, 1], &[unit(), unit()], [2, 2], &ctrl),

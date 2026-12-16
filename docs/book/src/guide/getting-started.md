@@ -420,7 +420,10 @@ A script is a list of commands:
 solidcraft-cli snapshot part.sc --out photo.png --view Photo
 solidcraft-cli snapshot part.sc --out close-up.png --no-grid --no-axes --camera '{"target": [30, -20, 0], "yaw": 0.6, "pitch": 0.25, "distance": 60}'
 solidcraft-cli snapshot part.sc --out cut-out.png --transparent --no-grid --no-axes
+solidcraft-cli snapshot assembly.sc --out parts.png --labels bodies --no-grid --no-axes
 ```
+
+`--labels bodies` names visible bodies in the picture, or numbers them when their names do not fit. In an assembly it uses the placed part's name. The JSON reply gives `labelled` bodies with their labels and the `[x, y]` pixel each leader points to, `unlabelled` bodies that have visible pixels but no room for a label, and `hidden` bodies that are shown in the design but have no visible pixels in this view. Pixel coordinates start at the top left. Bodies turned off in the design are left out.
 
 ### Seeing what a cut or a join is about to do
 
@@ -485,6 +488,16 @@ can come out the same. The default is `standard`.
 
 ```sh
 solidcraft-cli run --in part.sc --out part.stl --quality fine
+```
+
+`--flat-faces compact` and `--curved-faces chord` make a mesh `--out` smaller, as `file.export`'s
+`flat_faces` and `curved_faces` do. With `--flat-faces compact`, each flat face is meshed from its
+boundary alone, so a box is 12 triangles. With `--curved-faces chord`, each curved face is refined to
+the chord tolerance alone, without being shaped to a smallest angle. Both keep the mesh closed and
+default to `shaped`. A `--out` in another format, such as STEP, is written as before.
+
+```sh
+solidcraft-cli run --in part.sc --out part.3mf --flat-faces compact --curved-faces chord
 ```
 
 `--param NAME=EXPR` sets a parameter of the design as `parameters.change` would, for this run
