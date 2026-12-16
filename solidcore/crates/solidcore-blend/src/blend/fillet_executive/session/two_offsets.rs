@@ -575,7 +575,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -586,6 +586,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
         chamfers: &[Option<ChamferDefinition>],
+        on_curves: &[bool],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -671,6 +672,8 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                retained.base_mut().chamfer_on_curves =
+                    on_curves.get(index).copied().unwrap_or(false);
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -1376,6 +1379,7 @@ impl FilletSession<'_> {
                 .map(|(_, r)| r)
         };
         let mut chamfers = Vec::new();
+        let mut on_curves = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -1397,6 +1401,7 @@ impl FilletSession<'_> {
                 first.push(d);
                 second.push(d);
                 chamfers.push(None);
+                on_curves.push(false);
                 continue;
             };
             let whole_chain = chain_takes_curved(
@@ -1405,10 +1410,11 @@ impl FilletSession<'_> {
                     .map(curved_offsets),
                 chain_tol,
             );
-            let chamfer = match curved {
-                Some((c, _)) if whole_chain && !stationwise => c,
-                _ => straight,
+            let (chamfer, on_curve) = match curved {
+                Some((c, _)) if whole_chain && !stationwise => (c, true),
+                _ => (straight, false),
             };
+            on_curves.push(on_curve);
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -1429,7 +1435,15 @@ impl FilletSession<'_> {
             }));
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
-        self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
+        self.prepare_two_offsets(
+            k,
+            edges,
+            &first,
+            &second,
+            &[generator],
+            &chamfers,
+            &on_curves,
+        )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
     }

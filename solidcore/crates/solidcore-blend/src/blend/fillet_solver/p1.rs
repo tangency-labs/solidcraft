@@ -723,6 +723,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
+    /// sizes along the faces' curves on an exact section
+    /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
+    /// round's exact conic between faces that bend in the section is built only from those.
+    pub chamfer_on_curves: bool,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
     /// pieces ([`crate::blend::law_corners::LawCornerPieces`]).
@@ -848,6 +853,7 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_on_curves: false,
             law_corner_pieces: Vec::new(),
         }
     }
