@@ -208,8 +208,7 @@ cursor on screen.
 In **Align Scan**, pick points for the primary plane, direction and **Origin**. Once the live
 preview moves the point cloud, click the points where the preview shows them to add or remove
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
-In the running app, `view.pick` also follows the preview. The headless engine uses the stored
-placement.
+Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
 ## Commands
 

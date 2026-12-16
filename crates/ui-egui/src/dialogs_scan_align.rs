@@ -525,13 +525,15 @@ end_header
         let mut preview = cloud.clone();
         preview.transform = preview_cloud_transform(&h.app, cloud_id).unwrap();
         let shown = preview.world_point(3).unwrap();
-        let pixel = h.at(&json!({"world": [shown.x, shown.y, shown.z]})).unwrap();
         let old = source(3);
-        let old_pixel = h.at(&json!({"world": [old.x, old.y, old.z]})).unwrap();
-        let picked = h.call("ui.pick", json!({"pixels": [pixel, old_pixel], "clouds": true, "frame": "window"}));
+        let ray = |p: Vec3| json!({"origin": [p.x, p.y, 100.0], "dir": [0, 0, -1]});
+        let picked = h.call("engine.execute", json!({"command": "view.pick", "params": {"rays": [ray(old), ray(shown)], "cloud_radius": 0.1}}));
         assert_eq!(picked["result"]["hits"][0]["point_index"], 3, "{picked}");
-        assert!(picked["result"]["hits"][1].is_null(), "old point position should no longer pick: {picked}");
+        assert_eq!(picked["result"]["hits"][0]["point"], json!([old.x, old.y, old.z]));
+        assert!(picked["result"]["hits"][1].is_null(), "a script should not pick the previewed placement: {picked}");
 
+        click(&mut h, old);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0)]);
         click(&mut h, shown);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, [selected(0), selected(3)]);
         preview.transform = preview_cloud_transform(&h.app, cloud_id).unwrap();
