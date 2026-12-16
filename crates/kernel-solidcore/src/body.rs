@@ -6068,68 +6068,76 @@ impl Body {
         Ok(Some(parts.into_iter().map(with_sources).collect()))
     }
 
-    /// Whether these B-rep bodies share material or touch within the contact clearance.
-    /// The certified kernel query uses exact surfaces, curves, and containment.
-    pub fn meets<'b>(&self, other: impl Into<MeetsWith<'b>>) -> Result<bool> {
-        let other = other.into().other;
-        let a = self.ops_body_result("contact test", || KernelError::Invalid("contact test needs a B-rep".into()))?;
-        let b = other.ops_body_result("contact test", || KernelError::Invalid("contact test needs a B-rep".into()))?;
-        a.0.meets(&b.0, 2.0 * contact_tolerance(self, other)).map_err(|e| ops_failure("contact test", e))
+    /// Whether the two bodies share material or come within twice a ten-thousandth
+    /// of the larger body's size, with a minimum reach of 2e-6 mm.
+    ///
+    /// An undecided contact is returned as [`KernelError::ContactUndecided`].
+    pub fn meets(&self, other: &Body) -> Result<bool> {
+        const WHAT: &str = "contact test";
+        crate::guard(WHAT, || {
+            self.require_brep_query(WHAT)?;
+            other.require_brep_query(WHAT)?;
+            let scale = (self.size().max(other.size()) * 1e-4).max(1e-6);
+            self.record_failed(WHAT)?;
+            other.record_failed(WHAT)?;
+            let reach = 2.0 * scale;
+            if let (Some(a), Some(b)) = (self.held_body(), other.held_body())
+                && a.backend() == b.backend()
+                && let Some(meets) = a.meets(b, reach)
+            {
+                return meets.map_err(KernelError::from);
+            }
+            self.require_brep(WHAT)?;
+            other.require_brep(WHAT)?;
+            self.meets_exact(other, reach)
+        })
     }
 
-    /// The same exact contact test for several tools.
+    /// Ask solidcore about the two exact forms at the specified reach.
+    pub(crate) fn meets_exact(&self, other: &Body, reach: f64) -> Result<bool> {
+        const WHAT: &str = "contact test";
+        if reach.is_finite() && reach > 0.0 && exact_boxes_separate(self, other, reach) {
+            return Ok(false);
+        }
+        let a = self.exact_form(WHAT)?;
+        let b = other.exact_form(WHAT)?;
+        crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| match e {
+            e @ solidcore_ops::Error::ContactUndecided { .. } => KernelError::ContactUndecided(format!("{WHAT} at {reach} mm: {e}")),
+            e => ops_failure(WHAT, e),
+        })
+    }
+
+    /// The same certified contact query for each tool, using the pair's own reach.
     pub fn meets_each(&self, others: &[Body]) -> Result<Vec<bool>> {
         if others.len() > 1024 {
             return Err(KernelError::Invalid("too many contact tools".into()));
         }
-        let a = self.ops_body_result("contact test", || KernelError::Invalid("contact test needs a B-rep".into()))?;
-        let forms = others
-            .iter()
-            .map(|b| b.ops_body_result("contact test", || KernelError::Invalid("contact test needs a B-rep".into())))
-            .collect::<Result<Vec<_>>>()?;
-        let tools: Vec<_> = forms.iter().zip(others).map(|(form, body)| (&form.0, 2.0 * contact_tolerance(self, body))).collect();
-        a.0.meets_each(&tools).map_err(|e| ops_failure("contact test", e))
+        others.iter().map(|other| self.meets(other)).collect()
     }
 }
 
-/// Contact clearance scale: a ten-thousandth of the larger body's size.
-fn contact_tolerance(a: &Body, b: &Body) -> f64 {
-    (a.size().max(b.size()) * 1e-4).max(1e-6)
-}
-
-/// Another body for an exact contact query.
-pub struct MeetsWith<'b> {
-    other: &'b Body,
-}
-
-impl<'b> From<&'b Body> for MeetsWith<'b> {
-    fn from(other: &'b Body) -> Self {
-        MeetsWith { other }
+/// Whether the exact boxes are separated by more than `reach` plus both record tolerances.
+/// Checks cheap inner boxes first so overlapping bodies skip measuring `exact_bounds`.
+fn exact_boxes_separate(a: &Body, b: &Body, reach: f64) -> bool {
+    let margin = reach + a.tolerance() + b.tolerance();
+    if !margin.is_finite() {
+        return false;
     }
-}
-
-/// Contact tests among bodies. The historical name is retained for callers;
-/// contact decisions no longer allocate or retain meshes.
-pub struct ContactMeshes<'a> {
-    bodies: Vec<&'a Body>,
-}
-
-impl<'a> ContactMeshes<'a> {
-    /// For contact tests among `bodies`; pair scheduling needs no mesh cache.
-    pub fn new(bodies: Vec<&'a Body>, _pairs: &[(usize, usize)]) -> Self {
-        ContactMeshes { bodies }
+    if let (Some(ia), Some(ib)) = (crate::ops::inner_box(a), crate::ops::inner_box(b))
+        && !shell_groups::boxes_separate(ia, ib, margin)
+    {
+        return false;
     }
-
-    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it.
-    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
-        let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
-            return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
-        };
-        a.meets(b)
-    }
-
-    /// Mark a scheduled pair skipped. Exact queries retain no per-pair resources.
-    pub fn skip(&self, _i: usize, _j: usize) {}
+    let (Ok(ba), Ok(bb)) = (a.exact_bounds(), b.exact_bounds()) else {
+        return false;
+    };
+    !ba.is_empty()
+        && !bb.is_empty()
+        && ba.min.is_finite()
+        && ba.max.is_finite()
+        && bb.min.is_finite()
+        && bb.max.is_finite()
+        && shell_groups::boxes_separate(ba, bb, margin)
 }
 
 /// `chord`, or a thousandth of the edge's own extent where that is finer: the body's size says
@@ -6426,10 +6434,6 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
-
-#[cfg(test)]
-#[path = "contact_meshes_tests.rs"]
-mod contact_meshes_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]

@@ -599,6 +599,11 @@ mod tests {
         assert!(!a.meets(&near_chord).unwrap());
         assert_eq!(a.cached_mesh_count(), 0, "a contact is decided on the exact faces");
         assert!(a.meets(&touching).unwrap());
+        assert_eq!(a.cached_mesh_count(), 0);
+        assert_eq!(near_chord.cached_mesh_count(), 0);
+        assert_eq!(touching.cached_mesh_count(), 0);
+        assert_eq!(a.meets_each(&[near_chord]).unwrap(), vec![false]);
+        assert_eq!(a.cached_mesh_count(), 0, "the batch uses the same exact query as the pair");
         assert_eq!(a.meets_each(&[far, touching]).unwrap(), vec![false, true]);
     }
 
