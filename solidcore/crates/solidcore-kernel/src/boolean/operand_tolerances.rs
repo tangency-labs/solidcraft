@@ -641,6 +641,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let gap = 1.0 / 131_072.0;
+        let fine_zone = 1e-7;
+        let mut stock = create_cylinder(&mut k, at, 10_000.0, 30_000.0).unwrap();
+        let mut tool =
+            create_cylinder(&mut k, at + 15_000.0 * Point3::Z, 10_000.0 - gap, 15_000.0).unwrap();
+        tightened(&mut k, &mut tool, fine_zone).unwrap();
+        assert!(shortest_edge(&tool).unwrap() * FEATURE_MARGIN > stock.tolerance());
+
+        matched_tolerances(&mut k, &mut stock, &mut tool).unwrap();
+        // The rim rule budgets one quarter of the radial gap for the
+        // intersection tolerance. The body zone is half of that.
+        assert!(
+            stock.tolerance() <= gap / 8.0,
+            "stock zone {}, radial gap {gap}",
+            stock.tolerance()
+        );
+        assert_eq!(tool.tolerance(), fine_zone);
+    }
+
+    #[test]
     fn the_rim_search_polls_even_when_the_centres_are_all_distinct() {
         use crate::error::SolidError;
         use crate::kernel::CancelToken;
