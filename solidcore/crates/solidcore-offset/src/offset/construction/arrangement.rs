@@ -3441,7 +3441,7 @@ fn face_internal_point(
 fn sigma_sheets_non_self_intersecting(
     k: &Kernel,
     raw: &RawOffsetSurface,
-    sigma_brep: &Brep,
+    sigma_brep: &mut Brep,
     records: &[SigmaFaceRecord],
 ) -> Result<bool> {
     if raw.sheets.len() == 1
@@ -3499,6 +3499,7 @@ fn sigma_sheets_non_self_intersecting(
     }
 
     let mut bboxes: BTreeMap<SheetId, Extent3d> = BTreeMap::new();
+    let mut sheet_faces: BTreeMap<SheetId, Vec<FaceId>> = BTreeMap::new();
     for &(sid, fid, _) in records {
         k.check_cancelled(OP)?;
         let fbox = face_bounding_box(k, sigma_brep, fid, true)?;
@@ -3508,6 +3509,7 @@ fn sigma_sheets_non_self_intersecting(
                 bboxes.insert(sid, fbox);
             }
         }
+        sheet_faces.entry(sid).or_default().push(fid);
     }
 
     let tol_pad = raw.tolerance * 2.0;
@@ -3519,7 +3521,81 @@ fn sigma_sheets_non_self_intersecting(
                 continue;
             }
             if !ba.are_disjoint(bb, tol_pad) {
-                return Ok(false);
+                let faces_a = sheet_faces.get(sa).map_or(&[][..], Vec::as_slice);
+                let faces_b = sheet_faces.get(sb).map_or(&[][..], Vec::as_slice);
+                let mut actually_intersects = false;
+                'pair_check: for &fa in faces_a {
+                    let Some(surf_a) = sigma_brep.face(fa)?.surface.clone() else {
+                        continue;
+                    };
+                    let dom_a = solidcore_kernel::topology::face::p2::uv_domain(sigma_brep, fa)?;
+                    for &fb in faces_b {
+                        k.check_cancelled(OP)?;
+                        let Some(surf_b) = sigma_brep.face(fb)?.surface.clone() else {
+                            continue;
+                        };
+                        let dom_b =
+                            solidcore_kernel::topology::face::p2::uv_domain(sigma_brep, fb)?;
+                        let ssi = surf_a.global_surface_intersect(
+                            k,
+                            &dom_a,
+                            &surf_b,
+                            &dom_b,
+                            [true, true],
+                            None,
+                            None,
+                        );
+                        let Ok(ssi) = ssi else {
+                            actually_intersects = true;
+                            break 'pair_check;
+                        };
+                        if ssi.curves_3d.is_empty() {
+                            continue;
+                        }
+                        for crv in &ssi.curves_3d {
+                            let ivl = crv.natural_interval();
+                            for frac in [0.1, 0.5, 0.9] {
+                                let pt = crv.evaluate_point(k, ivl.evaluate(frac))?;
+                                let mut pc_a = PointClassification::<EntityRef>::new(raw.tolerance);
+                                let in_a = matches!(
+                                    qf1::point_3d_classify_at(
+                                        k,
+                                        sigma_brep,
+                                        fa,
+                                        pt,
+                                        raw.tolerance,
+                                        false,
+                                        &mut pc_a,
+                                        qf1::Point3dClassifyOptions::default(),
+                                    ),
+                                    Ok(Some(_)) if matches!(pc_a.point_class(), PointClassType::Face)
+                                );
+                                if !in_a {
+                                    continue;
+                                }
+                                let mut pc_b = PointClassification::<EntityRef>::new(raw.tolerance);
+                                if let Ok(Some(_)) = qf1::point_3d_classify_at(
+                                    k,
+                                    sigma_brep,
+                                    fb,
+                                    pt,
+                                    raw.tolerance,
+                                    false,
+                                    &mut pc_b,
+                                    qf1::Point3dClassifyOptions::default(),
+                                ) {
+                                    if matches!(pc_b.point_class(), PointClassType::Face) {
+                                        actually_intersects = true;
+                                        break 'pair_check;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if actually_intersects {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -3786,7 +3862,7 @@ pub fn build_arrangement(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => {}
             Ok((mut sigma_brep, sigma_records)) => {
-                if sigma_sheets_non_self_intersecting(k, raw, &sigma_brep, &sigma_records)? {
+                if sigma_sheets_non_self_intersecting(k, raw, &mut sigma_brep, &sigma_records)? {
                     let mut sigma_copy_map: CopyBrepMap<EntityRef> = CopyBrepMap::new();
                     let ref_brep =
                         copy_brep(k, &sigma_brep, Some(&mut sigma_copy_map), None, false, true)?;
