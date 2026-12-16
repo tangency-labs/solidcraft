@@ -2630,7 +2630,7 @@ mod tests {
     /// `st` threaded M6 with both ends chamfered 1 mm deep (or not at all), modelled or cosmetic.
     fn threaded_block(mut st: ModelState, tip: ThreadTip, modelled: bool) -> Body {
         let at = Vec3::new(2.5, 0.0, 5.0);
-        let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, ..ask() }).unwrap();
+        let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, chamfered: true, ..ask() }).unwrap();
         if modelled {
             cut_with_flanks(&mut st, on, (tip, None, Some(1.0)), true, true).unwrap();
         } else {
