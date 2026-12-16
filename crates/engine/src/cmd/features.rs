@@ -4510,7 +4510,7 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(paths) = copied_components(p)? {
         return copy_components(s, p, paths);
     }
-    if let Some(plan) = crate::frames::placements_moved(s, p) {
+    if let Some(plan) = crate::frames::placements_moved(s, p)? {
         return move_placements(s, p, plan);
     }
     // Bodies in differently placed frames: one Move feature per frame, each moving its bodies

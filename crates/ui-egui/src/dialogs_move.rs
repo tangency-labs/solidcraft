@@ -601,8 +601,14 @@ pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
     let (places, body_mode) = if !places.is_empty() {
         (places, false)
     } else if !copies(d) && d.editing.is_none() {
-        let Some(body_places) = app.session.move_body_placements(&items(d, 0).body_names()) else {
-            return MoveConstraint::Free;
+        let body_places = match app.session.move_body_placements(&items(d, 0).body_names()) {
+            Ok(Some(body_places)) => body_places,
+            Ok(None) => return MoveConstraint::Free,
+            Err(why) => {
+                return MoveConstraint::FullyConstrained {
+                    reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.to_string().as_str())]),
+                };
+            }
         };
         (body_places, true)
     } else {
