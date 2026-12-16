@@ -1,0 +1,1 @@
+blend: an equal-distance chamfer on an open chain or single curved edge whose wedge varies holds its setback station by station (T-7073)
