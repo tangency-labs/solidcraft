@@ -1904,7 +1904,7 @@ pub(super) fn cut_with_flanks(
     let tips = if tip == ThreadTip::None {
         Vec::new()
     } else {
-        tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?
+        without_opened_ends(&input.body, &t, radius, tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?)
     };
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
@@ -1979,6 +1979,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper, on.shift)?;
+    let tips = without_opened_ends(&mb.body, t, on.cyl.radius, tips);
     let input = if cone_tip {
         chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
     } else {
@@ -2129,6 +2130,41 @@ fn tip_ends(
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)
+}
+
+/// `tips` without the ends whose threaded face already runs out into a cone (a hole's
+/// countersink, a shaft's chamfer, made by another feature): that cone is the end's entry, and a
+/// second cone of the thread's own, measured from the face's end, would step out of it (#33713)
+/// where it must pass through the cone's own edge, which cuts nothing. A counterbore's flat
+/// shoulder is no cone, and its end keeps its chamfer.
+fn without_opened_ends(body: &Body, t: &ThreadInfo, radius: f64, tips: Vec<TipEnd>) -> Vec<TipEnd> {
+    let cones: Vec<_> = (0..body.face_count()).filter_map(|f| kernel::cone_face(body, f)).collect();
+    if cones.is_empty() {
+        return tips;
+    }
+    let tol = (body.size() * 1e-4).max(1e-3);
+    let k = *t.axis;
+    tips.into_iter().filter(|end| !cones.iter().any(|(cone, half)| opens_out_at(cone, *half, t, k, radius, end, tol))).collect()
+}
+
+/// Whether `cone` (a cone face's apex, axis, extent from the apex and larger radius, with its
+/// half-angle) runs out of the thread's face at `end`: coaxial, one of its rims the face's rim
+/// there, its other rim further out along the axis and wider in a hole, narrower on a shaft.
+fn opens_out_at(cone: &kernel::CylinderFace, half: f64, t: &ThreadInfo, k: Vec3, radius: f64, end: &TipEnd, tol: f64) -> bool {
+    let axis = *cone.axis;
+    let from_axis = (cone.axis_point - t.axis_point).cross(k).len();
+    if axis.cross(k).len() > 1e-6 || from_axis > tol {
+        return false;
+    }
+    let rim = |s: f64| ((cone.axis_point + axis * s - t.axis_point).dot(k) - end.at, s * half.det_tan());
+    let (a, b) = (rim(cone.start), rim(cone.end));
+    let outward = |along: f64| along * end.out_dir.dot(k);
+    [(a, b), (b, a)].into_iter().any(|(here, far)| {
+        here.0.abs() <= tol
+            && (here.1 - radius).abs() <= tol
+            && outward(far.0) > tol
+            && if t.internal { far.1 > here.1 + tol } else { far.1 < here.1 - tol }
+    })
 }
 
 /// One chamfered end of a thread ([`tip_ends`]): where it is and the chamfer's cone there.
@@ -2633,7 +2669,7 @@ mod tests {
         let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, chamfered: true, ..ask() }).unwrap();
         if modelled {
             cut_with_flanks(&mut st, on, (tip, None, Some(1.0)), true, true).unwrap();
-        } else {
+        } else if tip != ThreadTip::None {
             cut_tip(&mut st, &on, (tip, None, Some(1.0)), true).unwrap();
         }
         st.bodies[0].body.clone()
