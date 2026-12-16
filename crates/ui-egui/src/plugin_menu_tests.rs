@@ -1917,7 +1917,10 @@ fn restore_entry_defaults_is_available_even_without_changes() {
     let mut h = hook_dialog_harness();
     // No hook work is needed to exercise the unchanged form's button.
     h.app.plugin_menu.dialogs.last_mut().unwrap().hook = None;
-    h.frames(1);
+    // The floating window first measures its contents; exercise its first visible frame,
+    // as the importer defaults test does, without editing any input in between.
+    h.frames(2);
+    assert!(crate::scenario::handle_at("plugin_dialog:defaults").is_some(), "the unchanged form exposes Restore defaults before any click");
     h.step(&json!({"click":{"handle":"plugin_dialog:defaults"}})).unwrap();
     let dialog = h.app.plugin_menu.dialog().unwrap();
     assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":1.0,"size":"large"}));
