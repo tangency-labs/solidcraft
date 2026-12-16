@@ -308,6 +308,29 @@ fn holed_plate_rim_tangency_tests(n: u32) -> u64 {
 /// The kernel, with its work counts of the chamfer alone, after rims of a `side` x `side` x 10
 /// plate with `n` x `n` holes of radius 2 at pitch `side / n` are chamfered 0.5 in one call,
 /// the chamfered volume checked against Pappus's (as above).
+/// #6478: before each face it shrinks and each solver face it builds, a blend gives the objects
+/// of its fillet body their notification records, and visits only the objects added since the
+/// last time (`seed_records_since`), not every object of the body. The rims of plates of 4 x 4
+/// and 8 x 8 holes at an 8 mm pitch are chamfered (volume checked in `chamfered_holed_plate`),
+/// and the records visited grow with the holes: 5,995 and 23,947, under 400 per hole. With the
+/// full seed before each edit they were 16,916 and 201,308 (16,916 > 6,400 fails at the first
+/// plate), growing with the square of the holes.
+#[test]
+fn blend_edits_seed_the_records_of_new_objects_only() {
+    for n in [4, 8] {
+        let visits = chamfered_holed_plate(n, 8.0 * f64::from(n))
+            .work_counters
+            .fillet_record_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {visits} records visited");
+        assert!(visits > 0, "{n} x {n}: no record was seeded");
+        assert!(
+            visits <= 400 * holes,
+            "{n} x {n}: {visits} records visited, over 400 for each of the {holes} holes"
+        );
+    }
+}
+
 fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
     use std::f64::consts::PI;
     let pitch = side / f64::from(n);
