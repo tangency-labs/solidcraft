@@ -5903,10 +5903,10 @@ fn a_table_held_on_a_border_line_rebuilds_nothing_while_the_pointer_moves() {
 
 /// A step of a table's snap does a fixed, small amount of work: the lines of a crowded sheet (its
 /// drawing border, its title block and 48 tables) are gathered once, and every step of a sweep across
-/// the sheet measures four distances per target box, wherever the table is, snapped or not. Work is
+/// the sheet measures eight distances per target box (each of its four side lines against both moved sides), wherever the table is, snapped or not. Work is
 /// what the test holds, not wall time; the mean time a step is printed for the record (budget 0.05 ms).
 #[test]
-fn a_table_snap_step_measures_four_distances_per_target_box() {
+fn a_table_snap_step_measures_eight_distances_per_target_box() {
     use solidcraft_engine::geom::Aabb2;
 
     let (mut h, table, border) = table_in_the_middle("parts_list");
@@ -5928,7 +5928,7 @@ fn a_table_snap_step_measures_four_distances_per_target_box() {
         let step = std::hint::black_box(lines.snap(std::hint::black_box(moving), by, 3.0));
         snapped += usize::from(step.lines.iter().any(Option::is_some));
         most = most.max(step.compared);
-        assert_eq!(step.compared, 4 * boxes, "step {i}: the same work wherever the table is");
+        assert_eq!(step.compared, 8 * boxes, "step {i}: the same work wherever the table is");
     }
     let per_step = start.elapsed().as_secs_f64() * 1000.0 / f64::from(steps);
     eprintln!("TABLE-SNAP per step {per_step:.6} ms, {most} distances, over {steps} steps ({snapped} snapped), {boxes} boxes");

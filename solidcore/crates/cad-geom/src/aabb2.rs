@@ -203,7 +203,7 @@ impl EdgeSnap {
         }
         // On one axis: the line nearest either moved side, within reach, and how far past the
         // pointer's way that side has to go to lie on it. Each distance measured is counted: the step's
-        // work, a fixed four per target box whatever the drag.
+        // work, a fixed eight per target box (four lines, two moved sides each) whatever the drag.
         let mut compared = 0;
         let mut axis = |lines: &[f64], low: f64, high: f64| {
             lines
@@ -231,8 +231,8 @@ pub struct Snapped {
     pub by: Vec2,
     /// The target line its side lies on, across x then y.
     pub lines: [Option<f64>; 2],
-    /// How many line distances the step measured: its work, two per target line, so four per
-    /// target box (0 when nothing could snap).
+    /// How many line distances the step measured: its work, two per target line (one per moved
+    /// side), so eight per target box (0 when nothing could snap).
     pub compared: usize,
 }
 
@@ -264,7 +264,7 @@ mod tests {
         );
         assert_eq!(
             corner.compared, 8,
-            "four distances per target box, snapped or not"
+            "eight distances per target box, snapped or not"
         );
         assert_eq!(
             snap.snap(table, Vec2::new(90.0, -70.0), 3.0).compared,

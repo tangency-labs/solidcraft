@@ -1992,7 +1992,7 @@ mod tests {
         let mut h = Harness::new();
         h.app.preferences.workspace_follows_view = false;
         h.app.home.open = false;
-        h.app.run("solid.box", json!({"length":40,"width":20,"height":20})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":20,"body_name":"Box"})).unwrap();
         let hole = json!({"radius":5,"height":22,"base":[20,-1,10],"axis":"Y","operation":"cut","targets":["Box"]});
         h.app.run("solid.cylinder", hole).unwrap();
         crate::workspace::enter(&mut h.app, "drawing").unwrap();
