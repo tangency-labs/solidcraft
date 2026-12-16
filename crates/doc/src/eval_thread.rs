@@ -2852,6 +2852,33 @@ mod tests {
         }
     }
 
+    /// The reversed end: a hole opened by a countersink at the bottom face (z = 0) takes the same
+    /// rule, the thread's chamfer there measured from the cone's outer rim, cosmetic and modelled.
+    #[test]
+    fn a_chamfered_end_adds_no_cone_inside_a_countersink_at_the_start_of_the_axis() {
+        let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)).unwrap();
+        let pts = [Vec2::new(0.0, -1.0), Vec2::new(6.0, -1.0), Vec2::new(2.5, 2.5), Vec2::new(2.5, 13.0), Vec2::new(0.0, 13.0)];
+        let start = || {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &turned(&pts), BoolOp::Cut).unwrap().unwrap(), 1));
+            st
+        };
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let (cosmetic, note) = Cut::cosmetic().designation("M5").on(start(), at, true);
+        assert!(note.is_none(), "{note:?}");
+        let (with, _) = Cut::cosmetic().designation("M5").modelled().on(start(), at, true);
+        let (without, _) = Cut::cosmetic().designation("M5").modelled().without_tips().on(start(), at, true);
+        for depth in [0.5, 2.0, 2.4, 2.55, 2.8, 3.1] {
+            let want = (5.0_f64 - depth).max(2.5);
+            for angle in ANGLES {
+                let got = void_radius(&cosmetic, depth, angle);
+                assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
+                let (got, base) = (void_radius(&with, depth, angle), void_radius(&without, depth, angle));
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+        }
+    }
+
     /// An existing cone that is only a small edge break (a 5.4 or 5.6 mm countersink on the hole,
     /// a 0.2 mm chamfer on the shaft) does not swallow the chamfer asked for: the chamfer is
     /// measured from the edge break's outer rim, so the requested size is what results, the
