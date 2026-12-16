@@ -1,1 +1,0 @@
-make: cylinders and cones read off a form keep their canonical sweep knots when the form's are the same to rounding, as at 0.64.0 (solidcraft#32347 follow-up)
