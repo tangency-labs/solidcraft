@@ -1,1 +1,0 @@
-offset: short circular or elliptic arcs on a shell or offset convert polar angles to exact NURB parameters without cancellation, avoiding false Ellipse Test #1 refusals (#31839)

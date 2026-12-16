@@ -1,1 +1,0 @@
-exchange: short circular or elliptic arcs read or exported convert polar angles to exact NURB parameters without cancellation, avoiding false Ellipse Test #1 refusals (#31839)

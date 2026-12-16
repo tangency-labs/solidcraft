@@ -218,7 +218,7 @@ fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve>
     g.curve(handle)
         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
 }
-fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
+pub(super) fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
     Ok(Curve::from(CrvOnSurf::new(
         k,
         uv.clone_for_evaluation()?,
@@ -1469,15 +1469,30 @@ impl<O: ClassObject> CurveClassification<O> {
     ) -> Result<()> {
         let source_zone = src_zone_tol_3d_of(k, Some(self));
         let zone = vertex.zone_tol_3d;
-        let tolerance = xsect_tol_3d_from_zones(k, source_zone, zone);
+        let summed = xsect_tol_3d_from_zones(k, source_zone, zone);
         let singular = surface
             .is_singularity(k, vertex.uv, EFF_ZERO, false)?
             .singular;
-        let lift;
+        let pole = !self.face_known_seam_free()
+            && super::p5::pole_of_face(geometry, vertex.vertex, self.face())?;
+        let mut lift = if singular || pole {
+            Some(lifted(k, source, surface)?)
+        } else {
+            None
+        };
+        // A pole vertex bounds no material: its tolerance adds nothing, so a curve meets
+        // it only within the curve's own local reach there (docs/booleans.md, "Seams and poles").
+        let tolerance = if pole {
+            let working = lift.as_ref().unwrap_or(source);
+            let reach = self.source_reach_at_point(k, geometry, working, vertex.point)?;
+            reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+        } else {
+            summed
+        };
         let (drop_curve, point, distance_tol) = if singular {
-            lift = lifted(k, source, surface)?;
+            let drop_curve = lift.as_ref().unwrap_or(source);
             let point = ignored(surface.evaluate_point(k, vertex.uv))?.unwrap_or(Point3::UNDEF);
-            (&lift, point, tolerance)
+            (drop_curve, point, tolerance)
         } else {
             (
                 source,
@@ -1499,13 +1514,16 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         let mut distance_3d = 0.0;
         if do_check_3d {
-            let lift = lifted(k, source, surface)?;
+            let lift_ref = match lift.as_ref() {
+                Some(c) => c,
+                None => lift.insert(lifted(k, source, surface)?),
+            };
             let point = vertex.point;
             // Native ignores the status, but DropPoint initializes success to false.
             // A failed checked solve must not retain the earlier UV success.
-            found = checked_vertex_drop(k, &lift, &self.interval(), point, tolerance)?;
+            found = checked_vertex_drop(k, lift_ref, &self.interval(), point, tolerance)?;
             let on_surface =
-                ignored(lift.evaluate_point(k, found.parameter))?.unwrap_or(Point3::UNDEF);
+                ignored(lift_ref.evaluate_point(k, found.parameter))?.unwrap_or(Point3::UNDEF);
             distance_3d = point.distance(on_surface);
         }
         if found.success && (!do_check_3d || distance_3d < tolerance) {
