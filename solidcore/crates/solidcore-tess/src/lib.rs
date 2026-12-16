@@ -63,6 +63,7 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::facet_inside;
 pub use mesh::faceted;
+pub use mesh::subdivide_flat_edges;
 pub use mesher::MAX_ANGLE_BOUNDARY;
 pub use mesher::guided::DisplayGuide;
 pub use mesher::guided::DisplayGuidePoint;

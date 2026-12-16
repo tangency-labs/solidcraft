@@ -3540,3 +3540,13 @@ fn the_body_under_a_point_is_measured_on_its_exact_faces() {
     assert!(d < 1e-9, "{d}");
     assert_eq!(super::body_distance(rod, Vec3::new(10.0, 10.0, 20.0)), None, "the cube's top is off the rod");
 }
+
+#[test]
+fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
+    use crate::frames::{BODY_NAME_KEYS, K, table};
+    for spec in crate::cmd::command_specs() {
+        for (key, kind) in table(spec.id) {
+            assert!(!matches!(kind, K::Body) || BODY_NAME_KEYS.contains(key), "{}: `{key}` names bodies", spec.id);
+        }
+    }
+}
