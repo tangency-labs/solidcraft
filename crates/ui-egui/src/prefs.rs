@@ -1840,6 +1840,10 @@ pub struct PrefsWindow {
     applied_profile: Option<bool>,
     /// The Kernel preference the router last switched to ([`apply_kernel`]).
     applied_kernel: Option<String>,
+    /// The shown design still owes its rebuild on the kernel switched to: it could not start yet
+    /// (a file being opened or picked, or the command refused), and is started on a later frame
+    /// ([`rebuild_open_designs_shown`]).
+    kernel_rebuild_owed: bool,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2603,6 +2607,9 @@ pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a st
 pub(crate) fn apply_kernel(app: &mut SolveApp) {
     let pref = app.preferences.kernel.trim().to_owned();
     if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        if app.prefs_window.kernel_rebuild_owed {
+            rebuild_open_designs_shown(app);
+        }
         return;
     }
     app.prefs_window.applied_kernel = Some(pref.clone());
@@ -2650,10 +2657,21 @@ pub(crate) fn rebuild_open_designs(app: &mut SolveApp) {
 
 /// The shown design built from nothing on the kernel the program switched to, off the window
 /// thread ([`rebuild_open_designs`]).
+/// One that cannot start now (a file being opened or picked would run it on the window thread;
+/// a command may be refused) stays owed and starts on a later frame: the design is never left
+/// built on the kernel it was switched from without the switch's rebuild pending.
 pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
     app.session.drop_recheck();
+    if app.file_load_holds() || app.file_picker.is_some() {
+        app.prefs_window.kernel_rebuild_owed = true;
+        return;
+    }
+    let was_owed = std::mem::replace(&mut app.prefs_window.kernel_rebuild_owed, false);
     if let Err(e) = app.run_heavy("timeline.compute_all", serde_json::json!({})) {
-        log::warn!("the design was not built again on the new kernel: {e}");
+        if !was_owed {
+            log::warn!("the design is not built again on the new kernel yet: {e}; it will be once it can");
+        }
+        app.prefs_window.kernel_rebuild_owed = true;
     }
 }
 
