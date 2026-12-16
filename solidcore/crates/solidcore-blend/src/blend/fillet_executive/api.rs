@@ -1219,6 +1219,7 @@ mod tests {
         use crate::curve::curve::Curve;
         use crate::primitive::api_curves::{create_arc, create_line_segment};
         use crate::query::api_queries::edge_closest_point;
+        use crate::surface::implicit::{lies_on, Implicit};
         use crate::surface::surface::SurfaceKind;
         use crate::sweep::api_brep::create_taper_extrude;
 
@@ -1271,6 +1272,29 @@ mod tests {
                         assert!((frame.origin().x - 38.0).abs() < 1e-9);
                         assert!(frame.origin().y.abs() < 1e-9);
                         assert!((frame.z_axis().z.abs() - 1.0).abs() < 1e-9);
+                    }
+                }
+                SurfaceKind::BSpline(net) => {
+                    // A rational net need not carry an analytic label. Prove the
+                    // whole surface, not sampled points, lies on one of the two
+                    // cylinders derived from the profile and the round's supports.
+                    let wall = Implicit::Cone {
+                        origin: Vec3::new(38.0, 0.0, 0.0),
+                        axis: Vec3::new(0.0, 0.0, 1.0),
+                        radius: 8.0,
+                        tan_angle: 0.0,
+                    };
+                    let round = Implicit::Cone {
+                        origin: Vec3::new(0.0, 1.0, 11.0),
+                        axis: Vec3::new(1.0, 0.0, 0.0),
+                        radius: 1.0,
+                        tan_angle: 0.0,
+                    };
+                    if lies_on(net, &wall).unwrap() {
+                        radii.push(8.0);
+                    } else {
+                        assert!(lies_on(net, &round).unwrap(), "unexpected fillet surface");
+                        radii.push(1.0);
                     }
                 }
                 other => panic!("unexpected fillet face: {other:?}"),
