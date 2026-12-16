@@ -110,6 +110,9 @@ pub struct RunResult {
     pub param_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<PluginMessage>,
+    /// The fuel and host calls the entry used, each beside its limit. Omitted when no entry ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<craft_plugin::RunUsage>,
 }
 
 /// A view command a plugin called, for the window to apply after the run lands.
@@ -183,6 +186,18 @@ pub struct PreviewResult {
     /// True while a plugin dialog's live preview runs the entry on a scratch design that is
     /// thrown away; false in a run whose result is kept.
     pub preview: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Ask for the last failed run of the plugin whose run is under way (`plugin.last_failure`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LastFailureParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LastFailureResult {
+    /// The calling plugin's last failed run, until a run of it succeeds; null when there is none
+    /// or when no plugin run is under way.
+    pub failure: Option<crate::plugin::run_failures::RunFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -276,6 +291,10 @@ pub struct ExportedFile {
     /// The slot asks for the design's plugin data, which no export passes yet: a note saying so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// exporter wrote from (#24613).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -465,7 +484,7 @@ pub enum GrantStatus {
     Changed,
     /// No plugin of this id is installed.
     NotInstalled,
-    /// The installed plugin could not be read (the caller's file scope, a damaged package).
+    /// The app could not read the installed plugin, for example because the package is damaged.
     Unreadable,
 }
 /// What the user approved for one plugin.
@@ -641,4 +660,100 @@ pub struct PrecompileResult {
     pub version: String,
     pub cached: CacheStatus,
     pub seconds: f64,
+}
+
+/// Mark the face a live-screen plugin (`screen@0.1`) draws on, or clear it. The face is kept with
+/// the design by its persistent name, so it is found again after edits; the app shows the
+/// plugin's frames on it while the screen runs.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenParams {
+    /// The plugin, by id.
+    pub plugin: String,
+    /// The body the face is on, by name. Omit with `point` to clear the plugin's screen.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A point on the face, in mm.
+    #[serde(default)]
+    pub point: Option<super::types::Point3>,
+}
+
+/// What `plugin.screen` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenResult {
+    pub plugin: String,
+    /// The body the screen is on. Absent when it was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The persistent name of the face now marked. Absent when it was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// List the faces live-screen plugins draw on (`plugin.screen`). Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreensParams {}
+
+/// Whether a screen's face can still be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenStatus {
+    /// The face is there: the screen draws on it.
+    Set,
+    /// The face was cut away or its body removed: mark a new one.
+    Lost,
+}
+
+/// One plugin's screen.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenFace {
+    pub plugin: String,
+    /// The body, as the design last named it.
+    pub body: String,
+    /// The face's persistent name.
+    pub face: String,
+    pub status: ScreenStatus,
+    /// For `lost` only: why the face can't be found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// What `plugin.screens` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreensResult {
+    pub screens: Vec<ScreenFace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Start, pause or stop a live-screen plugin's screen in the app.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRunParams {
+    /// The plugin, by id.
+    pub plugin: String,
+    /// `play`: run it on the face `plugin.screen` marked and give it the keys (it goes on where it
+    /// was paused); `pause`: take the keys back and pause it; `stop`: stop it and forget its face.
+    pub action: ScreenAction,
+}
+
+/// What `plugin.screen_run` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenAction {
+    Play,
+    Pause,
+    Stop,
+}
+
+/// What `plugin.screen_run` returns: the request, which the app carries out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenRunResult {
+    pub plugin: String,
+    pub action: ScreenAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }

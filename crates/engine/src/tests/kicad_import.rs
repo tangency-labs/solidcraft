@@ -2,7 +2,7 @@
 //! chosen by the options, the board's own thickness unless overridden, and every option checked
 //! before the board is read.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{run, volume};
 use crate::*;
@@ -43,6 +43,10 @@ fn a_board_opens_as_a_solid_substrate() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The test board's copper: a 9 mm × 0.3 mm track 0.035 mm thick, with a half circle of its width
+/// at each end (#26652).
+const TRACK: f64 = (9.0 * 0.3 + std::f64::consts::PI * 0.15 * 0.15) * 0.035;
+
 #[test]
 fn the_options_choose_the_parts_and_override_the_thickness() {
     let path = board_file("options", 2.0);
@@ -52,9 +56,9 @@ fn the_options_choose_the_parts_and_override_the_thickness() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().any(|name| name == "Copper F.Cu"), "{names:?}");
     // The solid substrate is 200 mm³ with the overriding 1 mm thickness, plus the 9 mm × 0.3 mm
-    // × 0.035 mm copper track.
+    // × 0.035 mm copper track and its round ends, a 0.3 mm circle between them (#26652).
     let got = volume(&mut s);
-    assert!((got - (200.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (200.0 + TRACK)).abs() < 1e-3, "{got}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -266,7 +270,7 @@ fn an_opened_board_stays_linked_and_update_links_reads_it_again_with_its_options
     assert_eq!(done["updated"].as_array().map(Vec::len), Some(1), "{done}");
     // The same options: the overriding 1 mm thickness and the modelled copper, not the file's 2 mm.
     let got = volume(&mut s);
-    assert!((got - (30.5 * 10.0 * 1.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (30.5 * 10.0 * 1.0 + TRACK)).abs() < 1e-3, "{got}");
     assert_eq!(s.doc.links.keys().copied().collect::<Vec<_>>(), [component], "the component keeps its link");
     assert_eq!(s.doc.features.iter().filter(|f| f.component == component).count(), 2, "one board feature and its solid, not two of each");
     let listed = run(&mut s, "component.links", json!({}));
@@ -317,6 +321,26 @@ fn the_board_a_caller_named_stays_allowed_when_the_window_takes_the_design() {
     window.accept_computed(worker).unwrap();
     assert_eq!(window.doc.links.len(), 1);
     assert_eq!(state(&mut window), (json!(true), json!(null)));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// `representation: "brep"` names the default: it opens the board as a solid, as leaving it out
+/// does, instead of being refused as unsupported.
+#[test]
+fn a_board_asked_for_as_a_solid_opens_as_one() {
+    let path = board_file("named-brep", 2.0);
+    for representation in ["brep", "B-rep"] {
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "representation": representation}));
+        assert_eq!(opened["board_solid"], json!(true), "{representation}: {opened}");
+        let component = *s.doc.links.keys().next().expect("the board is linked");
+        let options = &s.doc.links[&component].importer.as_ref().expect("the link keeps its options").options;
+        assert!(options.get("representation").is_none(), "the default is left out of the link: {options}");
+    }
+    let mut s = Session::default();
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "representation": "nurbs"})).unwrap_err();
+    assert!(format!("{error}").contains(r#""brep" or "mesh""#), "the refusal names both values: {error}");
+    assert!(s.doc.features.is_empty(), "a refused option left a feature behind");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

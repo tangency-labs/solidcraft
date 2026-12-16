@@ -5,7 +5,8 @@
 //! arcs and points (free-form curves as polylines); the flat pattern's drawing, with ELLIPSE and SPLINE, is
 //! [`crate::write_dxf_file`].
 
-use solidcore_record::{MAX_BEZIER_DEGREE, Vec2};
+use cad_geom::det::DetMath;
+use cad_values::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::dxf::import::{scale_point, scale_value};
 
@@ -102,7 +103,7 @@ fn insunits_mm(code: i32) -> Option<f64> {
     })
 }
 
-fn units_scale(p: &[(i32, String)]) -> f64 {
+pub(crate) fn units_scale(p: &[(i32, String)]) -> f64 {
     // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
     i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
@@ -716,11 +717,29 @@ fn layered_bulged_vertices(entity: &Ent, count: usize, k: f64, closed: bool) -> 
 
 fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> Result<DxfShape> {
     let degree = layered_count(entity, 71, 1, MAX_BEZIER_DEGREE)?;
+    if layered_number(entity, 73)?.unwrap_or(0.0) == 0.0 && layered_number(entity, 74)?.is_some_and(|fit| fit > 0.0) {
+        return Err(IoError::Invalid("not supported yet: a DXF spline given by fit points only, without control points".into()));
+    }
     let controls = layered_count(entity, 73, degree + 1, MAX_ENTITIES)?;
     let knots = layered_count(entity, 72, 1, MAX_ENTITIES)?;
     let flags = layered_count(entity, 70, 0, 31)?;
-    if !matches!(flags, 0 | 4 | 8 | 12) || layered_number(entity, 74)?.unwrap_or(0.0) != 0.0 {
-        return Err(IoError::Invalid("not supported yet: closed/periodic/linear/fit-point DXF spline".into()));
+    // The degree, knots, control points and weights give the curve. The closed, periodic, planar
+    // and linear flags describe that curve. Fit points, tangents and tolerances are what it was
+    // made from, so they are read past. A spline given only by fit points has no curve here
+    // (`layered_count` on 73 refuses it).
+    let fit = layered_number(entity, 74)?.unwrap_or(0.0);
+    if !(fit >= 0.0 && fit.fract() == 0.0 && fit <= MAX_ENTITIES as f64) {
+        return Err(IoError::Invalid("invalid layered DXF spline fit point count".into()));
+    }
+    // Read past, but only when it is whole: as many fit points as said, each tangent with both
+    // components or none.
+    layered_array_count(entity, 11, fit as usize)?;
+    layered_array_count(entity, 21, fit as usize)?;
+    for (x, y) in [(12, 22), (13, 23)] {
+        let (nx, ny) = (entity.f.iter().filter(|(code, _)| *code == x).count(), entity.f.iter().filter(|(code, _)| *code == y).count());
+        if nx > 1 || nx != ny || entity.s.iter().any(|(code, _)| *code == x || *code == y) {
+            return Err(IoError::Invalid("invalid layered DXF spline end tangent".into()));
+        }
     }
     if controls.checked_add(degree).and_then(|n| n.checked_add(1)) != Some(knots) {
         return Err(IoError::Invalid("invalid layered DXF spline knot/control count".into()));
@@ -740,36 +759,29 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     if rational {
         layered_array_budget::<f64>(controls, bytes, work)?;
     }
-    // The current DxfShape contract is a clamped B-spline. Validate its knot
-    // domain and multiplicities on borrowed values before allocating copies.
-    let first = entity.get(40).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
-    let last = entity
-        .f
-        .iter()
-        .rev()
-        .find(|(code, _)| *code == 40)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
-    if first >= last {
+    // The current DxfShape contract is a clamped B-spline over the knot domain
+    // [knot[degree], knot[controls]]. Validate the domain and multiplicities on
+    // borrowed values before allocating copies.
+    let knot_at = |at: usize| entity.f.iter().filter(|(code, _)| *code == 40).nth(at).map(|(_, value)| *value);
+    let lo = knot_at(degree).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
+    let hi = knot_at(controls).ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
+    if lo >= hi {
         return Err(IoError::Invalid("empty DXF spline knot domain".into()));
     }
     let mut previous = None;
     let mut repeats = 0usize;
+    let mut clamped = true;
     for (index, value) in entity.f.iter().filter(|(code, _)| *code == 40).map(|(_, value)| *value).enumerate() {
         if previous.is_some_and(|old| old > value) {
             return Err(IoError::Invalid("decreasing DXF spline knots".into()));
         }
         if index <= degree {
-            if value != first {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline start".into()));
-            }
+            clamped &= value == lo;
         } else if index >= controls {
-            if value != last {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline end".into()));
-            }
+            clamped &= value == hi;
         } else {
             repeats = if previous == Some(value) { repeats + 1 } else { 1 };
-            if value <= first || value >= last || repeats > degree {
+            if value <= lo || value >= hi || repeats > degree {
                 return Err(IoError::Invalid("not supported yet: excess DXF spline knot multiplicity".into()));
             }
         }
@@ -778,8 +790,30 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     let ctrl = layered_points(entity, controls, k)?;
     let knot_values = layered_values(entity, 40, knots)?;
     let weights = if rational { Some(layered_values(entity, 41, controls)?) } else { None };
+    // An unclamped (open or periodic) knot vector is clamped to its domain by knot insertion:
+    // the same curve, exact up to rounding.
+    let (knot_values, ctrl, weights) =
+        if clamped { (knot_values, ctrl, weights) } else { clamp_spline(degree, &knot_values, &ctrl, weights.as_deref(), work)? };
     // degree was checked against MAX_BEZIER_DEGREE (9), not clamped to7.
     Ok(DxfShape::Spline { degree: degree as u8, knots: knot_values, ctrl, weights })
+}
+
+/// The B-spline clamped to its domain (`crate::dxf_out::clamped_spline`), its work charged first.
+fn clamp_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+    work: &mut usize,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    // Each of at most 2·degree insertions touches at most degree + 1 control points.
+    *work = degree
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(degree + 1))
+        .and_then(|n| work.checked_add(n))
+        .filter(|n| *n <= MAX_WORK)
+        .ok_or_else(|| IoError::Invalid("the layered DXF drawing is too complex".into()))?;
+    crate::dxf_out::clamped_spline(degree, knots, ctrl, weights)
 }
 
 /// Exact parameter storage for the existing DxfShape::Ellipse contract.
@@ -898,7 +932,9 @@ fn layered_entity_fields(entity: &Ent) -> Result<()> {
             "ELLIPSE" => matches!(code, 10 | 20 | 11 | 21 | 40 | 41 | 42),
             "ARC" => matches!(code, 10 | 20 | 40 | 50 | 51),
             "LWPOLYLINE" => matches!(code, 10 | 20 | 38 | 42 | 43 | 70 | 90),
-            "SPLINE" => matches!(code, 10 | 20 | 40 | 41 | 70 | 71 | 72 | 73 | 74),
+            // Fit points (11/21), end tangents (12/22, 13/23) and tolerances (42-44) are what
+            // the curve was made from; they are read past.
+            "SPLINE" => matches!(code, 10 | 20 | 11 | 21 | 12 | 22 | 32 | 13 | 23 | 33 | 40 | 41 | 42 | 43 | 44 | 70 | 71 | 72 | 73 | 74),
             _ => false,
         };
         if geometry || matches!(code, 5 | 8 | 30 | 31 | 39 | 67 | 100 | 210 | 220 | 230 | 330 | 370) {
@@ -1558,7 +1594,7 @@ struct Affine {
 impl Affine {
     /// A block placed at `ins`: its base point moves there, scaled then rotated.
     fn insert(ins: Vec2, base: Vec2, sx: f64, sy: f64, rot: f64) -> Affine {
-        let (s, c) = rot.sin_cos();
+        let (s, c) = rot.det_sin_cos();
         let m = [c * sx, -s * sy, s * sx, c * sy];
         let mb = Vec2::new(m[0] * base.x + m[1] * base.y, m[2] * base.x + m[3] * base.y);
         Affine { m, t: ins - mb }
@@ -1631,7 +1667,9 @@ impl Affine {
                 let w = u.perp() * (minor / u.len().max(1e-300));
                 match self.uniform() {
                     Some(s) => Geom2::Ellipse { c: self.p(*c), major: self.p(*major), minor: minor * s },
-                    None => self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).cos() + w * (t * std::f64::consts::TAU).sin(), true, work)?,
+                    None => {
+                        self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).det_cos() + w * (t * std::f64::consts::TAU).det_sin(), true, work)?
+                    }
                 }
             }
             Geom2::Spline { pts, control, degree } => {
@@ -1755,6 +1793,7 @@ pub fn write_dxf(geom: &[Geom2]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn shared_record_boundaries_keep_empty_records_and_section_table_terminators() {
         let text =
@@ -1823,7 +1862,7 @@ mod tests {
     fn an_elliptical_arc_reads_as_exact_conic_pieces() {
         use std::f64::consts::TAU;
         // Centre (5, 2), major radius 10 along 30°, minor radius 4 (ratio 0.4).
-        let (c, u) = (Vec2::new(5.0, 2.0), Vec2::new(30f64.to_radians().cos(), 30f64.to_radians().sin()));
+        let (c, u) = (Vec2::new(5.0, 2.0), Vec2::new(30f64.to_radians().det_cos(), 30f64.to_radians().det_sin()));
         let ellipse = |t0: f64, t1: f64| {
             format!(
                 "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n5\n20\n2\n11\n{}\n21\n{}\n40\n0.4\n41\n{t0}\n42\n{t1}\n0\nENDSEC\n0\nEOF\n",
@@ -1831,11 +1870,11 @@ mod tests {
                 10.0 * u.y
             )
         };
-        let at = |t: f64| c + u * (10.0 * t.cos()) + u.perp() * (4.0 * t.sin());
+        let at = |t: f64| c + u * (10.0 * t.det_cos()) + u.perp() * (4.0 * t.det_sin());
         // How far off the ellipse a point is, in its own equation.
         let off = |p: Vec2| {
             let q = p - c;
-            ((q.dot(u) / 10.0).powi(2) + (q.dot(u.perp()) / 4.0).powi(2) - 1.0).abs()
+            ((q.dot(u) / 10.0).det_powi(2) + (q.dot(u.perp()) / 4.0).det_powi(2) - 1.0).abs()
         };
         // A point of the rational quadratic a sketch conic is, at t in 0..1.
         let point = |a: Vec2, apex: Vec2, b: Vec2, rho: f64, t: f64| {
@@ -2623,6 +2662,33 @@ mod tests {
         );
     }
 
+    /// Some writers store a whole circle as an ARC from 0 to 360 degrees. Its two ends meet, so
+    /// as an arc it has no length and the sketch insert dropped it: it imports as its circle.
+    #[test]
+    fn sketch_import_reads_a_whole_turn_arc_as_its_circle() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let circle = vec![Geom2::Circle(Vec2::new(4.0, 2.0), 1.5)];
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~360~"), circle);
+        // Any start, either way round, and more than one turn: the same circle.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~90~51~450~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~360~51~0~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~720~"), circle);
+        // With the Z axis reversed the centre mirrors, as a circle's does.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1.5~50~0~51~360~210~0~220~0~230~-1~"), circle);
+        // In a block, placed by its INSERT.
+        let block = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~ARC~10~0~20~0~40~1.5~50~0~51~360~0~ENDBLK~0~ENDSEC~";
+        let inserted = read_dxf(&format!("{block}0~SECTION~2~ENTITIES~0~INSERT~2~B~10~4~20~2~0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        assert_eq!(inserted, circle);
+        // A full turn converted from radians, written a hair short of 360, is one too.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~359.99999999999994~"), circle);
+        // An arc short of a whole turn stays an arc, and so does a very short one across a whole
+        // angle, with the Z axis reversed or not: the turn is judged on the file's own angles.
+        for arc in ["50~0~51~359~", "50~359.9999999999~51~0.0000000001~", "50~179.9999999999~51~180.0000000001~230~-1~"] {
+            let read = read(&format!("0~ARC~10~4~20~2~40~1.5~{arc}"));
+            assert!(matches!(read.as_slice(), [Geom2::Arc { .. }]), "{arc}: {read:?}");
+        }
+    }
+
     #[test]
     fn sketch_import_places_reversed_ocs_circles_in_world_xy() {
         let dxf = concat!(
@@ -2667,6 +2733,80 @@ mod tests {
             matches!(file.entities()[0].geometry(), DxfShape::Text { text, .. } | DxfShape::AlignedText { text, .. } if text == "Hello x/y\n50\u{b0}"),
             "{:?}",
             file.entities()[0].geometry()
+        );
+    }
+
+    /// An arc's centre and angles and a lightweight polyline's vertices are in the entity's own
+    /// coordinate system, as a circle's centre is. With the Z axis reversed that system's X axis
+    /// is -X, so the entity is the mirror image of its stored numbers and must import as its
+    /// plain twin does.
+    #[test]
+    fn sketch_import_places_reversed_ocs_arcs_and_polylines_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let near = |p: Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-12;
+        // A quarter arc about (-4, 2) from 0 to 90 degrees is, mirrored, the quarter about (4, 2)
+        // from 90 to 180 degrees.
+        let arc = read("0~ARC~10~-4~20~2~40~1~50~0~51~90~210~0~220~0~230~-1~");
+        assert!(matches!(arc.as_slice(), [Geom2::Arc { c, a, b }] if near(*c, 4.0, 2.0) && near(*a, 4.0, 3.0) && near(*b, 3.0, 2.0)), "{arc:?}");
+        assert_eq!(arc, read("0~ARC~10~4~20~2~40~1~50~90~51~180~"));
+        // An arc across 0 degrees is, mirrored, one across 180 degrees.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~350~51~10~230~-1~"), read("0~ARC~10~4~20~2~40~1~50~170~51~190~"));
+        // The usual Z axis, written or not, changes nothing.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~0~51~90~230~1~"), read("0~ARC~10~-4~20~2~40~1~50~0~51~90~"));
+        // A polyline's vertices mirror, and its bulge turns the other way: the half circle over
+        // (-1, 0) to (-3, 0) is the one over (1, 0) to (3, 0).
+        let polyline = read("0~LWPOLYLINE~90~3~70~0~10~-1~20~0~42~1~10~-3~20~0~10~-3~20~5~210~0~220~0~230~-1~");
+        assert_eq!(polyline, read("0~LWPOLYLINE~90~3~70~0~10~1~20~0~42~-1~10~3~20~0~10~3~20~5~"));
+        assert!(
+            matches!(polyline.as_slice(), [Geom2::Arc { c, a, b }, Geom2::Line(p, q)]
+                if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
+            "{polyline:?}"
+        );
+    }
+
+    /// The same reversed Z axis on the other entities that have one. An old-style polyline's
+    /// vertices and an INSERT's point, turn and columns are in the entity's own coordinate
+    /// system; an ellipse's centre and axis are not, but its parameters run about the Z axis.
+    #[test]
+    fn sketch_import_places_reversed_ocs_ellipses_polylines_and_inserts_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let near = |p: Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-12;
+        let reversed = "210~0~220~0~230~-1~";
+        // The quarter of an ellipse from parameter 0 to 90 degrees runs from the end of its major
+        // axis (2, 0) to its minor axis, which is at (0, -1) when Z points down (counter-clockwise
+        // in the drawing, from (0, -1) to (2, 0)).
+        let ellipse = read(&format!("0~ELLIPSE~10~0~20~0~11~2~21~0~40~0.5~41~0~42~1.5707963267948966~{reversed}"));
+        assert!(
+            matches!(ellipse.as_slice(), [Geom2::Conic { a, apex, b, .. }] if near(*a, 0.0, -1.0) && near(*b, 2.0, 0.0) && apex.x > 0.0 && apex.y < 0.0),
+            "{ellipse:?}"
+        );
+        // A whole ellipse is the same either way.
+        let whole = "0~ELLIPSE~10~1~20~2~11~2~21~0~40~0.5~";
+        assert_eq!(read(&format!("{whole}{reversed}")), read(whole));
+        // An old-style polyline mirrors as a lightweight one does; a 3D polyline (70 = 8) has
+        // world vertices and does not.
+        let polyline = |flags: u8, axis: &str| {
+            read(&format!("0~POLYLINE~66~1~70~{flags}~{axis}0~VERTEX~10~-1~20~0~42~1~0~VERTEX~10~-3~20~0~0~VERTEX~10~-3~20~5~0~SEQEND~"))
+        };
+        assert_eq!(polyline(0, reversed), read("0~LWPOLYLINE~90~3~70~0~10~1~20~0~42~-1~10~3~20~0~10~3~20~5~"));
+        assert_eq!(polyline(8, reversed), polyline(8, ""));
+        // A block of a line and a quarter arc, inserted at (-4, 2) and turned 90 degrees about a
+        // reversed Z axis: drawn in that system, then mirrored in X.
+        let blocks = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~LINE~10~0~20~0~11~1~21~0~0~ARC~10~0~20~0~40~1~50~0~51~90~0~ENDBLK~0~ENDSEC~";
+        let insert =
+            |fields: &str| read_dxf(&format!("{blocks}0~SECTION~2~ENTITIES~0~INSERT~2~B~{fields}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let turned = insert(&format!("10~-4~20~2~50~90~{reversed}"));
+        assert!(
+            matches!(turned.as_slice(), [Geom2::Line(p, q), Geom2::Arc { c, a, b }]
+                if near(*p, 4.0, 2.0) && near(*q, 4.0, 3.0) && near(*c, 4.0, 2.0) && near(*a, 5.0, 2.0) && near(*b, 4.0, 3.0)),
+            "{turned:?}"
+        );
+        // Its columns run along the reversed X axis too.
+        let columns = insert(&format!("10~-4~20~2~70~2~44~10~{reversed}"));
+        assert!(
+            matches!(columns.as_slice(), [Geom2::Line(p, q), Geom2::Arc { .. }, Geom2::Line(r, s), Geom2::Arc { .. }]
+                if near(*p, 4.0, 2.0) && near(*q, 3.0, 2.0) && near(*r, -6.0, 2.0) && near(*s, -7.0, 2.0)),
+            "{columns:?}"
         );
     }
 
@@ -2832,10 +2972,11 @@ mod tests {
             ("72\n6\n", "72\n7\n"),
             ("73\n3\n", "73\n2\n"),
             ("72\n6\n", "72\n6\n72\n6\n"),
-            ("70\n12\n", "70\n13\n"),
-            ("70\n12\n", "70\n14\n"),
-            ("70\n12\n", "70\n28\n"),
+            // Closed (13), periodic (14) and linear (28) flags used to be refused;
+            // the knots and controls give the curve, so they are read now (see
+            // `layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
             ("70\n12\n", ""),
+            ("74\n0\n", "74\n0\n12\n1\n22\n1\n12\n2\n22\n2\n"),
             ("74\n0\n", "74\n1\n"),
             ("41\n0.5\n", "41\n0\n"),
             ("41\n0.5\n", "41\n-1\n"),
@@ -2856,10 +2997,10 @@ mod tests {
     #[test]
     fn layered_spline_refuses_decreasing_unclamped_empty_or_excess_endpoint_knots() {
         let text = original_rational_spline_input();
+        // The unclamped start (2,2,3,...) and end (...,5,5,6) used to be refused;
+        // they are clamped to their domain now (`layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
         for knots in [
             "40\n2\n40\n1\n40\n2\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n3\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n6\n",
             "40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n",
             "40\nnan\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n",
         ] {
@@ -2887,6 +3028,42 @@ mod tests {
         );
         // Flags other than 1 and 128 are not polyline flags.
         assert!(read_dxf_file(&dxf.replacen("70\n1\n10", "70\n3\n10", 1)).unwrap_err().to_string().contains("flags"));
+    }
+
+    #[test]
+    fn layered_splines_read_closed_periodic_unclamped_and_fitted_forms() {
+        // A uniform quadratic B-spline over (0,0), (2,2), (4,0) with knots 0..5 has the domain
+        // [2, 3]; on it the curve is the Bezier arc from the midpoint of the first leg over (2,2)
+        // to the midpoint of the second: controls (1,1), (2,2), (3,1), knots 2,2,2,3,3,3.
+        let open = |flags: &str, extra: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{flags}\n71\n2\n72\n6\n73\n3\n{extra}40\n0\n40\n1\n40\n2\n40\n3\n40\n4\n40\n5\n10\n0\n20\n0\n10\n2\n20\n2\n10\n4\n20\n0\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        for (flags, extra) in [
+            ("8", "74\n0\n"),
+            ("11", ""),
+            ("10", ""),
+            ("24", ""),
+            ("8", "74\n2\n11\n1\n21\n1\n11\n3\n21\n1\n12\n1\n22\n1\n13\n1\n23\n-1\n42\n1e-10\n43\n1e-10\n44\n1e-10\n"),
+        ] {
+            let file = read_dxf_file(&open(flags, extra)).unwrap_or_else(|e| panic!("{flags} {extra}: {e}"));
+            let DxfShape::Spline { degree: 2, knots, ctrl, weights: None } = file.entities()[0].geometry() else {
+                panic!("{:?}", file.entities()[0].geometry())
+            };
+            assert_eq!(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0], "{flags}");
+            let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+            assert!(ctrl.len() == 3 && ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-12), "{flags}: {ctrl:?}");
+        }
+        // Rational: the weights come along (equal weights stay equal; the curve is the same).
+        let rational = open("12", "").replace("10\n0\n20\n0\n", "41\n2\n41\n2\n41\n2\n10\n0\n20\n0\n");
+        let file = read_dxf_file(&rational).unwrap();
+        let DxfShape::Spline { ctrl, weights: Some(w), .. } = file.entities()[0].geometry() else { panic!() };
+        assert!(w.iter().all(|w| (w - 2.0).abs() < 1e-12) && ctrl[0].dist(Vec2::new(1.0, 1.0)) < 1e-12, "{w:?} {ctrl:?}");
+        // A spline given by fit points only has no control points to read.
+        let fitted =
+            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n3\n72\n0\n73\n0\n74\n3\n11\n0\n21\n0\n11\n1\n21\n1\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        assert!(read_dxf_file(fitted).unwrap_err().to_string().contains("fit points only"));
     }
 
     #[test]
@@ -3844,6 +4021,42 @@ mod tests {
         };
         assert_eq!(strict.entities()[0].geometry(), &expected);
     }
+
+    /// MTEXT holds the direction its lines run in as the vector 11/21 (DXF reference), which is
+    /// how a rotated one is written, by this crate's writer too. A sketch reads that direction.
+    #[test]
+    fn sketch_import_reads_mtext_direction_from_its_vector() {
+        let angle = |fields: &str| {
+            let text = format!("0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\nup\\Pwards\n{fields}0\nENDSEC\n0\nEOF\n");
+            match &read_dxf(&text).unwrap()[..] {
+                [Geom2::Text { text, angle, .. }] if text == "up\nwards" => angle.to_degrees(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!((angle("11\n0\n21\n1\n31\n0\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n-1\n21\n0\n") - 180.0).abs() < 1e-9);
+        assert!((angle("11\n3\n21\n-3\n") + 45.0).abs() < 1e-9, "the vector's length does not matter");
+        assert_eq!(angle(""), 0.0);
+        assert_eq!(angle("11\n1\n21\n0\n"), 0.0);
+        // With a group 50 as well, the later of the two is the one that counts. Its angle is in
+        // radians (#30843): 0.5235987755982988 is 30 degrees.
+        assert!((angle("50\n0.5235987755982988\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n0\n21\n1\n50\n0.5235987755982988\n") - 30.0).abs() < 1e-9);
+        // TEXT's 11/21 is its second alignment point, never a direction.
+        let text = "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n1\n20\n2\n40\n3\n1\nflat\n72\n1\n11\n1\n21\n9\n0\nENDSEC\n0\nEOF\n";
+        assert!(matches!(&read_dxf(text).unwrap()[..], [Geom2::Text { angle, .. }] if *angle == 0.0));
+        // What this crate writes for a turned text of two lines comes back turned.
+        let source = "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\nup\\Pwards\n11\n0\n21\n1\n0\nENDSEC\n0\nEOF\n";
+        let bounds = |_: &DxfShape| crate::DxfGeometryBounds::new(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0));
+        let written = crate::write_dxf_file_with_text_bounds(&read_dxf_file(source).unwrap(), bounds).unwrap();
+        assert!(written.contains("\nMTEXT\n"), "{written}");
+        assert!(
+            matches!(&read_dxf(&written).unwrap()[..], [Geom2::Text { text, angle, .. }] if text == "up\nwards" && (angle.to_degrees() - 90.0).abs() < 1e-9),
+            "{:?}",
+            read_dxf(&written)
+        );
+    }
+
     #[test]
     fn sketch_profile_keeps_unresolved_source_layers_owned_without_invented_styles() {
         let text = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\n漢 layer\n10\n1\n20\n2\n0\nCIRCLE\n8\nUNKNOWN\n10\n3\n20\n4\n40\n-5\n0\nENDSEC\n0\nEOF\n";
@@ -3913,6 +4126,57 @@ mod tests {
                 Geom2::Point(Vec2::new(8.0, 9.0))
             ]
         );
+    }
+
+    /// A POLYLINE's group 70 says what its VERTEX records are (DXF reference). A spline-fit
+    /// polyline (4) lists the control points of its frame (VERTEX flag 16) beside the points of
+    /// its curve (flag 8), and only the curve is drawn. A polyface mesh (64) or a polygon mesh
+    /// (16) is a surface: its records are not the corners of one line, so it is left out.
+    #[test]
+    fn source_polyline_draws_its_curve_without_its_spline_frame_and_leaves_meshes_out() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        // The frame (0,0) (5,10) (10,0), and the curve it shapes through (0,0) (5,5) (10,0).
+        let frame = ["0~VERTEX~10~0~20~0~70~16~", "0~VERTEX~10~5~20~10~70~16~", "0~VERTEX~10~10~20~0~70~16~"];
+        let curve = ["0~VERTEX~10~0~20~0~70~8~", "0~VERTEX~10~5~20~5~70~8~", "0~VERTEX~10~10~20~0~70~8~"];
+        let (a, b, c) = (Vec2::ZERO, Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0));
+        let open = vec![Geom2::Line(a, b), Geom2::Line(b, c)];
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~4~{}{}0~SEQEND~", frame.concat(), curve.concat())), open);
+        // Wherever the frame's points stand among the curve's.
+        let mixed: String = frame.iter().zip(curve).flat_map(|(f, c)| [*f, c]).collect();
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~4~{mixed}0~SEQEND~")), open);
+        // A closed one closes its curve.
+        let closed = read(&format!("0~POLYLINE~66~1~70~5~{}{}0~SEQEND~", frame.concat(), curve.concat()));
+        assert_eq!(closed, vec![Geom2::Line(a, b), Geom2::Line(b, c), Geom2::Line(c, a)]);
+        // A polyface mesh: four corners and the record of its one face, which has no place of its
+        // own. Nothing of it is drawn, and the entity after it is read.
+        let corners = "0~VERTEX~10~0~20~0~70~192~0~VERTEX~10~4~20~0~70~192~0~VERTEX~10~4~20~3~70~192~0~VERTEX~10~0~20~3~70~192~";
+        let face = "0~VERTEX~10~0~20~0~70~128~71~1~72~2~73~3~74~4~";
+        let after = vec![Geom2::Point(Vec2::new(8.0, 9.0))];
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~64~71~4~72~1~{corners}{face}0~SEQEND~0~POINT~10~8~20~9~")), after);
+        // A polygon mesh of two rows of two points.
+        let grid = "0~VERTEX~10~0~20~0~70~64~0~VERTEX~10~4~20~0~70~64~0~VERTEX~10~0~20~3~70~64~0~VERTEX~10~4~20~3~70~64~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~16~71~2~72~2~{grid}0~SEQEND~0~POINT~10~8~20~9~")), after);
+        // A 3D polyline (8) and a curve-fit polyline (2) are still drawn through all their points.
+        let plain = "0~VERTEX~10~0~20~0~70~32~0~VERTEX~10~5~20~5~70~32~0~VERTEX~10~10~20~0~70~32~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~8~{plain}0~SEQEND~")), open);
+        let fitted = "0~VERTEX~10~0~20~0~70~2~0~VERTEX~10~5~20~5~70~1~0~VERTEX~10~10~20~0~70~2~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~2~{fitted}0~SEQEND~")), open);
+    }
+
+    #[test]
+    fn source_polyline_projection_charges_even_coincident_segments() {
+        for closed in [false, true] {
+            let text = format!(
+                "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n3\n70\n{}\n10\n0\n20\n0\n10\n0\n20\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n",
+                usize::from(closed)
+            );
+            let mut file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
+            let cost = 1 + if closed { 3 } else { 2 };
+            file.set_source_work(MAX_WORK - cost);
+            assert!(file.sketch_geometry().unwrap().is_empty());
+            file.set_source_work(MAX_WORK - cost + 1);
+            assert!(file.sketch_geometry().unwrap_err().to_string().contains("too complex"));
+        }
     }
 
     #[test]

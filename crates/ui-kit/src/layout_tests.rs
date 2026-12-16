@@ -230,13 +230,13 @@ fn mouse_mapping_paints_a_headerless_card_and_keycaps_beside_the_figure() {
             .iter()
             .find(|shape| {
                 matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+            if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
             })
             .expect("the mapping table paints its card");
         assert!(card.clip_rect.contains_rect(viewport), "the card is visible beside the picture: {card:?}");
         assert!(
             !output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-            if rect.fill == t.text.gamma_multiply(0.08) && rect.rect.intersects(viewport))),
+            if rect.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && rect.rect.intersects(viewport))),
             "no header band"
         );
         let first = registry::rect_of("dialog:table:mouse_mapping:0").unwrap();
@@ -464,6 +464,49 @@ fn layout_picture_choices_wrap_inside_the_indexed_row_and_keep_real_targets() {
 }
 
 #[test]
+fn a_narrow_tree_row_keeps_the_instance_number_of_a_long_part_name() {
+    let ctx = context();
+    let shown = |width, keep_name_end: Option<(&str, &str)>, label: &str| {
+        let out = frame_output(&ctx, vec![], |ui| {
+            ui.set_width(width);
+            let row = Row {
+                depth: 1,
+                fold: Some(false),
+                eye: Some(true),
+                radio: Some(false),
+                icon: "component",
+                name: true,
+                label,
+                keep_name_end,
+                ..Default::default()
+            };
+            tree_row(ui, ui.scope_id().with("placement"), &row);
+        });
+        // The galley keeps the whole label even when its painted row ends in an ellipsis.
+        text_shapes(&out).find_map(|t| t.galley.rows.first().map(|row| row.text())).unwrap()
+    };
+    for number in [1, 2, 12] {
+        let end = format!("1/2-13 UNC x 2:{number}");
+        let name = format!("Hex Cap Screw {end}");
+        let label = format!("{name} [1/2-13 UNC×2 in]");
+        let narrow = shown(210.0, Some((&name, &end)), &label);
+        assert!(narrow.ends_with(&format!(":{number}")), "{narrow}");
+        assert!(shown(210.0, None, &label).ends_with('…'));
+    }
+    for length in [20, 30, 35] {
+        let end = format!("M6x{length}:1");
+        let name = format!("SHCS {end}");
+        let label = format!("{name} [M6×{length}]");
+        let keep = Some((name.as_str(), end.as_str()));
+        let narrow = shown(173.0, keep, &label);
+        assert!(narrow.ends_with(&end), "{narrow}");
+        assert_eq!(shown(280.0, keep, &label), label);
+        // When just the bracketed size is clipped, keep the same text as any other row.
+        assert_eq!(shown(225.0, keep, &label), shown(225.0, None, &label));
+    }
+}
+
+#[test]
 fn row_label_tooltips_override_full_label_text_only_inside_their_scope() {
     let label = "A long parameter label that must elide";
     let tip = "What this parameter controls";
@@ -629,6 +672,42 @@ fn short_labels_keep_the_designs_label_column_and_long_ones_widen_it_for_every_r
     assert!(a > t.form_label_width && a <= t.form_label_width * 1.6, "{a}");
 }
 
+/// #32529: a form whose widest label comes below shorter ones (Move's X Distance under Object,
+/// Selection and Move Type, in a wide font) lines its rows up on the very frame it opens. The
+/// rows above the long label were laid out with the narrower column and drawn so for a frame,
+/// their boxes wider than the rest. A settled form takes one pass a frame again.
+#[test]
+fn a_new_form_lines_its_rows_up_on_its_first_frame() {
+    let ctx = crate::test_support::context();
+    let labels = ["Object", "Selection", "Counterbore depth", "Radius"];
+    let mut value = String::new();
+    let mut frame_once = || {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            scope(ui, |ui| {
+                for label in labels {
+                    row(ui, label, |ui| {
+                        field(ui, &mut value);
+                    });
+                }
+            });
+        });
+        output.textures_delta.clear();
+    };
+    frame_once();
+    let column = |label: &str| registry::rect_of(&format!("dialog:label:{label}")).unwrap().width();
+    let control = |label: &str| registry::rect_of(&format!("dialog:control:{label}")).unwrap().left();
+    let t = Tokens::get();
+    assert!(column("Counterbore depth") > t.form_label_width, "the long label widens the column: {}", column("Counterbore depth"));
+    for label in labels {
+        assert_eq!(column(label), column("Counterbore depth"), "{label}: one column on the first frame");
+        assert_eq!(control(label), control("Counterbore depth"), "{label}: its box starts where the others do");
+    }
+    let before = ctx.cumulative_pass_nr();
+    frame_once();
+    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "a settled form is not laid out twice");
+}
+
 /// An action row is a button across the control column, lined up with the field rows above it,
 /// and says when it is clicked; only then.
 #[test]
@@ -693,4 +772,85 @@ fn tab_moves_directly_between_adjacent_expr_rows() {
     frame(&ctx, shift_tab, &mut draw);
     frame(&ctx, vec![], &mut draw);
     assert_eq!(ctx.memory(|m| m.focused()), Some(first), "Shift+Tab should move directly back to Distance");
+}
+
+#[test]
+fn elided_list_row_shows_full_text_on_hover() {
+    let ctx = crate::test_support::context();
+    let label = "OuterHousingAssemblyBracket · face 14";
+    let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+        time: Some(time),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+        events,
+        ..Default::default()
+    };
+    let draw = |ui: &mut Ui| {
+        ui.set_max_width(140.0);
+        let _ = list_row(ui, "Component 1:0", label);
+    };
+    let initial = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), draw);
+    assert!(
+        crate::test_support::text_shapes(&initial).any(|t| t.galley.text() == label && t.galley.elided),
+        "long picked-item row should be elided at 140 pt"
+    );
+    let rect = registry::rect_of("dialog:list:Component 1:0").expect("list row rect");
+    let hover = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let mut output = crate::test_support::raw_frame(&ctx, input(0.1, vec![egui::Event::PointerMoved(hover)]), draw);
+    for step in 1..=4 {
+        output = crate::test_support::raw_frame(&ctx, input(0.1 + step as f64 * 0.25, vec![]), draw);
+    }
+    assert!(
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == label && !t.galley.elided),
+        "hovering an elided list row must show its full untruncated label"
+    );
+}
+
+/// #9083: a theme name too long for its card (an imported theme can be named anything) is cut
+/// with an ellipsis on the card, and hovering the card shows the whole name.
+#[test]
+fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let name = "Gruvbox Dark Hard with Extra Contrast";
+    let mut card = egui::Rect::NOTHING;
+    let (mut on_card, mut on_hover) = (None, false);
+    for frame in 0..6 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            time: Some(frame as f64),
+            ..Default::default()
+        };
+        if frame > 1 {
+            input.events.push(egui::Event::PointerMoved(card.center()));
+        }
+        let output = raw_frame(&ctx, input, |ui| {
+            card = theme_card(
+                ui,
+                &ThemeCard {
+                    name,
+                    note: "Imported file",
+                    options: None,
+                    sample: ThemeSample::from_tokens(&Tokens::light()),
+                    selected: false,
+                    dark: false,
+                    high: false,
+                    day: false,
+                    night: false,
+                },
+                Tokens::get().space_24 * 5.0 - Tokens::get().space_2,
+            )
+            .rect;
+        });
+        for text in text_shapes(&output).filter(|text| text.galley.job.text == name) {
+            let rows: Vec<_> = text.galley.rows.iter().map(|row| row.text()).collect();
+            if card.contains(text.pos) {
+                on_card = Some(rows);
+            } else if rows.concat().replace(char::is_whitespace, "") == name.replace(char::is_whitespace, "") {
+                on_hover = true;
+            }
+        }
+    }
+    let on_card = on_card.expect("the name is painted on the card");
+    assert!(on_card.len() == 1 && on_card[0].ends_with('…'), "cut on the card: {on_card:?}");
+    assert!(on_hover, "the whole name shows on hover");
 }

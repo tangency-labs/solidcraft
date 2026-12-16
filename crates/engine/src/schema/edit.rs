@@ -6,6 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use solidcraft_doc::ids::ObjectId;
 
 use super::check::{located, whole};
 use super::types::{not_blank_pattern, present};
@@ -112,6 +113,11 @@ pub struct UndoParams {}
 pub struct UndoResult {
     /// The name of the step taken back, as the undo history labels it.
     pub undone: String,
+    /// How many commands this one step took back, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    /// `edit.redo` puts them all back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -127,6 +133,10 @@ pub struct RedoParams {}
 pub struct RedoResult {
     /// The name of the step done again, as the undo history labels it.
     pub redone: String,
+    /// How many commands this one step did again, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -177,7 +187,7 @@ impl JsonSchema for CheckpointId {
 
 /// Go back to a checkpoint, undo history included; or, with `forget`, drop it without going
 /// back. Going back uses it up and every later checkpoint with it: take a new one to go back
-/// again. Forgetting drops only this one.
+/// again, or give `keep`. Forgetting drops only this one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RestoreCheckpointParams {
@@ -186,6 +196,11 @@ pub struct RestoreCheckpointParams {
     /// True to drop the checkpoint without going back; later checkpoints stay. Default: false.
     #[serde(default)]
     pub forget: Option<bool>,
+    /// True to keep the checkpoint and the later ones when going back, so each can be restored
+    /// again (build one alternative, go back, build another, restore the better one). Not with
+    /// `forget`. Default: false.
+    #[serde(default)]
+    pub keep: Option<bool>,
 }
 
 // The timeline editing commands (#12547): `timeline.compute_all`, `delete`, `rename`,
@@ -475,7 +490,7 @@ impl JsonSchema for SetFields {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The fields to change, merged into the feature's definition as `timeline.inspect` returns it, e.g. {\"extent\": {\"distance\": \"30\"}} for an extrude or {\"angle\": \"90 deg\"} for a revolve. A dotted key names a nested field ({\"plane.distance\": \"8 mm\"} is {\"plane\": {\"distance\": \"8 mm\"}}). Expressions are text, or a number in mm or degrees. A field the definition doesn't have is refused.",
+            "description": "The fields to change, merged into the feature's definition as `timeline.inspect` returns it, e.g. {\"extent\": {\"distance\": \"30\"}} for an extrude or {\"angle\": \"90 deg\"} for a revolve. A dotted key names a nested field ({\"plane.distance\": \"8 mm\"} is {\"plane\": {\"distance\": \"8 mm\"}}). Expressions are text, or a number in mm or degrees. A hole's `direction` may be `null`: it clears the direction, and the hole drills along the normal of the face its position lies on again. A field the definition doesn't have is refused.",
             "type": "object"
         })
     }
@@ -501,7 +516,9 @@ pub struct TimelineComputeAllResult {
 
 /// Delete features, and the timeline folders given with their features, joints and nested
 /// folders, as one undo step. A sketch takes the features built on
-/// it with it, and a feature that owns a component takes the component's contents; later
+/// it with it. An inserted file's Import, or a linked design's, that is still in the component
+/// it made takes that component with it: its features, placements and joints. Moved into another
+/// component, it goes alone. Later
 /// features that fail without a deleted one stay and are named in `failing`. Give at least one of
 /// `feature`, `features` and `groups`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -531,7 +548,8 @@ pub struct TimelineDeleteResult {
     pub joints: Option<Vec<u64>>,
     /// The folders deleted, by id, nested ones included. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<u64>>,
+    #[schemars(with = "Option<Vec<u64>>")]
+    pub groups: Option<Vec<ObjectId>>,
     /// Later features that worked before and fail now. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Vec<FailingFeature>>,
@@ -756,7 +774,8 @@ pub enum SuppressChanged {
         /// The joints changed, by id.
         joints: Vec<u64>,
         /// The folders given, by id.
-        groups: Vec<u64>,
+        #[schemars(with = "Vec<u64>")]
+        groups: Vec<ObjectId>,
         /// Whether they are suppressed now.
         suppressed: bool,
     },
@@ -855,11 +874,13 @@ pub enum Inspected {
     /// A timeline folder, for `group`.
     Group {
         /// The folder, by id.
-        group: u64,
+        #[schemars(with = "u64")]
+        group: ObjectId,
         /// Its name.
         name: String,
         /// The folder that holds it; null at the timeline root.
-        parent: Option<u64>,
+        #[schemars(with = "Option<u64>")]
+        parent: Option<ObjectId>,
         /// Its features, by id.
         features: Vec<u64>,
         /// Its joints, by id.
@@ -883,9 +904,13 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
-    /// The fields `timeline.edit`'s `set` changes, with their values now.
+    /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
+    /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
     pub definition: Value,
+    /// The names the feature follows its picked edges and faces by; left out when it stores none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick_names: Option<PickNames>,
     /// Fields left out of `definition` for their size, with what each holds.
     pub omitted: Vec<OmittedField>,
     /// The named inputs `parameters.change` can also set.
@@ -897,10 +922,58 @@ pub struct FeatureInfo {
     pub error_code: Option<super::inspect::ErrorCodeReply>,
     /// A warning the feature built with; null when there is none.
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// What the last build of the feature counted, for features that keep a report (Living
+    /// Hinge: the fields of its create reply, slots to band_width_mm); absent for the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "report_schema")]
+    pub report: Option<Value>,
+}
+
+fn report_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "object", "description": "The feature's report: what its last build counted, by name."})
 }
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "object", "description": "The feature's definition: its fields by name."})
+}
+
+/// The names a feature follows its picks by, as the design file stores them and
+/// `timeline.export_script` writes them. `timeline.edit` does not change them: it works them out
+/// again from the picks. A key is left out when the feature stores none of that kind.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct PickNames {
+    /// The persistent names of the picked edges, in the order of the picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "names_schema")]
+    pub edge_names: Option<Value>,
+    /// Where each picked edge sat in its body when it was picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "edge_refs_schema")]
+    pub edge_refs: Option<Value>,
+    /// The persistent names of the faces at the feature's face points, in their order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "names_schema")]
+    pub face_names: Option<Value>,
+}
+
+fn names_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array", "items": {"type": "string"}})
+}
+
+fn edge_refs_schema(_: &mut SchemaGenerator) -> Schema {
+    let point = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "description": "The edge's direction (zero for a curved edge), and the corners of its body's bounding box then.",
+            "properties": {"dir": point, "min": point, "max": point},
+            "required": ["dir", "min", "max"]
+        }
+    })
 }
 
 /// A field `timeline.inspect` left out of a definition.
@@ -1202,7 +1275,7 @@ impl JsonSchema for CommandParams {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged) and `next_pair`, a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name. Body patterns accept a `body_name_template` string or a `body_names` list of pinned names; giving both is refused.",
+            "description": "The parameters of the feature's command, as `describe_command` shows them for it: the feature is rebuilt from them. Keys it takes that this leaves out take their defaults, except that some are kept from the feature being edited: an extrude's or revolve's `convention` and an extrude's run-to body, a feature's `participants`, a frame member's `names` (when `body_name` is unchanged) and `next_pair`, a thread's old size, a perforation's outline and an emboss's face. Any value is read here and passed on, and the command refuses what is not its parameters. `name` is ignored: the feature keeps its name. Body and feature patterns accept `body_name_start` (integer >= 0, default 1) and a `body_name_template` string or a `body_names` list of pinned names; giving both is refused.",
             "type": "object"
         })
     }
@@ -1239,13 +1312,16 @@ pub struct TimelineGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineGroupMade {
     /// The new folder, by id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// Its name, without the whitespace around it.
     pub name: String,
     /// The folder it is in, by id; `null` at the top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<ObjectId>,
     /// The folders moved into it, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1301,7 +1377,8 @@ impl JsonSchema for TimelineUngroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineUngrouped {
     /// The folders removed, by id, each once.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1326,7 +1403,8 @@ pub struct TimelineRenameGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineGroupRenamed {
     /// The folder, by id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// Its name now, without the whitespace around it.
     pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1366,9 +1444,11 @@ pub struct TimelineMovedToGroup {
     /// The joints moved, by id.
     pub joints: Vec<u64>,
     /// The folders moved, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// The folder they are in now, by id; `null` at the top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1420,9 +1500,11 @@ pub struct TimelineMoved {
     /// folders, each once.
     pub features: Vec<u64>,
     /// The folders moved, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// The folder they are in now, by id; `null` at the top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// The slot asked for, as a whole number of at least 0.
     pub position: usize,
     /// With `allow_errors`: the features the move broke; empty when it broke none. Absent
@@ -1564,8 +1646,10 @@ pub struct TimelineRedefineParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CommandId")]
     pub command: Option<CommandId>,
-    /// That command's parameters. Body patterns also accept `body_name_template` as
-    /// `body_names`; both must be nonempty strings and agree if supplied together. Default: none.
+    /// That command's parameters. Body and feature patterns also accept
+    /// `body_name_start`, an integer >= 0 (default 1), and `body_name_template`,
+    /// a nonempty string. `body_name_template` cannot be used with `body_names`.
+    /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
 }
@@ -1587,6 +1671,9 @@ pub struct TimelineRedefined {
     /// With `rolled_back`: that the feature is not built, and what to do about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<super::end_plate::LeftOut>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1618,6 +1705,29 @@ fn pick_mode_schema(_: &mut SchemaGenerator) -> Schema {
         "type": "string",
         "enum": ids
     })
+}
+
+/// `select.dimensions_on_click`: whether a plain click on a face also shows the dimensions that
+/// made it, to drag or type (#6642). A window setting: the design, its history and the selection
+/// are untouched.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DimensionsOnClickParams {
+    /// True shows the dimensions on a face click, false only selects; omitted switches between the two.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// What `select.dimensions_on_click` returns: the request echoed. The window applies it to its
+/// preference; the design is not changed and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionsOnClick {
+    /// The requested state; absent when the call asked to switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `select.mode` returns.
@@ -1701,7 +1811,7 @@ mod tests {
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
         assert_keys(input_schema_for::<CheckpointParams>(), &[]);
-        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget"]);
+        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
@@ -1888,6 +1998,31 @@ mod tests {
         for bad in [json!({"mode": "edges"}), json!({"mode": 1}), json!({})] {
             assert!(!conforms(schema, schema, &bad), "{bad}");
         }
+    }
+
+    /// `select.dimensions_on_click` echoes the request, changes nothing in the design and adds
+    /// no undo step; anything but an `on` bool is refused.
+    #[test]
+    fn dimensions_on_click_echoes_the_request_without_editing_the_design() {
+        let schema = output_schema_for::<super::DimensionsOnClick>();
+        let schema = schema.as_value();
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        for (params, reply) in [
+            (json!({}), json!({})),
+            (Value::Null, json!({})),
+            (json!({"on": true}), json!({"on": true})),
+            (json!({"on": false}), json!({"on": false})),
+        ] {
+            let r = s.execute("select.dimensions_on_click", &params).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(r, reply);
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        }
+        for params in [json!({"on": 1}), json!({"on": "true"}), json!({"unexpected": true}), json!(true), json!([])] {
+            assert!(s.execute("select.dimensions_on_click", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
     }
 
     /// Undo, redo, a checkpoint, going back to it and forgetting one, in Warn: each reply matches

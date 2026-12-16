@@ -5,6 +5,7 @@
 //! answer is the kernel's ([`solidcore::eval::query`]); nothing here computes.
 
 use solidcore::eval::query as k;
+pub use solidcore::eval::query::AxialExtent;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
@@ -33,7 +34,7 @@ pub struct Query<'a> {
 /// once, each face told whether its shell reads it along its natural normal. A curve or
 /// surface the conversion refuses (geometry too deep) is one the kernel cannot evaluate, as a
 /// malformed one.
-pub(crate) fn kernel_record(record: &Brep) -> k::Record {
+pub fn kernel_record(record: &Brep) -> k::Record {
     let mut forward = vec![None; record.faces.len()];
     for shell in &record.shells {
         if let Shell::Faces { faces, .. } = shell {
@@ -175,6 +176,12 @@ impl<'a> Query<'a> {
         self.inner.face_normal(f, uv).map(record_vec3)
     }
 
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.inner.face_point(f, uv).map(record_vec3)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
@@ -243,6 +250,67 @@ impl<'a> Query<'a> {
                 .collect(),
             untested,
         )
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
+    /// ([`k::Query::closest_in_ball_known`]).
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (best, untested) = self
+            .inner
+            .closest_in_ball_known(vec3(center), radius, accept);
+        (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians ([`k::Query::sharp_convex_edges`]).
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        self.inner.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span in `edges`
+    /// ([`k::Query::point_near_edges`]).
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        self.inner.point_near_edges(edges, vec3(p), margin)
+    }
+
+    /// Cylinder frame, radius, boundary extent, and side from exact geometry.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let (origin, axis, radius, range, internal) = self.inner.cylinder_face(f, tolerance)?;
+        Some((
+            record_vec3(origin),
+            record_vec3(axis),
+            radius,
+            range,
+            internal,
+        ))
+    }
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the
+    /// height in `u` ([`k::Query::cylinder_angle_in_v`]).
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        self.inner.cylinder_angle_in_v(f)
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm ([`k::Query::cylinder_axial_extent`]).
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        self.inner.cylinder_axial_extent(f, tolerance)
     }
 }
 

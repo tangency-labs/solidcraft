@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink, NamedOrigin, Size, Snap, XRef};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
 use solidcraft_doc::{IDENTITY, Occurrence};
@@ -16,7 +16,7 @@ fn secondary_construction_axis_clone_remaps_the_feature_identity() {
         Snap::Plane {
             plane: Box::new(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }),
             pick: None,
-            x: Some(serde_json::from_value(serde_json::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
+            x: Some(serde_json::from_value(solidcraft_derive::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
         },
     );
     let doc = Document::default();
@@ -44,6 +44,7 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     }
@@ -94,10 +95,10 @@ fn documents() -> (Document, Document) {
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
         ContactSet { id: 2, name: "Cross contact".into(), occurrences: vec![1, 9], suppressed: false },
     ];
-    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new() };
+    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() };
     source.assembly.studies = vec![
-        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)] },
-        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)] },
+        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)], configs: Vec::new(), params: Vec::new() },
+        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)], configs: Vec::new(), params: Vec::new() },
     ];
     source.assembly.exploded = vec![
         ExplodedView { id: 5, name: "Internal explode".into(), moves: vec![(1, Vec3::X * 10.0), (2, Vec3::Y * 20.0)] },
@@ -134,8 +135,10 @@ fn secondary_alignment_circle_center_clone_remaps_both_rim_identities() {
         pick: Vec3::ZERO,
         face: Some("F1:top".into()),
         x: Some(XRef::Reference {
-            reference: serde_json::from_value::<AlignmentRef>(serde_json::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}))
-                .unwrap(),
+            reference: serde_json::from_value::<AlignmentRef>(
+                solidcraft_derive::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}),
+            )
+            .unwrap(),
             reverse: true,
         }),
     };
@@ -319,7 +322,8 @@ fn second_copy_has_unique_names_and_keeps_global_contact_switches_unchanged() {
 
 #[test]
 fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens() {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
     }
@@ -358,6 +362,78 @@ fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens()
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.assembly, s.doc.assembly);
     assert!(reopened.assembly.studies.iter().any(|m| m.name == "Travel (2)" && m.keys[0].joint == copied_joint));
+}
+
+/// A configuration row that suppresses a joint inside the pasted assembly suppresses the copy's
+/// joint too: the copy's joint takes the column the original's has, with the same cell in each row.
+/// Before, the copy's joint kept whatever state it had when it was copied, in every row.
+#[test]
+fn paste_new_copies_a_joints_suppression_column_to_the_copys_joint() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    let parent = run(&mut s, "component.create", json!({"name":"Mechanism"}))["component"].as_u64().unwrap();
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    run(&mut s, "component.activate", json!({"component":parent}));
+    let moving = run(&mut s, "component.create", json!({"name":"Carriage"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"CarriageBox"}));
+    let rail = run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":"Rail"}))["joint"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "config.configure", json!({"params":[],"joints":["Rail"]}));
+    run(&mut s, "config.row", json!({"name":"Locked","values":{"suppress_joint:Rail":true}}));
+    run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+    let copy = s.doc.assembly.joints.iter().find(|j| j.name == "Rail (2)").unwrap().id;
+    let suppressed = |s: &crate::Session, id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().suppressed;
+    assert_eq!(s.doc.configs.columns.len(), 2, "{:?}", s.doc.configs.columns);
+    for (row, expected) in [("Locked", true), ("Default", false), ("Locked", true)] {
+        run(&mut s, "config.activate", json!({"row":row}));
+        assert_eq!((suppressed(&s, rail), suppressed(&s, copy)), (expected, expected), "row {row}");
+    }
+}
+
+/// A folder column that holds the joint wins over the joint's own column, as activation applies them,
+/// and a joint only a folder column drives (here through a nested folder) takes a column too.
+#[test]
+fn paste_new_gives_the_copys_joint_what_folder_columns_do_to_the_originals() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    for own_column in [true, false] {
+        let mut s = crate::Session::default();
+        let parent = run(&mut s, "component.create", json!({"name":"Mechanism"}))["component"].as_u64().unwrap();
+        let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+        run(&mut s, "component.activate", json!({"component":parent}));
+        let moving = run(&mut s, "component.create", json!({"name":"Carriage"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"CarriageBox"}));
+        let rail = run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":"Rail"}))["joint"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        let outer = run(&mut s, "timeline.group", json!({"name":"Outer","features":[]}))["group"].as_u64();
+        let outer = outer.unwrap();
+        run(&mut s, "timeline.group", json!({"name":"G","joints":[rail],"parent":outer}));
+        let (columns, locked) = if own_column {
+            (json!({"joints":["Rail"],"folders":["Outer"]}), json!({"suppress_joint:Rail":false,"suppress_folder:Outer":true}))
+        } else {
+            (json!({"folders":["Outer"]}), json!({"suppress_folder:Outer":true}))
+        };
+        run(&mut s, "config.configure", columns);
+        run(&mut s, "config.row", json!({"name":"Locked","values":locked}));
+        run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+        let copy = s.doc.assembly.joints.iter().find(|j| j.name == "Rail (2)").unwrap().id;
+        let suppressed = |s: &crate::Session, id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().suppressed;
+        for (row, expected) in [("Locked", true), ("Default", false), ("Locked", true)] {
+            run(&mut s, "config.activate", json!({"row":row}));
+            assert_eq!((suppressed(&s, rail), suppressed(&s, copy)), (expected, expected), "own column {own_column}, row {row}");
+        }
+    }
 }
 
 /// An edge origin's edge, face and corner edge are the copy's too.

@@ -8,8 +8,8 @@
 //! a dimension to it, a third curve joined there) goes to a 3D point kept at the corner on both
 //! lines, the way the planar Fillet keeps a virtual corner.
 
+use cad_geom::constraint::values as constraint;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::constraint;
 
 use crate::model::{Result, Sketch, SketchError};
 use crate::wire::{arc_from_3_points, drawn_polyline};
@@ -58,7 +58,10 @@ fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
         | WireConstraintKind::Collinear { .. }
         | WireConstraintKind::Equal { .. }
         | WireConstraintKind::Tangent { .. }
+        | WireConstraintKind::TangentCurve { .. }
+        | WireConstraintKind::TangentToPlane { .. }
         | WireConstraintKind::ParallelToPlane { .. }
+        | WireConstraintKind::PerpendicularToPlane { .. }
         | WireConstraintKind::PlaneAngle { .. } => Vec::new(),
     }
 }
@@ -114,6 +117,11 @@ impl Sketch {
             match &c.kind {
                 WireConstraintKind::Tangent { line, arc, line_end, .. } if (line == a && *line_end == ia) || (line == b && *line_end == ib) => {
                     return Err(bad(format!("`{line}` is already tangent to the arc `{arc}` at that end: there is no corner to round")));
+                }
+                WireConstraintKind::TangentCurve { curve, end, .. }
+                    if (curve == a && end.is_some_and(|e| e == ia)) || (curve == b && end.is_some_and(|e| e == ib)) =>
+                {
+                    return Err(bad(format!("`{curve}` is already tangent at that end: there is no corner to round")));
                 }
                 WireConstraintKind::Equal { a: x, b: y, arcs: false } if [a, b].contains(&x.as_str()) != [a, b].contains(&y.as_str()) => {
                     let (line, other) = if [a, b].contains(&x.as_str()) { (x, y) } else { (y, x) };
@@ -220,7 +228,8 @@ impl Sketch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
@@ -386,7 +395,7 @@ mod tests {
         // Lines that barely turn: within a millionth of a radian they are one straight line, and
         // at a hundred-thousandth the arc would be 0.0002 mm long, too slight to hold as built.
         for turn in [1e-8_f64, 1e-5] {
-            let (mut sk, ids) = path(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0 + 100.0 * turn.cos(), 100.0 * turn.sin(), 0.0)]);
+            let (mut sk, ids) = path(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0 + 100.0 * turn.det_cos(), 100.0 * turn.det_sin(), 0.0)]);
             refused(&mut sk, &ids[0], &ids[1], 20.0, "straight line");
         }
         // A line already tangent to an arc at the corner end.

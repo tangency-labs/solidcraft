@@ -54,7 +54,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ComponentMetadataSetResult>)
         .params(
             "component: id or name (not the root: use document.metadata.set, which takes material and finish too); part_number?, description?, revision?: text (empty or null \
-         removes); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
+         removes); part_number_expression?: a text expression the part number follows as parameters change, as a sketch text's words \
+         (\"'STRIP-' + number(k, 0)\", or a text parameter's name; empty or null removes it and keeps the part number; a part_number \
+         given as text ends it); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
          material: what its bill of materials rows say it is made of, in place of its bodies' materials (it doesn't change the \
          mass; empty or null clears it); bom_quantity?: an expression, what one placement means in a bill of materials: a \
          number of pieces (\"4\") or a length (\"2.5 m\", \"2 * span + 50 mm\"), evaluated with the design's parameters, above \
@@ -109,7 +111,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          properties, children?, static? ([\"material\"]: a value typed in for the component, shown in place of the worked-out \
          one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
-         (the view's item numbers are saved: assembly.bom.renumber). In a numbered view each level is listed by item number \
+         (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
+         counted until Update Links reads them). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -243,7 +246,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`values` can hold at most {MAX_KEYS} keys"))),
         Some(_) => return Err(bad(cmd, "`values` must be an object: {key: value, …}")),
     }
-    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH]).chain(PART_ONLY.iter()) {
+    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
         if let Some(v) = p.get(*k) {
             entries.push((k.to_string(), v.clone()));
         }
@@ -274,6 +277,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             changed.push(k);
         }
     }
+    super::metadata::built_part_number(cmd, &s.doc, Owner::Component, &mut metadata, &mut changed)?;
     if changed.iter().any(|k| k == BOM_QUANTITY)
         && let Some(text) = metadata.bom_quantity()
     {
@@ -523,6 +527,23 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
+        // Only warn for linked parts in this view. A list of another component may have none.
+        let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
+        let mut warnings = Vec::new();
+        for component in &s.doc.components {
+            let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
+            if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
+                warnings.push(format!(
+                    "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
+                    component.name
+                ));
+            }
+        }
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
+        }
+    }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
             Some(f) => f,

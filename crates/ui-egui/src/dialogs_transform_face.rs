@@ -207,8 +207,20 @@ impl DragStart {
                         if field != original {
                             field.clone_from(original);
                         }
-                    } else {
+                    } else if crate::tool_modifiers::manipulator_free() {
                         *field = crate::length_input::model(&app.session.doc, value);
+                    } else {
+                        let candidate = crate::canvas::format_len_triad_drag(
+                            &app.session.doc,
+                            value,
+                            crate::canvas::snap_step(app.cam.half_height()),
+                            app.preferences.length_decimals,
+                        );
+                        *field = if app.session.doc.eval(&candidate, ValueKind::Length).ok().is_some_and(valid_length) {
+                            candidate
+                        } else {
+                            crate::length_input::model(&app.session.doc, value)
+                        };
                     }
                 }
             }
@@ -234,8 +246,7 @@ impl DragStart {
                         *custom_axis = dir.map(|v| v.to_string());
                     }
                 }
-                let degrees = result.to_degrees();
-                *angle = if degrees.is_finite() { format!("{degrees} deg") } else { format!("{result} rad") };
+                *angle = if result.to_degrees().is_finite() { crate::dialogs_move::deg(result) } else { format!("{result} rad") };
             }
             _ => {}
         }

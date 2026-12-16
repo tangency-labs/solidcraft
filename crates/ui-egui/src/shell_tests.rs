@@ -17,7 +17,7 @@ fn assert_panel_host_preserves_design(h: &mut Harness, exercise: impl FnOnce(&mu
     let recomputed = h.app.session.model.recomputed;
     let camera = h.app.cam;
     let render_domain = h.app.viewport.rect;
-    let sample_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(1.0, 2.0, 3.0)];
+    let sample_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0)];
     let screen_points = render_domain.map(|domain| sample_points.map(|point| crate::viewport::projection(&h.app, domain).to_screen(point)));
     let preferences = serde_json::to_value(&h.app.preferences).unwrap();
     exercise(h);
@@ -189,7 +189,10 @@ fn host_keeps_legacy_canvas_cloud_and_attachment_drafts_with_only_visible_footpr
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = solidcraft_engine::doc::ids::ObjectId::from_json(
+        &h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"],
+    )
+    .unwrap();
     let path = h.dir.join("legacy-editor.xyz");
     std::fs::write(&path, "0 0 0 255 0 0\n1 0 0 0 255 0\n").unwrap();
     let cloud = h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
@@ -318,6 +321,7 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             image: false,
             context: Default::default(),
             files: Vec::new(),
+            quotes: Vec::new(),
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
@@ -798,7 +802,7 @@ fn host_full_canvas_and_same_pass_controls_follow_actual_sizing_footprints_witho
                     assert_eq!(frame.layout.render_domain, logical_rect(domain));
                     assert_eq!(frame.layout.viewport, Some(logical_rect(domain)));
                     assert_eq!(h.app.cam, camera);
-                    let model_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)]
+                    let model_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)]
                         .map(|point| crate::viewport::projection(&h.app, domain).to_screen(point));
                     if let Some(first) = first_projection {
                         assert_eq!(model_points, first, "the newly visible panel cannot shift model pixels or framing");
@@ -897,7 +901,7 @@ fn first_invisible_host_sizing_pass_allows_real_wheel_navigation_and_the_visible
 #[test]
 fn actual_host_fit_and_centring_respect_the_shared_sketch_options_at_both_scales() {
     use crate::panel_runtime::logical_rect;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     for scale in [1.0, 2.0] {
         let mut h = Harness::new();
@@ -1244,7 +1248,7 @@ fn both_modes_keep_their_geometry_and_fit_clear_of_covered_rects() {
             assert!(!layout.drawable.intersect(covered).is_positive(), "{layout:?} {covered:?}");
         }
         let projection = crate::viewport::projection(&h.app, viewport);
-        for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)] {
+        for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)] {
             assert!(layout.drawable.contains(projection.to_screen(point).unwrap()));
         }
         h.app.start("solid.extrude");
@@ -1298,7 +1302,7 @@ fn sketch_options_and_compass_share_measured_clearance() {
             assert!(palette.contains(crate::scenario::handle_at("sketch_palette:look_at").unwrap()));
             let proj = crate::viewport::projection(&h.app, layout.viewport);
             let usable = layout.usable.as_ref().expect("shared usable region");
-            for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 0.0, 0.0)] {
+            for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)] {
                 let projected = proj.to_screen(point).unwrap();
                 assert!(
                     usable.free.iter().any(|piece| crate::panel_runtime::egui_rect(*piece).contains(projected)),
@@ -1368,16 +1372,21 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
 fn selection_drag_released_over_a_card_leaves_no_rubber_band() {
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1400,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
     h.settle();
     let ribbon = rect_of("ribbon:card").unwrap();
-    let viewport = h.app.viewport.rect.unwrap();
-    h.call(
-        "ui.drag",
-        json!({"x0":viewport.right()-20.0,"y0":viewport.bottom()-100.0,
-        "x1":ribbon.right()-12.0,"y1":ribbon.bottom()-28.0,"steps":12}),
-    );
+    // The body's corners on screen: the box runs from below left of them up to the ribbon card.
+    let corners: Vec<_> = (0..8).filter_map(|k| h.at(&json!({"world":[40*(k&1),30*((k>>1)&1),20*(k>>2)]})).ok()).collect();
+    let (left, right) = corners.iter().fold((f64::MAX, f64::MIN), |(l, r), c| (l.min(c[0]), r.max(c[0])));
+    let (top, bottom) = corners.iter().fold((f64::MAX, f64::MIN), |(t, b), c| (t.min(c[1]), b.max(c[1])));
+    let (x0, y0, x1) = (left - 40.0, bottom + 40.0, right + 40.0);
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":ribbon.bottom()-28.0,"steps":12}));
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty());
+    // Control: the same box let go on the open canvas above the body selects it.
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":top-20.0,"steps":12}));
+    assert!(!h.app.session.selection.is_empty(), "the box holds the body");
 }
 
 #[test]
@@ -1704,6 +1713,68 @@ fn sketched(h: &mut Harness) {
 }
 
 #[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
+fn document_import_keeps_the_last_fillet_with_validation_off() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("diagnostics.validation", json!({"mode": "off"})).unwrap();
+    // The bar's top edge runs into the boss's round. The per-feature check can
+    // refuse this last fillet even though it builds with validation off (#32858).
+    h.app.run("solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[16, 12, 10]], "radius": 2})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges": [[60, -15, 10]], "radius": 0.5})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let direct = volume(&mut h);
+
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+    let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let last = h.app.session.model.results.last().unwrap();
+    assert_eq!(last.id, fillet);
+    assert!(!last.skipped && last.error.is_none(), "last fillet skipped or failed: {:?}", last.error);
+    let imported = volume(&mut h);
+    assert!((imported - direct).abs() <= 1e-9 * direct, "imported volume {imported} vs direct {direct}");
+}
+
+#[test]
 fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     let mut h = Harness::new();
     h.app.embed_editor = true;
@@ -1714,7 +1785,10 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     assert_eq!(kept["ok"], true, "{kept}");
     let kept = &kept["result"];
     assert_eq!((kept["format"].as_str(), kept["dirty"].as_bool()), (Some("json"), Some(true)));
-    assert_eq!(kept["revision"], h.call("document.revision", json!({}))["result"]["revision"], "the revision that follows the design");
+    let now = h.call("document.revision", json!({}))["result"].clone();
+    assert_eq!(kept["revision"], now["revision"], "the revision that follows the design");
+    // Which design was read (#25218): the id `document.revision` gives for it.
+    assert!(kept["document_id"].is_string() && kept["document_id"] == now["document_id"], "{} {now}", kept["document_id"]);
     let text = kept["text"].as_str().unwrap().to_string();
     let timeline = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     let before = timeline(&h);

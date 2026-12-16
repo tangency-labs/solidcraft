@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "parts.dimension.boundary": "عرض الحلقة",
+    "parts.dimension.dog_diameter": "قطر العمود",
+    "parts.dimension.dog_length": "طول العمود",
+    "parts.dimension.id_chamfer": "شطف التجويف",
+    "parts.dimension.max_round_length": "استدارة الطرف",
+    "parts.dimension.od_chamfer": "شطف الخارج",
+    "parts.dimension.point_flat_diameter": "سطح الطرف"
+  },
+  "de": {
+    "parts.dimension.boundary": "Ringbreite",
+    "parts.dimension.dog_diameter": "Zapfendurchmesser",
+    "parts.dimension.dog_length": "Zapfenlänge",
+    "parts.dimension.id_chamfer": "Bohrungsfase",
+    "parts.dimension.max_round_length": "Endenrundung",
+    "parts.dimension.od_chamfer": "Außenfase",
+    "parts.dimension.point_flat_diameter": "Spitzenfläche"
+  },
+  "en": {
+    "parts.dimension.boundary": "Land width",
+    "parts.dimension.dog_diameter": "Dog diameter",
+    "parts.dimension.dog_length": "Dog length",
+    "parts.dimension.id_chamfer": "Bore chamfer",
+    "parts.dimension.max_round_length": "End rounding",
+    "parts.dimension.od_chamfer": "Outside chamfer",
+    "parts.dimension.point_flat_diameter": "Point flat"
+  },
+  "he": {
+    "parts.dimension.boundary": "רוחב הטבעת",
+    "parts.dimension.dog_diameter": "קוטר הזיז",
+    "parts.dimension.dog_length": "אורך הזיז",
+    "parts.dimension.id_chamfer": "שיפוע הקדח",
+    "parts.dimension.max_round_length": "עיגול הקצה",
+    "parts.dimension.od_chamfer": "שיפוע חיצוני",
+    "parts.dimension.point_flat_diameter": "שטח הקצה"
+  },
+  "ja": {
+    "parts.dimension.boundary": "リング幅",
+    "parts.dimension.dog_diameter": "ドッグ径",
+    "parts.dimension.dog_length": "ドッグ長さ",
+    "parts.dimension.id_chamfer": "穴側の面取り",
+    "parts.dimension.max_round_length": "端部の丸み",
+    "parts.dimension.od_chamfer": "外周の面取り",
+    "parts.dimension.point_flat_diameter": "先端平坦部"
+  },
+  "ko": {
+    "parts.dimension.boundary": "링 폭",
+    "parts.dimension.dog_diameter": "도그 지름",
+    "parts.dimension.dog_length": "도그 길이",
+    "parts.dimension.id_chamfer": "보어 모따기",
+    "parts.dimension.max_round_length": "끝단 둥글기",
+    "parts.dimension.od_chamfer": "외경 모따기",
+    "parts.dimension.point_flat_diameter": "선단 편평부"
+  },
+  "vi": {
+    "parts.dimension.boundary": "Chiều rộng vành",
+    "parts.dimension.dog_diameter": "Đường kính chốt",
+    "parts.dimension.dog_length": "Chiều dài chốt",
+    "parts.dimension.id_chamfer": "Vát lỗ",
+    "parts.dimension.max_round_length": "Bo tròn đầu",
+    "parts.dimension.od_chamfer": "Vát ngoài",
+    "parts.dimension.point_flat_diameter": "Mặt phẳng đầu"
+  },
+  "zh": {
+    "parts.dimension.boundary": "挡边宽度",
+    "parts.dimension.dog_diameter": "柱销直径",
+    "parts.dimension.dog_length": "柱销长度",
+    "parts.dimension.id_chamfer": "内孔倒角",
+    "parts.dimension.max_round_length": "端部圆弧",
+    "parts.dimension.od_chamfer": "外圆倒角",
+    "parts.dimension.point_flat_diameter": "端部平台"
+  }
+}
