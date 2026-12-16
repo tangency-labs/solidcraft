@@ -579,7 +579,9 @@ pub struct ConstructionResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
-    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining link.
+    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining
+    /// link; but true when the delete takes the last piece cut from a projected edge, so the link
+    /// stays for its other edges.
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
