@@ -1,7 +1,10 @@
 # Sketch Cell Grid: generate cell profiles in a sketch for Emboss or Extrude (#33160)
 
-Status: design for review. Nothing is built yet. This note asks maintainers to agree the scope and
-the open decisions in section 8 before any code. It does not close #33160.
+Status: design for review, with a prototype of build stage 1 (section 10). The prototype is the
+command `sketch.cell_grid`: it adds whole cells as plain curves, with no tool form, no saved
+settings and no regeneration. Everything else in this note is still proposed. This note asks
+maintainers to agree the scope and the open decisions in section 8 before the later stages. It does
+not close #33160.
 
 ## 1. What and why
 
@@ -164,21 +167,34 @@ decision 3). This note does not fix a file shape.
 
 ## 7. Questions to validate before or during the build
 
-These are facts to measure, not assumptions to design around.
+These are facts to measure, not assumptions to design around. The stage 1 prototype measured the
+first three on a cylinder of radius 15 (circumference 94.25 mm) with hexagons of size 3 and web 1,
+embossed 0.3 mm from a tangent sketch with "all profiles". The answers follow each question.
 
 1. **Emboss budgets.** Emboss takes 1 to 4096 regions and at most 4096 profile segments in total
    (`crates/feature-plastic/src/emboss.rs`). A hexagon uses six segments, so the real ceiling is far
    below 4096 hexagons. The tool should state the expected segment count before the user reaches
    Emboss. What counts do real honeycomb rings reach?
+   *Measured:* a 90 × 24 mm outline gives 137 cells and 822 segments, well inside the budget. Hexagons
+   of size 1.2 over the same outline give 913 cells and 5478 segments, and Emboss refuses them with
+   "profile geometry budget". The command returns `segments` so the count is known before Emboss.
 2. **Picked-profile limit.** Picking profiles one by one is capped at 128 (`MAX_SELECTIONS` in
    `crates/doc/src/profile_refs.rs`), and #33081 reports a 133-cell ring that cannot be picked or
    saved. "All profiles" takes another path. Does the cells-only workflow avoid the cap through the
    UI, and does it save and reopen with more than 128 cells? This proposal does not raise the cap or
    claim to fix #33081.
+   *Measured:* 137 and 145 cells emboss through "all profiles" and the design saves. Picking more
+   than 128 cells one by one, and reopening the saved design, are not tested yet.
 3. **The seam.** Emboss moves the wall's representation seam away from the profiles only when the
    whole footprint fits in the free angle (`turned_clear` in `emboss.rs`). A grid that covers the
    whole circumference does not close on itself: the pitch is not fitted. What does the user see when
    the outline is as wide as the circumference, and is the refusal clear?
+   *Measured:* a 90 mm outline, almost the whole circumference, embosses with exactly the volume the
+   formula predicts. A 100 mm outline, wider than the circumference, is **not refused**: Emboss
+   succeeds, and the measured volume equals all 149 cells counted separately, although the cells at
+   the two ends must overlap where the wrap meets itself. This looks like overlapping material that
+   was not merged. It needs a check of the result, and is a question for Emboss, not for this
+   command. The prototype does not change Emboss.
 4. **Sketch size.** A sketch holds 20,000 curves and points by default (`crates/sketch/src/limits.rs`).
    The generator should check the planned output against that budget before it adds anything, and
    fail without a partial edit.
@@ -197,6 +213,10 @@ These are facts to measure, not assumptions to design around.
      cross-sketch reference with ordering and cycle checks.
    - Recommendation: option A, with the tool refusing outline loops that are not construction
      geometry rather than converting them silently.
+   - The prototype uses option A without changing the profile finder: it runs the finder on a copy
+     of the sketch with the construction flags swapped, and takes each found profile's outer loop.
+     Normal curves are not read as the outline, and a sketch without a closed construction loop is
+     refused.
 2. **Scope of the first version.** Five regular shapes and whole cells only, as in section 2. Or
    also partial cells, Voronoi and custom cells now; the planner supports them, but their UI and
    regeneration rules would join this review.
@@ -238,7 +258,11 @@ Tests go in the existing area suites, not new per-feature files.
 Once the decisions in section 8 are made:
 
 1. The command and its schema, generating whole cells into a sketch from the planner, with no saved
-   association (detached output only), and engine tests.
+   association (detached output only), and engine tests. *Prototyped:* `sketch.cell_grid` in
+   `crates/engine/src/cmd/sketch_cell_grid.rs`, with tests in
+   `crates/engine/tests/unit/cmd/cell_grid_tests.rs` for an Extrude Cut with a keep-out, an Emboss
+   and Deboss of hexagons on a cylinder, and refusals. Settings are plain numbers, not expressions.
+   `clip`, `keepout_clip`, `snap_inset`, Voronoi and sketched cells are refused as not supported yet.
 2. The saved association: regeneration, identity, detach, the pending format file and its tests.
 3. The sketch tool form, preview and UI scenarios, with screenshots.
 4. The Emboss and Extrude Cut acceptance cases from section 9.
