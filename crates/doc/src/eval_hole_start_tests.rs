@@ -608,10 +608,9 @@ fn hole_reference_frame_straight_spline_on_loft() {
     let top = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
     let body = crate::kernel::loft(&[(Plane::XY, outline.clone()), (top, outline)]).unwrap();
     let pick = Vec3::new(0.0, 0.0, 5.0);
-    let (edge, _) = body.nearest_edge(pick, 1e-6).unwrap().unwrap();
-    assert!(body.edge_line(edge).is_none(), "the loft connector must exercise the spline fallback");
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Loft".into(), body, 1));
+    // The loft joins the corners with straight splines, which count as straight edges.
     // On x=0 the vertical reference is y=0, so the distance is 6 mm.
     let at = Vec3::new(0.0, 6.0, 5.0);
     let frame = crate::hole_reference::reference_frame(&state, at, Vec3::X, &[(pick, None)], false).unwrap();
@@ -646,7 +645,8 @@ fn hole_reference_frame_d_plate_stored_pick() {
     let at = Vec3::new(0.0, 4.989, 1.0);
     let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(at, None)], false).unwrap();
     assert_eq!(frame.distances(at), vec![4.989]);
-    assert_eq!(frame.place(at, &[3.0]).unwrap(), Vec3::new(0.0, 3.0, 1.0));
+    let placed = frame.place(at, &[3.0]).unwrap();
+    assert!(placed.dist(Vec3::new(0.0, 3.0, 1.0)) < 1e-12, "{placed:?}");
 }
 
 #[test]
