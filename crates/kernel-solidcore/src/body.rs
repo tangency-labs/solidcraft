@@ -769,21 +769,15 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
-/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
-
-/// A physical material as a STEP file states it (the CAx-IF practice for material identification
-/// and density): its name and its density in g/cm³.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PhysicalMaterial {
-    pub name: String,
-    /// Density (g/cm³).
-    pub density: f64,
-}
+/// A physical material as a STEP file states it: kernel-api's value, so a build with no kernel
+/// names it too.
+pub use solidcraft_kernel_api::body_values::PhysicalMaterial;
 
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
+/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
+pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -974,20 +968,9 @@ pub(crate) fn empty_record() -> Brep {
     }
 }
 
-/// Why SMLib refuses a body, and the face it refuses on its own when one does: SMLib's import
-/// says only that it refuses the body, so each face is then sent on its own to find which.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Refusal {
-    /// The first face (in the body's face order) SMLib refuses on its own; `None` when it takes
-    /// each face alone (the faces do not fit together) or the body has too many to try.
-    pub face: Option<usize>,
-    /// That face's surface.
-    pub surface: Option<SurfaceKind>,
-    /// SMLib's reason for the whole body, as the log words it.
-    pub why: String,
-    /// The reason is a panic the wrapper caught, not a refusal ([`KernelError::Internal`]).
-    pub internal: bool,
-}
+/// Why SMLib refuses a body, and the face it refuses on its own when one does: kernel-api's value,
+/// so a build with no kernel names it too ([`refusal_of`] finds it).
+pub use solidcraft_kernel_api::body_values::Refusal;
 
 /// One seam's extremes from solidcore's report, judged at `tolerances` as solidcore judges the
 /// stations (each largest value at most its tolerance), for the angle and the curvature only;
@@ -1032,60 +1015,43 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
     }
 }
 
-/// Whether a face lies in a plane, for a sketch on it ([`Body::sketch_plane_of_face`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SketchPlane {
-    Flat(solidcore_record::Plane),
-    NotFlat,
-    /// The kernel was stopped or re-entered before it decided: not an answer to keep.
-    Undecided,
-}
+/// The kind of surface a face lies on, as a person modelling would name it: the interface's.
+pub use solidcraft_kernel_api::op_values::SurfaceKind;
 
-/// The kind of surface a face lies on, as a person modelling would name it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurfaceKind {
-    Plane,
-    Cylinder,
-    Cone,
-    Sphere,
-    Torus,
-    /// A B-spline or NURBS surface, or a revolution of a spline.
-    Freeform,
-}
+/// Whether a face lies in a plane, for a sketch on it ([`Body::sketch_plane_of_face`]):
+/// kernel-api's value.
+pub use solidcraft_kernel_api::body_values::SketchPlane;
 
 /// Most faces sent into SMLib one by one to find the one it refuses.
 const MAX_REFUSAL_PROBES: usize = 20_000;
 
-impl Refusal {
-    /// The refusal of `record` for `error`, with the face SMLib refuses on its own.
-    pub(crate) fn of(record: &Brep, error: &solidcraft_smlib::Error) -> Refusal {
-        if let solidcraft_smlib::Error::Internal(why) = error {
-            return Refusal { face: None, surface: None, why: why.clone(), internal: true };
-        }
-        let _span = solidcraft_profile::span("kernel", "smlib_refusal_face");
-        // It is kept with the body for every later reader: a stopped job's probes must not decide it.
-        let face = solidcraft_smlib::stop::unstoppable(|| {
-            let alone = |f: usize| crate::surfaces::Parts::of(record, &[(f, false)]).and_then(|p| p.canonical()).map(|c| c.brep);
-            (record.faces.len() <= MAX_REFUSAL_PROBES)
-                .then(|| (0..record.faces.len()).find(|&f| alone(f).is_ok_and(|r| solidcraft_smlib::Brep::from_record(&r, true).is_err())))
-                .flatten()
-        });
-        let surface = face.and_then(|f| record.faces.get(f)).map(|f| SurfaceKind::of(&f.surface));
-        Refusal { face, surface, why: error.to_string(), internal: false }
+/// The refusal of `record` for `error`, with the face SMLib refuses on its own.
+pub(crate) fn refusal_of(record: &Brep, error: &solidcraft_smlib::Error) -> Refusal {
+    if let solidcraft_smlib::Error::Internal(why) = error {
+        return Refusal { face: None, surface: None, why: why.clone(), internal: true };
     }
+    let _span = solidcraft_profile::span("kernel", "smlib_refusal_face");
+    // It is kept with the body for every later reader: a stopped job's probes must not decide it.
+    let face = solidcraft_smlib::stop::unstoppable(|| {
+        let alone = |f: usize| crate::surfaces::Parts::of(record, &[(f, false)]).and_then(|p| p.canonical()).map(|c| c.brep);
+        (record.faces.len() <= MAX_REFUSAL_PROBES)
+            .then(|| (0..record.faces.len()).find(|&f| alone(f).is_ok_and(|r| solidcraft_smlib::Brep::from_record(&r, true).is_err())))
+            .flatten()
+    });
+    let surface = face.and_then(|f| record.faces.get(f)).map(|f| surface_kind(&f.surface));
+    Refusal { face, surface, why: error.to_string(), internal: false }
 }
 
-impl SurfaceKind {
-    pub(crate) fn of(surface: &solidcore_record::brep::Surface) -> SurfaceKind {
-        use solidcore_record::brep::Surface as S;
-        match surface {
-            S::Plane { .. } | S::PlaneThrough { .. } => SurfaceKind::Plane,
-            S::Cylinder { .. } => SurfaceKind::Cylinder,
-            S::Cone { .. } => SurfaceKind::Cone,
-            S::Sphere { .. } | S::BallPatch { .. } => SurfaceKind::Sphere,
-            S::Torus { .. } => SurfaceKind::Torus,
-            S::Spline { .. } | S::RationalSpline { .. } | S::PlacedRevolution { .. } | S::Blend { .. } | S::Sweep { .. } => SurfaceKind::Freeform,
-        }
+/// The kind of surface `surface` is, as a person modelling would name it.
+pub(crate) fn surface_kind(surface: &solidcore_record::brep::Surface) -> SurfaceKind {
+    use solidcore_record::brep::Surface as S;
+    match surface {
+        S::Plane { .. } | S::PlaneThrough { .. } => SurfaceKind::Plane,
+        S::Cylinder { .. } => SurfaceKind::Cylinder,
+        S::Cone { .. } => SurfaceKind::Cone,
+        S::Sphere { .. } | S::BallPatch { .. } => SurfaceKind::Sphere,
+        S::Torus { .. } => SurfaceKind::Torus,
+        S::Spline { .. } | S::RationalSpline { .. } | S::PlacedRevolution { .. } | S::Blend { .. } | S::Sweep { .. } => SurfaceKind::Freeform,
     }
 }
 
@@ -2011,7 +1977,7 @@ impl Body {
         match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(self.smlib.keep(b, releases)),
             Err(e) => {
-                let why = Refusal::of(&self.record, &e);
+                let why = refusal_of(&self.record, &e);
                 // A record that gave its form before is not refused by this failure. It says
                 // nothing of the record, so it is the kernel's own error: no feature keeps it
                 // as its result, and the next use makes the form again.
@@ -3889,12 +3855,20 @@ impl Body {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
-            let (plan, stats) =
-                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, faces, self.size(), None).map_err(crate::tess_error))?;
+            let (plan, stats) = guard("export mesh", || {
+                solidcore_tess::mesh_with_planar(
+                    &self.record,
+                    &crate::mesh_export::tess_spec(spec),
+                    crate::mesh_export::tess_faces(faces),
+                    self.size(),
+                    None,
+                )
+                .map_err(crate::tess_error)
+            })?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
-                None => Ok((mesh, stats)),
+                None => Ok((mesh, crate::mesh_export::plan_stats(stats))),
             }
         })
     }
@@ -6572,13 +6546,13 @@ fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
 /// the kernel's failure.
 /// The direction faces `faces` (each a body and a record face index of it; several bodies may
 /// take part) all run straight along within the zone tolerance, proved
-/// ([`solidcore_ops::measure::straight_direction`]); [`solidcore_ops::measure::Straight`] says
+/// ([`solidcore_ops::measure::straight_direction`]); [`crate::Straight`] (kernel-api's) says
 /// which faces gave it, or why there is none.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for an index past a body's faces; [`KernelError::Failed`] for a mesh
 /// body and the kernel's failure.
-pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::measure::Straight> {
+pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<crate::Straight> {
     let forms = faces.iter().map(|(b, _)| b.exact_form("straight direction")).collect::<Result<Vec<_>>>()?;
     let reads: Vec<(&solidcore_ops::Body, &solidcore_ops::Order, usize)> = forms
         .iter()
@@ -6588,7 +6562,27 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
             (body, order, face)
         })
         .collect();
-    solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
+    solidcore_ops::measure::straight_direction(&reads).map(straight).map_err(|e| ops_failure("straight direction", e))
+}
+
+/// solidcore-ops' answer of [`straight_direction`] as kernel-api's, field for field.
+fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
+    use crate::{Straight, StraightBy};
+    use solidcore_ops::measure::{Straight as S, StraightBy as B};
+    match s {
+        S::Along { direction, by } => Straight::Along {
+            direction,
+            by: match by {
+                B::Planes(a, b) => StraightBy::Planes(a, b),
+                B::Axis(a) => StraightBy::Axis(a),
+                B::Bands => StraightBy::Bands,
+            },
+        },
+        S::Undetermined => Straight::Undetermined,
+        S::NotStraight { face } => Straight::NotStraight { face },
+        S::Unproved { face } => Straight::Unproved { face },
+        S::Undecided => Straight::Undecided,
+    }
 }
 
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`

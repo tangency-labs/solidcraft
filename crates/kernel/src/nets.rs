@@ -1,9 +1,13 @@
 //! The router's control nets ([`solidcraft_kernel_api::ControlNets`]), as
 //! `solidcraft_kernel::nets`: the control net of the B-spline surface a face lies on, for a client
 //! to show, the findings on it for a client's hints, the edits of nets that keep a body's
-//! topology (a face refitted within a certified bound), and a sheet made on a given net.
+//! topology (a face refitted within a certified bound), and a sheet made on a given net. The stub
+//! build reads no face, so it refuses the reads and edits as a body with no exact faces
+//! ([`NetRefused::NoRecord`]) and makes no sheet ([`NetSheetRefused::Unsupported`]).
 
-use solidcraft_kernel_api::{ControlNets, OpKind};
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::ControlNets;
+use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck,
@@ -12,6 +16,7 @@ pub use solidcraft_kernel_api::nets::{
 };
 
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The control net of the B-spline surface face `face` of `body` lies on (its index in the body's
@@ -22,7 +27,13 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 /// `max_points` points, a mesh body, a surface the kernel does not read.
 pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.face_net(body, face, max_points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, max_points);
+            Err(NetRefused::NoRecord)
+        }
     }
 }
 
@@ -34,7 +45,13 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
 /// As [`face_net`].
 pub fn check_net(body: &crate::Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.check_net(body, face, max_points, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, max_points, tolerance);
+            Err(NetRefused::NoRecord)
+        }
     }
 }
 
@@ -50,7 +67,13 @@ pub fn check_net(body: &crate::Body, face: usize, max_points: usize, tolerance: 
 pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(crate::Body, NetEdited), NetEditRefused> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.edit_nets(body, edits, limits),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, limits);
+            Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord })
+        }
     }
 }
 
@@ -64,6 +87,12 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
 pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetSheetRefused> {
     crate::result_versions::mark_family(crate::result_versions::Family::Make);
     match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.sheet_from_net(net),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = net;
+            Err(NetSheetRefused::Unsupported)
+        }
     }
 }
