@@ -551,6 +551,12 @@ impl FilletRemoval {
         // and the Faces across those edges.
         self.collect_fillet_topology(k, b)?;
 
+        // Not upstream: two planar tangent faces that are parallel (a round of half a turn
+        // between two walls, the end of a slot) never meet, so there is no sharp edge to put
+        // back; refused as such before the corner solve, which otherwise fails to find a
+        // corner that does not exist.
+        self.refuse_parallel_supports(k, b)?;
+
         // For both ends:
         for which_end in 0..2 {
             self.calc_new_corner_vertices(k, b, which_end)?;
@@ -878,6 +884,37 @@ impl FilletRemoval {
             self.sides_swapped = vec_side_to_side.x < 0.0;
         }
 
+        Ok(())
+    }
+
+    /// Not upstream: [`R::TangentSurfacesDoNotMeet`] where both tangent faces are planes that
+    /// are parallel within the removal's tolerance: across the whole body (the diagonal of its
+    /// vertices' box) one plane leans off the other by no more than the tolerance. The round
+    /// turns half a turn between them and no sharp edge exists. Planes that lean more meet,
+    /// however far off, and go on to the corner solve as before.
+    fn refuse_parallel_supports(&self, k: &Kernel, b: &Brep) -> Result<()> {
+        let tol = self.tol_3d;
+        let planes = [
+            face_surface(b, self.tan_face(0)?)?.is_planar(k, tol)?,
+            face_surface(b, self.tan_face(1)?)?.is_planar(k, tol)?,
+        ];
+        if !planes.iter().all(|p| p.is_planar) {
+            return Ok(());
+        }
+        let [Ok(n0), Ok(n1)] = planes.map(|p| p.normal.unitize()) else {
+            return Ok(());
+        };
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &v in b.vertex_list() {
+            let p = b.vertex(v)?.point;
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let size = lo.distance(hi);
+        if size.is_finite() && n0.cross(n1).length() * size <= tol {
+            return Err(refused(R::TangentSurfacesDoNotMeet));
+        }
         Ok(())
     }
 
