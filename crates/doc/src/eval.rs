@@ -7256,8 +7256,19 @@ impl Feature {
             // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
             // twice may read either, so it reads anything), and the components it moves them
             // between ([`Components::reads_digest`]). Without this every transfer after a change
-            // was built again, though it reads nothing the change touched (#33250).
+            // was built again, though it reads nothing the change touched (#33250). Its metadata step
+            // ([`crate::body_transfer_sheet::remap_sheet_metadata`]) also reads the whole state's
+            // count of surface sheets and threads against a budget, and moves the moved bodies'
+            // own sheets and threads: a transfer near that budget, or moving a body that has any,
+            // is built again as before.
             FeatureKind::BodyTransfer { bodies: moved, .. } => {
+                if moved.len() > 1000 || st.surface_sheets.len().saturating_add(st.threads.len()) > 100_000 {
+                    return None;
+                }
+                let names = crate::plain::<String, _>(moved);
+                if st.surface_sheets.iter().any(|s| names.contains(&s.body)) || st.threads.iter().any(|t| names.contains(&t.body)) {
+                    return None;
+                }
                 let mut read = Vec::with_capacity(moved.len());
                 for name in moved {
                     let mut at = st.bodies.iter().enumerate().filter(|(_, b)| b.name == name.as_ref()).map(|(i, _)| i);
