@@ -3414,7 +3414,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
 /// rows then neither drag nor take drops.
 pub(crate) struct WeldPlace<'a> {
     pub(crate) folder: &'static str,
-    pub(crate) group: Option<u64>,
+    pub(crate) group: Option<ObjectId>,
     pub(crate) top: &'a [BrowserEntry],
     pub(crate) depth: usize,
     pub(crate) faded: bool,
@@ -3508,7 +3508,7 @@ fn weld_level(
     rows: &mut Rows<'_>,
     folder: &'static str,
     entries: &[BrowserEntry],
-    holder: Option<u64>,
+    holder: Option<ObjectId>,
     top: &[BrowserEntry],
     ids: &[u64],
     depth: usize,
@@ -3529,7 +3529,10 @@ fn weld_level(
         };
         let Some(name) = app.session.doc.browser_group(id).map(|g| g.name.clone()) else { continue };
         let gkey = format!("c0/g{id}");
-        let inside: Vec<u64> = app.session.doc.group_item_keys(id).iter().filter_map(|k| k.parse().ok()).filter(|w| ids.contains(w)).collect();
+        // the welds in the group and in the groups inside it
+        let doc = &app.session.doc;
+        let held = doc.browser_groups.iter().filter(|g| doc.group_within(g.id, id)).flat_map(|g| g.item_keys());
+        let inside: Vec<u64> = held.filter_map(|k| k.parse().ok()).filter(|w| ids.contains(w)).collect();
         let gshown = inside.is_empty() || inside.iter().any(|w| weld_shown(app, folder, *w));
         let gopen = is_open(app, &gkey, true);
         let count = inside.len().to_string();

@@ -79,7 +79,7 @@ mod weld_tests {
         doc.welds.push(record());
         for (id, folder) in [(7, "welds"), (8, "weld_symbols")] {
             let items = vec![BrowserEntry::item("42"), BrowserEntry::item("43")];
-            doc.browser_groups.push(BrowserGroup { id, name: "Frame".into(), component: 0, folder: folder.into(), parent: None, items });
+            doc.browser_groups.push(BrowserGroup { id: ObjectId::numbered(id), name: "Frame".into(), component: 0, folder: folder.into(), parent: None, items });
         }
         let back = Document::from_json(&serde_json::to_string(&doc).unwrap()).unwrap();
         let kept: Vec<(&str, &[BrowserEntry])> = back.browser_groups.iter().map(|g| (g.folder.as_str(), g.items.as_slice())).collect();

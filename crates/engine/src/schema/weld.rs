@@ -513,15 +513,17 @@ mod tests {
     /// weld symbols; a key that is no weld is refused, and a deleted weld leaves its groups.
     #[test]
     fn weld_browser_groups() {
-        use solidcraft_doc::BrowserEntry;
+        use solidcraft_doc::{BrowserEntry, ids::ObjectId};
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
         let mut weld = || s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap().to_string();
         let (a, b) = (weld(), weld());
-        let g = s.execute("browser.group", &json!({"folder":"welds","items":[a],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+        let made = s.execute("browser.group", &json!({"folder":"welds","items":[a],"name":"Frame"})).unwrap();
+        let g = ObjectId::from_json(&made["group"]).unwrap();
         s.execute("browser.move", &json!({"folder":"welds","items":[b],"group":g,"before":a})).unwrap();
-        let items = |s: &Session, g: u64| s.doc.browser_group(g).map(|g| g.items.clone()).unwrap_or_default();
+        let items = |s: &Session, g: ObjectId| s.doc.browser_group(g).map(|g| g.items.clone()).unwrap_or_default();
         assert_eq!(items(&s, g), [BrowserEntry::item(&b), BrowserEntry::item(&a)]);
-        let symbols = s.execute("browser.group", &json!({"folder":"weld_symbols","items":[b]})).unwrap()["group"].as_u64().unwrap();
+        let made = s.execute("browser.group", &json!({"folder":"weld_symbols","items":[b]})).unwrap();
+        let symbols = ObjectId::from_json(&made["group"]).unwrap();
         assert_eq!(items(&s, g).len(), 2, "a symbol's group is apart from its weld's");
         assert!(s.execute("browser.group", &json!({"folder":"welds","items":["999999"]})).is_err(), "no such weld");
         s.execute("weld.delete", &json!({"ids":[b.parse::<u64>().unwrap()]})).unwrap();

@@ -2171,7 +2171,7 @@ mod tests {
                 if among {
                     w.others = vec![&away];
                 }
-                w.row = Some(Row { count: 2, length: 10.0, pitch: 25.0 });
+                w.row = Some(Row { count: 2, length: 10.0, pitch: 25.0, offset: 0.0, reach: None, sections: Vec::new() });
                 let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{faces:?} among {among}: {e}"));
                 close(got.body.volume_at(1e-9).unwrap(), 18.0 * 20.0, &format!("row {faces:?} among {among}"));
                 let b = got.body.exact_bounds().unwrap();
@@ -2349,7 +2349,7 @@ mod tests {
         }
         let w = weld(&part, vec![FilletPick::Faces([p, q])], FilletSize::Throat(1.5), FilletFace::Flat);
         let mut notices = Vec::new();
-        angle_notices(&w, Size::Throat(1.5), 0.0, &angles, &mut notices);
+        angle_notices(&w, Size::Throat(1.5), BeadFace::Arc(0.0), &angles, &mut notices);
         let told: Vec<(f64, Option<TubeZone>)> = notices
             .iter()
             .filter_map(|n| match n {
@@ -2385,7 +2385,7 @@ mod tests {
             runs.push(run);
         }
         let mut notices = Vec::new();
-        let within = tube_stops(&part, &runs, &angles, 0.0, &[], &mut notices).unwrap();
+        let within = tube_stops(&part, &runs, &angles, BeadFace::Arc(0.0), &[], &mut notices).unwrap();
         assert!(
             matches!(notices.as_slice(), [FilletNotice::StopsPastFilletAngle { joint: 1, degrees, zone: TubeZone::Toe, source }]
                 if *degrees == MAX_TUBE_FILLET_DEGREES && *source == TUBE_FILLET_STOP),
@@ -2440,7 +2440,7 @@ mod tests {
             runs.push(run);
         }
         let mut notices = Vec::new();
-        let within = tube_stops(&part, &runs, &angles, 0.0, &[], &mut notices).unwrap();
+        let within = tube_stops(&part, &runs, &angles, BeadFace::Arc(0.0), &[], &mut notices).unwrap();
         let [FilletNotice::StopsWhereLegLeavesFace { joint: 1, degrees, zone: TubeZone::Side }] = notices.as_slice() else {
             panic!("{notices:?}");
         };
@@ -2849,7 +2849,8 @@ mod tests {
         let part = tee();
         let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Throat(3.9), FilletFace::Flat);
         w.family = Family::Aws;
-        let joint = JointAngle { angle: std::f64::consts::FRAC_PI_2, joint: 1, tee: false };
+        let right = std::f64::consts::FRAC_PI_2;
+        let joint = JointAngle { angle: right, range: [right, right], joint: 1, tee: false, beta: None };
         let told = |face: BeadFace| {
             let mut notices = Vec::new();
             angle_notices(&w, Size::Throat(3.9), face, &[joint], &mut notices);

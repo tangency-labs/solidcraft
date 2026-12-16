@@ -107,7 +107,8 @@ pub(super) fn size_rows<'a>(
     leg: &'a str,
 ) -> (Vec<SizeRow<'a>>, &'a mut Option<&'static str>) {
     let (weld_type, face) = (state.weld_type, state.face);
-    let SizeValues { a, z, z1, z2, h, s, d, n, l, e, t, w } = &mut state.size;
+    // (h1 and h2, a face set on each half, have their boxes under Advanced)
+    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w } = &mut state.size;
     let mut boxes = [
         ("a", Some(a)),
         ("z", Some(z)),
