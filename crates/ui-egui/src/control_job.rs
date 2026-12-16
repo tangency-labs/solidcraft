@@ -3306,10 +3306,8 @@ mod tests {
             crate::documents::new_tab(&mut h.app);
             let slot = h.app.docs.slot(0).unwrap();
             let tab = slot.tab;
-            let (req, _reply) = ControlRequest::new(
-                "engine.execute",
-                json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}),
-            );
+            let (req, _reply) =
+                ControlRequest::new("engine.execute", json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}));
             let ctx = crate::fonts::test_context();
             h.app.run_background_control_request(&ctx, tab, req);
             let slot = h.app.docs.slot_for_tab_mut(tab).unwrap();
