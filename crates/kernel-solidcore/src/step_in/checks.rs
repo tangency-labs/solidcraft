@@ -175,7 +175,7 @@ fn to_heal(jobs: &[Job], outcomes: &[Outcome]) -> Vec<(u64, Vec<usize>)> {
 /// that very body ([`parallel::placed`] gives a clone, which shares its SMLib form), dressed
 /// for display (the file's colours and names, a shared mesh: nothing the check reads); with no
 /// such job it is checked here, on `part.body`.
-fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals: &Heals) -> ItemHeal {
+fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals: &Heals, ahead: &Ahead) -> ItemHeal {
     // On a worker thread: the span says which item and part it heals (#22473).
     let span = solidcraft_profile::span("import", "step.heal").arg("item", format_args!("#{item}"));
     let _span = match of.first().and_then(|k| jobs.get(*k)) {
@@ -193,7 +193,8 @@ fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals:
         Outcome::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
         Outcome::Passes | Outcome::CouldNotRun(_) => return ItemHeal::default(),
     };
-    let (healed, note, kept, face_source) = match parallel::heal(part, item, Some(&own)) {
+    let ahead = ahead.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|(of, _)| *of == item).map(|(_, h)| h);
+    let (healed, note, kept, face_source) = match parallel::heal(part, item, Some(&own), ahead) {
         parallel::Healed::Kept(healed, note, kept, face_source) => (healed, note, kept, face_source),
         parallel::Healed::NotKept => return ItemHeal::default(),
         parallel::Healed::Stopped => return ItemHeal { stopped: true, ..ItemHeal::default() },
@@ -271,6 +272,7 @@ fn heal_parts(
     heals: &Heals,
     workers: usize,
     progress: Option<&Shared>,
+    ahead: &Ahead,
 ) -> (HashMap<u64, (IssueKind, String)>, Option<Arc<ImportHeals>>, bool) {
     let items = if heals.as_read { Vec::new() } else { to_heal(jobs, outcomes) };
     if items.is_empty() {
@@ -282,7 +284,7 @@ fn heal_parts(
     let done: Vec<ItemHeal> = {
         let outcomes: &[Outcome] = outcomes;
         crate::par::map_on_threads(&items, workers.max(1), |(item, of)| {
-            let done = heal_item(jobs, outcomes, *item, of, heals);
+            let done = heal_item(jobs, outcomes, *item, of, heals, ahead);
             if let Some(progress) = progress {
                 progress.item_finished();
             }
@@ -334,11 +336,11 @@ struct Settled {
 
 /// Heal what the checks of `jobs` fail ([`heal_parts`]) and say what they found: the issues of
 /// `jobs` given their outcomes (in the same order), each healed item's note before its first.
-fn settle(jobs: &[Job], mut outcomes: Vec<Outcome>, heals: &Heals, workers: usize, progress: Option<&Shared>) -> Settled {
+fn settle(jobs: &[Job], mut outcomes: Vec<Outcome>, heals: &Heals, workers: usize, progress: Option<&Shared>, ahead: &Ahead) -> Settled {
     let (mut notes, healed, mut stopped) = if outcomes.iter().any(|o| matches!(o, Outcome::Stopped)) {
         (HashMap::new(), None, true)
     } else {
-        heal_parts(jobs, &mut outcomes, heals, workers, progress)
+        heal_parts(jobs, &mut outcomes, heals, workers, progress, ahead)
     };
     let mut issues = Vec::new();
     for (job, outcome) in jobs.iter().zip(&outcomes) {
@@ -386,15 +388,43 @@ fn run(
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
                 crate::validation::within(scope, || {
-                    let outcomes = crate::par::map_on_threads(jobs, workers.max(1), |job| {
-                        let outcome = check(job);
-                        shared.item_finished();
-                        outcome
-                    })
-                    .into_iter()
-                    .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
-                    .collect();
-                    settle(jobs, outcomes, heals, workers, Some(shared))
+                    let checked = || {
+                        crate::par::map_on_threads(jobs, workers.max(1), |job| {
+                            let outcome = check(job);
+                            shared.item_finished();
+                            outcome
+                        })
+                        .into_iter()
+                        .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
+                        .collect::<Vec<_>>()
+                    };
+                    let ahead = Ahead::default();
+                    let outcomes = match heal_beside(jobs, heals, workers) {
+                        Some(part) => {
+                            let mut outcomes = Vec::new();
+                            // (stopped, and dropped, as soon as the checks show the part is not
+                            // to be healed: a part they pass waits for no heal)
+                            let unneeded = solidcore_ops::cancel::CancelToken::new();
+                            crate::par::join_beside(
+                                || {
+                                    outcomes = checked();
+                                    if !to_heal(jobs, &outcomes).iter().any(|(item, _)| *item == part_item(jobs)) {
+                                        unneeded.cancel();
+                                    }
+                                },
+                                || {
+                                    let made = crate::tolerance_heal::heal_ahead_unless(&part.body, Some(&unneeded)).map(|h| (part_item(jobs), h));
+                                    *ahead.lock().unwrap_or_else(PoisonError::into_inner) = made;
+                                },
+                            );
+                            if unneeded.is_cancelled() {
+                                *ahead.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                            }
+                            outcomes
+                        }
+                        None => checked(),
+                    };
+                    settle(jobs, outcomes, heals, workers, Some(shared), &ahead)
                 })
             })
         })
@@ -407,6 +437,30 @@ fn run(
         settled.heals = None;
     }
     shared.finish(settled);
+}
+
+/// solidcore-ops' tolerance heal of an item's part, run beside the checks ([`heal_beside`]).
+type Ahead = Mutex<Option<(u64, crate::tolerance_heal::OpsHeal)>>;
+
+/// The part whose tolerance heal runs beside the checks: the import's one part, where its parts
+/// are healed, a core is free for it (more than one worker), and the stop does not count its
+/// polls. The heal is taken only where the check then fails the part ([`heal_item`]); else it
+/// is let go, and nothing of it is said: it says nothing itself, and the heal of a part is a
+/// function of the part's form, which the check (on its own copy of SMLib's form) never reads.
+fn heal_beside(jobs: &[Job], heals: &Heals, workers: usize) -> Option<Arc<parallel::Part>> {
+    let first = jobs.first()?;
+    if heals.as_read || workers < 2 || jobs.iter().any(|j| j.item != first.item) {
+        return None;
+    }
+    if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+        return None;
+    }
+    Some(first.source.clone())
+}
+
+/// The item of the jobs [`heal_beside`] took.
+fn part_item(jobs: &[Job]) -> u64 {
+    jobs.first().map_or(0, |j| j.item)
 }
 
 /// Held for writing by a test that keeps the check runs open ([`ImportChecks::hold_open_for_tests`]).
@@ -661,7 +715,7 @@ impl ImportChecks {
         if jobs.is_empty() {
             return ImportChecks::default();
         }
-        ImportChecks::shared(Some(settle(jobs, outcomes, heals, 1, None))).0
+        ImportChecks::shared(Some(settle(jobs, outcomes, heals, 1, None, &Ahead::default()))).0
     }
 
     /// Start checking `jobs` on up to `workers` threads, then healing the parts they fail

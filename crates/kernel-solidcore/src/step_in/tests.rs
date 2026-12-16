@@ -8049,7 +8049,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
     let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    let read = heal(&part, 7, None);
+    let read = heal(&part, 7, None, None);
     assert_eq!(part.body.record(), &source, "the part read stays as it was");
     let Healed::Kept(part, note, check, face_source) = read else { panic!("kept") };
     assert_eq!(part.body.face_count(), 7);
@@ -8089,7 +8089,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     let clean = hair_step_body(3e-3, 1e-3);
     assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
     let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    assert!(matches!(heal(&part, 7, None), Healed::NotKept));
+    assert!(matches!(heal(&part, 7, None, None), Healed::NotKept));
 }
 
 /// Repair heals a part's tolerance-scale defects first: the hair step's riser, its end edges
@@ -8201,7 +8201,7 @@ fn a_stopped_heal_changes_nothing() {
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
-    assert!(matches!(stop.within(|| heal(&part, 7, None)), Healed::Stopped));
+    assert!(matches!(stop.within(|| heal(&part, 7, None, None)), Healed::Stopped));
     assert_eq!(part.body.record(), &source);
     // In the import's checks: a stopped run heals nothing and says it was stopped.
     for m in [IDENTITY, translation([10.0, 0.0, 0.0])] {
@@ -8213,7 +8213,7 @@ fn a_stopped_heal_changes_nothing() {
     let repaired = stop.within(|| crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }));
     assert_eq!(repaired.err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     // Not stopped, the same heal is kept.
-    let Healed::Kept(healed, ..) = heal(&part, 7, None) else { panic!("kept") };
+    let Healed::Kept(healed, ..) = heal(&part, 7, None, None) else { panic!("kept") };
     assert_eq!(healed.body.face_count(), 7);
 }
 

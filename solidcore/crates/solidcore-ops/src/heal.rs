@@ -43,6 +43,105 @@ use crate::session::run_on;
 use crate::split::copies_of;
 use crate::{Error, Result};
 
+/// Work a heal's caller runs beside the heal's own: this crate starts no threads (solidcore
+/// AGENTS.md §4c), so a heal that has work to do beside its edit hands it to its caller, which
+/// runs it on a thread it may start ([`heal_tolerance_defects_beside`]).
+pub trait Join: Sync {
+    /// Runs `here` on the calling thread and `there` together with it, returning once both are
+    /// done (where `there` cannot be run together, after `here`).
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send));
+}
+
+/// What a heal works out beside its edit ([`Ahead::of`]): the body's full check, and the proof
+/// of what the heal's result must be, each taken once, where the heal would work it out.
+#[derive(Default)]
+struct Ahead {
+    check: Option<Result<CheckReport>>,
+    expect: Option<solidcore::Result<Expect>>,
+}
+
+impl Ahead {
+    /// The body's full check and the proof of its result's expectation, each on a copy of
+    /// `body` of its own, in calls of their own named `call`: as the heal makes them, on its
+    /// copy of the body taken in its first call (by the body's held proof where `held`, as
+    /// [`Expect::of_unless_held`]; else [`Expect::of`]). The proof only where the check came
+    /// back and fails the body: the heal of a body it passes, or could not check, never asks for it.
+    fn of(body: &Body, call: &'static str, held: bool) -> Self {
+        let check = body.check(CheckLevel::All);
+        if !check.as_ref().is_ok_and(|c| !c.is_valid()) {
+            return Self {
+                check: Some(check),
+                expect: None,
+            };
+        }
+        let expect = run_on(call, &[("brep", body)], |k| {
+            let (mut copy, proof) = {
+                let g = body.lock();
+                let (copy, _) = brep_copy_mapped(k, &g)?;
+                (copy, g.proof())
+            };
+            let expect = if held {
+                Expect::of_unless_held(k, &mut copy, Some(&proof))
+            } else {
+                Expect::of(k, &mut copy)
+            };
+            Ok(Ok(expect))
+        });
+        // (a call that could not answer leaves the proof to the heal, which then meets the same)
+        Self {
+            check: Some(check),
+            expect: expect.ok().and_then(Result::ok),
+        }
+    }
+
+    /// The body's full check: as worked out ahead, else now.
+    fn before(&mut self, body: &Body) -> Result<CheckReport> {
+        self.check
+            .take()
+            .unwrap_or_else(|| body.check(CheckLevel::All))
+    }
+}
+
+/// `edit()`, and `ahead()` beside it where `join` runs work beside the caller's and the stop
+/// does not count its polls; else `edit()` alone, nothing worked out ahead. Where the edit's
+/// answer does not need what is worked out ahead (`needs`), that work is stopped and dropped.
+fn beside<T>(
+    join: Option<&dyn Join>,
+    edit: impl FnOnce() -> Result<T>,
+    needs: impl Fn(&Result<T>) -> bool,
+    ahead: impl FnOnce() -> Ahead + Send,
+) -> (Result<T>, Ahead) {
+    let settings = crate::session::ThreadSettings::here();
+    let Some(join) = join.filter(|_| !settings.counts_polls()) else {
+        return (edit(), Ahead::default());
+    };
+    let unneeded = solidcore::kernel::CancelToken::new();
+    let (mut edit, mut ahead) = (Some(edit), Some(ahead));
+    let (mut made, mut worked) = (None, None);
+    join.join(
+        &mut || {
+            made = edit.take().map(|edit| edit());
+            if made.as_ref().is_some_and(|made| !needs(made)) {
+                unneeded.cancel();
+            }
+        },
+        &mut || {
+            worked = ahead
+                .take()
+                .map(|ahead| settings.within_also(&unneeded, ahead));
+        },
+    );
+    if unneeded.is_cancelled() {
+        worked = None;
+    }
+    // (a `join` that did not run `here` leaves the edit to run now)
+    let made = match (made, edit.take()) {
+        (Some(made), _) => made,
+        (None, Some(edit)) => edit(),
+        (None, None) => Err(Error::Exception),
+    };
+    (made, worked.unwrap_or_default())
+}
 /// A healed body ([`heal_tolerance_defects`]).
 #[derive(Debug)]
 pub struct HealedBody {
@@ -276,6 +375,22 @@ pub fn heal_tolerance_defects(
     body: &Body,
     order: &Order,
 ) -> Result<(Option<HealedBody>, HealReport)> {
+    heal_tolerance_defects_beside(body, order, None)
+}
+
+/// [`heal_tolerance_defects`], the body's check and the proof of what its result must be worked
+/// out beside the heal's own edit where the caller runs work beside it (`join`): each on its
+/// own copy of the body, in a call of its own, and each taken where the heal would have worked
+/// it out, so the heal decides and answers as it does without (and does so where the stop
+/// counts its polls).
+///
+/// # Errors
+/// As [`heal_tolerance_defects`].
+pub fn heal_tolerance_defects_beside(
+    body: &Body,
+    order: &Order,
+    join: Option<&dyn Join>,
+) -> Result<(Option<HealedBody>, HealReport)> {
     let mut report = HealReport {
         before: None,
         after: None,
@@ -292,43 +407,53 @@ pub fn heal_tolerance_defects(
         refused: Vec::new(),
         why_not: None,
     };
-    let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, expect_copy, copies, tolerances, proof) = {
-            let g = body.lock();
-            if order.faces.iter().any(|&f| g.face(f).is_err()) {
-                return Ok(Err(Error::Argument));
-            }
-            let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
-            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                EntityRef::Face(f) => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Exception));
+    let edit = || {
+        run_on("heal_tolerance_defects", &[("brep", body)], |k| {
+            let (mut a, expect_copy, copies, tolerances, proof) = {
+                let g = body.lock();
+                if order.faces.iter().any(|&f| g.face(f).is_err()) {
+                    return Ok(Err(Error::Argument));
+                }
+                let (a, map) = brep_copy_mapped(k, &g)?;
+                let (expect_copy, _) = brep_copy_mapped(k, &g)?;
+                let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return Ok(Err(Error::Exception));
+                };
+                // every edge's and vertex's tolerance, by its copy, to show none grew
+                let mut tolerances = Vec::new();
+                for &e in g.edge_list() {
+                    if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                        tolerances.push((EntityRef::Edge(c), g.edge(e)?.tolerance));
+                    }
+                }
+                for &v in g.vertex_list() {
+                    if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
+                        tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
+                    }
+                }
+                (a, expect_copy, copies, tolerances, g.proof())
             };
-            // every edge's and vertex's tolerance, by its copy, to show none grew
-            let mut tolerances = Vec::new();
-            for &e in g.edge_list() {
-                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), g.edge(e)?.tolerance));
-                }
-            }
-            for &v in g.vertex_list() {
-                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
-                }
-            }
-            (a, expect_copy, copies, tolerances, g.proof())
-        };
-        let healed = match edit_brep(k, &mut a, |k, b, scope| {
-            heal_short_edges_and_slivers(k, b, scope.env)
-        }) {
-            Ok(h) => h,
-            // a stopped heal is the caller's stop, never "not kept"
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
-        };
-        Ok(Ok(Ok((a, expect_copy, proof, healed, copies, tolerances))))
+            let healed = match edit_brep(k, &mut a, |k, b, scope| {
+                heal_short_edges_and_slivers(k, b, scope.env)
+            }) {
+                Ok(h) => h,
+                // a stopped heal is the caller's stop, never "not kept"
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
+            };
+            Ok(Ok(Ok((a, expect_copy, proof, healed, copies, tolerances))))
+        })
+    };
+    let needs = |made: &Result<Result<std::result::Result<_, String>>>| match made {
+        Ok(Ok(Ok((_, _, _, healed, _, _)))) => !nothing_healed(healed),
+        Ok(Ok(Err(_))) => false,
+        Ok(Err(e)) | Err(e) => !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }),
+    };
+    let (made, mut ahead) = beside(join, edit, needs, || {
+        Ahead::of(body, "heal_tolerance_defects", true)
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -336,7 +461,7 @@ pub fn heal_tolerance_defects(
         Ok(made) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(e) => {
-            let before = body.check(CheckLevel::All)?;
+            let before = ahead.before(body)?;
             if !before.is_valid() {
                 return Err(e);
             }
@@ -362,7 +487,7 @@ pub fn heal_tolerance_defects(
     // proof: a body it passes is given back as it is, and neither the body's copy nor the healed
     // copy is proved (check-once). The verdicts are those the old order reached: a passing body
     // was never kept whatever the proofs said.
-    let before = body.check(CheckLevel::All)?;
+    let before = ahead.before(body)?;
     report.before = Some(before.clone());
     if before.is_valid() {
         report.why_not = Some("the body passes the check".into());
@@ -371,7 +496,10 @@ pub fn heal_tolerance_defects(
     // The body's own proof, where it holds one, stands for its copy's (the same content). The
     // proof runs on its own copy, so `a` is the same either way.
     let finished = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
+        let expect = match ahead.expect.take() {
+            Some(expect) => expect?,
+            None => Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?,
+        };
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok(a),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
@@ -803,6 +931,19 @@ pub fn heal_curve_cusps(
     body: &Body,
     order: &Order,
 ) -> Result<(Option<HealedBody>, CurveCuspReport)> {
+    heal_curve_cusps_beside(body, order, None)
+}
+
+/// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
+/// out beside the heal's own edit, as [`heal_tolerance_defects_beside`] works them out.
+///
+/// # Errors
+/// As [`heal_curve_cusps`].
+pub fn heal_curve_cusps_beside(
+    body: &Body,
+    order: &Order,
+    join: Option<&dyn Join>,
+) -> Result<(Option<HealedBody>, CurveCuspReport)> {
     let mut report = CurveCuspReport {
         before: None,
         after: None,
@@ -825,50 +966,60 @@ pub fn heal_curve_cusps(
             return Err(Error::Argument);
         }
     }
-    let made = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let (mut a, expect_copy, copies, tolerances, max_orig_tol) = {
-            let g = body.lock();
-            let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
-            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                EntityRef::Face(f) => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Exception));
+    let edit = || {
+        run_on("heal_curve_cusps", &[("brep", body)], |k| {
+            let (mut a, expect_copy, copies, tolerances, max_orig_tol) = {
+                let g = body.lock();
+                let (a, map) = brep_copy_mapped(k, &g)?;
+                let (expect_copy, _) = brep_copy_mapped(k, &g)?;
+                let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return Ok(Err(Error::Exception));
+                };
+                let mut tolerances = Vec::new();
+                let mut max_orig_tol = g.tolerance();
+                for &e in g.edge_list() {
+                    let tol = g.edge(e)?.tolerance;
+                    max_orig_tol = max_orig_tol.max(tol);
+                    if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                        tolerances.push((EntityRef::Edge(c), tol));
+                    }
+                }
+                for &v in g.vertex_list() {
+                    let tol = g.vertex(v)?.tolerance;
+                    max_orig_tol = max_orig_tol.max(tol);
+                    if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
+                        tolerances.push((EntityRef::Vertex(c), tol));
+                    }
+                }
+                (a, expect_copy, copies, tolerances, max_orig_tol)
             };
-            let mut tolerances = Vec::new();
-            let mut max_orig_tol = g.tolerance();
-            for &e in g.edge_list() {
-                let tol = g.edge(e)?.tolerance;
-                max_orig_tol = max_orig_tol.max(tol);
-                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
-                    tolerances.push((EntityRef::Edge(c), tol));
-                }
-            }
-            for &v in g.vertex_list() {
-                let tol = g.vertex(v)?.tolerance;
-                max_orig_tol = max_orig_tol.max(tol);
-                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
-                    tolerances.push((EntityRef::Vertex(c), tol));
-                }
-            }
-            (a, expect_copy, copies, tolerances, max_orig_tol)
-        };
-        let healed = match edit_brep(k, &mut a, |k, b, scope| {
-            kernel_heal_curve_cusps(k, b, scope.env)
-        }) {
-            Ok(h) => h,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
-        };
-        Ok(Ok(Ok((
-            a,
-            expect_copy,
-            healed,
-            copies,
-            tolerances,
-            max_orig_tol,
-        ))))
+            let healed = match edit_brep(k, &mut a, |k, b, scope| {
+                kernel_heal_curve_cusps(k, b, scope.env)
+            }) {
+                Ok(h) => h,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+            };
+            Ok(Ok(Ok((
+                a,
+                expect_copy,
+                healed,
+                copies,
+                tolerances,
+                max_orig_tol,
+            ))))
+        })
+    };
+    let needs = |made: &Result<Result<std::result::Result<_, String>>>| match made {
+        Ok(Ok(Ok((_, _, healed, _, _, _)))) => CurveCuspHealed::any_changed(healed),
+        Ok(Ok(Err(_))) => false,
+        Ok(Err(e)) | Err(e) => !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }),
+    };
+    let (made, mut ahead) = beside(join, edit, needs, || {
+        Ahead::of(body, "heal_curve_cusps", false)
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -876,7 +1027,7 @@ pub fn heal_curve_cusps(
         Ok(made) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(e) => {
-            let before = body.check(CheckLevel::All)?;
+            let before = ahead.before(body)?;
             if !before.is_valid() {
                 return Err(e);
             }
@@ -908,14 +1059,17 @@ pub fn heal_curve_cusps(
     // The body's check decides whether the healed copy is kept at all, so it runs before either
     // proof: a body it passes is given back as it is, and neither the body's copy nor the healed
     // copy is proved (check-once). A passing body was never kept whatever the proofs said.
-    let before = body.check(CheckLevel::All)?;
+    let before = ahead.before(body)?;
     report.before = Some(before.clone());
     if before.is_valid() {
         report.why_not = Some("the body passes the check".into());
         return Ok((None, report));
     }
     let finished = run_on("heal_curve_cusps", &[("brep", body)], |k| {
-        let expect = Expect::of(k, &mut expect_copy)?;
+        let expect = match ahead.expect.take() {
+            Some(expect) => expect?,
+            None => Expect::of(k, &mut expect_copy)?,
+        };
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => {
                 // Verify post-`finish` (including any UV trims added for closed-solid naming)
@@ -1443,6 +1597,92 @@ mod tests {
                 .is_some_and(|w| w.contains("would grow")),
             "expected post-finish growth refusal, got: {:?}",
             rep_bad.why_not
+        );
+    }
+}
+
+#[cfg(test)]
+mod beside_tests {
+    use super::{beside, Ahead, Join};
+    use crate::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Runs `here`, then `there` (`there_first`: the other way round), on the caller's thread.
+    struct InTurn {
+        there_first: bool,
+    }
+
+    impl Join for InTurn {
+        fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+            if self.there_first {
+                there();
+                here();
+            } else {
+                here();
+                there();
+            }
+        }
+    }
+
+    /// Ten units of work ahead, each done only while the work is not stopped; marks what it made.
+    fn ahead(done: &AtomicUsize) -> Ahead {
+        for _ in 0..10 {
+            if crate::cancel::is_cancelled() {
+                break;
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+        }
+        Ahead {
+            check: Some(Err(Error::Exception)),
+            expect: None,
+        }
+    }
+
+    fn run(there_first: bool, needed: bool) -> (usize, bool) {
+        let done = AtomicUsize::new(0);
+        let join = InTurn { there_first };
+        let (made, worked) = beside(
+            Some(&join as &dyn Join),
+            || Ok(7),
+            |_| needed,
+            || ahead(&done),
+        );
+        assert_eq!(made.ok(), Some(7));
+        (done.load(Ordering::Relaxed), worked.check.is_some())
+    }
+
+    #[test]
+    fn work_ahead_that_the_edit_does_not_need_is_stopped_and_dropped() {
+        // the edit first: the work ahead is stopped before its first unit
+        assert_eq!(run(false, false), (0, false));
+        // the work ahead first: done, but dropped
+        assert_eq!(run(true, false), (10, false));
+    }
+
+    #[test]
+    fn work_ahead_that_the_edit_needs_is_kept() {
+        assert_eq!(run(false, true), (10, true));
+        assert_eq!(run(true, true), (10, true));
+    }
+
+    #[test]
+    fn a_body_the_check_passes_has_no_proof_worked_out_ahead() {
+        let body = crate::make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        for held in [true, false] {
+            let worked = Ahead::of(&body, "heal_tolerance_defects", held);
+            assert!(matches!(&worked.check, Some(Ok(c)) if c.is_valid()));
+            assert!(worked.expect.is_none());
+        }
+    }
+
+    #[test]
+    fn without_a_join_nothing_is_worked_out_ahead() {
+        let done = AtomicUsize::new(0);
+        let (made, worked) = beside(None, || Ok(7), |_| true, || ahead(&done));
+        assert_eq!(made.ok(), Some(7));
+        assert_eq!(
+            (done.load(Ordering::Relaxed), worked.check.is_some()),
+            (0, false)
         );
     }
 }

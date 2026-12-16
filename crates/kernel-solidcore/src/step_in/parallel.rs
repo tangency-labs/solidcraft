@@ -400,7 +400,7 @@ pub(super) enum Healed {
 /// faces) replaced. Otherwise [`Healed`] says why not. `own` is SMLib's check of `part.body`
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
-pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
+pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ahead: Option<crate::tolerance_heal::OpsHeal>) -> Healed {
     let mut current_body = part.body.clone();
     let mut current_origin = part.face_origin.clone();
     let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
@@ -408,7 +408,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     let mut latest_check: Option<crate::CheckFailure> = own.cloned();
     let mut any_kept = false;
 
-    match crate::tolerance_heal::heal_given_check(&current_body, own) {
+    let mut cusps = None;
+    match crate::tolerance_heal::heal_given_check_ahead(&current_body, own, ahead, &mut cusps) {
         Ok(Some((body, heal))) => {
             let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                 return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
@@ -428,7 +429,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     }
 
     if !any_kept || latest_check.is_some() {
-        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
+        match crate::tolerance_heal::heal_curve_cusps_given_check_ahead(&current_body, latest_check.as_ref(), cusps.take()) {
             Ok(Some((body, cusp))) => {
                 let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                     return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(

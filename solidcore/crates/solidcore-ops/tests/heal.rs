@@ -5997,3 +5997,73 @@ fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
         "expected at least one non-cusp edge to tighten below 0.012"
     );
 }
+
+/// A caller that runs a heal's work beside it on a thread of its own ([`solidcore_ops::heal::Join`]).
+struct OnAThread;
+
+impl solidcore_ops::heal::Join for OnAThread {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        std::thread::scope(|s| {
+            let beside = s.spawn(there);
+            here();
+            beside.join().unwrap();
+        });
+    }
+}
+
+/// A caller that never runs the work beside: the heal works it out itself.
+struct NotBeside;
+
+impl solidcore_ops::heal::Join for NotBeside {
+    fn join(&self, here: &mut dyn FnMut(), _there: &mut (dyn FnMut() + Send)) {
+        here();
+    }
+}
+
+/// The tolerance heal and the cusp heal, given a caller that runs their check and the proof of
+/// their result beside their edit (or one that does not run it), answer as without: the same
+/// report, record and face sources, for a body they heal, one they heal nothing on (the work
+/// beside is then dropped), and one that passes.
+#[test]
+fn a_heal_whose_check_is_worked_out_beside_it_answers_as_without() {
+    let bodies = [
+        hair_step_box(3e-4, TOLS),
+        hair_step_box_with_cap(3e-4, TOLS),
+        polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS),
+    ];
+    for rec in bodies {
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let alone = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        // With no work beside anywhere (a stop that counts its polls declines the kernel's
+        // workers too): the same answer.
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let serial = solidcore_ops::cancel::within(&counted, || {
+            solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap()
+        });
+        assert_eq!(serial.1, alone.1);
+        assert_eq!(
+            serial.0.as_ref().map(|h| (&h.record, &h.face_source)),
+            alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+        );
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_tolerance_defects_beside(&body, &order, Some(join))
+                    .unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+        let alone = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_curve_cusps_beside(&body, &order, Some(join)).unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+    }
+}
