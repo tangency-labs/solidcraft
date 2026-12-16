@@ -5082,6 +5082,29 @@ fn split_body_sheet_oblique_edges_are_square_and_both_take_flanges() {
     assert!(s.execute("sheet.flat_pattern", &json!({"body":"Body1 (1)"})).is_err());
 }
 
+/// The plane crosses both the old and new stock. Rebuilding from stale
+/// charts would silently give widths of 60 and 40 and lose the translation.
+#[test]
+fn split_body_sheet_after_move_cuts_the_solid_at_its_current_position() {
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    run(&mut s, "solid.move", json!({"bodies":["Body1"],"translate":[25,0,0]}));
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[60,0,0],"normal":[1,0,0]}}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(state.surface_sheets.len(), 2);
+    for (name, lo, hi) in [("Body1", 60., 125.), ("Body1 (1)", 25., 60.)] {
+        let body = &state.body(name).unwrap().body;
+        let mass = solidcraft_kernel::measure_mass(body).unwrap();
+        assert!((mass.bbox.min.x - lo).abs() < 1e-6 && (mass.bbox.max.x - hi).abs() < 1e-6, "{name} {:?}", mass.bbox);
+        assert!((mass.volume - (hi - lo) * 40.0 * 2.5).abs() < 1e-6, "{name} {}", mass.volume);
+        assert!(body.validity().is_empty());
+        let pattern = run(&mut s, "sheet.flat_pattern", json!({"body":name}));
+        assert!((flat_area(&pattern) - (hi - lo) * 40.0).abs() < 1e-6);
+        run(&mut s, "sheet.export_dxf", json!({"body": name}));
+    }
+}
+
 /// A perpendicular split wastes no material. Keeping the negative side
 /// first must swap the sheets as well as the solids, even on replay.
 #[test]

@@ -18,6 +18,11 @@ pub(crate) struct Halves {
 /// Keep the ordinary solid split for tools which do not pass through every
 /// panel and for details whose placement would need to be partitioned.
 pub(crate) fn by_plane(sheet: &SurfaceSheet, source: &ModelBody, plane: &Plane) -> Result<Option<Halves>> {
+    // A Move cached by an older build can predate the placement of
+    // panel charts. Using those charts could put back the original stock.
+    if source.sketch_frames.is_none() && source.support_frame.is_some() {
+        return Err(DocError::Invalid("Recompute the earlier Move before splitting this sheet.".into()));
+    }
     if sheet.altered_by.is_some()
         || sheet.scaled.is_some()
         || !sheet.sheet.cuts.is_empty()
