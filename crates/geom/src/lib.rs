@@ -2,7 +2,7 @@
 //! triangle meshes with their measures (volume, area, centroid), and freeform surface maths
 //! (B-spline basis and NURBS surfaces in [`bspline`], spline spaces and the operators that make
 //! splines compatible in [`spline_space`], one-surface fills of closed loops in [`fill`],
-//! surfaces through curve networks in [`network`], T-splines in [`tspline`]). Units are millimetres.
+//! surfaces through curve networks in [`network`]). Units are millimetres.
 //!
 //! This crate has no knowledge of sketches, documents or a modelling backend; every other crate
 //! builds on it.
@@ -68,7 +68,6 @@ pub mod tess {
     }
 }
 pub mod title_block;
-pub mod tspline;
 
 pub use arcfit::Loop2ArcFit;
 pub use arcfit::MAX_FIT_PIECES;
