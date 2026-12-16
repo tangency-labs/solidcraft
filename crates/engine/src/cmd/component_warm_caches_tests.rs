@@ -74,7 +74,7 @@ fn cache_standing_of(path: &Path) -> Option<CacheStanding> {
 fn has_preview_of(path: &Path) -> bool {
     let bytes = std::fs::read(path).unwrap();
     let mut reader = DesignContainerReader::new(Cursor::new(bytes)).unwrap();
-    reader.preview().is_some()
+    reader.stored_preview().is_some()
 }
 
 fn save_box_part(path: &Path, height: u32, cached: bool) {
@@ -738,4 +738,81 @@ fn bench_warm_caches_three_level_assembly_reopen() {
     assert_eq!(sub_recomp_after, 0, "sub_asm_0.sc should adopt warmed model cache on reopen");
     assert!(std_after_ms < std_before_ms, "expected top_standard reopen speedup: before={std_before_ms:.1}ms after={std_after_ms:.1}ms");
     assert!(lite_after_ms < lite_before_ms, "expected top_lightweight reopen speedup: before={lite_before_ms:.1}ms after={lite_after_ms:.1}ms");
+}
+
+#[test]
+fn standing_of_rejects_manifest_missing_slices_and_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("missing_slices.sc");
+    let top = dir.path().join("top_missing_slices.sc");
+    save_box_part(&child, 14, true);
+
+    // Strip `"slices"` from `cache/model.json` while keeping `"evaluation"` current.
+    let raw = std::fs::read(&child).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&raw)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "cache/model.json" {
+                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                manifest.as_object_mut().unwrap().remove("slices");
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(&child, out.into_inner()).unwrap();
+
+    assert_eq!(cache_standing_of(&child), None, "BUG-25481-SLICES: cache/model.json missing slices must not report CacheStanding::Current");
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &child, "name": "MissingSlices"}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let res = run(&mut opened, "component.warm_caches", json!({"include_active": false}));
+    assert_eq!(res["cached_count"], 1, "{res}");
+    assert_eq!(res["already_current_count"], 0, "{res}");
+    assert_eq!(cache_standing_of(&child), Some(CacheStanding::Current));
+
+    let rebuilt = std::fs::read(&child).unwrap();
+    let manifest: Value = serde_json::from_slice(&read_zip_entry(&rebuilt, "cache/model.json")).unwrap();
+    assert!(manifest.get("slices").is_some(), "rebuilt manifest must restore slices: {manifest}");
+}
+
+#[test]
+fn preview_true_builds_missing_preview_on_already_current_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("no_preview.sc");
+    let top = dir.path().join("top_no_preview.sc");
+    save_box_part(&child, 16, false);
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &child, "name": "NoPreview"}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let no_prev = run(&mut opened, "component.warm_caches", json!({"include_active": false, "preview": false}));
+    assert_eq!(no_prev["cached_count"], 1, "{no_prev}");
+    assert_eq!(cache_standing_of(&child), Some(CacheStanding::Current));
+    assert!(!has_preview_of(&child), "preview: false should omit preview cache");
+
+    let with_prev = run(&mut opened, "component.warm_caches", json!({"include_active": false, "preview": true}));
+    assert_eq!(
+        with_prev["cached_count"], 1,
+        "BUG-25481-PREVIEW: preview=true must warm missing preview even when model cache is Current: {with_prev}"
+    );
+    assert!(has_preview_of(&child), "BUG-25481-PREVIEW: preview=true must write preview entries onto already-Current design");
 }

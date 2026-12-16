@@ -413,4 +413,91 @@ mod tests {
         h.app.warm_caches.cancel_all();
         assert!(h.app.warm_caches.idle());
     }
+
+    #[test]
+    fn completion_status_reports_skipped_or_warnings_as_incomplete() {
+        crate::i18n::install();
+        let skipped = Ok(json!({
+            "cached_count": 0,
+            "error_count": 0,
+            "skipped_count": 1,
+            "warnings": [],
+        }));
+        let msg = super::completion_status("en", &skipped);
+        assert!(
+            msg.contains("could not be updated") && !msg.contains("already up to date"),
+            "BUG-25481-STATUS: skipped warm must report incomplete status rather than all current: {msg}"
+        );
+
+        let warned = Ok(json!({
+            "cached_count": 2,
+            "error_count": 0,
+            "skipped_count": 0,
+            "warnings": ["stalled feature check"],
+        }));
+        let warned_msg = super::completion_status("en", &warned);
+        assert!(
+            warned_msg.contains("could not be updated"),
+            "BUG-25481-WARNINGS-STATUS: non-empty warnings must report incomplete status: {warned_msg}"
+        );
+    }
+
+    #[test]
+    fn manual_warm_refreshes_background_and_dirty_tab_disk_stamps() {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        let (part_a, part_b, top) = build_two_level_uncached_assembly(&h.dir);
+
+        // Open top quietly so silent warming does not run yet.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut open_top = crate::file_load::Request::new(&top.to_string_lossy(), crate::file_load::Kind::Open);
+        open_top.reply = Some(tx);
+        crate::file_load::begin_request(&mut h.app, open_top).unwrap();
+        wait_for_background_warm(&mut h);
+
+        // Open part_a (clean) and part_b (dirtied after open) as additional tabs, switching to part_b before landing.
+        let mut part_a_s = Session::default();
+        run(&mut part_a_s, "doc.open", json!({"path": &part_a}));
+        crate::documents::open_tab_behind(&mut h.app, part_a_s).unwrap();
+
+        let mut part_b_s = Session::default();
+        run(&mut part_b_s, "doc.open", json!({"path": &part_b}));
+        run(&mut part_b_s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        assert!(part_b_s.is_dirty());
+        crate::documents::open_tab_behind(&mut h.app, part_b_s).unwrap();
+
+        // Start manual WarmCaches on `top`, then switch active tab away to `part_b` before landing.
+        super::run_async(&mut h.app);
+        crate::documents::switch(&mut h.app, 1);
+        wait_for_background_warm(&mut h);
+
+        for open in crate::documents::open_sessions(&h.app) {
+            assert!(!open.disk_changed(), "BUG-25481-STAMPS: open session {:?} reported stale disk_changed after manual WarmCaches", open.path);
+        }
+    }
+
+    #[test]
+    fn warming_never_hides_a_version_saved_by_someone_else() {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        let (part_a, _part_b, top) = build_two_level_uncached_assembly(&h.dir);
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &part_a}));
+        let uid = opened.uid;
+        crate::documents::open_tab_behind(&mut h.app, opened).unwrap();
+
+        // Someone else saves the part: the tab now shows an older version.
+        let mut theirs = Session::default();
+        run(&mut theirs, "doc.open", json!({"path": &part_a}));
+        run(&mut theirs, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
+        run(&mut theirs, "file.save", json!({"cache": false}));
+        strip_all_caches(&part_a);
+
+        let req = crate::file_load::Request::new(&top.to_string_lossy(), crate::file_load::Kind::Open);
+        crate::file_load::begin_request(&mut h.app, req).unwrap();
+        wait_for_background_warm(&mut h);
+        assert_eq!(cache_standing_of(&part_a), Some(CacheStanding::Current));
+        let tab = crate::documents::open_sessions(&h.app).into_iter().find(|s| s.uid == uid).unwrap();
+        assert!(tab.disk_changed(), "BUG-25481-HIDDEN: the tab must still see that someone else saved its file");
+    }
 }

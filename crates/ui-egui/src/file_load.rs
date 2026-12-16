@@ -6054,4 +6054,70 @@ M30
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn replace_provisional_behind_starts_silent_warm_caches() {
+        crate::i18n::install();
+        let dir = std::env::temp_dir().join(format!("solidcraft-provisional-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_path = dir.join("child.sc");
+        let top_path = dir.join("top.sc");
+
+        let mut child = solidcraft_engine_app::session();
+        child.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        child.execute("file.save", &json!({"path": &child_path})).unwrap();
+
+        let mut top = solidcraft_engine_app::session();
+        top.execute("component.insert_design", &json!({"path": &child_path, "name": "Child"})).unwrap();
+        top.execute("file.save", &json!({"path": &top_path})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        // Not blank: the opened design gets a tab of its own.
+        app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let ctx = crate::fonts::test_context();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        app.file_load.running = Some(Running {
+            request: Request::new(&top_path.to_string_lossy(), Kind::Open),
+            base: app.session.doc.clone(),
+            base_revision: app.session.revision,
+            before: Vec::new(),
+            rx,
+            phase: Arc::new(AtomicU8::new(0)),
+            progress: Arc::new(Progress::default()),
+            preview_rx: None,
+            preview: None,
+            partial_rx: None,
+            built: None,
+            provisional: Provisional { rx: Some(stale_rx), tab: None },
+            staged: None,
+            ready: None,
+            sketch: None,
+        });
+
+        let mut opened = solidcraft_engine_app::session();
+        opened.execute("doc.open", &json!({"path": &top_path})).unwrap();
+        let mut provisional = opened.scratch();
+        provisional.path.clone_from(&opened.path);
+        provisional.provisional = true;
+        provisional.read_only = true;
+        stale_tx.send(provisional).unwrap();
+        tick(&mut app, &ctx);
+
+        // Switch away to the original tab before landing the full assembly.
+        let first = app.docs.active.saturating_sub(1);
+        crate::documents::switch(&mut app, first);
+        assert_eq!(app.docs.count(), 2);
+        assert!(!app.session.provisional, "the assembly is behind the tab shown");
+        tx.send(Ok(Made { session: opened, result: json!({"path": top_path}), thumbnail: false, configurations: None })).unwrap();
+        tick(&mut app, &ctx);
+
+        assert!(
+            !app.warm_caches.idle(),
+            "BUG-25481-PROVISIONAL-WARM: replace_provisional_behind must start background cache warming for linked assemblies"
+        );
+        app.warm_caches.cancel_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

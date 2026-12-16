@@ -272,6 +272,10 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
     fs::set_permissions(p, perms.clone())
 }
 
+/// One rename over an existing file at a time in this process: the last look of
+/// [`rewrite_design_if`] and its rename are one step for the app's own saves.
+static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Retrying only the already-synced atomic rename avoids rewriting a large image
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
@@ -279,8 +283,11 @@ fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
-    rename_with_retry(|| fs::rename(source, destination), windows && !read_only, std::thread::sleep)
-        .map_err(|error| explain_refusal(error, windows, read_only))
+    let replace = || {
+        let _one = REPLACING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs::rename(source, destination)
+    };
+    rename_with_retry(replace, windows && !read_only, std::thread::sleep).map_err(|error| explain_refusal(error, windows, read_only))
 }
 
 /// The waits between attempts at a rename Windows refuses: doubling from 1 ms, then 250 ms at a
@@ -595,6 +602,45 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<
 pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
     write_atomic_with(path, bytes, true, |file| stamp = FileStamp::from_file(file))?;
+    Ok(stamp.map(|s| s.with_bytes(bytes)))
+}
+
+/// Replace the existing design at `path` with `bytes` only while `still` agrees. It is asked once
+/// the new content is flushed beside the file, and again before every rename attempt under
+/// [`REPLACING`]: an error leaves the original file untouched. No backup. Never written in place:
+/// a document portal's file is refused.
+pub fn rewrite_design_if(path: &Path, bytes: &[u8], still: impl Fn() -> std::io::Result<()>) -> std::io::Result<Option<FileStamp>> {
+    if cfg!(target_arch = "wasm32") {
+        still()?;
+        crate::vfs::write(&path.to_string_lossy(), bytes)?;
+        return Ok(None);
+    }
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
+    let target = atomic_write_path(path)?;
+    if is_document_portal(&target) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "a document portal file can't be replaced in one step"));
+    }
+    let permissions = Some(fs::metadata(&target)?.permissions());
+    let read_only = permissions.as_ref().is_some_and(fs::Permissions::readonly);
+    let tmp = temp_beside(&target, "new");
+    let mut stamp = None;
+    let windows = cfg!(windows);
+    let written = write_synced(&tmp, bytes, true, permissions.as_ref())
+        .map(|file| stamp = FileStamp::from_file(&file))
+        .and_then(|()| keep_permissions(&permissions, &tmp))
+        .and_then(|()| {
+            let replace = || {
+                let _one = REPLACING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                still()?;
+                fs::rename(&tmp, &target)
+            };
+            rename_with_retry(replace, windows && !read_only, std::thread::sleep).map_err(|error| explain_refusal(error, windows, read_only))
+        });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(explain_denied(e, path));
+    }
+    sync_dir(&target);
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
@@ -2473,5 +2519,18 @@ mod rename_retry_tests {
         assert!(rw.join("out.sc").is_file() && app_own.join("autosave.sc").is_file());
         fs::remove_dir_all(d).unwrap();
         fs::remove_dir_all(app_own).unwrap();
+    }
+
+    #[test]
+    fn a_design_rewrite_refused_at_the_last_moment_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.sc");
+        fs::write(&path, b"theirs").unwrap();
+        let refused = rewrite_design_if(&path, b"ours", || Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "changed")));
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+        fs::remove_file(&path).unwrap();
+        assert!(rewrite_design_if(&path, b"ours", || Ok(())).is_err() && !path.exists(), "a file that is gone is not made again");
     }
 }

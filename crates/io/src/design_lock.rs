@@ -74,8 +74,48 @@ pub fn stamp(path: &str) -> Option<FileStamp> {
 }
 
 /// The file at `path` is not the one stamped `known`: something else wrote it since. A file that
-/// is gone counts as unchanged (saving puts it back and replaces nobody's work).
+/// is gone counts as unchanged (saving puts it back and replaces nobody's work). A file rewritten
+/// in place by this process only to add its own caches keeps the content it replaced known, so an
+/// open tab still holding those replaced bytes stays in sync while a tab holding an older version
+/// is still warned.
 pub fn changed_since(path: &str, known: &FileStamp) -> bool {
+    differs(path, known) && after_cache_rewrites(known).is_none_or(|after| differs(path, &after))
+}
+
+/// This process's own rewrites of a design's caches: the digest of the bytes replaced, and the
+/// stamp of the file written. A design that holds the replaced bytes is still the one on disk.
+static CACHE_REWRITES: std::sync::Mutex<Vec<([u8; 32], FileStamp)>> = std::sync::Mutex::new(Vec::new());
+
+const MAX_CACHE_REWRITES: usize = 4096;
+
+/// A cache-only rewrite replaced the file holding `before` with the one stamped `after`.
+pub fn note_cache_rewrite(before: &[u8], after: FileStamp) {
+    let before = solidcraft_format::container::sha256(before);
+    if after.sha256 == Some(before) {
+        return;
+    }
+    let mut rewrites = CACHE_REWRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rewrites.retain(|(from, _)| *from != before);
+    if rewrites.len() >= MAX_CACHE_REWRITES {
+        rewrites.remove(0);
+    }
+    rewrites.push((before, after));
+}
+
+/// The stamp of the file after this process's cache rewrites of the one stamped `known`.
+fn after_cache_rewrites(known: &FileStamp) -> Option<FileStamp> {
+    let rewrites = CACHE_REWRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut found = None;
+    let mut at = known.sha256;
+    for _ in 0..rewrites.len() {
+        let Some((_, after)) = rewrites.iter().find(|(from, _)| Some(*from) == at) else { break };
+        found = Some(*after);
+        at = after.sha256;
+    }
+    found
+}
+
+fn differs(path: &str, known: &FileStamp) -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }
