@@ -8205,8 +8205,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         .curves
         .iter()
         .filter_map(|c| match &c.kind {
-            solidcraft_sketch::CurveKind::Circle { c, .. }
-            | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
+            solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
             _ => None,
         })
         .collect();

@@ -11859,8 +11859,8 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
 
 #[test]
 fn elliptical_arc_reference_points_are_not_automatic_hole_sites() {
-    use solidcraft_sketch::CurveKind;
     use cad_values::Vec2;
+    use solidcraft_sketch::CurveKind;
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let sid = s.active_sketch.unwrap();

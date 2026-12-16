@@ -4341,7 +4341,13 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
                 let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
                 projection_links(
                     solidcraft_kernel::projection::project_control(
-                        from, to, &pts, usize::from(degree), metadata, edge_on, solidcraft_sketch::MAX_COORD,
+                        from,
+                        to,
+                        &pts,
+                        usize::from(degree),
+                        metadata,
+                        edge_on,
+                        solidcraft_sketch::MAX_COORD,
                     )
                     .map_err(|e| DocError::Invalid(e.to_string()))?,
                 )?

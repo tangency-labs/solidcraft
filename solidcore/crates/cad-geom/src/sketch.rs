@@ -987,7 +987,8 @@ pub fn ellipse_directions(c: Vec2, m: Vec2, r: f64, p: Vec2) -> Option<(Vec2, Ve
         return None;
     }
     // Removing the tangential acceleration and dividing by speed squared gives dT/ds.
-    let curvature = (second - first * ((second.x * first.x + second.y * first.y) / speed2)) / speed2;
+    let curvature =
+        (second - first * ((second.x * first.x + second.y * first.y) / speed2)) / speed2;
     let tangent = first / crate::det::sqrt(speed2);
     (tangent.is_finite() && curvature.is_finite()).then_some((tangent, curvature))
 }
@@ -1383,7 +1384,13 @@ mod tests {
         // At the major endpoint x=A, curvature is A/B² towards the centre.
         // A=15 gives 0.15 for B=10 and 0.6 for B=5; both tangents are +Y.
         for (minor, expected) in [(10.0, 0.15), (5.0, 0.6)] {
-            let (t, k) = ellipse_directions(Vec2::ZERO, Vec2::new(15.0, 0.0), minor, Vec2::new(15.0, 0.0)).unwrap();
+            let (t, k) = ellipse_directions(
+                Vec2::ZERO,
+                Vec2::new(15.0, 0.0),
+                minor,
+                Vec2::new(15.0, 0.0),
+            )
+            .unwrap();
             assert!((t.x).abs() < 1e-12 && (t.y - 1.0).abs() < 1e-12);
             assert!((k.x + expected).abs() < 1e-12 && k.y.abs() < 1e-12);
         }
