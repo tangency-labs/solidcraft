@@ -1356,3 +1356,38 @@ fn a_note_is_checked_where_its_alignment_puts_it() {
     let reply = checked(&mut s, json!({}));
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
 }
+
+/// A check made on a copy beside the window hands back what it drew: the next one draws nothing,
+/// a changed view is the only one drawn again, and a new dimension draws none. The counts are of
+/// views drawn on this thread; the copy's answer is the session's own.
+#[test]
+fn a_check_on_a_copy_draws_only_the_views_that_changed() {
+    use crate::drawing_scene::built_views;
+    let (mut s, _) = plate();
+    let (sheet, front) = drawn(&mut s);
+    // A second view of its own, so rescaling the first leaves it as it was.
+    run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [300, 200]}));
+    s.drawing_scenes = Default::default();
+    // The check the window makes: on a copy, whose drawn views the session then keeps.
+    let beside = |s: &mut Session| {
+        let mut copy = s.scratch_as_shown();
+        built_views::take();
+        let reply = checked(&mut copy, json!({}));
+        let drawn = built_views::take();
+        s.take_drawing_read(copy);
+        (reply, drawn)
+    };
+    let (first, drawn_first) = beside(&mut s);
+    assert_eq!(drawn_first, 2, "{first}");
+    let (again, drawn_again) = beside(&mut s);
+    assert_eq!((drawn_again, &again), (0, &first), "an unchanged drawing draws nothing");
+    built_views::take();
+    assert_eq!(checked(&mut s, json!({})), first);
+    assert_eq!(built_views::take(), 0, "nor does the session's own check");
+
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:2"}}));
+    assert_eq!(beside(&mut s).1, 1, "only the view rescaled");
+
+    length(&mut s, front, [50.0, 0.0, 0.0]);
+    assert_eq!(beside(&mut s).1, 0, "a dimension draws no view");
+}
