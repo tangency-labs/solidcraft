@@ -138,6 +138,8 @@ pub fn extract_cells(
             key_of,
         )
     })?;
+    // Deletion changes the radial uses and face adjacency queried below.
+    scratch.refresh_cached_topology();
     if retained.iter().any(|&face| scratch.face(face).is_err()) {
         return Ok(None);
     }
@@ -246,7 +248,13 @@ pub fn certify_patches(
         let mut basis = Surface::from(spline.into_owned());
         // Knot insertion preserves the parameter map. Trimming an analytic
         // extrusion directly may reparameterise it and invalidate both preimages.
-        basis.trim_with_domain(kernel, &mut domain)?;
+        basis.trim_with_domain_with(
+            kernel,
+            &mut domain,
+            crate::nurbs::b_spline_surface_n_lib::p2::TrimOptions {
+                snap_roundoff_to_knots: true,
+            },
+        )?;
         let support = basis
             .create_offset_surface(kernel, offset.offset_distance(), budget)?
             .ok_or_else(unsupported)?;
