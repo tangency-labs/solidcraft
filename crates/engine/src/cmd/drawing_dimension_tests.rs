@@ -6309,8 +6309,12 @@ fn the_drawings_dimension_spacing_places_new_dimensions_and_keeps_placed_ones() 
     run(&mut s, "edit.redo", json!({}));
     let second = add(&mut s, view, json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}}));
     assert_eq!(second["record"]["offset_mm"], json!(14.0), "above the top edge: {second}");
-    let offsets: Vec<f64> = s.drawing("test").unwrap().dimensions.iter().map(|d| d.offset_mm).collect();
-    assert_eq!(offsets, [-10.0, 14.0], "the first keeps its offset");
+    // Each read by its own id: the drawing's list isn't kept in the order the dimensions were added.
+    let offset = |added: &Value| {
+        let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+        s.drawing("test").unwrap().dimension(id).unwrap().offset_mm
+    };
+    assert_eq!([offset(&first), offset(&second)], [-10.0, 14.0], "the first keeps its offset");
 
     for params in [json!({"offset_mm": 0}), json!({"offset_mm": -1}), json!({"offset_mm": 1e9}), json!({"offset_mm": "wide"}), json!({"gap_mm": 1})] {
         let unchanged = saved(&s);
