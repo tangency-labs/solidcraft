@@ -57,6 +57,11 @@ fn extrude_on_other_planes_and_offsets() {
 fn a_profile_twice_the_tolerance_across_has_area() {
     let tol = solidcore_ops::sweep::zone_tolerance().unwrap();
     assert!(crate::build::region_ok(&rect(2.0 * tol, 2.0 * tol)).is_ok());
+    // Half the tolerance across, clear of the bound: no area.
+    let half = crate::build::region_ok(&rect(0.5 * tol, 0.5 * tol));
+    assert!(matches!(&half, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{half:?}");
+    // Exactly the tolerance across, with a corner at the origin: its area rounds to the
+    // tolerance's square, which is refused (`<=`).
     let at = crate::build::region_ok(&rect(tol, tol));
     assert!(matches!(&at, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{at:?}");
 }
