@@ -2821,6 +2821,48 @@ fn a_loft_of_two_squares_has_planar_sides() {
     assert!(rel(b.volume(1e-8).unwrap(), 7000.0 / 3.0) < 1e-9);
 }
 
+/// Two equal 20 x 10 rectangles on planes 45 degrees apart that share one long side on the
+/// planes' common line (the x axis) loft to a wedge (T-156): the shared side is no side (the caps
+/// meet along it), the short sides are triangles from the shared corners, the far side a
+/// rectangle. Each section across x is the triangle (0, 0), (10, 0), 10 (cos 45, sin 45), so
+/// V = 20 * 1/2 * 10 * 10 * sin 45. It failed with a bare status 1001: the shared side's two
+/// lines are one, the planar sides were not taken, and the skin could not make a face of it.
+#[test]
+fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedge() {
+    rig_fixes();
+    let (c, s) = (det::cos(PI / 4.0), det::sin(PI / 4.0));
+    let bottom = polygon(&[
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]);
+    let top = polygon(&[
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 10.0 * c, 10.0 * s],
+        [0.0, 10.0 * c, 10.0 * s],
+    ]);
+    for degree in [1, 3] {
+        let b = loft(&[bottom.clone(), top.clone()], degree, true).unwrap();
+        assert_eq!(faces(&b), 5, "two caps, two triangles, one rectangle");
+        let (record, _) = b.to_record().unwrap();
+        assert!(
+            record.faces.iter().all(|f| matches!(
+                f.surface,
+                solidcore_record::brep::Surface::Plane { .. }
+                    | solidcore_record::brep::Surface::PlaneThrough { .. }
+            )),
+            "every face a plane"
+        );
+        let want = 20.0 * 0.5 * 10.0 * 10.0 * s;
+        assert!(rel(b.volume(1e-8).unwrap(), want) < 1e-9, "degree {degree}");
+        // and its area: the two caps, the far side 20 x 2 * 10 sin 22.5, the two triangles
+        let area = 2.0 * 200.0 + 20.0 * 2.0 * 10.0 * det::sin(PI / 8.0) + 2.0 * 0.5 * 100.0 * s;
+        assert!(rel(b.area(1e-9).unwrap(), area) < 1e-9, "degree {degree}");
+    }
+}
+
 /// The flanged sections of #11759, on the planes x = `X`, half as wide as `W` and 4.8 high: a
 /// line along the bottom and up the right, a quadratic Bézier over the top through (0, 3.4),
 /// and a line down the left. The skin's chord-length parameters across them follow the jump
