@@ -8,10 +8,15 @@
 //! large, names no valid plugin id or holds more than an installation can approve is ignored: the
 //! plugin then runs with nothing granted.
 
-use super::{COMMAND_GROUPS, Grants, MAX_MEMORY_MIB, valid_id};
+use super::{COMMAND_GROUPS, Grants, MAX_APPROVED_FUEL, MAX_MEMORY_MIB, valid_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+#[cfg(test)]
+#[path = "grant_store_perf_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod perf_tests;
 
 /// The store's folder name inside the plugins folder. Hidden: plugin discovery skips it.
 pub const FOLDER: &str = ".grants";
@@ -28,12 +33,14 @@ pub fn folder(plugins: &Path) -> PathBuf {
 }
 
 /// Whether `grants` is a record an installation could have made: known command groups, memory
-/// within the Wasm32 limit and at most 32 distinct, usable absolute folders.
+/// within the Wasm32 limit, fuel within the approval ceiling and at most 32 distinct, usable
+/// absolute folders.
 pub fn valid_record(grants: &Grants) -> bool {
     let mut names = BTreeSet::new();
     grants.package_hash.as_deref().is_none_or(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         && grants.command_groups.len() <= COMMAND_GROUPS.len()
         && grants.command_groups.iter().all(|group| COMMAND_GROUPS.contains(&group.as_str()))
+        && grants.fuel.is_none_or(|fuel| (1..=MAX_APPROVED_FUEL).contains(&fuel))
         && grants.memory_mib.is_none_or(|memory| (1..=MAX_MEMORY_MIB).contains(&memory))
         && grants.folders.len() <= 32
         && grants.folders.iter().all(|grant| {
@@ -200,6 +207,15 @@ impl Synced {
     /// Write what changed in `working` since the last look: a changed record, or the deletion
     /// of one that is gone. The next [`Self::refresh`] reads the store again.
     pub fn persist(&mut self, plugins: &Path, working: &BTreeMap<String, Grants>) -> Result<(), String> {
+        // The app calls this every frame, and on most frames nothing changed. Equal maps hold the
+        // same ids in the same order with equal grants (`BTreeMap`'s `==`), so the loop below
+        // would find `now == seen` for every id, by the same `Grants` comparison, and write,
+        // delete and change nothing: `Ok(())`, without the copy of every id it starts with.
+        if working == &self.grants {
+            return Ok(());
+        }
+        #[cfg(test)]
+        perf_tests::count(working.len() + self.grants.len());
         let ids: Vec<String> = working.keys().chain(self.grants.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect();
         let mut failed = None;
         for id in ids {

@@ -17,9 +17,10 @@ fn main() {
         eprintln!("cannot read {file}");
         std::process::exit(2);
     };
-    let Some(body) = step_export::import(&bytes, &step_export::Limits::default())
-        .ok()
-        .and_then(|m| m.bodies.into_iter().nth(index))
+    let Some(body) =
+        solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default())
+            .ok()
+            .and_then(|m| m.bodies.into_iter().nth(index))
     else {
         eprintln!("no body {index}");
         std::process::exit(2);

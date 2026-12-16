@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, Mat, ModelState};
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
 use crate::{Result, Session};
@@ -61,13 +61,18 @@ impl Envelopes {
             let mut world_box = None;
             for (name, _) in candidates {
                 let bounds = *world_box.get_or_insert_with(|| b.body.exact_bounds().ok());
-                if boxes.get(name.as_str()).zip(bounds).is_some_and(|((env, into), bb)| inside(bb, env, into, b.body.record().tolerance)) {
+                if boxes.get(name.as_str()).zip(bounds).is_some_and(|((env, into), bb)| inside(bb, env, into, b.body.tolerance())) {
                     holder.insert(b.name.clone(), name.clone());
                     break;
                 }
             }
         }
         Self { paths: envelopes.into_iter().collect(), body_paths, holder }
+    }
+
+    /// Whether no component envelopes exist in the world state.
+    pub(super) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
     }
 
     /// Whether `name` is an envelope.

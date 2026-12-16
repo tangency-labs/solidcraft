@@ -22,19 +22,20 @@
 //! The rules, beside the record's: its sheet or view is one of the drawing's; an edge or a corner
 //! keeps a dimension's reference rules; branches only on a note on a view, and at most
 //! [`MAX_LEADERS`] leaders in all ([`leaders_refused`]); its place is on paper
-//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`]; at most [`MAX_NOTES`] notes, listed by
-//! id.
+//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`], and the width it wraps to
+//! [`WRAP_MM`]; at most [`MAX_NOTES`] notes, listed by id.
 
 use std::ops::RangeInclusive;
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
+use super::hardware_callout::{self, HardwareRef};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -44,6 +45,9 @@ pub const MAX_NOTES: usize = 10_000;
 pub const MAX_LEADERS: usize = 16;
 /// The text heights a note may set, in millimetres of paper.
 pub const CAP_MM: RangeInclusive<f64> = 0.5..=100.0;
+/// The widths a note's lines may wrap to, in millimetres of paper: from a word's width up to the
+/// largest paper.
+pub const WRAP_MM: RangeInclusive<f64> = 1.0..=MAX_SIDE_MM;
 
 /// What a note belongs to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,11 +57,14 @@ pub enum Anchor {
     Sheet(#[serde(with = "crate::ids")] u64),
     /// A view, by its id.
     View(#[serde(with = "crate::ids")] u64),
-    /// An edge of a view's model: its leader ends on the edge's middle.
+    /// An edge of a view's model: its leader ends `along` it, as a part of its length from its start
+    /// (#22195), else on its middle.
     Edge {
         #[serde(with = "crate::ids")]
         view: u64,
         edge: ModelEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<f64>,
     },
     /// A corner or a centre of a view's model: its leader ends there.
     Corner {
@@ -76,18 +83,34 @@ impl Anchor {
         }
     }
 
-    /// The model reference its leader points at, if it points at one.
-    pub fn reference(&self) -> Option<Reference<'_>> {
+    /// The model references its leader points at (empty for a sheet or view anchor; one for an
+    /// edge or body corner/centre; two for a line intersection).
+    pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            Anchor::Sheet(_) | Anchor::View(_) => None,
-            Anchor::Edge { edge, .. } => Some(Reference::Edge(edge)),
-            Anchor::Corner { point, .. } => Some(Reference::Point(point)),
+            Anchor::Sheet(_) | Anchor::View(_) => Vec::new(),
+            Anchor::Edge { edge, .. } => vec![Reference::Edge(edge)],
+            Anchor::Corner { point, .. } => point.references(),
         }
     }
 
-    /// The occurrence path of the model reference its leader points at, if it points at one.
-    pub fn path(&self) -> Option<&[u64]> {
-        self.reference().map(Reference::path)
+    /// Whether its leader points at the model (an edge or a corner).
+    pub fn on_model(&self) -> bool {
+        matches!(self, Anchor::Edge { .. } | Anchor::Corner { .. })
+    }
+
+    /// Whether it is on sheet `sheet` or in one of `views` (listed by id): it goes with them.
+    pub fn within(&self, sheet: Option<u64>, views: &[u64]) -> bool {
+        sheet.is_some_and(|sheet| *self == Anchor::Sheet(sheet)) || self.view().is_some_and(|v| views.binary_search(&v).is_ok())
+    }
+
+    /// Where its leader stands with the model now: a sheet or a view alone reads no model
+    /// ([`End::NONE`]). A note's and anything else placed as one is.
+    pub(super) fn end(&self, lookup: &mut Lookup<'_>, basis: Option<&Plane>) -> End {
+        match self {
+            Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
+            Anchor::Edge { edge, along, .. } => End::edge(lookup, edge, *along),
+            Anchor::Corner { point, .. } => End::corner(lookup, point, basis),
+        }
     }
 
     /// The same anchor on view `view`, when it is on one.
@@ -111,11 +134,12 @@ pub enum Branch {
 }
 
 impl Branch {
-    /// The occurrence path of the model reference it points at.
-    pub fn path(&self) -> &[u64] {
+    /// The model references it points at (one for an edge or body corner; two for a line
+    /// intersection).
+    pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            Branch::Edge(edge) => &edge.path,
-            Branch::Corner(point) => &point.path,
+            Branch::Edge(edge) => vec![Reference::Edge(edge)],
+            Branch::Corner(point) => point.references(),
         }
     }
 }
@@ -146,6 +170,12 @@ pub struct Note {
     /// The height of its capitals on paper, when it sets its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_mm: Option<f64>,
+    /// The width its lines wrap to on paper, in millimetres, when it sets one (#25829): a line longer
+    /// than that breaks between words, a word wider than it stands on a line of its own, and the
+    /// note's own line breaks stay. None, as every note was before wrapping: each line is as long as
+    /// its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place, and how each line stands in the block: left starts at the
     /// place, centre centres on it, right ends at it, each line of several the same way (#20122). None
     /// is the layout every note had before alignments: the block centred on the place, its lines
@@ -156,18 +186,21 @@ pub struct Note {
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
+    /// The press-in hardware hole it reads (#20112): its text is then the hardware record's now
+    /// ([`super::hardware_callout`]), and `content` is the text it last had, kept for when the hole is lost.
+    /// A flat pattern view's leader ends on that hole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareRef>,
+    /// Part of its sheet's format, as an imported template brings its text (#3875): only on a sheet,
+    /// read-only to the note commands, and replaced when a template is applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
 }
 
 impl Note {
     /// The model references its leaders point at: the anchor's, then each branch's.
     pub fn references(&self) -> impl Iterator<Item = Reference<'_>> {
-        fn branch(branch: &Branch) -> Reference<'_> {
-            match branch {
-                Branch::Edge(edge) => Reference::Edge(edge),
-                Branch::Corner(point) => Reference::Point(point),
-            }
-        }
-        self.anchor.reference().into_iter().chain(self.branches.iter().map(branch))
+        self.anchor.references().into_iter().chain(self.branches.iter().flat_map(Branch::references))
     }
 
     /// The occurrence paths of the model references its leaders point at ([`Note::references`]).
@@ -203,21 +236,34 @@ impl Drawing {
         self.sheets.iter().position(|one| one.id == sheet)
     }
 
-    fn check_note(&self, n: &Note) -> Result<()> {
-        match &n.anchor {
+    /// An anchor's rules, for a note and for anything else placed as one is: its sheet or view is
+    /// one of the drawing's, and an edge or a corner keeps a dimension's reference rules.
+    pub(super) fn check_anchor(&self, anchor: &Anchor) -> Result<()> {
+        match anchor {
             Anchor::Sheet(sheet) => {
                 require(self.sheets.iter().any(|s| s.id == *sheet), || {
                     format!("it is on sheet {}, which the drawing doesn't have", ids::encode(*sheet))
                 })?;
             }
             Anchor::View(_) => {}
-            Anchor::Edge { edge, .. } => check_edge(edge)?,
+            Anchor::Edge { edge, along, .. } => {
+                check_edge(edge)?;
+                require(along.is_none_or(|t| (0.0..=1.0).contains(&t)), || {
+                    "where its leader ends along its edge is a part of it from 0 to 1".into()
+                })?;
+            }
             Anchor::Corner { point, .. } => check_point(point)?,
         }
-        if let Some(view) = n.anchor.view() {
-            require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view)))?;
+        match anchor.view() {
+            Some(view) => require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view))),
+            None => Ok(()),
         }
-        if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), n.paths().count()) {
+    }
+
+    fn check_note(&self, n: &Note) -> Result<()> {
+        self.check_anchor(&n.anchor)?;
+        let leaders = usize::from(n.anchor.on_model()) + n.branches.len();
+        if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), leaders) {
             return Err(DocError::Invalid(why));
         }
         for branch in &n.branches {
@@ -226,17 +272,25 @@ impl Drawing {
                 Branch::Corner(point) => check_point(point)?,
             }
         }
+        if let Some(hole) = &n.hardware {
+            hole.validate()?;
+            require(n.anchor.view().is_some(), || "a hardware callout is on a view".into())?;
+        }
         require(!n.content.0.is_empty(), || "it has some text".into())?;
+        require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
-        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))
+        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
+        require(n.wrap_mm.is_none_or(|width| WRAP_MM.contains(&width)), || {
+            format!("the width it wraps to is {} to {} mm", WRAP_MM.start(), WRAP_MM.end())
+        })
     }
 }
 
-/// Where one leader of a note stands with the model now.
+/// Where one leader of a note, or of anything placed as one is, stands with the model now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct End {
     pub status: Status,
@@ -250,14 +304,14 @@ impl End {
     /// The leader of no model reference: a note on a sheet or a view alone.
     const NONE: End = End { status: Status::Ok, point: None, exact: true };
 
-    fn edge(lookup: &mut Lookup<'_>, edge: &ModelEdge) -> End {
-        let (status, point, exact) = lookup.middle(edge);
+    fn edge(lookup: &mut Lookup<'_>, edge: &ModelEdge, along: Option<f64>) -> End {
+        let (status, point, exact) = lookup.along(edge, along);
         End { status, point, exact }
     }
 
-    fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint) -> End {
-        match lookup.corner(point) {
-            Ok((at, exact)) => End { status: Status::Ok, point: Some(at), exact },
+    fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint, basis: Option<&Plane>) -> End {
+        match lookup.point(point, basis) {
+            Ok(resolved) => End { status: Status::Ok, point: Some(resolved.at), exact: resolved.exact },
             Err(status) => End { status, point: None, exact: false },
         }
     }
@@ -279,19 +333,24 @@ impl Document {
     /// doesn't have.
     pub fn resolve_notes(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
+        let state = model.state();
         wanted
             .iter()
             .map(|id| {
                 let n = drawing.notes.by_id(*id).ok_or_else(|| DocError::Unknown(format!("note {}", ids::encode(*id))))?;
-                let anchor = match &n.anchor {
-                    Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
-                    Anchor::Edge { edge, .. } => End::edge(&mut lookup, edge),
-                    Anchor::Corner { point, .. } => End::corner(&mut lookup, point),
-                };
+                let basis = n.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
+                let anchor = n.anchor.end(&mut lookup, basis.as_ref());
                 let mut branch = |branch: &Branch| match branch {
-                    Branch::Edge(edge) => End::edge(&mut lookup, edge),
-                    Branch::Corner(point) => End::corner(&mut lookup, point),
+                    Branch::Edge(edge) => End::edge(&mut lookup, edge, None),
+                    Branch::Corner(point) => End::corner(&mut lookup, point, basis.as_ref()),
                 };
+                let mut anchor = anchor;
+                if let Some(hole) = &n.hardware
+                    && let Err(why) = hardware_callout::read(&state.surface_sheets, hole)
+                {
+                    anchor.status = Status::lost(why);
+                    anchor.point = None;
+                }
                 Ok(Resolved { anchor, branches: n.branches.iter().map(&mut branch).collect() })
             })
             .collect()

@@ -31,6 +31,7 @@ use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::global_solver::SolverOperation;
 use solidcore::kernel::UpstreamFixes;
+use solidcore::math::det;
 use solidcore::math::{Point2, Point3, Vec3, BIG_DOUBLE};
 use solidcore::primitive::api_curves as curves;
 use solidcore::primitive::api_primitives::create_box;
@@ -113,9 +114,9 @@ fn round(k: &mut Kernel, b: &mut Brep, points: &[[f64; 3]], r: f64) {
 
 /// The peg rounded in turn; returns how far the B-spline round's trim along the joint
 /// section lies off that section's exact circle, and whether `check_brep` passes.
-fn rounds_in_turn(fixes: &UpstreamFixes) -> (f64, bool) {
+fn rounds_in_turn(fixes: UpstreamFixes) -> (f64, bool) {
     let mut k = Kernel {
-        fixes: *fixes,
+        fixes,
         ..Kernel::default()
     };
     let k = &mut k;
@@ -175,7 +176,7 @@ fn rounds_in_turn(fixes: &UpstreamFixes) -> (f64, bool) {
 
 #[test]
 fn the_round_ends_on_the_exact_section_it_joins() {
-    let (off, ok) = rounds_in_turn(&UpstreamFixes::all());
+    let (off, ok) = rounds_in_turn(UpstreamFixes::all());
     assert!(off < 1e-9, "off the exact section by {off:e}");
     assert!(ok, "check_brep");
 }
@@ -245,7 +246,7 @@ fn variable_round_end_sections_off_their_circles(k: &mut Kernel) -> f64 {
             for q in &points {
                 let h = (*q - centre).dot(n);
                 let rho = (*q - centre - n * h).length();
-                off = off.max(h.hypot(rho - radius));
+                off = off.max(det::hypot(h, rho - radius));
             }
         }
     }

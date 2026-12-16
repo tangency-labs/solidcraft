@@ -2,6 +2,13 @@
   "order": 100,
   "provenance": "Original SolidCraft theme",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#4dff79",
     "accent_soft": "#123c20",
@@ -23,6 +30,9 @@
     "axis_x": "#c1f3ba",
     "axis_y": "#4dff79",
     "axis_z": "#599b70",
+    "principal_axis_1": "#a8ffcf",
+    "principal_axis_2": "#33cc66",
+    "principal_axis_3": "#7dffa0",
     "bend_down": "#32ba50",
     "bend_up": "#39d45c",
     "body": "#0b3818",
@@ -77,6 +87,8 @@
     "hover": "#123c20",
     "hover_edge": "#4dff79",
     "hover_edge_halo": "#021007",
+    "hover_edge_lit": "#d8ffdf",
+    "hover_feature_edge": "#39d45c",
     "hover_profile": "#4dff7926",
     "hover_profile_edge": "#4dff79",
     "icon": "#8def9f",
@@ -163,6 +175,7 @@
     "sheet_soft": "#132a1a",
     "sketch": "#4dff79",
     "sketch_accent": "#94d7a4",
+    "sketch_group": "#207633",
     "sketch_centerline": "#32ba50",
     "sketch_construction": "#2fad4a",
     "sketch_fixed": "#8def9f",

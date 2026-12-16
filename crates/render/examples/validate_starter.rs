@@ -2,11 +2,16 @@
 //! Reads one bounded resource at a time and never changes a document or source asset.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo)]
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
+// A developer tool run by hand, not a process another program starts (see print_stderr in Cargo.toml).
+#![allow(clippy::print_stderr)]
 
+use cad_values::Vec3;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_render::{
     lighting::{DecodedHdr, HdrDecodeTask, HdrSource, HdrTaskPoll},
@@ -506,7 +511,7 @@ mod tests {
         for path in ["", "/tmp/x", "../x", "a/../x", "a//x", "a/./x", "C:/x", "C:x", "a\\x", "a/x:stream", "a/", "x\0y"] {
             assert!(relative_path(path).is_err(), "{path:?}");
         }
-        assert!(relative_path("assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
+        assert!(relative_path("crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
     }
     #[test]
     fn receipts_reject_corruption_wrong_size_and_malformed_hashes() -> Result<()> {
@@ -542,7 +547,7 @@ mod tests {
     }
     #[test]
     fn texture_and_normalization_cancellation_keep_source_reusable() -> Result<()> {
-        let bytes = read_bounded(&root()?, &format!("{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
+        let bytes = read_bounded(&root()?, &format!("crates/render/inputs/{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
         let strict = TextureSource::new(bytes.clone(), MapRole::BaseColor)?;
         assert!(strict.decode(|| true).is_err());
         assert_eq!(strict.decode(|| false)?.info().width, 512);

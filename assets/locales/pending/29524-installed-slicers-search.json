@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.slicers_found": "Slicers found: {slicers}"
+  },
+  "ar": {
+    "ui.slicers_found": "برامج التقطيع التي عُثر عليها: {slicers}"
+  },
+  "de": {
+    "ui.slicers_found": "Gefundene Slicer: {slicers}"
+  },
+  "he": {
+    "ui.slicers_found": "סלייסרים שנמצאו: {slicers}"
+  },
+  "ja": {
+    "ui.slicers_found": "見つかったスライサー: {slicers}"
+  },
+  "ko": {
+    "ui.slicers_found": "찾은 슬라이서: {slicers}"
+  },
+  "vi": {
+    "ui.slicers_found": "Đã tìm thấy phần mềm cắt lớp: {slicers}"
+  },
+  "zh": {
+    "ui.slicers_found": "找到的切片软件：{slicers}"
+  }
+}

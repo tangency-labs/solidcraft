@@ -16,6 +16,7 @@
 //! Either says "assembly" when the file brought more than one body or a component tree. The
 //! context menu's "Turn Up Axis" fixes it any time.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -94,7 +95,7 @@ fn remember(app: &mut SolveApp, answer: Answer) {
 }
 
 /// How long the note stays up when nobody is pointing at it, in seconds.
-pub const NOTE_SECONDS: f64 = 10.0;
+pub use crate::ui_kit::present::notices::STAND_UP_SECONDS as NOTE_SECONDS;
 
 // Which way a just-opened file seems to stand (`upright`). A part rests on its flat faces: the
 // planar area facing down Z (a Z-up file's base) is weighed against the larger of the planar
@@ -127,7 +128,7 @@ pub enum Upright {
 /// The flat area of `mesh` facing down Z, facing down Y and facing up Y, looking at no more than
 /// `budget` triangles.
 pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 3] {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     struct Face {
         first: Vec3,
         area: f64,
@@ -138,7 +139,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         return [0.0; 3];
     }
     let stride = count.div_ceil(budget).max(1);
-    let planar = PLANAR_DEGREES.to_radians().cos();
+    let planar = PLANAR_DEGREES.to_radians().det_cos();
     let mut faces: std::collections::HashMap<u32, Face> = std::collections::HashMap::new();
     for (i, tri) in mesh.triangles.iter().enumerate().step_by(stride) {
         let corner = |k: usize| tri.get(k).and_then(|&v| mesh.positions.get(v as usize)).copied();
@@ -156,7 +157,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         face.area += len * 0.5;
         face.flat &= face.first.dot(unit) >= planar;
     }
-    let facing = FACING_DEGREES.to_radians().cos();
+    let facing = FACING_DEGREES.to_radians().det_cos();
     let mut areas = [0.0; 3];
     for face in faces.values().filter(|f| f.flat && f.area.is_finite()) {
         let n = face.first;
@@ -221,13 +222,19 @@ fn estimate_in(world: &solidcraft_engine::doc::ModelState, bodies: &[String]) ->
     upright(z_down, y_down.max(y_up), size)
 }
 
+/// Files offered to be stood up after they are in: STEP and IGES, and the FreeCAD and Rhino files
+/// read as STEP. Their import options leave out the up axis (`crate::import_options`); any other
+/// format with an `up` option (glTF) asks it before the import instead.
+pub fn offered_for(path: &str) -> bool {
+    solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_iges_path(path)
+}
+
 /// The bodies a just-opened file brought (`before`: body names before it opened, none for a
 /// new design), and the import's component placement from the command's `result`: offer to
-/// stand them up.
+/// stand them up. Only files [`offered_for`] names get the offer.
 pub fn offer(app: &mut SolveApp, path: &str, before: &[String], result: Option<&serde_json::Value>) {
     clear_offer(app);
-    let io = &solidcraft_engine::io::is_step_path;
-    if !(io(path) || solidcraft_engine::io::is_iges_path(path)) || app.preferences.up_axis != "z" {
+    if !offered_for(path) || app.preferences.up_axis != "z" {
         return;
     }
     let text = |k: &str| result.and_then(|r| r.get(k)).and_then(serde_json::Value::as_str);
@@ -338,6 +345,8 @@ pub(crate) struct Later {
 /// Each frame: start the estimate of an offer that waits for one, and make the offer when it is
 /// done. A design changed before then (an edit, another file) gets no offer.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    #[cfg(test)]
+    let meshing = crate::open_meshing::active(app);
     let Some(later) = app.stand_up_later.as_mut() else { return };
     if later.revision != app.session.revision {
         app.stand_up_later = None;
@@ -359,6 +368,8 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                     Err(_) => estimate_in(&world, &later.asked.bodies),
                 }
             }
+            #[cfg(test)]
+            Some(_) if HELD_FRAMES.with(|h| if meshing { h.get() > 0 } else { h.replace(h.get().saturating_sub(1)) > 0 }) => return,
             Some(worker) => match worker.poll() {
                 Poll::Running => return,
                 Poll::Done(upright) => upright,
@@ -380,6 +391,19 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             later.asked.offer(app, Some(upright));
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Frames the estimate still reads as running once the bodies are meshed ([`hold_estimate`]).
+    static HELD_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Make an estimate on this thread read as still running while the open's meshing is, and for
+/// `frames` frames after it is done, as on a busy machine whose estimate thread waits for a turn.
+#[cfg(test)]
+pub(crate) fn hold_estimate(frames: usize) {
+    HELD_FRAMES.with(|h| h.set(frames));
 }
 
 /// Turn the offered bodies a quarter turn about X (Y up becomes Z up).
@@ -427,22 +451,27 @@ pub(crate) fn note_pending(app: &SolveApp) -> bool {
     app.stand_up_note && app.stand_up.is_some()
 }
 
-/// The note due this frame, as its text, for the shared toast (`viewport::transient_messages`) to
-/// draw with the buttons `note_labels`. Its clock starts the first frame it is drawn; after
+pub(crate) fn note_message(app: &SolveApp) -> Option<&'static str> {
+    note_pending(app).then_some(if app.stand_up_assembly {
+        "Did this assembly open the wrong way up?"
+    } else {
+        "Did this part open the wrong way up?"
+    })
+}
+
+/// The note's clock starts the first frame it is drawn. After
 /// `NOTE_SECONDS` without the pointer on it (`note_keep`) it goes, leaving the file as it opened.
-pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
+pub(crate) fn note_due(app: &mut SolveApp, ctx: &egui::Context) -> Option<&'static str> {
     if !note_pending(app) {
         return None;
     }
     let now = ctx.input(|i| i.time);
     let since = *app.stand_up_note_since.get_or_insert(now);
-    let shown = now - since;
-    if !shown.is_finite() || shown >= NOTE_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, NOTE_SECONDS) {
         leave(app);
         return None;
     }
-    let text = if app.stand_up_assembly { "Did this assembly open the wrong way up?" } else { "Did this part open the wrong way up?" };
-    Some(solidcraft_ui_text::tr_label(text).to_string())
+    note_message(app)
 }
 
 /// The handles of the note's buttons, in order: the quarter turn, then turning the offer off. They
@@ -455,9 +484,7 @@ pub const NOTE_HANDLES: [&str; 2] = ["stand_up:stand", "stand_up:never"];
 pub const NOTE_CLOSE_HANDLES: [&str; 2] = ["toast:stand_up:close", "stand_up:dismiss"];
 
 /// The note's button labels, in the order of `NOTE_HANDLES`.
-pub(crate) fn note_labels() -> [String; 2] {
-    [solidcraft_ui_text::tr_label("Stand it up").to_string(), solidcraft_ui_text::tr_label("Don't ask again").to_string()]
-}
+pub(crate) const NOTE_LABELS: [&str; 2] = ["Stand it up", "Don't ask again"];
 
 /// The share of the note's time left now, 1 to 0, for the countdown ring around its close (×).
 /// Pointing at it (`note_keep`) starts its time again, so the ring is full while it is pointed at.
@@ -468,8 +495,8 @@ pub(crate) fn note_left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The note was drawn at `rect`: a pointer on it keeps it from going.
 pub(crate) fn note_keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.stand_up_note_since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.stand_up_note_since = Some(now);
     }
 }
 

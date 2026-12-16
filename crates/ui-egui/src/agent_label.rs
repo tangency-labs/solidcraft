@@ -75,10 +75,10 @@ fn command_of(id: &str) -> Option<&'static solidcraft_engine::CommandSpec> {
 pub fn name_in(language: Locale, raw: &str) -> String {
     let id = tool_of(raw);
     if let Some(c) = solidcraft_engine::agent_tools::tool_command(id).and_then(solidcraft_engine::find_command) {
-        return language.label(c.label).to_string();
+        return language.command(c.id, c.label).to_string();
     }
     if let Some(c) = command_of(id) {
-        return language.label(c.label).to_string();
+        return language.command(c.id, c.label).to_string();
     }
     let methods = METHOD_MESSAGES.iter().find(|(m, _)| *m == id).map(|(_, message)| (*message).to_string());
     // The channel's own methods ("engine.batch") read as the tool they are.
@@ -106,7 +106,7 @@ fn batch_of(language: Locale, names: &[String], more: bool) -> String {
     if more {
         list.push_str(", …");
     }
-    language.format("ui.agent_tool.batch_of", &[("names", &list)])
+    tr!(language, "ui.agent_tool.batch_of", names = &list)
 }
 
 /// A title an approval or permission card carries (`batch: solid.fillet, solid.chamfer (+2)`,
@@ -129,6 +129,7 @@ mod tests {
     use super::*;
 
     fn english() -> Locale {
+        solidcraft_engine_app::install();
         crate::i18n::install();
         Locale::for_language("en")
     }
@@ -190,7 +191,7 @@ mod tests {
             assert_ne!(english().text(&message), message, "{message} is not in the catalog");
         }
         for (_, command) in TOOL_COMMANDS {
-            assert!(solidcraft_engine::find_command(command).is_some(), "{command} is no command");
+            assert!(solidcraft_engine_app::find_command(command).is_some(), "{command} is no command");
         }
         assert_eq!(name_in(english(), "mcp__solidcraft-app__undo"), "Undo");
     }

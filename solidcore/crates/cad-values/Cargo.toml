@@ -1,0 +1,20 @@
+[package]
+name = "cad-values"
+description = "Plain CAD values shared by kernels and the applications on them: points and vectors, sketch planes and planar profiles. Belongs to no kernel; computes no geometry."
+edition = "2024"
+license.workspace = true
+version.workspace = true
+rust-version = "1.88"
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "geometry", "serde"]
+categories = ["data-structures", "science"]
+
+# Layers §3: a kernel-neutral crate depends on no kernel, no geometry and no maths crate: serde only.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

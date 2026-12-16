@@ -232,6 +232,12 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
     CloudStyle { mode, range, filters, point_size: c.point_size as f32 }
 }
 
+/// Let go of every cloud's records and extents: the design they are of is not shown any more.
+pub(crate) fn forget() {
+    EXTENTS.with_borrow_mut(HashMap::clear);
+    RECORDS.with_borrow_mut(HashMap::clear);
+}
+
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
@@ -240,7 +246,13 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
         let mut m = m.borrow_mut();
         m.retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id));
         solidcraft_engine::view::shown_point_clouds(&app.session)
-            .map(|c| {
+            .map(|raw_c| {
+                let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
+                    let mut c = raw_c.clone();
+                    c.transform = next;
+                    c
+                });
+                let c = previewed.as_ref().unwrap_or(raw_c);
                 let key = Key::of(c);
                 let (version, [dots, segments, triangles]) = match m.get(&c.id) {
                     Some((k, version, records)) if *k == key => (*version, records.clone()),
@@ -273,7 +285,13 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     }
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
     let mut shapes = Vec::new();
-    for c in clouds {
+    for raw_c in clouds {
+        let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
+            let mut c = raw_c.clone();
+            c.transform = next;
+            c
+        });
+        let c = previewed.as_ref().unwrap_or(raw_c);
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {

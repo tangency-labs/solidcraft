@@ -1,0 +1,685 @@
+//! #2421: shelling a circular-meridian barrel must retain its curved wall through the rim.
+
+// The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
+use solidcraft_geom::prelude::*;
+use std::f64::consts::PI;
+
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::history::FaceOrigin;
+use solidcraft_kernel::*;
+
+const RADIUS: f64 = 24.0;
+const CENTRE: f64 = -10.0;
+const HALF_HEIGHT: f64 = 13.4;
+
+fn barrel() -> Body {
+    let angle = (HALF_HEIGHT / RADIUS).det_asin();
+    let end_radius = CENTRE + RADIUS * angle.det_cos();
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::ZERO, b: Vec2::new(end_radius, 0.0) },
+                Seg2::Arc { center: Vec2::new(CENTRE, HALF_HEIGHT), radius: RADIUS, start: -angle, sweep: 2.0 * angle },
+                Seg2::Line { a: Vec2::new(end_radius, 2.0 * HALF_HEIGHT), b: Vec2::new(0.0, 2.0 * HALF_HEIGHT) },
+                Seg2::Line { a: Vec2::new(0.0, 2.0 * HALF_HEIGHT), b: Vec2::ZERO },
+            ],
+        },
+        holes: vec![],
+    };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap()
+}
+
+// Integral of pi * (CENTRE + sqrt(r^2 - (z-HALF_HEIGHT)^2))^2.
+fn integral(r: f64, z: f64) -> f64 {
+    let u = z - HALF_HEIGHT;
+    PI * ((CENTRE * CENTRE + r * r) * u - u.det_powi(3) / 3.0 + CENTRE * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()))
+}
+
+fn check_volume(body: &Body, lo: f64, hi: f64) {
+    let want = integral(RADIUS, 2.0 * HALF_HEIGHT) - integral(RADIUS, 0.0) - (integral(RADIUS - 2.0, hi) - integral(RADIUS - 2.0, lo));
+    let volume = measure(body).unwrap().volume;
+    assert!((volume - want).abs() < want * 1e-3, "{volume} vs {want}");
+}
+
+#[test]
+fn shell_of_a_revolved_barrel() {
+    let barrel = barrel();
+    // The side is the inner (lemon) zone of a spindle torus: SMLib's torus describes only its
+    // outer zone, so the side is the exact rational surface of revolution of the arc. Two flat
+    // caps and that side; the solid is the closed-form barrel, 14 mm round at mid height (`contains` asks the display mesh, so a margin round it).
+    assert_eq!(barrel.face_count(), 3);
+    let planes = (0..barrel.face_count()).filter(|i| matches!(face_surface(&barrel, *i), Some(FaceSurface::Plane { .. }))).count();
+    assert_eq!(planes, 2, "two caps and the curved side");
+    let full = integral(RADIUS, 2.0 * HALF_HEIGHT) - integral(RADIUS, 0.0);
+    let volume = measure(&barrel).unwrap().volume;
+    assert!((volume - full).abs() < full * 1e-3, "{volume} vs {full}");
+    for turn in [0.0, 1.0, 2.5, 4.0] {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        assert!(
+            barrel.classify_point(Vec3::new(13.8 * c, 13.8 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Inside
+                && barrel.classify_point(Vec3::new(14.2 * c, 14.2 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Outside
+        );
+    }
+    let result = shell(&barrel, &[Vec3::new(0.0, 0.0, 2.0 * HALF_HEIGHT)], 2.0).unwrap();
+    assert!(result.validity().is_empty(), "{:?}", result.validity());
+    assert_eq!(result.shell_count(), 1);
+    let mesh = result.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
+    assert!(mesh.contains(Vec3::new(0.0, 0.0, 1.0)), "closed floor");
+    assert!(!mesh.contains(Vec3::new(0.0, 0.0, 3.0)), "open cavity");
+    assert!(mesh.contains(Vec3::new(13.0, 0.0, HALF_HEIGHT)), "barrel wall");
+    assert!(!mesh.contains(Vec3::new(11.0, 0.0, HALF_HEIGHT)), "inside wall");
+    assert!(mesh.contains(Vec3::new(8.0, 0.0, 26.7)), "curved wall reaches the rim without a cylindrical lip cutting it away");
+    check_volume(&result, 2.0, 2.0 * HALF_HEIGHT);
+    let history = result.history().expect("exact shell face history");
+    assert_eq!(history.operands, 1);
+    // The inner wall and the inner floor, offsets of the barrel's side and bottom (the top opened).
+    assert_eq!(history.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Offset { operand: 0, .. }])).count(), 2);
+    let step = step_export(&[&result], "barrel shell").unwrap();
+    let imported = step_import(&step).unwrap();
+    assert_eq!(imported.bodies.len(), 1);
+    let round_trip = &imported.bodies.first().unwrap().body;
+    assert!(round_trip.validity().is_empty());
+    check_volume(round_trip, 2.0, 2.0 * HALF_HEIGHT);
+}
+
+#[test]
+fn barrel_shell_opens_either_or_both_caps_and_refuses_a_vanished_cavity() {
+    let barrel = barrel();
+    for both in [false, true] {
+        let mut opened = vec![Vec3::ZERO];
+        if both {
+            opened.push(Vec3::new(0.0, 0.0, 2.0 * HALF_HEIGHT));
+        }
+        let result = shell(&barrel, &opened, 2.0).unwrap();
+        assert!(result.validity().is_empty());
+        let mesh = result.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
+        assert!(!mesh.contains(Vec3::new(0.0, 0.0, 1.0)));
+        assert_eq!(mesh.contains(Vec3::new(0.0, 0.0, 25.8)), !both);
+        check_volume(&result, 0.0, 2.0 * HALF_HEIGHT - if both { 0.0 } else { 2.0 });
+    }
+    for thickness in [11.0, 24.0] {
+        assert!(shell(&barrel, &[Vec3::ZERO], thickness).is_err());
+    }
+}
+
+/// Issue #32126: shelling an open box whose cavity is narrow relative to the box size
+/// must succeed across scales and placements with exact analytical volume.
+#[test]
+fn issue_32126_shell_open_narrow_cavity_on_large_block() {
+    let cases = [
+        ("60k far cavity 0.02", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k origin cavity 0.02", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k far cavity 0.03", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k origin cavity 0.03", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k far cavity 0.04", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k origin cavity 0.04", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k far cavity 0.05", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("60k origin cavity 0.05", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("4k far cavity 0.003", [100_000.0, -200_000.0, 50_000.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+        ("4k origin cavity 0.003", [0.0, 0.0, 0.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+    ];
+    let mut failures = Vec::new();
+    for (label, corner, size, cavity) in cases {
+        let [a, b, c] = size;
+        let t = 0.5 * (b - cavity);
+        let lo = Vec3::new(corner[0], corner[1], corner[2]);
+        let hi = Vec3::new(corner[0] + a, corner[1] + b, corner[2] + c);
+        let blk = box_solid(lo, hi).unwrap();
+        let top = Vec3::new(corner[0] + 0.5 * a, corner[1] + 0.5 * b, corner[2] + c);
+        let shelled = match shell(&blk, &[top], t) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{label}: shell failed: {e}"));
+                continue;
+            }
+        };
+        let sb = smlib_body(&shelled).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: check failed: {}", report.text));
+            continue;
+        }
+        let full_vol = a * b * c;
+        let want_cavity = (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+        let got = sb.volume(1e-7).unwrap();
+        let got_cavity = full_vol - got;
+        let tol = 1e-6 * want_cavity;
+        // Sanity check that an unchanged box cannot pass the cavity-volume bound.
+        assert!(want_cavity > tol, "{label}: tolerance {tol} exceeds cavity {want_cavity}");
+        if !got.is_finite() || (got_cavity - want_cavity).abs() > tol {
+            failures.push(format!("{label}: cavity={got_cavity:.6} vs want={want_cavity:.6} (tol={tol:.6})"));
+        }
+    }
+    assert!(failures.is_empty(), "#32126 failures:\n{}", failures.join("\n"));
+}
+
+/// Issue #32354: shelling a part with a large round at scale 1000 far from the origin
+/// (100000, -200000, 50000) must not fail `generatrix_on_circle` with
+/// "the generatrix is neither proved on its circle nor off it".
+#[test]
+fn issue_32354_shell_large_round_far_from_origin() {
+    // Closed-form volume of a frustum (r0 at z=0, r1 at z=h) whose top rim is rounded by `rho`.
+    let rounded_frustum_vol = |r0: f64, r1: f64, h: f64, rho: f64| -> f64 {
+        let s = (r0 - r1) / h;
+        let theta = s.det_atan();
+        let sin_t = theta.det_sin();
+        let cos_t = theta.det_cos();
+        let rc = r1 - rho * (1.0 - sin_t) / cos_t;
+        let zc = h - rho;
+        let rt = rc + rho * cos_t;
+        let zt = zc + rho * sin_t;
+        let frustum = PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt);
+        // Integral from theta to pi/2 of pi * (rc + rho * cos u)^2 * rho * cos u du:
+        //   int cos u du = 1 - sin_t
+        //   int cos^2 u du = (pi/2 - theta)/2 - sin_t*cos_t/2
+        //   int cos^3 u du = 2/3 - sin_t + sin_t^3 / 3
+        let i1 = 1.0 - sin_t;
+        let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
+        let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
+        let cap = PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3);
+        frustum + cap
+    };
+
+    // Closed-form volume of a cylinder (R, h) with bottom rim rounded by `rho`.
+    let rounded_cup_vol = |r: f64, h: f64, rho: f64| -> f64 {
+        let area = rho * rho * (1.0 - PI / 4.0);
+        let moment = rho * rho * rho * (5.0 / 6.0 - PI / 4.0);
+        PI * r * r * h - 2.0 * PI * (r * area - moment)
+    };
+
+    // Closed-form volume of a box (a x b x c) with 4 upright edges + 4 top edges rounded by `r`.
+    let rounded_crown_vol = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+        let lower = (a * b - (4.0 - PI) * r * r) * (c - r);
+        let upper = (a - 2.0 * r) * (b - 2.0 * r) * r + (a + b - 4.0 * r) * (0.5 * PI) * r * r + (2.0 * PI / 3.0) * r * r * r;
+        lower + upper
+    };
+
+    // Sanity-check cone_cap closed form against issue #32354's exact value.
+    let (r0, r1, h, rho, t) = (30_000.0_f64, 21_000.0_f64, 40_000.0_f64, 12_000.0_f64, 3_000.0_f64);
+    let cos_t = ((r0 - r1) / h).det_atan().det_cos();
+    let sin_t = ((r0 - r1) / h).det_atan().det_sin();
+    let cone_cap_want = rounded_frustum_vol(r0, r1, h, rho) - rounded_frustum_vol(r0 - t / cos_t, r1 - t * (1.0 - sin_t) / cos_t, h - t, rho - t);
+    assert!((cone_cap_want - 20_574_874_478_302.67).abs() < 1.0, "{cone_cap_want}");
+
+    let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let mut failures = Vec::new();
+
+    for (pose_name, base) in [("origin", Vec3::ZERO), ("far", far)] {
+        // 1. chain.cone_cap.f87c570f6d
+        {
+            let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(r0, 0.0), Vec2::new(r1, h), Vec2::new(0.0, h)]), holes: vec![] };
+            let plane = Plane::new(base, Vec3::X, Vec3::Z).unwrap();
+            let body = revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+            let edge_pt = base + Vec3::new(0.6 * r1, 0.8 * r1, h);
+            let rounded = fillet(&body, &[edge_pt], rho).unwrap();
+            match shell(&rounded, &[base], t) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("cone_cap {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - cone_cap_want).abs() > 1e-6 * cone_cap_want {
+                            failures.push(format!("cone_cap {pose_name}: vol={got:.6} vs want={cone_cap_want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("cone_cap {pose_name}: shell failed: {e}")),
+            }
+        }
+
+        // 2 & 3. chain.cup.7783ac64c6 and chain.cup.aa9eef397b
+        for (tag, rc, hc, rhoc, tc) in [
+            ("cup_r12000", 20_000.0_f64, 30_000.0_f64, 12_000.0_f64, 2_000.0_f64),
+            ("cup_r8000", 20_000.0_f64, 30_000.0_f64, 8_000.0_f64, 3_000.0_f64),
+        ] {
+            let want = rounded_cup_vol(rc, hc, rhoc) - rounded_cup_vol(rc - tc, hc - tc, rhoc - tc);
+            let body = cylinder(base, Vec3::Z, rc, hc).unwrap();
+            let edge_pt = base + Vec3::new(0.6 * rc, 0.8 * rc, 0.0);
+            let rounded = fillet(&body, &[edge_pt], rhoc).unwrap();
+            let top = base + Vec3::new(0.0, 0.0, hc);
+            match shell(&rounded, &[top], tc) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("{tag} {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{tag} {pose_name}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("{tag} {pose_name}: shell failed: {e}")),
+            }
+        }
+
+        // 4 & 5. chain.crown.6ff0ccc699 and chain.crown.f6100599ff
+        for (tag, a, b, c, r, tc) in [
+            ("crown_60x40x25", 60_000.0_f64, 40_000.0_f64, 25_000.0_f64, 8_000.0_f64, 2_000.0_f64),
+            ("crown_30x30x30", 30_000.0_f64, 30_000.0_f64, 30_000.0_f64, 10_000.0_f64, 4_000.0_f64),
+        ] {
+            let want = rounded_crown_vol(a, b, c, r) - rounded_crown_vol(a - 2.0 * tc, b - 2.0 * tc, c - tc, r - tc);
+            let body = box_solid(base, base + Vec3::new(a, b, c)).unwrap();
+            let uprights = [
+                base + Vec3::new(0.0, 0.0, 0.5 * c),
+                base + Vec3::new(a, 0.0, 0.5 * c),
+                base + Vec3::new(0.0, b, 0.5 * c),
+                base + Vec3::new(a, b, 0.5 * c),
+            ];
+            let step1 = fillet(&body, &uprights, r).unwrap();
+            let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let tops = [
+                base + Vec3::new(0.5 * a, 0.0, c),
+                base + Vec3::new(0.5 * a, b, c),
+                base + Vec3::new(0.0, 0.5 * b, c),
+                base + Vec3::new(a, 0.5 * b, c),
+                base + Vec3::new(k, k, c),
+                base + Vec3::new(a - k, k, c),
+                base + Vec3::new(k, b - k, c),
+                base + Vec3::new(a - k, b - k, c),
+            ];
+            let rounded = fillet(&step1, &tops, r).unwrap();
+            let bottom = base + Vec3::new(0.5 * a, 0.5 * b, 0.0);
+            match shell(&rounded, &[bottom], tc) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("{tag} {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{tag} {pose_name}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("{tag} {pose_name}: shell failed: {e}")),
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "#32354 failures:\n{}", failures.join("\n"));
+}
+
+/// SolidCraft #32441: shelling a part with a rounded hole or boss after a STEP round-trip
+/// (where the fillet face is a plain analytic torus) must build across walls from `0.71 * R`
+/// up to `R` with the exact closed-form volume matching the modelled part.
+#[test]
+fn issue_32441_shell_after_step_rounded_hole_and_boss() {
+    // Volume added to a cylindrical hole of radius `a` by a quarter-torus rim fillet of
+    // minor radius `r` (outer rim radius `a + r`).
+    let rim_vol = |a: f64, r: f64| -> f64 {
+        if r <= 0.0 {
+            return 0.0;
+        }
+        PI * r * r * ((2.0 - 0.5 * PI) * a + (5.0 / 3.0 - 0.5 * PI) * r)
+    };
+    let boss_rim_removed = |b: f64, r: f64| -> f64 {
+        if r <= 0.0 {
+            return 0.0;
+        }
+        PI * r * r * ((2.0 - 0.5 * PI) * b - (5.0 / 3.0 - 0.5 * PI) * r)
+    };
+    let blind_hole_shell_vol = |round: f64, wall: f64, depth: f64, open_top: bool, open_bottom: bool| -> f64 {
+        let a = 5.0_f64;
+        let v_outer = 40.0 * 40.0 * 20.0 - PI * a * a * depth - rim_vol(a, round);
+        let h_in = 20.0 - if open_top { 0.0 } else { wall } - if open_bottom { 0.0 } else { wall };
+        let v_box_in = (40.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * h_in;
+        let a_in = a + wall;
+        let r_in = (round - wall).max(0.0);
+        // When the top face is open, the inner cavity opens at the top face's own hole rim
+        // (`radius = a + round`) over the top thickness `wall`, while below `z = 20 - wall`
+        // the offset hole has radius `a + wall` and rim round `round - wall`.
+        let v_hole_in = PI * a_in * a_in * depth + rim_vol(a_in, r_in) + if open_top { PI * (a + round) * (a + round) * wall } else { 0.0 };
+        v_outer - (v_box_in - v_hole_in)
+    };
+
+    // Sanity-check exact closed form against #32441's expected volumes.
+    assert!((blind_hole_shell_vol(1.0, 0.8, 10.0, false, false) - 5132.801738).abs() < 1e-4);
+    assert!((blind_hole_shell_vol(1.0, 1.0, 10.0, false, false) - 6346.53209).abs() < 1e-4);
+    assert!((blind_hole_shell_vol(3.0, 1.0, 3.0, false, false) - 6077.6340).abs() < 1e-3);
+
+    let step_roundtrip = |body: &Body| -> Body {
+        let step = step_export(&[body], "issue_32441").unwrap();
+        let imported = step_import(&step).unwrap();
+        assert_eq!(imported.bodies.len(), 1);
+        imported.bodies.into_iter().next().unwrap().body
+    };
+
+    let make_blind_hole_plate = |round: f64, depth: f64| -> Body {
+        let plate = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let cyl = cylinder(Vec3::new(0.0, 0.0, 20.0 - depth), Vec3::Z, 5.0, depth + 1.0).unwrap();
+        let holed = boolean(&plate, &cyl, BoolOp::Cut).unwrap().unwrap();
+        fillet(&holed, &[Vec3::new(5.0, 0.0, 20.0)], round).unwrap()
+    };
+
+    let mut failures = Vec::new();
+
+    // First table from #32441: blind hole (r=5, depth=10), rounds 1, 2, 3, closed shell after STEP.
+    for &(round, walls) in
+        &[(1.0_f64, &[0.5_f64, 0.7, 0.71, 0.8, 0.99, 1.0][..]), (2.0_f64, &[1.4_f64, 1.41, 1.9, 2.0][..]), (3.0_f64, &[2.1_f64, 2.11, 2.9, 3.0][..])]
+    {
+        let part = step_roundtrip(&make_blind_hole_plate(round, 10.0));
+        for &wall in walls {
+            let want = blind_hole_shell_vol(round, wall, 10.0, false, false);
+            match shell(&part, &[], wall) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = sb.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                            failures.push(format!("blind R={round} t={wall}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    } else {
+                        failures.push(format!("blind R={round} t={wall}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("blind R={round} t={wall}: shell failed: {e}")),
+            }
+        }
+    }
+
+    // Second table from #32441: shallow blind hole (r=5, depth=3, round=3), closed shell after STEP.
+    // The offset round must continue along its tangent (straight down to the offset floor),
+    // matching the modelled result and the smooth limit from round = 2.99.
+    {
+        let part = step_roundtrip(&make_blind_hole_plate(3.0, 3.0));
+        for &wall in &[0.5_f64, 1.0, 1.4] {
+            let want = blind_hole_shell_vol(3.0, wall, 3.0, false, false);
+            match shell(&part, &[], wall) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = sb.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                            failures.push(format!("shallow R=3 d=3 t={wall}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    } else {
+                        failures.push(format!("shallow R=3 d=3 t={wall}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("shallow R=3 d=3 t={wall}: shell failed: {e}")),
+            }
+        }
+    }
+
+    // Open-bottom and open-top variants at R=1, t=0.8 after STEP.
+    {
+        let part = step_roundtrip(&make_blind_hole_plate(1.0, 10.0));
+        for (label, open_pt, open_top, open_bottom) in
+            [("open-bottom R=1 t=0.8", Vec3::new(0.0, 0.0, 0.0), false, true), ("open-top R=1 t=0.8", Vec3::new(15.0, 15.0, 20.0), true, false)]
+        {
+            let want = blind_hole_shell_vol(1.0, 0.8, 10.0, open_top, open_bottom);
+            match shell(&part, &[open_pt], 0.8) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = sb.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                            failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    } else {
+                        failures.push(format!("{label}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: shell failed: {e}")),
+            }
+        }
+    }
+
+    // Through-hole and round-boss top rim at R=1, t=0.8 after STEP.
+    {
+        let plate = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let cyl = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap();
+        let holed = boolean(&plate, &cyl, BoolOp::Cut).unwrap().unwrap();
+        let rounded = fillet(&holed, &[Vec3::new(5.0, 0.0, 20.0)], 1.0).unwrap();
+        let t = 0.8_f64;
+        let v_outer = 40.0 * 40.0 * 20.0 - PI * 25.0 * 20.0 - rim_vol(5.0, 1.0);
+        let h_in = 20.0 - 2.0 * t;
+        let s_in = 40.0 - 2.0 * t;
+        let a_in = 5.0 + t;
+        let v_in = s_in * s_in * h_in - PI * a_in * a_in * h_in - rim_vol(a_in, 1.0 - t);
+        let want = v_outer - v_in;
+        let part = step_roundtrip(&rounded);
+        match shell(&part, &[], t) {
+            Ok(shelled) => {
+                let sb = smlib_body(&shelled).unwrap();
+                let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = sb.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("through-hole R=1 t=0.8: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("through-hole R=1 t=0.8: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("through-hole R=1 t=0.8: shell failed: {e}")),
+        }
+    }
+    {
+        let plate = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let boss = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 6.0, 8.0).unwrap();
+        let joined = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let rounded = fillet(&joined, &[Vec3::new(6.0, 0.0, 18.0)], 1.0).unwrap();
+        let t = 0.8_f64;
+        let v_outer = 40.0 * 40.0 * 10.0 + PI * 36.0 * 8.0 - boss_rim_removed(6.0, 1.0);
+        let s_in = 40.0 - 2.0 * t;
+        let b_in = 6.0 - t;
+        let v_in = s_in * s_in * (10.0 - 2.0 * t) + PI * b_in * b_in * 8.0 - boss_rim_removed(b_in, 1.0 - t);
+        let want = v_outer - v_in;
+        let part = step_roundtrip(&rounded);
+        match shell(&part, &[], t) {
+            Ok(shelled) => {
+                let sb = smlib_body(&shelled).unwrap();
+                let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = sb.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("boss-top R=1 t=0.8: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("boss-top R=1 t=0.8: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("boss-top R=1 t=0.8: shell failed: {e}")),
+        }
+    }
+
+    assert!(failures.is_empty(), "#32441 failures ({}):\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #32555: shelling an open-top rounded-corner plate with a rounded bottom edge and a front
+/// slot must build across all `(r, h, wall)` combinations where the closed shell builds,
+/// without producing a degenerate/kinked edge (`SmBSplineCurve::Test #11/#12/#13/#14`).
+#[test]
+fn issue_32555_shell_open_plate_slot_through_rounded_bottom_edge() {
+    let l = 60.0_f64;
+    let w = 40.0_f64;
+    let h_box = 12.0_f64;
+    let rc = 8.0_f64;
+
+    // Exact closed-form volume of the top-open shelled plate for any wall `t < rc` (both `t < r`
+    // and `t >= r`, and both `h - t >= t` and `h - t < t`).
+    let closed_form_vol = |r: f64, h: f64, t: f64| -> f64 {
+        let loop_fillet = |len: f64, wid: f64, r_corner: f64, r_bot: f64| -> f64 {
+            if r_bot <= 0.0 {
+                return 0.0;
+            }
+            let straight = 2.0 * (len - 2.0 * r_corner) + 2.0 * (wid - 2.0 * r_corner);
+            (1.0 - 0.25 * PI) * r_bot * r_bot * straight + PI * r_bot * r_bot * ((2.0 - 0.5 * PI) * r_corner - (5.0 / 3.0 - 0.5 * PI) * r_bot)
+        };
+        let v_outer = l * w * h_box - (4.0 - PI) * rc * rc * h_box - loop_fillet(l, w, rc, r) - 15.0 * 8.0 * (h_box - h);
+
+        let li = l - 2.0 * t;
+        let wi = w - 2.0 * t;
+        let hi = h_box - t;
+        let rci = rc - t;
+        let ri = (r - t).max(0.0);
+        let z_slot = (h - t).max(t);
+        let dz = (r - z_slot).clamp(0.0, ri);
+        let overlap_area = if dz > 0.0 && ri > 0.0 {
+            let sq = (ri * ri - dz * dz).max(0.0).sqrt();
+            ri * dz - 0.5 * (dz * sq + ri * ri * (dz / ri).min(1.0).det_asin())
+        } else {
+            0.0
+        };
+        let v_slot_in = (15.0 + 2.0 * t) * 8.0 * (h_box - z_slot) - overlap_area * (15.0 + 2.0 * t);
+        let v_inner = li * wi * hi - (4.0 - PI) * rci * rci * hi - loop_fillet(li, wi, rci, ri) - v_slot_in;
+        v_outer - v_inner
+    };
+
+    let k = rc * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let mut failures = Vec::new();
+
+    for &(r, h, walls) in &[
+        (2.5_f64, 5.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (3.0_f64, 5.0_f64, &[1.5_f64, 2.0, 2.001, 2.2, 2.5, 2.8, 3.2][..]),
+        (3.25_f64, 5.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (3.5_f64, 5.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (4.0_f64, 5.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (4.0_f64, 6.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (4.0_f64, 7.0_f64, &[1.5_f64, 2.2, 2.5, 2.8, 3.2][..]),
+        (3.0_f64, 6.0_f64, &[1.5_f64, 2.5, 3.2][..]),
+        (5.0_f64, 7.0_f64, &[1.5_f64, 2.5, 3.2][..]),
+        (6.0_f64, 8.0_f64, &[1.5_f64, 2.5, 3.2][..]),
+    ] {
+        let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 12.0)).unwrap();
+        let corners = [Vec3::new(-30.0, -20.0, 6.0), Vec3::new(-30.0, 20.0, 6.0), Vec3::new(30.0, -20.0, 6.0), Vec3::new(30.0, 20.0, 6.0)];
+        let step1 = fillet(&plate, &corners, rc).unwrap();
+        let bottom_loop = [
+            Vec3::new(0.0, -20.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::new(-30.0, 0.0, 0.0),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::new(-30.0 + k, -20.0 + k, 0.0),
+            Vec3::new(30.0 - k, -20.0 + k, 0.0),
+            Vec3::new(-30.0 + k, 20.0 - k, 0.0),
+            Vec3::new(30.0 - k, 20.0 - k, 0.0),
+        ];
+        let step2 = fillet(&step1, &bottom_loop, r).unwrap();
+        let slot = box_solid(Vec3::new(-7.5, -24.0, h), Vec3::new(7.5, -12.0, h + 7.0)).unwrap();
+        let slotted = boolean(&step2, &slot, BoolOp::Cut).unwrap().unwrap();
+
+        for &wall in walls {
+            let want = closed_form_vol(r, h, wall);
+            match shell(&slotted, &[Vec3::new(20.0, 10.0, 12.0)], wall) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("r={r} h={h} t={wall}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                            failures.push(format!("r={r} h={h} t={wall}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("r={r} h={h} t={wall}: shell failed: {e}")),
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "#32555 failures ({}):\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #32553: shelling an open-top rounded-corner plate with a rounded bottom edge and a front slot
+/// must build cleanly for walls just past `h - wall = r` (where the offset slot floor cuts
+/// slightly into the offset bottom round), rather than failing with `NoRadialCandidate` (status
+/// 1001).
+#[test]
+fn issue_32553_shell_slot_floor_just_past_round_inset() {
+    let l = 60.0_f64;
+    let w = 40.0_f64;
+    let h_box = 12.0_f64;
+    let rc = 8.0_f64;
+
+    // Exact closed-form volume of the top-open shelled plate for wall `t < r`.
+    let closed_form_vol = |r: f64, h: f64, t: f64| -> f64 {
+        let loop_fillet = |len: f64, wid: f64, r_corner: f64, r_bot: f64| -> f64 {
+            let straight = 2.0 * (len - 2.0 * r_corner) + 2.0 * (wid - 2.0 * r_corner);
+            (1.0 - 0.25 * PI) * r_bot * r_bot * straight + PI * r_bot * r_bot * ((2.0 - 0.5 * PI) * r_corner - (5.0 / 3.0 - 0.5 * PI) * r_bot)
+        };
+        let v_outer = l * w * h_box - (4.0 - PI) * rc * rc * h_box - loop_fillet(l, w, rc, r) - 15.0 * 8.0 * (h_box - h);
+
+        let li = l - 2.0 * t;
+        let wi = w - 2.0 * t;
+        let hi = h_box - t;
+        let rci = rc - t;
+        let ri = r - t;
+        let dz = (r - (h - t)).max(0.0);
+        let overlap_area = if dz > 0.0 {
+            let sq = (ri * ri - dz * dz).sqrt();
+            ri * dz - 0.5 * (dz * sq + ri * ri * (dz / ri).det_asin())
+        } else {
+            0.0
+        };
+        let v_slot_in = (15.0 + 2.0 * t) * 8.0 * (h_box - (h - t)) - overlap_area * (15.0 + 2.0 * t);
+        let v_inner = li * wi * hi - (4.0 - PI) * rci * rci * hi - loop_fillet(li, wi, rci, ri) - v_slot_in;
+        v_outer - v_inner
+    };
+
+    // Sanity-check closed form against #32553's expected volume at r=4, h=6, t=2.01.
+    assert!((closed_form_vol(4.0, 6.0, 2.01) - 8350.6714).abs() < 1e-3);
+
+    let k = rc * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let mut failures = Vec::new();
+
+    for &(r, h, walls) in &[
+        (3.5_f64, 5.5_f64, &[2.0_f64, 2.008, 2.009, 2.012][..]),
+        (4.0_f64, 6.0_f64, &[2.0_f64, 2.009, 2.0095, 2.01, 2.0105, 2.011][..]),
+        (4.5_f64, 6.5_f64, &[2.0_f64, 2.0105, 2.011, 2.012, 2.014][..]),
+        (5.0_f64, 7.0_f64, &[2.0_f64, 2.011, 2.012, 2.014][..]),
+    ] {
+        let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 12.0)).unwrap();
+        let corners = [Vec3::new(-30.0, -20.0, 6.0), Vec3::new(-30.0, 20.0, 6.0), Vec3::new(30.0, -20.0, 6.0), Vec3::new(30.0, 20.0, 6.0)];
+        let step1 = fillet(&plate, &corners, rc).unwrap();
+        let bottom_loop = [
+            Vec3::new(0.0, -20.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::new(-30.0, 0.0, 0.0),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::new(-30.0 + k, -20.0 + k, 0.0),
+            Vec3::new(30.0 - k, -20.0 + k, 0.0),
+            Vec3::new(-30.0 + k, 20.0 - k, 0.0),
+            Vec3::new(30.0 - k, 20.0 - k, 0.0),
+        ];
+        let step2 = fillet(&step1, &bottom_loop, r).unwrap();
+        let slot = box_solid(Vec3::new(-7.5, -24.0, h), Vec3::new(7.5, -12.0, h + 7.0)).unwrap();
+        let slotted = boolean(&step2, &slot, BoolOp::Cut).unwrap().unwrap();
+
+        for &wall in walls {
+            let want = closed_form_vol(r, h, wall);
+            match shell(&slotted, &[Vec3::new(20.0, 10.0, 12.0)], wall) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("r={r} h={h} t={wall}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                            failures.push(format!("r={r} h={h} t={wall}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("r={r} h={h} t={wall}: shell failed: {e}")),
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "#32553 failures ({}):\n{}", failures.len(), failures.join("\n"));
+}

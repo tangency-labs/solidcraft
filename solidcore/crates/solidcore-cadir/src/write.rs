@@ -36,7 +36,7 @@
 //! (CADIR's arcs run counter-clockwise) or whose arc its vertices do not give, is written as its
 //! form. A blend's form is its net: a procedural blend's is certified within its definition's
 //! bound ε of the definition, which is not written (CADIR has no form for it; the STEP writer
-//! writes the same net), so ε is written as the face's tolerance. What has no exact CADIR form
+//! writes the same net), so ε contributes to the face's tolerance. What has no exact CADIR form
 //! and no NURBS form refuses the record with the reason ([`WriteError`]); nothing else is
 //! approximated. An arc of a circle or ellipse starts within its first turn, as CADIR has it: its
 //! parameter is moved by whole turns; on a conic so large that the turn's rounding moves its ends
@@ -48,9 +48,10 @@
 //! form's); its range is its own interval there (the edge's, to a remap's rounding), in the
 //! direction the coedge runs.
 //!
-//! Tolerances: each vertex's and edge's is written. The reader holds a record to its document's
-//! linear tolerance (`cadmpeg_ir::document::CadIr::tolerances`), which the caller sets: a document of one record takes
-//! the record's `tolerance`.
+//! Tolerances: each vertex's and edge's is written. Every face carries at least its record's
+//! body tolerance, and a certified net also carries its deviation bound if larger.
+//! The reader takes a region's tolerance from its faces, so different bodies need not share
+//! the document's linear tolerance.
 //!
 //! Input is hostile: the record is checked first ([`solidcore_record::brep::Brep::validate_built`])
 //! and every index looked up; a refusal leaves the model as it was. The record is one in memory
@@ -58,25 +59,26 @@
 //! linear in it, so the check is the one for a built record, without [`Brep::validate`]'s item
 //! budget, which bounds a record parsed from outside before anything walks it: a caller holding a
 //! record it has not checked (pasted data, a file's) runs [`Brep::validate`] on it first.
+use solidcore::math::det;
 
 mod geometry;
 
 use std::collections::{HashMap, HashSet};
 
-use cadmpeg_ir::document::Model;
+use cadmpeg_ir::document::Topology;
 use cadmpeg_ir::geometry::pcurve::{Pcurve, PcurveMetadata};
+use cadmpeg_ir::geometry::procedural_curves::DirectedParameterRange;
 use cadmpeg_ir::geometry::{
-    Curve, CurveGeometry, DirectedParameterRange, SolvedCurveGeometry, SolvedSurfaceGeometry,
-    Surface, SurfaceGeometry,
+    Curve, CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, Surface, SurfaceGeometry,
 };
 use cadmpeg_ir::ids::{
     BodyId, CoedgeId, CurveId, EdgeId, FaceId, LoopId, PcurveId, PointId, RegionId, ShellId,
     SurfaceId, VertexId,
 };
-use cadmpeg_ir::scalar::PositiveReal;
+use cadmpeg_ir::scalar::{PositiveLength, PositiveReal};
 use cadmpeg_ir::topology::{
-    Body, BodyKind, Coedge, Edge, EdgeCarrier, Face, FaceLoops, Loop, LoopBoundary, LoopRing,
-    PcurveUse, Point, Region, Sense, Shell, Vertex,
+    Body, BodyKind, Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary,
+    LoopRing, PcurveUse, Point, Region, Sense, Shell, Vertex,
 };
 use solidcore_record::brep::{Brep, Curve as BCurve, Loop as BLoop, Shell as BShell};
 use solidcore_step::write::topology::{Map, as_form, form_map, layout, outer_loop};
@@ -146,7 +148,9 @@ pub struct Written {
     pub edges: Vec<Option<EdgeId>>,
 }
 
-/// Append `record` to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`:
+/// Append `record` to `model` (a CADIR document's geometry) as one body named `name`, its ids
+/// `<id_prefix>:<kind>#<key>` (a face's and a region's key its place among those written,
+/// zero-padded, so the model's order of them, which is by id, is their order):
 /// `id_prefix` is the format and scope of a CADIR identity (`"solidcraft:part-3"`), unique to
 /// this body in the model: the caller's namespace, under which the model holds no id yet. Only
 /// the body's own id is checked against the model; checking every list would walk the whole
@@ -154,7 +158,7 @@ pub struct Written {
 /// prefix writes into an empty model and merges it itself). Returns what each record face and edge became, or why nothing was
 /// written.
 pub fn write_body(
-    model: &mut Model,
+    model: &mut Topology,
     record: &Brep,
     id_prefix: &str,
     name: Option<&str>,
@@ -166,7 +170,7 @@ pub fn write_body(
     let mut w = Writer {
         b: record,
         prefix: id_prefix,
-        out: Model::default(),
+        out: Topology::default(),
         vertices: vec![None; record.vertices.len()],
         edges: vec![None; record.edges.len()],
         faces: vec![None; record.faces.len()],
@@ -179,16 +183,14 @@ pub fn write_body(
     }
     let mut regions = Vec::new();
     let mut region = |w: &mut Writer<'_>, shells: &[u32]| -> W<()> {
-        let id: RegionId = w.id("region", regions.len())?;
+        let id: RegionId = w.id("region", ordinal(regions.len()))?;
         let mut ids = Vec::new();
         for &s in shells {
             ids.push(w.shell(s, &id)?);
         }
-        w.out.regions.push(Region {
-            id: id.clone(),
-            body: body.clone(),
-            shells: ids,
-        });
+        w.out
+            .regions
+            .push(Region::new(id.clone(), body.clone(), ids));
         regions.push(id);
         Ok(())
     };
@@ -210,11 +212,11 @@ pub fn write_body(
     w.out.bodies.push(Body {
         id: body.clone(),
         kind,
-        regions: regions.clone(),
         transform: None,
         name: name.map(str::to_string),
         color: None,
         visible: None,
+        unstated: None,
     });
     let written = Written {
         body,
@@ -338,7 +340,7 @@ struct Writer<'b> {
     b: &'b Brep,
     prefix: &'b str,
     /// What is written, moved into the caller's model once all of it is.
-    out: Model,
+    out: Topology,
     vertices: Vec<Option<VertexId>>,
     edges: Vec<Option<WrittenEdge>>,
     faces: Vec<Option<FaceId>>,
@@ -346,6 +348,13 @@ struct Writer<'b> {
     coedges: HashMap<(u32, u32, u32), (CoedgeId, u32)>,
     /// Each wire edge's shell, so a wire edge two shells list is refused.
     wire_shells: HashMap<u32, u32>,
+}
+
+/// Key `n` of a record CADIR derives its order from: CADIR 11 states a face's shell and a region's
+/// body, not a shell's faces or a body's regions, which are in the model's order, by id. Ten
+/// digits, so that order is the order written (any `u32`, and more than a model holds).
+fn ordinal(n: usize) -> String {
+    format!("{n:010}")
 }
 
 impl Writer<'_> {
@@ -369,7 +378,7 @@ impl Writer<'_> {
         self.out.vertices.push(Vertex {
             id: id.clone(),
             point,
-            tolerance: PositiveReal::new(vertex.tolerance),
+            tolerance: PositiveLength::new(vertex.tolerance),
         });
         if let Some(slot) = self.vertices.get_mut(v as usize) {
             *slot = Some(id.clone());
@@ -468,9 +477,8 @@ impl Writer<'_> {
         self.out.edges.push(Edge {
             id: id.clone(),
             carrier,
-            start,
-            end,
-            tolerance: PositiveReal::new(edge.tolerance),
+            ends: Some(EdgeEnds { start, end }),
+            tolerance: PositiveLength::new(edge.tolerance),
         });
         let written = WrittenEdge {
             id,
@@ -584,7 +592,15 @@ impl Writer<'_> {
                 // with.
                 match geometry::surface(&face.surface) {
                     Ok(Some((c, chart))) => {
-                        match form_map(&face.surface, form, face.domain, Map { m: chart.m }) {
+                        match form_map(
+                            &face.surface,
+                            form,
+                            face.domain,
+                            Map {
+                                m: chart.m,
+                                t: [0.0, 0.0],
+                            },
+                        ) {
                             Some(map) => Ok((c, map.keeps_normal(), None)),
                             None => as_nurbs(),
                         }
@@ -624,7 +640,8 @@ impl Writer<'_> {
             geometry: SurfaceGeometry::Solved(carrier),
             source_object: None,
         });
-        let id: FaceId = self.id("face", f)?;
+        // Its key is its place among the faces written (a shell's are written in its order).
+        let id: FaceId = self.id("face", ordinal(self.out.faces.len()))?;
         let mut loops = Vec::new();
         for (li, l) in face.loops.iter().enumerate() {
             let loop_id: LoopId = self.id("loop", format_args!("{f}.{li}"))?;
@@ -733,7 +750,7 @@ impl Writer<'_> {
             loops,
             name: None,
             color: None,
-            tolerance: certified(face),
+            tolerance: face_tolerance(b.tolerance, certified(face)?),
         });
         if let Some(slot) = self.faces.get_mut(f as usize) {
             *slot = Some(id.clone());
@@ -750,9 +767,10 @@ impl Writer<'_> {
             )));
         };
         let id: ShellId = self.id("shell", s)?;
-        let mut face_ids = Vec::new();
+        // CADIR states a face's shell, not a shell's faces: each face names this shell, and the
+        // shell's faces are in the order they are written.
         for of in faces {
-            face_ids.push(self.face(of.face, of.forward, &id)?);
+            self.face(of.face, of.forward, &id)?;
         }
         let mut wire_ids = Vec::new();
         for &e in wires {
@@ -765,9 +783,12 @@ impl Writer<'_> {
             self.wire_shells.insert(e, s);
             wire_ids.push(self.edge(e)?.id);
         }
-        let shell = Shell::new(id.clone(), region.clone(), face_ids, wire_ids, Vec::new())
-            .map_err(|m| WriteError::Invalid(format!("shell {s}: {m}")))?;
-        self.out.shells.push(shell);
+        self.out.shells.push(Shell::with_members(
+            id.clone(),
+            region.clone(),
+            wire_ids,
+            Vec::new(),
+        ));
         Ok(id)
     }
 
@@ -812,20 +833,41 @@ impl Writer<'_> {
     }
 }
 
+/// Keep the body's zone tolerance in CADIR face metadata without losing a larger
+/// certified deviation bound. The reader uses the largest face tolerance in each region.
+fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<PositiveLength> {
+    PositiveLength::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
+}
+
 /// The deviation a face written as its NURBS form carries: a procedural blend's net is within
 /// its definition's certified bound ε of the definition, which CADIR cannot hold, so ε is the
-/// face's tolerance (CADIR's `Face::tolerance`, the most its geometry is off the face). An exact
-/// round's net is its definition, and every other face is written exactly: `None`.
-fn certified(face: &solidcore_record::brep::Face) -> Option<PositiveReal> {
-    match &face.surface {
+/// contribution to the face's tolerance, and so is a
+/// screw sweep's bound. An exact round's net is its definition, and every other face is written
+/// exactly: `None`. An offset sheet states its own bound. An offset of a blend by its definition
+/// stores only the bound of its net against its own offset of the blend's net, not the bound from
+/// the offset surface the kernel derives on read, so CADIR cannot state its deviation and the
+/// write is refused.
+fn certified(face: &solidcore_record::brep::Face) -> Result<Option<PositiveReal>, WriteError> {
+    Ok(match &face.surface {
         solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
             solidcore_record::brep::blend::BlendDefinition::Procedural(d) => {
                 PositiveReal::new(d.bound)
             }
+            solidcore_record::brep::blend::BlendDefinition::Offset(o) => PositiveReal::new(o.bound),
+            solidcore_record::brep::blend::BlendDefinition::BlendOffset(_) => {
+                return Err(WriteError::Unsupported(
+                    "an offset of a blend by its definition has no deviation CADIR can state"
+                        .to_string(),
+                ));
+            }
             solidcore_record::brep::blend::BlendDefinition::ExactRound(_) => None,
         },
+        // A screw sweep's net is within its bound of the wall.
+        solidcore_record::brep::Surface::Sweep { definition } => {
+            PositiveReal::new(definition.bound)
+        }
         _ => None,
-    }
+    })
 }
 
 /// Record edge `edge`'s interval on its named curve (a line, circle or ellipse its NURBS form
@@ -865,14 +907,14 @@ fn named_interval(
     };
     let angle = |[x, y, z]: [f64; 3]| {
         let [u, v] = plane([x, y, z, 1.0]);
-        v.atan2(u)
+        det::atan2(v, u)
     };
     // How far `plane`'s image of `h` can be from its image of the point `h` stands for, where
     // each of `h`'s coordinates is within `e` of that point's (x, y and z within the most of
     // theirs, w within its own): `r` moves at most `√3 e_xyz + e_w |o|`, each image coordinate
     // that times its axis over its radius; `plane`'s own rounding (a few ulps of its terms) is
     // the second sum, taken at 8 ulps.
-    let scale = (norm(frame.x_axis) / radii[0]).hypot(norm(frame.y_axis) / radii[1]);
+    let scale = det::hypot(norm(frame.x_axis) / radii[0], norm(frame.y_axis) / radii[1]);
     let reach = |[x, y, z, w]: [f64; 4], e: [f64; 4]| {
         let e_xyz = e[0].max(e[1]).max(e[2]);
         let moved = 3f64.sqrt() * e_xyz + e[3] * norm(o);
@@ -968,7 +1010,7 @@ fn sweep_along(
         // Within the form's knots (`lo < hi`, both finite: max/min, not clamp, cannot panic).
         curve.eval(t.max(lo).min(hi)).and_then(|(p, _)| {
             let [u, v] = plane([p.x, p.y, p.z, 1.0]);
-            let a = v.atan2(u);
+            let a = det::atan2(v, u);
             a.is_finite().then_some(a)
         })
     };
@@ -989,8 +1031,8 @@ fn sweep_along(
         let within = |h: [f64; 4], e: [f64; 4]| {
             let [u, v] = plane(h);
             h[3] > e[3]
-                && reach(h, e) <= ROUNDING_SHARE * u.hypot(v)
-                && turn(aa, v.atan2(u)).abs() <= MAX_STEP
+                && reach(h, e) <= ROUNDING_SHARE * det::hypot(u, v)
+                && turn(aa, det::atan2(v, u)).abs() <= MAX_STEP
         };
         if whole.abs() <= MAX_STEP && curve.bezier(ta, tb)?.into_iter().all(|(h, e)| within(h, e)) {
             sweep += whole;

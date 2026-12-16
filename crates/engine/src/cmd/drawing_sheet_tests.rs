@@ -1,8 +1,9 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_geom::paper::line::LineGroup;
 
 use super::*;
 use crate::cmd::drawing_view::tests::three_views;
+use crate::drawing_scene::tests::in_the_model;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
@@ -78,6 +79,49 @@ fn a_sheet_sets_its_own_line_group_or_follows_the_drawing() {
         let why = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "line_group": bad}));
         assert!(why.ends_with("`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2"), "{bad}: {why}");
     }
+}
+
+/// A sheet sets a scale for its views, or `null` takes it away, each one undo step; the title block
+/// shows it, a view with its own scale keeps that, and one that followed the sheet keeps its size.
+#[test]
+fn a_sheet_sets_the_scale_its_views_follow() {
+    let (mut s, [front, ..]) = three_views();
+    let steps = s.undo.len();
+    let drawn = |s: &Session| s.drawing("test").unwrap().resolve_view(front).unwrap().scale.value.to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:5"}));
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["scale"], "1:5");
+    assert_eq!((cells(&mut s)["scale"].0.as_str(), drawn(&s).as_str()), ("1:5", "1:2"), "the front view has its own");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": null}}));
+    assert_eq!(drawn(&s), "1:5");
+    // At 20:1 the 100 mm block is far past the paper: the views it leaves outside are listed.
+    let large = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "20:1"}));
+    assert!(large["outside"].as_array().is_some_and(|views| !views.is_empty()), "{large}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:10"}));
+    assert_eq!(drawn(&s), "1:10");
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": null}));
+    assert_eq!((sheets(&s)[0].scale, s.undo.len()), (None, steps + 1));
+    assert_eq!((drawn(&s).as_str(), cells(&mut s)["scale"].0.as_str()), ("1:10", "1:10"), "nothing was resized");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().view(front).unwrap().settings.scale.is_none(), "one undo brings both back");
+    assert_eq!(sheets(&s)[0].scale, Some("1:10".parse().unwrap()));
+    for bad in [json!("big"), json!(0), json!([]), json!("0:1"), json!("")] {
+        let why = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": bad}));
+        assert!(why.contains("`drawing.sheet.set`: `scale`: "), "{bad}: {why}");
+    }
+}
+
+/// A new sheet takes the scale of the sheet it follows, unless told another or none.
+#[test]
+fn a_new_sheet_takes_the_scale_of_the_sheet_it_follows() {
+    let mut s = drawing_session();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:5"}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    run(&mut s, "drawing.sheet.add", json!({"scale": "2:1"}));
+    run(&mut s, "drawing.sheet.add", json!({"scale": null}));
+    let scales: Vec<Option<String>> = sheets(&s).iter().map(|sheet| sheet.scale.map(|scale| scale.to_string())).collect();
+    assert_eq!(scales, [Some("1:5".into()), Some("1:5".into()), Some("2:1".into()), None]);
 }
 
 /// A new sheet takes the line group of the sheet it follows, unless told another or none.
@@ -290,6 +334,9 @@ fn a_sheets_title_block_by_command() {
     // The built-in block comes back by name.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "built-in"}));
     assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::default_block()));
+    // So does the older, compact one (#20126).
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "compact"}));
+    assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::compact_block()));
 }
 
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing
@@ -326,13 +373,55 @@ fn cells(s: &mut Session) -> BTreeMap<String, (String, Option<String>)> {
     cells.iter().map(|c| (text(&c["name"]).unwrap(), (text(&c["text"]).unwrap(), text(&c["value"])))).collect()
 }
 
-/// Runs model command `id` with the drawing closed, then opens it again: the path of a drawing
-/// reopened after the model changed.
-fn on_model(s: &mut Session, id: &str, p: Value) {
-    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
-    run(s, "drawing.close", json!({}));
-    run(s, id, p);
-    run(s, "drawing.open", drawing);
+/// The built-in block has ISO 7200's cells (#20121). The scale follows the sheet's base view, the language
+/// the drawing's and the revision the newest revision row; the document type is the kind of drawing,
+/// and the status and the department start empty. Each takes typed text like any cell, and typing the
+/// value it has back follows it again.
+#[test]
+fn the_title_block_has_the_iso_7200_cells() {
+    let (mut s, _) = three_views();
+    let shown = cells(&mut s);
+    let own = |name: &str| shown.get(name).unwrap_or_else(|| panic!("no cell {name}")).clone();
+    assert_eq!(own("scale"), ("1:2".into(), None));
+    assert_eq!(own("language"), ("EN".into(), None));
+    assert_eq!(own("document_type").0, solidcraft_doc::drawing::template::PART_TYPE);
+    assert_eq!((own("document_status").0.as_str(), own("department").0.as_str(), own("revision").0.as_str()), ("", "", ""));
+    run(&mut s, "drawing.revision.add", json!({"set": {"revision": "B"}}));
+    assert_eq!(cells(&mut s)["revision"].0, "B");
+    for (cell, text) in [
+        ("scale", "NTS"),
+        ("document_type", "Fabrication drawing"),
+        ("document_status", "Released"),
+        ("language", "DE"),
+        ("revision", "C"),
+        ("department", "Sheet metal"),
+    ] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {cell: text}}));
+        assert_eq!(cells(&mut s)[cell].0, text, "{cell}");
+    }
+    assert_eq!(cells(&mut s)["scale"], ("NTS".to_string(), Some("1:2".to_string())), "the value it hides follows the views");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": null}));
+    assert_eq!(cells(&mut s)["scale"], ("1:2".to_string(), None));
+    // Hostile text: long, empty and multi-script text is typed, never a panic.
+    for text in ["x".repeat(4000), String::new(), "\u{202e}Ünïcode 図面 \u{1f600}".to_string()] {
+        let reply = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "title_block_overrides": {"department": text}}));
+        assert!(reply.is_ok() || reply.is_err());
+        run(&mut s, "drawing.inspect", json!({}));
+    }
+}
+
+/// A new drawing's sheet documents the design, so its title block shows the Design Properties at
+/// once: the part number as the drawing's number, and the design's material, with no
+/// `drawing.sheet.set` first.
+#[test]
+fn a_new_drawings_title_block_shows_the_design_properties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "document.metadata.set", json!({"values": {"part_number": "1766-02-0011", "material": "AS/NZS 3678 Gr 250"}}));
+    run(&mut s, "drawing.create", json!({}));
+    let shown = cells(&mut s);
+    assert_eq!(shown["identification_number"].0, "1766-02-0011", "{shown:?}");
+    assert_eq!(shown["material"].0, "AS/NZS 3678 Gr 250", "{shown:?}");
 }
 
 /// The built-in block's cells read the model: the sheet's component, a steel block 100 x 50 x 10
@@ -362,16 +451,16 @@ fn a_title_blocks_cells_read_the_model() {
     };
     let read = ["title", "identification_number", "material", "finish", "mass", "sheet", "general_tolerances", "legal_owner"];
     // The design places components, so its general tolerances are the assembly's note; with no number
-    // of its own, the drawing is numbered by the component's name.
-    let expected = ["Block", "Block", "Steel", "Zinc plated", "0.40 kg", "1/1", solidcraft_doc::drawing::template::ASSEMBLY_NOTE, ""];
+    // of its own, the drawing is numbered by the component's part number.
+    let expected = ["Block", "BLK-1", "Steel", "Zinc plated", "0.40 kg", "1/1", solidcraft_doc::drawing::template::ASSEMBLY_NOTE, ""];
     assert_eq!(shown(&mut s, &read), expected);
-    on_model(&mut s, "component.metadata.set", json!({"component": "Gauge", "bom_type": "reference"}));
-    on_model(&mut s, "component.metadata.set", json!({"component": "Block", "properties": {"finish": null}}));
+    in_the_model(&mut s, "component.metadata.set", json!({"component": "Gauge", "bom_type": "reference"}));
+    in_the_model(&mut s, "component.metadata.set", json!({"component": "Block", "properties": {"finish": null}}));
     assert_eq!(shown(&mut s, &["mass", "finish"]), ["0.39 kg", ""]);
     // An override, and the value under it moving on.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"material": "See note 3"}}));
     assert_eq!(cells(&mut s)["material"], ("See note 3".to_string(), Some("Steel".to_string())));
-    on_model(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Aluminum"}));
+    in_the_model(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Aluminum"}));
     assert_eq!(cells(&mut s)["material"], ("See note 3".to_string(), Some("Aluminum".to_string())));
     let steps = s.undo.len();
     for (overrides, why) in [

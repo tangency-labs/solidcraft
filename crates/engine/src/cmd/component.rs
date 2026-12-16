@@ -4,30 +4,33 @@
 //! share contents, "paste new" copies them) and can be grounded and moved.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::bom;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
+use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, str_, string_list, vec3};
 use crate::schema::component::{
-    ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, ChildEntry, CompactPlacement, ComponentNode, CopyParams,
-    CopyResult, CreateParams, CreateResult, CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult,
+    ActivateParams, ActivateParentParams, ActivateResult, CapturePositionParams, CapturePositionResult, ChildEntry, CompactPlacement, ComponentNode,
+    CopyParams, CopyResult, CreateParams, CreateResult, CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult,
     EditInPlaceParams, EditInPlaceResult, FinishEditParams, FinishEditResult, FromBodiesParams, FromBodiesResult, GroundParams, GroundResult,
-    HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams,
-    MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult, MoveSketchesToPartsParams, MoveSketchesToPartsResult,
-    NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams,
-    PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams,
-    ReparentItemsResult, RevertPositionParams, RevertPositionResult, UnlockParams, UnlockResult,
+    HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams, MirrorComponentsResult, MoveBodiesParams,
+    MoveBodiesResult, MoveFeaturesParams, MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
+    MoveSketchesToPartsParams, MoveSketchesToPartsResult, NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams,
+    OccurrencePropertiesResult, PasteNewParams, PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult, RenameParams,
+    RenameResult, ReparentItemsParams, ReparentItemsResult, RevertPositionParams, RevertPositionResult, SetColorParams, SetColorResult, UnlockParams,
+    UnlockResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const ACTIVATE_CONTRACT: TypedContract<ActivateParams> = TypedContract::new();
+const ACTIVATE_PARENT_CONTRACT: TypedContract<ActivateParentParams> = TypedContract::new();
 const CREATE_CONTRACT: TypedContract<CreateParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const FROM_BODIES_CONTRACT: TypedContract<FromBodiesParams> = TypedContract::new();
@@ -37,8 +40,10 @@ const RENAME_CONTRACT: TypedContract<RenameParams> = TypedContract::new();
 const UNLOCK_CONTRACT: TypedContract<UnlockParams> = TypedContract::new();
 const HISTORY_VISIBILITY_CONTRACT: TypedContract<HistoryVisibilityParams> = TypedContract::new();
 const CYCLE_COLOR_CONTRACT: TypedContract<CycleColorParams> = TypedContract::new();
+const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
 const EDIT_IN_PLACE_CONTRACT: TypedContract<EditInPlaceParams> = TypedContract::new();
 const FINISH_EDIT_CONTRACT: TypedContract<FinishEditParams> = TypedContract::new();
+const MIRROR_CONTRACT: TypedContract<MirrorComponentsParams> = TypedContract::new();
 const MOVE_FEATURES_CONTRACT: TypedContract<MoveFeaturesParams> = TypedContract::new();
 const MOVE_SKETCHES_TO_PARTS_CONTRACT: TypedContract<MoveSketchesToPartsParams> = TypedContract::new();
 const REPARENT_ITEMS_CONTRACT: TypedContract<ReparentItemsParams> = TypedContract::new();
@@ -47,6 +52,8 @@ const COPY_CONTRACT: TypedContract<CopyParams> = TypedContract::new();
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const GROUND_CONTRACT: TypedContract<GroundParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
+/// How close `occurrence.move` with `until_contact` stops to touching, by default (mm).
+const UNTIL_CONTACT_TOLERANCE: f64 = 0.01;
 const MOVE_BODIES_CONTRACT: TypedContract<MoveBodiesParams> = TypedContract::new();
 const MOVE_SKETCHES_CONTRACT: TypedContract<MoveSketchesParams> = TypedContract::new();
 const OCCURRENCE_PROPERTIES_CONTRACT: TypedContract<OccurrencePropertiesParams> = TypedContract::new();
@@ -54,13 +61,15 @@ const PASTE_NEW_CONTRACT: TypedContract<PasteNewParams> = TypedContract::new();
 const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContract::new();
 
 #[path = "component_align.rs"]
-mod align;
+pub(crate) mod align;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
 mod foreign;
 #[path = "component_matrix.rs"]
 pub(super) mod matrix;
+#[path = "component_mirror.rs"]
+pub(super) mod mirror;
 #[path = "component_move_features.rs"]
 mod move_features;
 #[path = "component_placing.rs"]
@@ -77,10 +86,6 @@ mod sketches_to_parts;
 mod transfer;
 
 #[cfg(test)]
-#[path = "component_history_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod history_tests;
-#[cfg(test)]
 #[path = "occurrence_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod occurrence_tests;
@@ -89,13 +94,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.cycle_color", "Cycle Component Color", crate::checked!("component.cycle_color", cycle_color))
         .icon("colored_components").doc_only().contract(&CYCLE_COLOR_CONTRACT).output(output_schema_for::<CycleColorResult>)
         .params("component: id or name; saves the next identification colour and turns Component Colors on; shared by every instance, separate from appearances"),
+    CommandSpec::new("component.set_color", "Component Color", crate::checked!("component.set_color", set_color))
+        .icon("colored_components").doc_only().contract(&SET_COLOR_CONTRACT).output(output_schema_for::<SetColorResult>)
+        .params(
+            "component: id or name; color: \"#rrggbb\" or [r, g, b] for a colour of its own, left out for the automatic one; \
+             marks the component in the Browser and leaves the Component Colors switch alone",
+        ),
     CommandSpec::new("component.hide_history", "Hide Component History", crate::checked!("component.hide_history", hide_history))
         .icon("eye").doc_only().contract(&HISTORY_VISIBILITY_CONTRACT).output(output_schema_for::<HistoryVisibilityResult>)
         .params("component: id or name; keeps the component's features in the design but leaves them out of the History bar (#10393)"),
     CommandSpec::new("component.show_history", "Show Component History", crate::checked!("component.show_history", show_history))
         .icon("eye").doc_only().contract(&HISTORY_VISIBILITY_CONTRACT).output(output_schema_for::<HistoryVisibilityResult>)
         .params("component: id or name; puts a component's features back in the History bar after Hide Component History (#10393)"),
-    CommandSpec::new("component.create", "New Component", crate::checked!("component.create", new_component))
+    CommandSpec::new("component.create", "New Component", crate::checked!("component.create", new_component)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("component")
         .contract(&CREATE_CONTRACT)
@@ -107,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              (grease, paint, a label): listed in bills of materials with its quantity, never active (default activate false; true \
              is refused), and nothing can be put in it",
         ),
-    CommandSpec::new("component.from_bodies", "Create Components from Bodies", crate::checked!("component.from_bodies", from_bodies))
+    CommandSpec::new("component.from_bodies", "Create Components from Bodies", crate::checked!("component.from_bodies", from_bodies)).begins_edit()
         .icon("component")
         .contract(&FROM_BODIES_CONTRACT)
         .output(output_schema_for::<FromBodiesResult>)
@@ -115,9 +126,21 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
         .noundo()
+        .doc_only()
         .contract(&ACTIVATE_CONTRACT)
         .output(output_schema_for::<ActivateResult>)
         .params("component: id or name (0 or \"root\" for the design); occurrence?, path?: exact placement used to author shared geometry"),
+    CommandSpec::new("component.activate.parent", "Activate Parent", crate::checked!("component.activate.parent", activate_parent))
+        .icon("finish_edit")
+        .noundo()
+        .doc_only()
+        .enabled(below_the_design)
+        .contract(&ACTIVATE_PARENT_CONTRACT)
+        .output(output_schema_for::<ActivateResult>)
+        .params(
+            "no parameters → active: activates the parent of the active component, at the placement the active one sits in \
+             (one level up a call; the design at the top); refused while the design itself is active",
+        ),
     CommandSpec::new("component.edit_in_place", "Edit in Place", crate::checked!("component.edit_in_place", edit_in_place))
         .icon("edit")
         .noundo()
@@ -145,22 +168,45 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.list", "List Components", crate::checked!("component.list", list))
         .icon("list")
         .noundo()
+        .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ListResult>)
         .params(
             "compact?: bool (counts of bodies, features, sketches and construction planes instead of their names; occurrences leave out \
-             identity transforms; children as occurrence ids); bodies?: bool (with compact: body names, not their count)",
+             identity transforms; children as occurrence ids); bodies?: bool (with compact: body names, not their count). An occurrence's \
+             transform is a column-major 4×4 (m[column][row]) with the translation in the last column. occurrence.move's matrix is that \
+             same placement row by row: three rows, the translation in the last column of each",
         ),
     CommandSpec::new("component.properties", "Component Physical Properties", crate::checked!("component.properties", properties::component))
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+    CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
+        .icon("body")
+        .contract(&properties::BODY_COLLISION_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
+        .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
+    CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
+        .icon("eye")
+        .contract(&properties::BODY_EDGE_LINES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyEdgeLinesResult>)
+        .params("body: its name, or bodies: several names; show?: bool (default true): false draws the bodies without their edge lines in every visual style (an overlay such as a thin label), true draws them as the style says; saved in the design"),
+    CommandSpec::new("body.triangle_edges", "Triangle Edges", crate::checked!("body.triangle_edges", properties::body_triangle_edges))
+        .icon("eye")
+        .contract(&properties::BODY_TRIANGLE_EDGES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
+        .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
+    CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
+        .icon("measure")
+        .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::PhysicalOverrideResult>)
+        .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies"),
     CommandSpec::new("occurrence.properties", "Occurrence Physical Properties", crate::checked!("occurrence.properties", properties::occurrence))
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -179,7 +225,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "component: removes the rigid joints that hold its contents together (an imported assembly's rigid group), so its parts \
              move and take joints one by one → joints (the ids removed)",
         ),
-    CommandSpec::new("component.move_bodies", "Move Bodies to Component", crate::checked!("component.move_bodies", move_bodies))
+    CommandSpec::new("component.move_bodies", "Move Bodies to Component", crate::checked!("component.move_bodies", move_bodies)).begins_edit()
         .icon("move")
         .contract(&MOVE_BODIES_CONTRACT)
         .output(output_schema_for::<MoveBodiesResult>)
@@ -188,21 +234,23 @@ pub static COMMANDS: &[CommandSpec] = &[
          one; a component placed more than once gets them in every instance); from_path?: the placement of their component they \
          move from (default: its only one, else its first, where its bodies have their own names)",
     ),
-    CommandSpec::new("component.copy_bodies", "Paste Bodies", copy_bodies).icon("paste").params(
+    CommandSpec::new("component.copy_bodies", "Paste Bodies", copy_bodies).begins_edit().icon("paste").params(
         "bodies: [names, as the Browser shows them: a body seen in another placement of its component (`Cube (B:2)`) is copied \
          from there]; component?: where the copies go (default: the active one); component_path?: its placement to place them \
          by (default: its only one, else the active one; a component placed more than once gets them in every instance). Each \
          copy stays where its body is in the world; the copies' names come back as `bodies`",
     ),
-    CommandSpec::new("component.paste_from_design", "Paste from Another Design", foreign::paste_from_design).icon("paste").params(
+    CommandSpec::new("component.paste_from_design", "Paste from Another Design", foreign::paste_from_design).begins_edit().icon("paste").params(
         "component?: where it goes (default: the active one); component_path?: its placement (default: the active one, else its \
-         only one). Pastes what was copied in another design, at the same world coordinates: its bodies as imported bodies \
+         only one); placement?: `world` (default) or `origin`, where copied components go: at the same world coordinates, or \
+         with the first one's origin on the target's origin, the others kept where they are from it (bodies always keep \
+         their world coordinates). Pastes what was copied in another design: its bodies as imported bodies \
          (no history) in one Import feature, or its components as independent copies with their history, appearances, \
          joints and motion (as `component.paste_new`); the user parameters they use come along, renamed `w_2` when taken. \
          A component that uses what isn't in it (another body, sketch or parameter) is refused, saying what. Returns \
          `bodies` and `feature`, or the pasted components' `paths`",
     ),
-    CommandSpec::new("component.move_sketches", "Move Sketches to Component", crate::checked!("component.move_sketches", move_sketches))
+    CommandSpec::new("component.move_sketches", "Move Sketches to Component", crate::checked!("component.move_sketches", move_sketches)).begins_edit()
         .icon("move")
         .contract(&MOVE_SKETCHES_CONTRACT)
         .output(output_schema_for::<MoveSketchesResult>)
@@ -211,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component.move_sketches.to_parts",
         "Move Sketches to Their Parts",
         crate::checked!("component.move_sketches.to_parts", sketches_to_parts::to_parts),
-    )
+    ).begins_edit()
     .icon("move")
     .contract(&MOVE_SKETCHES_TO_PARTS_CONTRACT)
     .output(output_schema_for::<MoveSketchesToPartsResult>)
@@ -221,7 +269,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          component.move_sketches moves it, and stays where it is on the face; the others (on an origin, construction or fixed \
          plane, on a body of the design itself, or already in their part) stay where they are. One undo step",
     ),
-    CommandSpec::new("component.move_features", "Move Features to Component", crate::checked!("component.move_features", move_features::move_features))
+    CommandSpec::new("component.move_features", "Move Features to Component", crate::checked!("component.move_features", move_features::move_features)).begins_edit()
         .icon("move")
         .contract(&MOVE_FEATURES_CONTRACT)
         .output(output_schema_for::<MoveFeaturesResult>)
@@ -241,37 +289,48 @@ pub static COMMANDS: &[CommandSpec] = &[
              nothing: placements move first (taking what they hold), then features (taking the bodies they made), then the bodies \
              still elsewhere (a body transfer, which leaves its features behind)",
         ),
-    CommandSpec::new("occurrence.copy", "Paste (Instance)", crate::checked!("occurrence.copy", copy_occurrence))
+    CommandSpec::new("component.mirror", "Mirror Components", crate::checked!("component.mirror", mirror::mirror_components))
+        .icon("mirror")
+        .contract(&MIRROR_CONTRACT)
+        .output(output_schema_for::<MirrorComponentsResult>)
+        .params(
+            "components: [component or occurrence names]; plane: XY|XZ|YZ|construction plane|{origin, normal}; as?: instance (default: the \
+             same part, for a part symmetric about one of its own mid-planes) | opposite_hand (a new `<name> (mirror)` part, the exact \
+             mirror image); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
+             plane). Joints are not copied",
+        ),
+    CommandSpec::new("occurrence.copy", "Paste (Instance)", crate::checked!("occurrence.copy", copy_occurrence)).begins_edit()
         .icon("copy")
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<CopyResult>)
         .params("component (or occurrence): what to place again; path?: validates selected occurrence; parent?: component (default: the same parent); translate?: [x,y,z]; in_place?: bool (default false: the selected transform within the parent; true: where the selected placement is in the world, translate in world axes; a parent placed more than once is placed by parent_path?, else the active placement, and every instance gets the copy). Copies the selected effective transform, including pending moves"),
-    CommandSpec::new("component.paste_new", "Paste New", crate::checked!("component.paste_new", paste_new))
+    CommandSpec::new("component.paste_new", "Paste New", crate::checked!("component.paste_new", paste_new)).begins_edit()
         .icon("paste")
         .contract(&PASTE_NEW_CONTRACT)
         .output(output_schema_for::<PasteNewResult>)
         .params("component: independently copy its nested definition graph and history, materials and styles; occurrence?, path?: selected source placement; parent?: component the copy goes in (default: the source placement's; not the component or one inside it); in_place?, parent_path?: as occurrence.copy; translate?: [x,y,z]. Reassigned external bodies become base geometry; retained external links and omitted boundary joints are reported"),
-    CommandSpec::new("occurrence.move", "Move Occurrence", crate::checked!("occurrence.move", move_occurrence))
+    CommandSpec::new("occurrence.move", "Move Occurrence", crate::checked!("occurrence.move", move_occurrence)).begins_edit_when(crate::edit_start::captures_history)
         .icon("move")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveResult>)
-        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint"),
-    CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag))
+        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians (a plain number; the reply adds angle_note saying so) or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false). until_contact?: {against?: [bodies or occurrences] (default every other solid body), clearance?: mm (default 0: stop this far short of touching), tolerance?: mm (above 0, at most 1, default 0.01)}: translate gives the direction and the longest travel, and the occurrence moves only as far as it can before one of its bodies comes within clearance of another, on the exact bodies (it ends on the clear side, within tolerance of the stop); found on the exact swept volume of each moving body, so nothing is passed through and no contact is missed; a body it touches, or is within clearance of, where it starts stops it only where the move brings them closer (into each other, when touching), one it overlaps does not stop it (a plug partly in its socket is pushed home); a body that cannot be swept refuses the move; translate's expressions are not kept; not with axis, angle, origin, matrix, to, to_matrix, base_transform, keep_joints or capture: false; the reply adds until_contact: {travel_mm (0 when joints put it back: reverted), requested_mm, stopped_by: {a: a body of the occurrence, b} | null (it met nothing and moved the whole translate), touching_at_start, overlapping_at_start, unchecked: [{a, b}] (mesh or open bodies: not measured, never a stop)}"),
+    CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag)).begins_edit()
         .icon("move")
         .contract(&DRAG_CONTRACT)
         .output(output_schema_for::<DragResult>)
         .params(
-        "occurrence or path: exact placement; at: [x,y,z] world point on it; point: [x,y,z] where it goes. Moves the placement by \
-         point - at (with any chain of joints it is in that is joined to nothing grounded) and captures its position; other pending \
+        "occurrence or path: exact placement; at: [x,y,z] world point on it; point: [x,y,z] where it goes; or instead of at/point \
+         rotate: {origin: [x,y,z], axis: [x,y,z], angle: radians}, a turn about that world line. Moves the placement by \
+         point - at, or turns it, (with any chain of joints it is in that is joined to nothing grounded) and captures its position; other pending \
          moves stay pending. Shared definitions move in all placements. Grounded parts and parts joints hold to something fixed are refused (joint.reach moves those)",
     ),
-    CommandSpec::new("occurrence.align", "Align Occurrence", crate::checked!("occurrence.align", align::align))
+    CommandSpec::new("occurrence.align", "Align Occurrence", crate::checked!("occurrence.align", align::align)).begins_edit()
         .icon("align")
         .contract(&ALIGN_CONTRACT)
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
-             flip?: bool; capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
+             flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths",
         ),
@@ -324,7 +383,7 @@ pub(super) fn component(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<u6
 
 pub(super) fn occurrence(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     let kk = key(p.get("occurrence")).ok_or_else(|| bad(cmd, "`occurrence` must be an id or name"))?;
-    if let Some(o) = s.doc.occurrences.iter().find(|o| o.id.to_string() == kk || o.name == kk) {
+    if let Some(o) = s.doc.active_occurrences().find(|o| o.id.to_string() == kk || o.name == kk) {
         return Ok(o.id);
     }
     // A component name: its occurrence when it has exactly one (a name that is only digits is an id, never a component).
@@ -333,7 +392,7 @@ pub(super) fn occurrence(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
         Err(_) => s.doc.resolve_component(&kk).map_err(|error| bad(cmd, error.to_string()))?.filter(|c| *c != 0),
     };
     let Some(component) = component else { return Err(bad(cmd, format!("no occurrence `{kk}`"))) };
-    let of: Vec<_> = s.doc.occurrences.iter().filter(|o| o.component == component).collect();
+    let of: Vec<_> = s.doc.active_occurrences().filter(|o| o.component == component).collect();
     match of.as_slice() {
         [only] => Ok(only.id),
         [] => Err(bad(cmd, format!("no occurrence `{kk}`: component `{kk}` is not placed anywhere"))),
@@ -422,27 +481,144 @@ fn kept_move(
 /// Move the occurrences whose expressed moves a parameter change moved (#8192), pending moves of
 /// them included. True when one moved.
 pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
+    let mut moved_any = false;
     let shifts = s.doc.expressed_move_shifts();
-    if shifts.is_empty() {
-        return false;
-    }
-    for shift in shifts.iter().filter(|x| x.shift != Vec3::ZERO) {
-        if let Some(m) = s.pending_moves.get_mut(&shift.occurrence) {
-            *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
+    if !shifts.is_empty() {
+        // Each moved placement by its id, from one look through the design (the first with an id,
+        // as a search finds it): a parameter can move every placement.
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(s.doc.occurrences.len());
+        for (i, o) in s.doc.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
         }
-        // The exploded view's entry is what makes a pending move display only: it moves with it.
-        if let Some(m) = s.exploded.get_mut(&shift.occurrence) {
-            *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
+        let before: Vec<(usize, Mat)> = shifts
+            .iter()
+            .filter(|x| x.shift != Vec3::ZERO)
+            .filter_map(|x| {
+                let i = *at.get(&x.occurrence)?;
+                s.doc.occurrences.get(i).map(|o| (i, o.transform))
+            })
+            .collect();
+        for shift in shifts.iter().filter(|x| x.shift != Vec3::ZERO) {
+            if let Some(m) = s.pending_moves.get_mut(&shift.occurrence) {
+                *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
+            }
+            // The exploded view's entry is what makes a pending move display only: it moves with it.
+            if let Some(m) = s.exploded.get_mut(&shift.occurrence) {
+                *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
+            }
         }
+        let doc = s.doc_mut();
+        doc.apply_expressed_shifts(&shifts);
+        for (i, prev) in before {
+            if let Some(o) = doc.occurrences.get_mut(i) {
+                let next = o.transform;
+                o.adjust_base_for_direct_move(&prev, &next);
+            }
+        }
+        moved_any |= shifts.iter().any(|x| x.shift != Vec3::ZERO);
     }
-    s.doc_mut().apply_expressed_shifts(&shifts);
-    shifts.iter().any(|x| x.shift != Vec3::ZERO)
+    if replay_pending_move_records(s) {
+        moved_any = true;
+    }
+    moved_any
 }
 
-pub(super) fn valid_position(m: &Mat) -> bool {
+fn replay_pending_move_records(s: &mut Session) -> bool {
+    if s.pending_move_records.is_empty() {
+        return false;
+    }
+    let (vals, _) = s.doc.param_values();
+    let occs = s.doc.occurrences.clone();
+    let mut transforms: HashMap<u64, Mat> = occs.iter().map(|o| (o.id, o.transform)).collect();
+    let mut first_of: HashMap<u64, usize> = HashMap::with_capacity(occs.len());
+    let mut by_id: HashMap<u64, usize> = HashMap::with_capacity(occs.len());
+    for (idx, occ) in occs.iter().enumerate() {
+        by_id.entry(occ.id).or_insert(idx);
+        first_of.entry(occ.component).or_insert(idx);
+    }
+    let mut latest: BTreeMap<u64, Mat> = BTreeMap::new();
+    let mut changed = false;
+    for record in &mut s.pending_move_records {
+        let Some(&idx) = by_id.get(&record.occurrence) else { continue };
+        let Some(occ) = occs.get(idx) else { continue };
+        let Ok(delta) = record.step.eval_delta(&vals) else {
+            transforms.insert(record.occurrence, record.after);
+            latest.insert(record.occurrence, record.after);
+            continue;
+        };
+        let cur = transforms.get(&record.occurrence).copied().unwrap_or(occ.transform);
+        let local_delta = if record.step.space == MoveSpace::Local || occ.parent == 0 {
+            delta
+        } else {
+            let parent_world = record
+                .step
+                .path
+                .as_deref()
+                .and_then(|path| {
+                    let (&last, prefix) = path.split_last()?;
+                    if last != occ.id {
+                        return None;
+                    }
+                    let (mut m, mut c) = (solidcraft_doc::IDENTITY, 0);
+                    for id in prefix {
+                        let o = occs.iter().find(|o| o.id == *id && o.parent == c)?;
+                        let t = transforms.get(&o.id).copied().unwrap_or(o.transform);
+                        m = solidcraft_doc::mat_mul(&m, &t);
+                        c = o.component;
+                    }
+                    (c == occ.parent).then_some(m)
+                })
+                .unwrap_or_else(|| {
+                    let mut m = solidcraft_doc::IDENTITY;
+                    let mut c = occ.parent;
+                    for _ in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH {
+                        if c == 0 {
+                            break;
+                        }
+                        let Some(&p_idx) = first_of.get(&c) else { break };
+                        let Some(p_occ) = occs.get(p_idx) else { break };
+                        let t = transforms.get(&p_occ.id).copied().unwrap_or(p_occ.transform);
+                        m = solidcraft_doc::mat_mul(&t, &m);
+                        c = p_occ.parent;
+                    }
+                    m
+                });
+            let Some(inv) = solidcraft_doc::mat_inverse(&parent_world) else {
+                transforms.insert(record.occurrence, record.after);
+                latest.insert(record.occurrence, record.after);
+                continue;
+            };
+            solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&inv, &delta), &parent_world)
+        };
+        let next = solidcraft_doc::mat_mul(&local_delta, &cur);
+        if solidcraft_doc::is_placement(&next) {
+            if record.after != next {
+                record.after = next;
+                changed = true;
+            }
+            transforms.insert(record.occurrence, next);
+            latest.insert(record.occurrence, next);
+        }
+    }
+    for (id, next) in latest {
+        if s.pending_moves.get(&id) != Some(&next) {
+            s.pending_moves.insert(id, next);
+            changed = true;
+        }
+    }
+    if changed {
+        s.revision += 1;
+    }
+    changed
+}
+
+pub(crate) fn valid_position(m: &Mat) -> bool {
     solidcraft_doc::is_placement(m)
 }
 
+/// `component.create`: a new, empty component placed once in `parent` (default: the active
+/// component), and made the active one unless `activate` is false. Insert Design makes its
+/// component through this too.
 pub(super) fn new_component(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     if let Some(params) = p.as_object()
@@ -457,6 +633,9 @@ pub(super) fn new_component(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { s.active_component };
+    if let Some(why) = super::component_link::kept_component_refusal(s, parent) {
+        return Err(bad(cmd, why));
+    }
     let parent_path = if let Some(value) = p.get("parent_path") {
         let path = value
             .as_array()
@@ -528,7 +707,7 @@ fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_in_place(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.edit_in_place";
     let id = component(s, p, "component", cmd)?;
-    if !s.doc.links.contains_key(&id) {
+    if !s.doc.links.get(&id).is_some_and(|link| link.is_design()) {
         return Err(bad(cmd, "that component is not linked to a design"));
     }
     let path = match p.get("path") {
@@ -547,10 +726,17 @@ fn finish_edit(_s: &mut Session, _p: &Value) -> Result<Value> {
     serde_json::to_value(FinishEditResult::default()).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// `component.activate`: makes a component the active one, which new sketches and features go
+/// into, with the exact placement to author in when `occurrence` or `path` names one.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = component(s, p, "component", "component.activate")?;
     if s.doc.components.iter().any(|c| c.id == id && c.metadata.is_virtual()) {
         return Err(bad("component.activate", "a virtual component can't be the active component: it holds no geometry"));
+    }
+    // What is made in the active component is that component's: one a link keeps is its linked
+    // design's, and Update Links would take what was made here with it.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad("component.activate", why));
     }
     let path = if p.get("path").is_some() || p.get("occurrence").is_some() {
         let occurrence = occurrence(s, p, "component.activate")?;
@@ -568,6 +754,26 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     reply(ActivateResult { active: id, param_warnings: Vec::new() })
 }
 
+/// `component.activate.parent` is offered only below the design.
+fn below_the_design(s: &Session) -> std::result::Result<(), String> {
+    if s.active_component != 0 { Ok(()) } else { Err("the design is active: it has no parent to return to".into()) }
+}
+
+/// The parent is where the active placement's path leads one step short of its end, so a part
+/// placed in two assemblies goes back to the one it was activated in.
+fn activate_parent(s: &mut Session, _p: &Value) -> Result<Value> {
+    let mut path = s.active_path();
+    path.pop();
+    let parent = s.doc.path_placement(&path).map_or(0, |(component, _)| component);
+    s.active_component = parent;
+    s.active_occurrence_path = (!path.is_empty()).then_some(path);
+    s.revision += 1;
+    reply(ActivateResult { active: parent, param_warnings: Vec::new() })
+}
+
+/// `component.list`: the design and every component with its bodies, features, sketches,
+/// construction planes, occurrences and children, and for a component a link keeps, the linked
+/// component that keeps it. `compact` gives counts in place of names, for a large assembly.
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let doc = &s.doc;
@@ -600,10 +806,17 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         features_of.entry(f.component).or_default().push(f);
     }
     let (mut occurrences_of, mut children_of): (HashMap<u64, Vec<&Occurrence>>, HashMap<u64, Vec<&Occurrence>>) = Default::default();
-    for o in &doc.occurrences {
+    for o in doc.active_occurrences() {
         occurrences_of.entry(o.component).or_default().push(o);
         children_of.entry(o.parent).or_default().push(o);
     }
+    // The components linked assemblies keep for their designs' own, by the linked component.
+    let kept_by: HashMap<u64, u64> = doc
+        .links
+        .iter()
+        .filter_map(|(top, link)| Some((*top, link.tree.as_ref()?)))
+        .flat_map(|(top, tree)| tree.components.values().map(move |kept| (*kept, top)))
+        .collect();
     let node = |id: u64, name: &str, parent: Option<u64>| {
         let bodies = bodies_of.get(&id).cloned().unwrap_or_default();
         let features = features_of.get(&id).map(Vec::as_slice).unwrap_or_default();
@@ -630,6 +843,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             construction: names(construction),
             occurrences,
             children,
+            link: kept_by.get(&id).copied(),
         }
     };
     let mut out = vec![node(0, &doc.name, None)];
@@ -645,9 +859,25 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Placements of component `id` still named after it (`Old:2`) follow its rename to `new` (#1665); others keep their name.
+pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
+    for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
+        let k = o.name.strip_prefix(old).and_then(|r| r.strip_prefix(':'));
+        if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+            o.name = format!("{new}:{k}");
+        }
+    }
+}
+
+/// `component.rename`: a new name for a component, or for the design itself when the component
+/// is the root.
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.rename";
     let id = component(s, p, "component", cmd)?;
+    // Its name is the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let name = str_(p, "name")
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
@@ -659,80 +889,210 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         d.name = name.to_string();
     } else if let Some(c) = d.components.iter_mut().find(|c| c.id == id) {
         let old = std::mem::replace(&mut c.name, name.to_string());
-        // Placements still named after the component ("Old:2") follow it (#1665); others keep theirs.
-        for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
-            let k = o.name.strip_prefix(old.as_str()).and_then(|r| r.strip_prefix(':'));
-            if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-                o.name = format!("{name}:{k}");
-            }
-        }
+        rename_placements(d, id, &old, name);
         // A sketch projecting a body of one of those placements keeps it.
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
+/// `component.delete`: removes a component with its subcomponents, occurrences and features.
+/// The design becomes the active component when the active one was among them.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    if id == 0 {
+    reply(delete_components(s, &[id], cmd)?)
+}
+
+/// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
+/// as `component.delete` removes one, in one change of the document: what the removals read of
+/// the evaluated model (the bodies' owners and names, the parts each Import builds) is read once,
+/// before the first, so the model needs evaluating once after the last rather than once after
+/// each. On a large design each evaluation can be a rebuild of minutes. Which parts an Import
+/// left skips is settled after the last, from the components that went: one inside the tree of
+/// another of `ids` can stay for a placement outside it.
+///
+/// A component that went with one removed before it (a subcomponent of it) is passed over.
+/// Refused, as `component.delete` refuses one, when one of them is the design itself or a
+/// component a linked design keeps; the caller's command then changes nothing.
+pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Result<DeleteResult> {
+    if ids.contains(&0) {
         return Err(bad(cmd, "the design itself can't be deleted"));
     }
-    let imported = imported_bodies_within(s, id);
-    let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
-        solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
-        e => e.into(),
-    })?;
+
+    // Pin surviving features' evaluated body names before removing these components, so even a
+    // design loaded in memory without `Session::opened_at` keeps disambiguated names stable.
+    s.pin_body_names();
+    let imported = imported_body_owners(s);
+    let body_owners: Vec<(String, u64, u64)> =
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
+    let prev_links: Vec<(u64, Vec<String>)> =
+        s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
+    let feature_bodies: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
+    // The timeline folders that hold something now: one the removal empties goes with it (#24529).
+    let held: std::collections::BTreeSet<ObjectId> =
+        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
+    let mut removed = solidcraft_doc::RemovedTree::default();
+    for &id in ids {
+        // A parent removed before it took it along.
+        if !s.doc.components.iter().any(|c| c.id == id) {
+            continue;
+        }
+        // A linked design's own component is that design's to remove: deleted here, its bodies
+        // would stay behind and Update Links would bring it back.
+        if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+            return Err(bad(cmd, why));
+        }
+        let tree = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
+            solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
+            e => e.into(),
+        })?;
+        removed.components.extend(tree.components);
+        removed.features.extend(tree.features);
+        removed.deleted.extend(tree.deleted);
+    }
     let d = s.doc_mut();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
+    d.forget_input_marks(&gone_inputs);
+    let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
+    let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
+        let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
+        (!skipped.is_empty()).then_some((feature, made, skipped))
+    });
+    let imported: Vec<(u64, Vec<String>, Vec<u64>)> = imported.collect();
+    let mut prune_candidates: std::collections::HashSet<String> = prev_links
+        .into_iter()
+        .filter(|(comp, _)| removed.components.contains(comp))
+        .flat_map(|(_, mats)| mats)
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+    for (body, feat, _) in &body_owners {
+        if removed.features.contains(feat) {
+            d.materials.remove(body);
+            d.appearances.bodies.remove(body);
+            d.appearances.faces.retain(|face| face.body != *body);
+        }
+    }
     for (feature, made, skipped) in imported {
+        // A body an outside Import keeps building only drops its material and appearances when it
+        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
+        // assigned.
+        if let Some(f) = d.feature(feature) {
+            let slots = f.body_name_slots(made.len());
+            for (slot, name) in slots.iter().zip(&made) {
+                if skipped.contains(&(*slot as u64)) {
+                    d.materials.remove(name);
+                    d.appearances.bodies.remove(name);
+                    d.appearances.faces.retain(|face| face.body != *name);
+                }
+            }
+        }
+        for link in d.links.values_mut().filter(|l| l.feature == feature) {
+            for &slot in &skipped {
+                if let Some(snap) = link.inherited.get_mut(slot as usize) {
+                    if !snap.material.is_empty() {
+                        prune_candidates.insert(snap.material.to_ascii_lowercase());
+                        snap.material.clear();
+                    }
+                    snap.material_fingerprint = None;
+                }
+            }
+        }
         let Some(f) = d.feature_mut(feature) else { continue };
         // The bodies left keep the names they have now, though a skipped one had a name first.
-        f.pin_body_names(&made, &[]);
+        f.pin_body_names(&made, &[], None);
         if let FeatureKind::Import { skip, .. } = &mut f.kind {
             skip.extend(skipped);
             skip.sort_unstable();
             skip.dedup();
         }
     }
+    super::component_link::prune_unused_linked_materials(d, &prune_candidates);
+    remove_emptied_folders(d, &held);
+    // The configuration columns of the deleted bodies go too: a new body may take their names.
+    let surviving: std::collections::BTreeSet<&str> =
+        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
+    let deleted: std::collections::BTreeSet<String> = feature_bodies
+        .into_iter()
+        .filter(|(feature, _)| removed.deleted.contains(feature))
+        .flat_map(|(_, names)| names)
+        .filter(|name| !surviving.contains(name.as_str()))
+        .collect();
+    d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    reply(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
 }
 
-/// The bodies of the component tree `root` that an Import feature outside it builds (#17578): an
-/// inserted STEP assembly's Import sits in the assembly's own component and builds every part's
-/// bodies there, so deleting a part's component deletes no feature of its own. For each such
-/// Import: its id, the names of the bodies it builds now (in the order it builds them), and the
-/// file's body indices of those inside `root`, for its `skip` list.
-fn imported_bodies_within(s: &Session, root: u64) -> Vec<(u64, Vec<String>, Vec<u64>)> {
+/// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
+/// features or joints before it) that now holds none and no folder, then each folder around one
+/// removed that is left empty by it. A folder that was empty before stays, as the user made it.
+fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<ObjectId>) {
+    let mut emptied: std::collections::BTreeSet<ObjectId> = held.clone();
+    let mut gone: Vec<ObjectId> = Vec::new();
+    loop {
+        let groups = &d.timeline_groups;
+        let empty: Vec<ObjectId> = groups
+            .iter()
+            .filter(|g| emptied.contains(&g.id) && g.features.is_empty() && g.joints.is_empty())
+            .filter(|g| !groups.iter().any(|child| child.parent == Some(g.id)))
+            .map(|g| g.id)
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        // The folders these sat in may be left empty in turn.
+        emptied.extend(groups.iter().filter(|g| empty.contains(&g.id)).filter_map(|g| g.parent));
+        d.timeline_groups.retain(|g| !empty.contains(&g.id));
+        gone.extend(empty);
+    }
+    if !gone.is_empty() {
+        d.remove_configuration_folders(&gone);
+    }
+}
+
+/// The bodies each Import feature builds and the components they belong to (#17578): an inserted
+/// STEP assembly's Import sits in the assembly's own component and builds every part's bodies
+/// there, so deleting a part's component deletes no feature of its own, and the Import is to skip
+/// the part instead. For each Import: its id, the names of the bodies it builds now (in the order
+/// it builds them), and for each the file's body index with the component it belongs to, read
+/// before a removal clears those.
+fn imported_body_owners(s: &Session) -> Vec<(u64, Vec<String>, Vec<(u64, Option<u64>)>)> {
     let doc = &s.doc;
-    let inside = |c: u64| doc.component_within(c, root);
     doc.features
         .iter()
-        .filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && !inside(f.component))
+        .filter(|f| matches!(f.kind, FeatureKind::Import { .. }))
         .filter_map(|f| {
             let made: Vec<String> = s.model.result(f.id)?.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
             let slots = f.body_name_slots(made.len());
-            let skipped: Vec<u64> = slots
-                .iter()
-                .zip(&made)
-                .filter(|(_, name)| doc.body_components.get(*name).is_some_and(|c| inside(*c)))
-                .map(|(k, _)| *k as u64)
-                .collect();
-            (!skipped.is_empty()).then_some((f.id, made, skipped))
+            let owners: Vec<(u64, Option<u64>)> =
+                slots.iter().zip(&made).map(|(k, name)| (*k as u64, doc.body_components.get(name).copied())).collect();
+            Some((f.id, made, owners))
         })
         .collect()
 }
 
+/// `component.unlock`: removes the rigid joints that hold a component's contents together, so
+/// that its parts move and take joints one by one. With none to remove it is an error, which
+/// says so when a linked design is what keeps the parts in place.
 fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.unlock";
     let id = component(s, p, "component", cmd)?;
     if id == 0 {
         return Err(bad(cmd, "pick a component, not the design"));
     }
-    let gone = s.contents_joints(id);
+    let mut gone = s.contents_joints(id);
+    // A linked assembly's parts stay where its design has them, joints or no joints: the ones
+    // that hold them are the link's to keep, and there is nothing to unlock.
+    let kept: std::collections::BTreeSet<u64> =
+        s.doc.links.values().filter_map(|link| link.tree.as_ref()).flat_map(|tree| tree.occurrences.values().copied()).collect();
+    if !kept.is_empty() {
+        let held: std::collections::BTreeSet<u64> = s.doc.assembly.joints.iter().filter(|j| kept.contains(&j.b.occurrence)).map(|j| j.id).collect();
+        gone.retain(|id| !held.contains(id));
+    }
     let group = s.doc.rigid_group_of(id).map(|g| g.id);
     // Another group (the import this component came in with) holding a part inside it would
     // still hold it after this one went.
@@ -750,7 +1110,18 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(holder) = s.doc.occurrences.iter().filter(|o| o.component == id).find_map(|o| s.doc.rigid_group_holding(o.id)) {
             return Err(bad(cmd, format!("the rigid group of `{}` holds this component with the rest of it: unlock that one", holder.name)));
         }
-        return Err(bad(cmd, "nothing holds this component's contents together"));
+        // The component is a linked assembly, a part of one, or has one inside it.
+        let linked = s.doc.link_keeping_component(id).is_some()
+            || s.doc
+                .links
+                .iter()
+                .any(|(top, link)| link.tree.as_ref().is_some_and(|tree| !tree.occurrences.is_empty()) && s.doc.component_within(*top, id));
+        let why = if linked {
+            "its components are where a linked design has them: Break Link (component.break_link) first"
+        } else {
+            "nothing holds this component's contents together"
+        };
+        return Err(bad(cmd, why));
     }
     let doc = s.doc_mut();
     doc.assembly.rigid_groups.retain(|g| Some(g.id) != group);
@@ -759,6 +1130,7 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         group.joints.retain(|id| !gone.contains(id));
     }
     doc.assembly.links.retain(|l| !gone.contains(&l.a) && !gone.contains(&l.b));
+    doc.remove_configuration_joints(&gone);
     s.visibility.hidden_joints.retain(|h| !gone.contains(h));
     reply(UnlockResult { component: id, joints: gone, rigid_group: group, param_warnings: Vec::new() })
 }
@@ -793,19 +1165,33 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
     }
     drop(state);
+    // A body copied with the history rolled back skips the names bodies get after the marker.
+    let later = super::clipboard::later_body_names(s);
     let mut scratch = s.scratch();
     let mut copies = Vec::new();
     for ((from, from_path), bodies) in groups {
         // The copy is made where its body is, so it starts out in the same place.
         scratch.active_component = from;
         scratch.active_occurrence_path = None;
-        let mut made = string_list(cmd, &scratch.execute("solid.move", &json!({"bodies": bodies, "copy": true}))?, "created_bodies")?;
+        let mut params = json!({"bodies": bodies, "copy": true});
+        // With the history rolled back the copies are named as they are made: renamed afterwards,
+        // the later body of that name would be renamed too.
+        if !later.is_empty() {
+            let state = scratch.model.state();
+            let mut names: Vec<String> = Vec::new();
+            for original in &bodies {
+                let name = solidcraft_doc::copy_name(original, |n| state.body(n).is_some() || later.contains(n) || names.iter().any(|x| x == n));
+                names.push(name);
+            }
+            params["body_names"] = json!(names);
+        }
+        let mut made = string_list(cmd, &scratch.execute("solid.move", &params)?, "created_bodies")?;
         // Each copy is its body's name numbered as all copies are (`Cube (2)`, `Cube (2)(2)`): the
         // move names a copy of `Cube (2)` `Cube (2) (2)`.
         if made.len() == bodies.len() {
             for (copy, original) in made.iter_mut().zip(&bodies) {
                 let state = scratch.model.state();
-                let name = solidcraft_doc::copy_name(original, |n| n != copy.as_str() && state.body(n).is_some());
+                let name = solidcraft_doc::copy_name(original, |n| (n != copy.as_str() && state.body(n).is_some()) || later.contains(n));
                 drop(state);
                 if name != *copy {
                     scratch.execute("body.rename", &json!({"body": copy, "name": name}))?;
@@ -831,7 +1217,7 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The steps above are this command's one undo step.
     scratch.undo.clear();
     scratch.selection = copies.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();
-    s.accept_computed(scratch);
+    s.accept_computed(scratch)?;
     Ok(json!({"bodies": copies, "component": to}))
 }
 
@@ -864,6 +1250,9 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
+/// occurrence given or the component's first: at that one's transform, a pending move included,
+/// or with `in_place` where it is in the world.
 pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.copy";
     let selected = if p.get("occurrence").is_some() {
@@ -884,6 +1273,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         occurrence_path(s, p, src.id, cmd)?;
     }
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { src.parent };
+    // An occurrence a link keeps is its linked design's, and so is what a kept component holds.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, src.id).or_else(|| super::component_link::kept_component_refusal(s, parent))
+    {
+        return Err(bad(cmd, why));
+    }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
         placing::in_place(s, &occurrence_path(s, p, src.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?
@@ -895,6 +1289,17 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
+    // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
+    super::component_link::copied_occurrence(s, src.id, id)?;
+    // What the source placement hides, the copy hides (#25107). Naming every placed body is
+    // only worth it when something is hidden; otherwise every copy paid for the whole design.
+    if !s.visibility.hidden_bodies.is_empty() {
+        let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+        let to = [s.doc.first_path(parent), vec![id]].concat();
+        let before = s.placed_body_names();
+        let hidden = s.visibility.hidden_bodies.clone();
+        s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
+    }
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 
@@ -955,7 +1360,7 @@ pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Res
         // A world frame requires an explicit containing placement when any ancestor is instanced.
         for ancestor in &path {
             if let Some(a) = s.doc.occurrences.iter().find(|a| a.id == *ancestor)
-                && s.doc.occurrences.iter().filter(|x| x.component == a.component).count() > 1
+                && s.doc.active_occurrences().filter(|x| x.component == a.component).take(2).count() > 1
             {
                 return Err(bad(cmd, "occurrence has multiple placements; supply its `path`"));
             }
@@ -970,6 +1375,26 @@ pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Res
     Ok(path)
 }
 
+fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
+    let from_val = |v: Option<&Value>, f: f64| match v {
+        Some(Value::String(s)) => Expr::new(s.trim()),
+        _ => crate::occurrences::format_mm_expr(f),
+    };
+    match p.get(key) {
+        Some(Value::Array(a)) if a.len() == 3 => [from_val(a.first(), fallback.x), from_val(a.get(1), fallback.y), from_val(a.get(2), fallback.z)],
+        Some(Value::Object(o)) => [from_val(o.get("x"), fallback.x), from_val(o.get("y"), fallback.y), from_val(o.get("z"), fallback.z)],
+        _ => [
+            crate::occurrences::format_mm_expr(fallback.x),
+            crate::occurrences::format_mm_expr(fallback.y),
+            crate::occurrences::format_mm_expr(fallback.z),
+        ],
+    }
+}
+
+/// `occurrence.move`: moves one occurrence by a translation, a rotation or a matrix, or to an
+/// absolute placement (`to`, `to_matrix`), in its parent's frame or the world's. Refused, with
+/// what to do instead, for a grounded occurrence (unless `move_grounded`) and for one that a
+/// rigid group or a linked subassembly holds in place.
 fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.move";
     let id = occurrence(s, p, cmd)?;
@@ -989,12 +1414,37 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let name = s.doc.components.iter().find(|c| c.id == group).map(|c| c.name.clone()).unwrap_or_default();
+        // Inside a linked subassembly there is nothing to unlock: the linked design places it.
+        if s.doc.link_keeping_occurrence(id).is_some() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{} is inside the linked subassembly {name}, which places it: move {name}, or drive the joints of a flexible occurrence of it (joint.drive)",
+                    o.name
+                ),
+            ));
+        }
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
+    mirror::placed_by_mirror(s, id, cmd)?;
+    if p.get("until_contact").is_some_and(|u| !u.is_null()) {
+        return move_until_contact(s, p, id, cmd);
+    }
+    let space = match p.get("space") {
+        None => "local",
+        Some(Value::String(space)) => space.as_str(),
+        _ => return Err(bad(cmd, "space must be local or world")),
+    };
+    if !matches!(space, "local" | "world") {
+        return Err(bad(cmd, "space must be local or world"));
+    }
+    let move_space = if space == "world" { MoveSpace::World } else { MoveSpace::Local };
+    let capture = bool_(p, "capture").unwrap_or(true);
     let target = absolute_target(s, p, cmd)?;
     // Expressions in `translate`, `origin` or the translation column of `matrix` that name
     // parameters: the occurrence keeps them and follows them.
     let mut expressed: Option<solidcraft_doc::ExpressedMove> = None;
+    let mut pending_builder: Option<([Expr; 3], Option<[Expr; 3]>, Option<[f64; 3]>, Option<Expr>, Option<Mat>)> = None;
     let delta = if target.is_some() {
         solidcraft_doc::IDENTITY
     } else if let Some(m) = p.get("matrix") {
@@ -1005,6 +1455,15 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let delta = matrix::rigid(&numbers, matrix::tolerance(p, cmd)?, cmd)?;
         if kept.iter().any(Option::is_some) {
             expressed = Some(kept_move(kept, [delta[3][0], delta[3][1], delta[3][2]], Default::default(), [0.0; 3], solidcraft_doc::IDENTITY));
+        }
+        if !capture {
+            let raw_exprs = matrix::translation_exprs(m);
+            let translate =
+                std::array::from_fn(|i| raw_exprs[i].as_deref().map(Expr::new).unwrap_or_else(|| crate::occurrences::format_mm_expr(delta[3][i])));
+            let mut rot = delta;
+            rot[3] = [0.0, 0.0, 0.0, 1.0];
+            let rotation = (!solidcraft_doc::is_identity(&rot)).then_some(rot);
+            pending_builder = Some((translate, None, None, None, rotation));
         }
         delta
     } else {
@@ -1022,32 +1481,29 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         if angle != 0.0 && axis.normalized().is_none() {
             return Err(bad(cmd, "rotation axis must have a finite nonzero length"));
         }
+        let has_origin_expr = origin_kept.iter().any(Option::is_some);
         if kept.iter().chain(&origin_kept).any(Option::is_some) {
             let mut turn = solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, axis, angle);
             turn[3] = [0.0, 0.0, 0.0, 1.0];
             // Only an origin that follows a parameter needs the turn and where it is kept.
-            let follows = origin_kept.iter().any(Option::is_some);
-            let (rotation, at) = if follows { (turn, [origin.x, origin.y, origin.z]) } else { (solidcraft_doc::IDENTITY, [0.0; 3]) };
+            let (rotation, at) = if has_origin_expr { (turn, [origin.x, origin.y, origin.z]) } else { (solidcraft_doc::IDENTITY, [0.0; 3]) };
             expressed = Some(kept_move(kept, [t.x, t.y, t.z], origin_kept, at, rotation));
+        }
+        if !capture {
+            let translate = raw_point_exprs(p, "translate", t);
+            let angle_expr = match p.get("angle") {
+                Some(Value::String(e)) => Some(Expr::new(e.trim())),
+                Some(Value::Number(_)) if angle != 0.0 => Some(Expr::new(format!("{angle} rad"))),
+                _ => None,
+            };
+            let rotate_axis = angle_expr.as_ref().map(|_| [axis.x, axis.y, axis.z]);
+            let origin_exprs = (p.get("origin").is_some() && (angle_expr.is_some() || has_origin_expr)).then(|| raw_point_exprs(p, "origin", origin));
+            pending_builder = Some((translate, origin_exprs, rotate_axis, angle_expr, None));
         }
         solidcraft_doc::rigid(t, origin, axis, angle)
     };
-    let space = match p.get("space") {
-        None => "local",
-        Some(Value::String(space)) => space.as_str(),
-        _ => return Err(bad(cmd, "space must be local or world")),
-    };
-    if !matches!(space, "local" | "world") {
-        return Err(bad(cmd, "space must be local or world"));
-    }
-    let capture = bool_(p, "capture").unwrap_or(true);
-    if expressed.is_some() {
-        if !capture {
-            return Err(bad(cmd, "a move by expressions is captured: leave out `capture: false`, or give numbers"));
-        }
-        if o.expressed_moves.len() >= solidcraft_doc::MAX_EXPRESSED_MOVES {
-            return Err(bad(cmd, format!("{} already follows {} moves by expressions", o.name, solidcraft_doc::MAX_EXPRESSED_MOVES)));
-        }
+    if expressed.is_some() && capture && o.expressed_moves.len() >= solidcraft_doc::MAX_EXPRESSED_MOVES {
+        return Err(bad(cmd, format!("{} already follows {} moves by expressions", o.name, solidcraft_doc::MAX_EXPRESSED_MOVES)));
     }
     let path = if p.get("path").is_some() || space == "world" { Some(occurrence_path(s, p, id, cmd)?) } else { None };
     if let Some(target) = target {
@@ -1058,7 +1514,13 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             target
         };
-        return place_occurrence(s, p, id, local, None, cmd);
+        let pending_step = if !capture {
+            let cur = s.uncaptured_moves().get(&id).copied().unwrap_or(o.transform);
+            crate::occurrences::captured_delta_move(id, &cur, &local)
+        } else {
+            None
+        };
+        return place_occurrence(s, p, id, local, None, pending_step, cmd);
     }
     // Takes a translation along the axes it was given in into the parent's frame.
     let mut frame = solidcraft_doc::IDENTITY;
@@ -1083,7 +1545,97 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         grounded_ok: o.grounded && bool_(p, "move_grounded") == Some(true),
         ..m
     });
-    place_occurrence(s, p, id, next, kept, cmd)
+    let pending_step = pending_builder.map(|(translate, origin, rotate_axis, angle, rotation)| CapturedOccurrenceMove {
+        occurrence: id,
+        space: move_space,
+        translate,
+        origin,
+        rotate_axis,
+        angle,
+        rotation,
+        path,
+    });
+    place_occurrence(s, p, id, next, kept, pending_step, cmd)
+}
+
+/// `occurrence.move` with `until_contact` (#32341): `translate` gives the direction and the
+/// longest travel; the occurrence moves along it as far as it can before one of its bodies comes
+/// within `clearance` of a body of `against`, and that move is made as a plain `translate` is.
+/// Pairs touching where it starts stop it only where they would pass into each other; pairs
+/// overlapping where it starts do not stop it ([`super::sweep_clearance::seat`]).
+fn move_until_contact(s: &mut Session, p: &Value, id: u64, cmd: &str) -> Result<Value> {
+    if let Some(k) =
+        ["axis", "angle", "origin", "matrix", "to", "to_matrix", "base_transform", "keep_joints"].into_iter().find(|k| p.get(*k).is_some())
+    {
+        return Err(bad(cmd, format!("`until_contact` moves along `translate` only, not with `{k}`")));
+    }
+    if bool_(p, "capture") == Some(false) {
+        return Err(bad(cmd, "`until_contact` captures the move: leave out `capture: false`"));
+    }
+    if p.get("translate").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`until_contact` needs `translate`: the direction and the longest travel"));
+    }
+    let (t, _) = expressed_point(s, p, "translate", cmd)?;
+    let travel = t.len();
+    if !travel.is_finite() || travel <= 0.0 {
+        return Err(bad(cmd, "`translate` must not be zero with `until_contact`"));
+    }
+    let until =
+        p.get("until_contact").and_then(Value::as_object).ok_or_else(|| bad(cmd, "`until_contact` must be {against?, clearance?, tolerance?}"))?;
+    if let Some(k) = until.keys().find(|k| !matches!(k.as_str(), "against" | "clearance" | "tolerance")) {
+        return Err(bad(cmd, format!("until_contact: unknown key `{k}` (against, clearance, tolerance)")));
+    }
+    let until = Value::Object(until.clone());
+    let against = match until.get("against") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(string_list(cmd, &until, "against")?),
+    };
+    let mm = |k: &str, default: f64, above_zero: bool, max: f64| -> Result<f64> {
+        match until.get(k) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => v.as_f64().filter(|x| x.is_finite() && *x <= max && (*x > 0.0 || (!above_zero && *x == 0.0))).ok_or_else(|| {
+                bad(cmd, format!("until_contact.{k} must be a number {} 0 and at most {max} (mm)", if above_zero { "above" } else { "from" }))
+            }),
+        }
+    };
+    let clearance = mm("clearance", 0.0, false, crate::schema::clearance::MAX_CLEARANCE)?;
+    let tolerance = mm("tolerance", UNTIL_CONTACT_TOLERANCE, true, 1.0)?;
+    // The exact placement that moves (`path` names one of a part placed more than once), and the
+    // direction in world coordinates: a local move is along the parent's axes.
+    let path = occurrence_path(s, p, id, cmd)?;
+    let world = matches!(p.get("space").and_then(Value::as_str), Some("world"));
+    let direction = if world {
+        t
+    } else {
+        let placement = s.occurrence_placement_with(&path, &s.uncaptured_moves())?;
+        solidcraft_doc::apply_vector(&placement.parent_world, t)
+    };
+    let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(cmd, "the move's direction is zero in world coordinates"))?;
+    let seat = super::sweep_clearance::seat(s, &path, direction, travel, against, clearance, tolerance, cmd)?;
+    let scale = seat.travel / travel;
+    let mut moved = p.clone();
+    if let Some(m) = moved.as_object_mut() {
+        m.remove("until_contact");
+        m.insert("translate".into(), json!([t.x * scale, t.y * scale, t.z * scale]));
+    }
+    let mut reply = move_occurrence(s, &moved)?;
+    // Joints that hold it put it back (the reply's `reverted` and warning): it did not move.
+    let travelled = if reply.get("reverted").and_then(Value::as_bool) == Some(true) { 0.0 } else { seat.travel };
+    let pair = |(a, b): &(String, String)| json!({"a": a, "b": b});
+    if let Some(r) = reply.as_object_mut() {
+        r.insert(
+            "until_contact".into(),
+            json!({
+                "travel_mm": travelled,
+                "requested_mm": travel,
+                "stopped_by": seat.stopped_by.as_ref().map(pair),
+                "touching_at_start": seat.touching_at_start.iter().map(pair).collect::<Vec<_>>(),
+                "overlapping_at_start": seat.overlapping_at_start.iter().map(pair).collect::<Vec<_>>(),
+                "unchecked": seat.unchecked.iter().map(pair).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    Ok(reply)
 }
 
 /// `occurrence.move`'s target pose in `space` (#12150): `to: {position, axis?, angle?}` or
@@ -1130,24 +1682,64 @@ fn absolute_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<Mat>> {
 /// Make `next` the occurrence's placement in its parent: captured (and the joints solved) or
 /// pending, as `capture` says. `expressed` is the move's expressions (#8192), kept on the
 /// occurrence with a captured move.
-fn place_occurrence(s: &mut Session, p: &Value, id: u64, next: Mat, expressed: Option<solidcraft_doc::ExpressedMove>, cmd: &str) -> Result<Value> {
+fn place_occurrence(
+    s: &mut Session,
+    p: &Value,
+    id: u64,
+    next: Mat,
+    expressed: Option<solidcraft_doc::ExpressedMove>,
+    pending_step: Option<CapturedOccurrenceMove>,
+    cmd: &str,
+) -> Result<Value> {
     if !valid_position(&next) {
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
     let capture = bool_(p, "capture").unwrap_or(true);
+    // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
+    // before it moves, so the solve agrees with the move instead of putting it back.
+    let mut kept_joints = Vec::new();
+    if bool_(p, "keep_joints") == Some(true) {
+        if !capture {
+            return Err(bad(cmd, "keep_joints needs a captured move (capture: true)"));
+        }
+        if expressed.is_some() {
+            return Err(bad(cmd, "keep_joints moves by numbers: a move that follows parameter expressions would leave its joints behind"));
+        }
+        kept_joints = keep_joints(s, p, id, &next, cmd)?;
+    }
     if capture {
-        s.pending_moves.remove(&id);
+        s.clear_pending_move(id);
         let kept = expressed.is_some();
+        let mut prev_move = None;
         if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
+            let prev = x.transform;
+            let prev_base = x.base_transform;
             x.transform = next;
+            x.adjust_base_for_direct_move(&prev, &next);
             x.expressed_moves.extend(expressed);
+            prev_move = Some((prev, prev_base));
         }
         if !s.doc.assembly.joints.is_empty() {
-            let result = after_joints(s, p, id, next, cmd);
-            if kept && result.reverted {
-                // The joints put it back: the move doesn't hold, so nothing follows it.
+            let mut result = after_joints(s, p, id, next, cmd);
+            if result.reverted {
+                // The joints put it back: the move doesn't hold, so nothing follows it. The joints
+                // we shifted go back first, so the base is adjusted against where the part ends up.
+                if !kept_joints.is_empty() {
+                    super::joints::restore_joints(s, kept_joints);
+                }
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
-                    x.expressed_moves.pop();
+                    if let Some((prev, prev_base)) = prev_move {
+                        let now = x.transform;
+                        x.base_transform = prev_base;
+                        x.adjust_base_for_direct_move(&prev, &now);
+                    }
+                    if kept {
+                        x.expressed_moves.pop();
+                    }
+                }
+                // Where the part is once the joints are back.
+                if let Some(x) = s.doc.occurrences.iter().find(|x| x.id == id) {
+                    result.transform = x.transform;
                 }
             }
             repin_after_move(s, id);
@@ -1155,10 +1747,45 @@ fn place_occurrence(s: &mut Session, p: &Value, id: u64, next: Mat, expressed: O
         }
         repin_after_move(s, id);
     } else {
+        let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
+        let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
+        let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
         s.pending_moves.insert(id, next);
+        if let Some(step) = pending_step {
+            s.record_pending_move(id, doc_transform, prior_uncaptured, base_opt, next, step);
+        }
         s.revision += 1;
     }
-    reply(MoveResult { occurrence: id, transform: next, pending: !capture, reverted: false, warning: None, param_warnings: Vec::new() })
+    reply(MoveResult {
+        occurrence: id,
+        transform: next,
+        pending: !capture,
+        reverted: false,
+        warning: None,
+        angle_note: radians_note(p),
+        until_contact: None,
+        param_warnings: Vec::new(),
+    })
+}
+
+/// `occurrence.move`'s `keep_joints` (#24112): changes the rigid joints that hold occurrence `id`
+/// in place, so they hold it at `next`, and gives back what they were (for a move the joints put
+/// back). The move must be a translation: its world vector is the move's translation carried by
+/// the parent's frame. Nothing changes when a joint toward the fixed parts is not a plain rigid
+/// one; joints to parts the occurrence carries are left as they are.
+fn keep_joints(s: &mut Session, p: &Value, id: u64, next: &Mat, cmd: &str) -> Result<Vec<solidcraft_doc::joints::Joint>> {
+    // The joints encode where the part is in the document: the move is judged from there, whatever
+    // pending move or `base_transform` it was worked out from.
+    let cur = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).ok_or_else(|| bad(cmd, "occurrence"))?;
+    let turned = (0..3).any(|r| (0..3).any(|c| (next[r][c] - cur[r][c]).abs() > 1e-9));
+    if turned {
+        return Err(bad(cmd, "keep_joints moves by translation only: a turn would need the joints' angles changed too"));
+    }
+    let path = occurrence_path(s, p, id, cmd)?;
+    let placement = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    let in_parent = Vec3::new(next[3][0] - cur[3][0], next[3][1] - cur[3][1], next[3][2] - cur[3][2]);
+    let world = solidcraft_doc::apply_vector(&placement.parent_world, in_parent);
+    super::joints::shift_joints_of(s, id, world, cmd)
 }
 
 /// A move's `base_transform`: a 4×4 matrix that is finite, affine and invertible, or what is
@@ -1185,7 +1812,16 @@ fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> M
     let now = s.doc.occurrences.iter().find(|o| o.id == id).map_or(moved, |o| o.transform);
     let same = now.iter().flatten().zip(moved.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
     if same {
-        return MoveResult { occurrence: id, transform: now, pending: false, reverted: false, warning: None, param_warnings: Vec::new() };
+        return MoveResult {
+            occurrence: id,
+            transform: now,
+            pending: false,
+            reverted: false,
+            warning: None,
+            angle_note: radians_note(p),
+            until_contact: None,
+            param_warnings: Vec::new(),
+        };
     }
     let name = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     // The placement the caller named, else the first one: a part in a component placed more
@@ -1214,9 +1850,34 @@ fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> M
         "{why}The joints put {name} back where they hold it. To move it, change the joint (joint.edit for its offset or angle, \
          joint.drive for a hinge or slider value), move what it is held to, or use joint.reach"
     );
-    MoveResult { occurrence: id, transform: now, pending: false, reverted: true, warning: Some(warning), param_warnings: Vec::new() }
+    MoveResult {
+        occurrence: id,
+        transform: now,
+        pending: false,
+        reverted: true,
+        warning: Some(warning),
+        angle_note: radians_note(p),
+        until_contact: None,
+        param_warnings: Vec::new(),
+    }
 }
 
+/// `occurrence.move`'s note when `angle` or `to.angle` is a plain nonzero number: other commands
+/// (joints, patterns, `joint.drive`) read a plain angle as degrees, this one as radians.
+fn radians_note(p: &Value) -> Option<String> {
+    let (key, value) = match p.get("angle") {
+        Some(Value::Number(n)) => ("angle", n.as_f64()?),
+        _ => ("to.angle", p.get("to")?.get("angle")?.as_f64()?),
+    };
+    if value == 0.0 || !value.is_finite() {
+        return None;
+    }
+    let degrees = (value.to_degrees() * 1e4).round() / 1e4;
+    Some(format!("{key} {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
+}
+
+/// `occurrence.ground`: grounds or ungrounds an occurrence as `grounded` says, or the other way
+/// from how it is when that is left out.
 fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.ground";
     let id = occurrence(s, p, cmd)?;
@@ -1224,6 +1885,10 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
         occurrence_path(s, p, id, cmd)?;
     }
     let want = bool_(p, "grounded");
+    // Grounded, it would hold its whole subassembly to the world: ground that instead.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let o = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?;
     o.grounded = want.unwrap_or(!o.grounded);
     let g = o.grounded;
@@ -1231,7 +1896,7 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     // Even a repeated grounded:false request must report existing joint issues. Use the normal
     // refresh loop so features that read a changed placement are evaluated before the reply.
     s.joints_settled = None;
-    let solved = s.refresh_with_joint_report().unwrap_or_default();
+    let solved = s.refresh_with_joint_report(true).unwrap_or_default();
     let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
     let transform = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?.transform;
     reply(GroundResult {
@@ -1244,19 +1909,457 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn capture(s: &mut Session, _p: &Value) -> Result<Value> {
+fn capture(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.capture_position";
+    let explicit = p.get("moves").is_some_and(|v| !v.is_null()) || p.get("joints").is_some_and(|v| !v.is_null());
+    let has_name = p.get("name").is_some_and(|v| !v.is_null());
+    let params = if explicit || has_name {
+        serde_json::from_value::<CapturePositionParams>(p.clone()).map_err(|e| bad(cmd, e.to_string()))?
+    } else {
+        CapturePositionParams::default()
+    };
+    if let Some(ref name) = params.name
+        && name.len() > 256
+    {
+        return Err(bad(cmd, "feature name is too long"));
+    }
+    let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+
+    if explicit {
+        let raw_moves = params.moves.unwrap_or_default();
+        let raw_joints = params.joints.unwrap_or_default();
+        if raw_moves.is_empty() && raw_joints.is_empty() {
+            return Err(bad(cmd, "explicit capture requires at least one move or joint"));
+        }
+        if raw_moves.len() > solidcraft_doc::MAX_PLACEMENTS {
+            return Err(bad(cmd, format!("too many moves (at most {})", solidcraft_doc::MAX_PLACEMENTS)));
+        }
+        if raw_joints.len() > 10_000 {
+            return Err(bad(cmd, "too many joints (at most 10000)"));
+        }
+        let mut captured_moves = Vec::with_capacity(raw_moves.len());
+        for m in raw_moves {
+            if !s.doc.occurrences.iter().any(|o| o.id == m.occurrence) {
+                return Err(bad(cmd, format!("no occurrence `{}`", m.occurrence)));
+            }
+            if let Some(ref path) = m.path {
+                if path.0.last() != Some(&m.occurrence) {
+                    return Err(bad(cmd, "path and occurrence disagree"));
+                }
+                s.occurrence_placement(&path.0).map_err(|e| bad(cmd, e.to_string()))?;
+            }
+            if let Some(rot) = m.rotation
+                && (!solidcraft_doc::is_placement(&rot) || rot[3][..3].iter().any(|v| v.abs() >= 1e-9))
+            {
+                return Err(bad(cmd, "invalid rotation matrix"));
+            }
+            let space = match m.space {
+                Some(crate::schema::component::MoveSpace::World) => MoveSpace::World,
+                _ => MoveSpace::Local,
+            };
+            let translate = m.translate.map(|[x, y, z]| [x.0, y.0, z.0]).unwrap_or_else(|| [Expr::new("0"), Expr::new("0"), Expr::new("0")]);
+            let origin = m.origin.map(|[x, y, z]| [x.0, y.0, z.0]);
+            let rotate_axis = m.rotate_axis.map(|v| [v.0.x, v.0.y, v.0.z]);
+            let angle = m.angle.map(|a| a.0);
+            captured_moves.push(CapturedOccurrenceMove {
+                occurrence: m.occurrence,
+                space,
+                translate,
+                origin,
+                rotate_axis,
+                angle,
+                rotation: m.rotation,
+                path: m.path.map(|p| p.0),
+            });
+        }
+        let mut captured_joints = Vec::with_capacity(raw_joints.len());
+        for j in raw_joints {
+            let Some(doc_joint) = s.doc.assembly.joints.iter().find(|dj| dj.id == j.joint) else {
+                return Err(bad(cmd, format!("no joint `{}`", j.joint)));
+            };
+            if doc_joint.kind == solidcraft_doc::joints::JointKind::Rigid {
+                return Err(bad(cmd, format!("joint `{}` is rigid", doc_joint.name)));
+            }
+            if j.values.len() > 64 || j.exprs.len() > 64 {
+                return Err(bad(cmd, "joint values exceed supported DOF count"));
+            }
+            if j.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
+                return Err(bad(cmd, "joint values must be finite and within range"));
+            }
+            if j.exprs.iter().flatten().any(|e| e.trim().is_empty() || e.len() > 4096) {
+                return Err(bad(cmd, "joint expressions must be non-empty and at most 4096 characters"));
+            }
+            captured_joints.push(CapturedJoint { joint: j.joint, values: j.values, exprs: j.exprs });
+        }
+        let (vals, _) = s.doc.param_values();
+        let updates = s.doc.compute_capture_position_step(&vals, &captured_moves).map_err(|e| bad(cmd, e.to_string()))?;
+        let resolved_joints: Vec<CapturedJoint> = captured_joints
+            .iter()
+            .map(|cj| solidcraft_doc::eval_captured_joint(&s.doc, &vals, cj))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| bad(cmd, e.to_string()))?;
+
+        let occ_ids: BTreeSet<u64> = captured_moves.iter().map(|m| m.occurrence).collect();
+        for id in &occ_ids {
+            s.clear_pending_move(*id);
+        }
+        let active_component = s.active_component;
+        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases);
+        let feature_id = {
+            let doc = s.doc_mut();
+            for o in &mut doc.occurrences {
+                if occ_ids.contains(&o.id) {
+                    o.base_transform.get_or_insert(o.transform);
+                }
+            }
+            for (idx, next) in updates {
+                if let Some(o) = doc.occurrences.get_mut(idx) {
+                    o.transform = next;
+                }
+            }
+            for cj in &resolved_joints {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
+                    let dofs = j.kind.dofs().len();
+                    if j.base_values.is_none() {
+                        let (base_vals, base_exprs) =
+                            pending_bases.remove(&j.id).unwrap_or_else(|| (j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, dofs)));
+                        j.base_values = Some(base_vals);
+                        j.base_exprs = base_exprs;
+                    } else {
+                        pending_bases.remove(&j.id);
+                    }
+                    let mut q = cj.values.clone();
+                    q.resize(dofs, 0.0);
+                    solidcraft_doc::joints::clamp(j, &mut q);
+                    j.captured = Some(cj.values.clone());
+                    if j.values.len() < dofs {
+                        j.values.resize(dofs, 0.0);
+                    }
+                    for (i, val) in q.into_iter().enumerate() {
+                        if let Some(slot) = j.values.get_mut(i) {
+                            *slot = val;
+                        }
+                        j.exprs.set_value(i, cj.exprs.get(i).and_then(|e| e.clone()));
+                    }
+                }
+            }
+            let feature_id = doc.add_feature(FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints }, feature_name)?;
+            if active_component != 0
+                && let Some(f) = doc.feature_mut(feature_id)
+            {
+                f.component = active_component;
+            }
+            feature_id
+        };
+        s.pending_joint_bases = pending_bases;
+        s.revision += 1;
+        return reply(CapturePositionResult {
+            captured: occ_ids.len(),
+            joints: resolved_joints.len(),
+            feature: Some(feature_id),
+            param_warnings: Vec::new(),
+        });
+    }
+
+    // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
-    let moves = s.uncaptured_moves().into_owned();
-    s.pending_moves.retain(|id, _| !moves.contains_key(id));
-    let n = moves.len();
-    for (id, m) in moves {
+    let uncaptured = s.uncaptured_moves().into_owned();
+    let (vals, _) = s.doc.param_values();
+    let mut captured_moves: Vec<CapturedOccurrenceMove> =
+        s.pending_move_records.iter().filter(|r| uncaptured.contains_key(&r.occurrence)).map(|r| r.step.clone()).collect();
+    let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
+    let fast_ok = s.doc.compute_capture_position_step(&vals, &captured_moves).ok().is_some_and(|updates| {
+        let step_ok: BTreeMap<u64, Mat> = updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect();
+        uncaptured.iter().all(|(&id, target_mat)| step_ok.get(&id).is_some_and(|m| close(m, target_mat)))
+    });
+    if !fast_ok {
+        let mut working = (*s.doc).clone();
+        let mut failed_occs: BTreeSet<u64> = BTreeSet::new();
+        for m in &captured_moves {
+            if failed_occs.contains(&m.occurrence) {
+                continue;
+            }
+            if working.apply_capture_position_step(&vals, std::slice::from_ref(m)).is_err() {
+                failed_occs.insert(m.occurrence);
+                if let (Some(o), Some(&target_mat)) = (working.occurrences.iter_mut().find(|o| o.id == m.occurrence), uncaptured.get(&m.occurrence)) {
+                    o.transform = target_mat;
+                }
+            }
+        }
+        let replace_with_delta = |doc: &Document, moves: &mut Vec<CapturedOccurrenceMove>, id: u64, target_mat: &Mat| {
+            let first_pos = moves.iter().position(|m| m.occurrence == id);
+            moves.retain(|m| m.occurrence != id);
+            if let Some(o) = doc.occurrences.iter().find(|o| o.id == id)
+                && let Some(delta_step) = crate::occurrences::captured_delta_move(id, &o.transform, target_mat)
+            {
+                let pos = first_pos.map_or(moves.len(), |p| p.min(moves.len()));
+                moves.insert(pos, delta_step);
+            }
+        };
+        for (&id, &target_mat) in &uncaptured {
+            let matched =
+                !failed_occs.contains(&id) && working.occurrences.iter().find(|o| o.id == id).is_some_and(|o| close(&o.transform, &target_mat));
+            if !matched {
+                replace_with_delta(&s.doc, &mut captured_moves, id, &target_mat);
+            }
+        }
+        if let Ok(updates) = s.doc.compute_capture_position_step(&vals, &captured_moves) {
+            let final_ok: BTreeMap<u64, Mat> = updates.into_iter().filter_map(|(idx, mat)| s.doc.occurrences.get(idx).map(|o| (o.id, mat))).collect();
+            for (&id, &target_mat) in &uncaptured {
+                if !final_ok.get(&id).is_some_and(|m| close(m, &target_mat)) {
+                    replace_with_delta(&s.doc, &mut captured_moves, id, &target_mat);
+                }
+            }
+        } else {
+            let mut verify = (*s.doc).clone();
+            let mut extra_failed: BTreeSet<u64> = BTreeSet::new();
+            for m in &captured_moves {
+                if extra_failed.contains(&m.occurrence) {
+                    continue;
+                }
+                if verify.apply_capture_position_step(&vals, std::slice::from_ref(m)).is_err() {
+                    extra_failed.insert(m.occurrence);
+                    if let (Some(o), Some(&target_mat)) =
+                        (verify.occurrences.iter_mut().find(|o| o.id == m.occurrence), uncaptured.get(&m.occurrence))
+                    {
+                        o.transform = target_mat;
+                    }
+                }
+            }
+            for (&id, &target_mat) in &uncaptured {
+                let matched =
+                    !extra_failed.contains(&id) && verify.occurrences.iter().find(|o| o.id == id).is_some_and(|o| close(&o.transform, &target_mat));
+                if !matched {
+                    replace_with_delta(&s.doc, &mut captured_moves, id, &target_mat);
+                }
+            }
+        }
+    }
+
+    let current_joints = solidcraft_doc::joints::joint_values(&s.doc.assembly);
+    let resolved_joints = s.doc.has_capture_position_timeline().then(|| s.model.resolved_joints());
+    let mut captured_joints = Vec::new();
+    let mut any_joint_changed = false;
+    for j in s.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
+        let dofs = j.kind.dofs().len();
+        let mut q = current_joints.get(&j.id).cloned().unwrap_or_else(|| j.values.clone());
+        q.resize(dofs, 0.0);
+        let mut e = crate::normalize_joint_exprs(&j.exprs.values, dofs);
+        for (i, slot) in e.iter_mut().enumerate() {
+            if s.doc.assembly.links.iter().any(|l| (l.b, l.ib) == (j.id, i)) {
+                *slot = None;
+            }
+        }
+        let exprs = crate::normalize_joint_exprs(&e, dofs);
+        let prev_exprs: Vec<Option<String>> = if let Some(cj) = resolved_joints.and_then(|m| m.get(&j.id)) {
+            crate::normalize_joint_exprs(&cj.exprs, dofs)
+        } else if let Some((_, base_exprs)) = s.pending_joint_bases.get(&j.id) {
+            crate::normalize_joint_exprs(base_exprs, dofs)
+        } else if j.base_values.is_none() && j.captured.is_some() {
+            exprs.clone()
+        } else {
+            Vec::new()
+        };
+        if j.captured.as_ref() != Some(&q) || exprs != prev_exprs {
+            any_joint_changed = true;
+        }
+        captured_joints.push(CapturedJoint { joint: j.id, values: q, exprs });
+    }
+
+    if uncaptured.is_empty() && !any_joint_changed {
+        return reply(CapturePositionResult { captured: 0, joints: 0, feature: None, param_warnings: Vec::new() });
+    }
+
+    let n = uncaptured.len();
+    s.pending_moves.retain(|id, _| !uncaptured.contains_key(id));
+    s.pending_move_records.retain(|r| !uncaptured.contains_key(&r.occurrence));
+    for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
+            o.base_transform.get_or_insert(o.transform);
             o.transform = m;
         }
     }
+    if !captured_joints.is_empty() {
+        let mut pending_bases = std::mem::take(&mut s.pending_joint_bases);
+        let doc = s.doc_mut();
+        for cj in &captured_joints {
+            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
+                let dofs = j.kind.dofs().len();
+                if j.base_values.is_none() {
+                    let (base_vals, base_exprs) =
+                        pending_bases.remove(&j.id).unwrap_or_else(|| (j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, dofs)));
+                    j.base_values = Some(base_vals);
+                    j.base_exprs = base_exprs;
+                } else {
+                    pending_bases.remove(&j.id);
+                }
+            }
+        }
+        s.pending_joint_bases = pending_bases;
+    }
     let joints = super::joints::capture_values(s);
+    let active_component = s.active_component;
+    let feature_id = {
+        let doc = s.doc_mut();
+        let id = doc.add_feature(FeatureKind::CapturePosition { moves: captured_moves, joints: captured_joints }, feature_name)?;
+        if active_component != 0
+            && let Some(f) = doc.feature_mut(id)
+        {
+            f.component = active_component;
+        }
+        id
+    };
     s.revision += 1;
-    reply(CapturePositionResult { captured: n, joints, param_warnings: Vec::new() })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), param_warnings: Vec::new() })
+}
+
+/// Capture Position for a move just made, without asking (#26617). `moved` lists the occurrences
+/// that moved, each with its local placement before the move. Each keeps that placement as its
+/// timeline start (`base_transform`) when it has none yet, the `joints` keep their values as
+/// captured, and a Capture Position marker at the timeline's insertion point records the move;
+/// the joints in `starts` hold from that marker on (`Joint::starts_at`), so the timeline before it
+/// builds with their parts where they stood. A marker right before the insertion point takes the
+/// move instead of a new one, so a run of joints makes one marker. Returns the marker, or None
+/// when nothing moved and nothing starts.
+pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64], starts: &[u64]) -> Result<Option<u64>> {
+    // One step per part moved (None where its placement can't be recorded as a move).
+    let steps: Vec<Option<CapturedOccurrenceMove>> = moved
+        .iter()
+        .map(|(id, before)| {
+            let now = s.doc.occurrences.iter().find(|o| o.id == *id)?.transform;
+            crate::occurrences::captured_delta_move(*id, before, &now)
+        })
+        .collect();
+    let captured: Vec<CapturedJoint> = s
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| joints.contains(&j.id) && j.kind != solidcraft_doc::joints::JointKind::Rigid)
+        .map(|j| {
+            let dofs = j.kind.dofs().len();
+            let mut values = j.values.clone();
+            values.resize(dofs, 0.0);
+            CapturedJoint { joint: j.id, values, exprs: crate::normalize_joint_exprs(&j.exprs.values, dofs) }
+        })
+        .collect();
+    if steps.iter().all(Option::is_none) && captured.is_empty() && starts.is_empty() {
+        return Ok(None);
+    }
+    let active_component = s.active_component;
+    let (vals, _) = s.doc.param_values();
+    let doc = s.doc_mut();
+    for (id, before) in moved {
+        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
+            o.base_transform.get_or_insert(*before);
+        }
+    }
+    for cj in &captured {
+        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
+            if j.base_values.is_none() {
+                j.base_values = Some(cj.values.clone());
+                j.base_exprs = cj.exprs.clone();
+            }
+            j.captured = Some(cj.values.clone());
+        }
+    }
+    let at = doc.marker.map_or(doc.features.len(), |m| m.min(doc.features.len()));
+    let previous = at.checked_sub(1).and_then(|i| doc.features.get_mut(i)).filter(|f| !f.suppressed);
+    let marker = match previous {
+        Some(Feature { id, kind: FeatureKind::CapturePosition { moves: had, joints: had_joints }, param_names, .. }) => {
+            // Each move's input names go with it, so a move the marker takes is named below and
+            // the moves it had keep theirs.
+            let mut names = names_by_move(had, param_names);
+            for (step, (occurrence, before)) in steps.into_iter().zip(moved) {
+                if let Some(step) = step {
+                    merge_move(had, &mut names, step, *occurrence, before, &vals);
+                }
+            }
+            for cj in captured {
+                match had_joints.iter_mut().find(|h| h.joint == cj.joint) {
+                    Some(h) => *h = cj,
+                    None => had_joints.push(cj),
+                }
+            }
+            *param_names = had
+                .iter()
+                .zip(names)
+                .flat_map(|(m, mut n)| {
+                    n.resize(move_inputs(m), String::new());
+                    n
+                })
+                .collect();
+            let id = *id;
+            doc.name_feature_inputs(id);
+            id
+        }
+        _ => {
+            let moves = steps.into_iter().flatten().collect();
+            let id = doc.add_feature(FeatureKind::CapturePosition { moves, joints: captured }, None)?;
+            if active_component != 0
+                && let Some(f) = doc.feature_mut(id)
+            {
+                f.component = active_component;
+            }
+            id
+        }
+    };
+    for j in doc.assembly.joints.iter_mut().filter(|j| starts.contains(&j.id)) {
+        j.starts_at = Some(marker);
+    }
+    s.revision += 1;
+    Ok(Some(marker))
+}
+
+/// Add `step`, which moves `occurrence` on from `before`, to a marker's `moves`. When the marker
+/// already moves it, by plain moves in its own frame, the two become one move from where it stood
+/// before the marker: a drag of many small steps records one move.
+fn merge_move(
+    moves: &mut Vec<CapturedOccurrenceMove>,
+    names: &mut Vec<Vec<String>>,
+    step: CapturedOccurrenceMove,
+    occurrence: u64,
+    before: &Mat,
+    vals: &BTreeMap<String, solidcraft_doc::expr::Value>,
+) {
+    let mine: Vec<&CapturedOccurrenceMove> = moves.iter().filter(|m| m.occurrence == occurrence).collect();
+    let plain = !mine.is_empty() && mine.iter().all(|m| m.space == MoveSpace::Local && m.path.is_none());
+    // The marker's moves of it, as one delta (each applies on top of the one before).
+    let earlier = plain
+        .then(|| mine.iter().try_fold(solidcraft_doc::IDENTITY, |acc, m| m.eval_delta(vals).ok().map(|d| solidcraft_doc::mat_mul(&d, &acc))))
+        .flatten();
+    let joined = earlier.and_then(|d| {
+        let start = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&d)?, before);
+        let now = solidcraft_doc::mat_mul(&step.eval_delta(vals).ok()?, before);
+        crate::occurrences::captured_delta_move(occurrence, &start, &now)
+    });
+    match joined {
+        Some(one) => {
+            let at = moves.iter().position(|m| m.occurrence == occurrence).unwrap_or(moves.len());
+            // The joined move keeps the names of the first of the moves it replaces.
+            let kept = names.get(at).cloned().unwrap_or_default();
+            *names = std::mem::take(names).into_iter().zip(moves.iter()).filter(|(_, m)| m.occurrence != occurrence).map(|(n, _)| n).collect();
+            moves.retain(|m| m.occurrence != occurrence);
+            moves.insert(at.min(moves.len()), one);
+            names.insert(at.min(names.len()), kept);
+        }
+        None => {
+            moves.push(step);
+            names.push(Vec::new());
+        }
+    }
+}
+
+/// How many inputs (named values) one captured move has.
+fn move_inputs(m: &CapturedOccurrenceMove) -> usize {
+    FeatureKind::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len()
+}
+
+/// A Capture Position's input names split by the move they belong to (its joints have none),
+/// each move's padded with empty names where it has none yet.
+fn names_by_move(moves: &[CapturedOccurrenceMove], names: &[String]) -> Vec<Vec<String>> {
+    let mut rest = names.iter();
+    moves.iter().map(|m| (0..move_inputs(m)).map(|_| rest.next().cloned().unwrap_or_default()).collect()).collect()
 }
 
 fn revert(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1271,10 +2374,10 @@ fn revert(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("component.revert_position", "no occurrence"));
         }
         for id in ids {
-            s.pending_moves.remove(&id);
+            s.clear_pending_move(id);
         }
     } else {
-        s.pending_moves.clear();
+        s.clear_pending_moves();
     }
     let n = before - s.pending_moves.len();
     // Every occurrence going back takes the joints back too; a revert of some occurrences
@@ -1290,12 +2393,38 @@ pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) {
     if s.active_component == 0 || crate::frames::mapped() {
         return;
     }
+    to_active_frame_geometry(s, kind);
+}
+
+/// Whether [`to_active_frame`] moves a new feature: the active component is placed somewhere
+/// other than where it is modelled, and the command's picks are still in the world.
+pub fn moves_into_active_frame(s: &Session) -> bool {
+    s.active_component != 0 && !crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame())
+}
+
+/// The active component's frame from world coordinates, for a command whose picks `frames` maps
+/// but whose other geometry is still in the world: a sweep's path on a body's edges and the
+/// direction its profile follows.
+pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
+    if s.active_component == 0 {
+        return;
+    }
     let m = s.active_component_frame();
     if solidcraft_doc::is_identity(&m) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 
@@ -1314,7 +2443,7 @@ pub fn pin_picked_placements(s: &Session, kind: &mut FeatureKind) {
 pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, state: &solidcraft_doc::ModelState) {
     let FeatureKind::Extrude { extent, .. } = kind else { return };
     extent.picked_placements.clear();
-    if (extent.to.is_none() && extent.from.is_none()) || s.doc.occurrences.is_empty() {
+    if (extent.to.is_none() && extent.from.is_none() && extent.to2.is_none()) || s.doc.occurrences.is_empty() {
         return;
     }
     let doc = s.design_document();
@@ -1353,6 +2482,20 @@ fn repin_after_move(s: &mut Session, occurrence: u64) {
     }
 }
 
+/// [`to_active_frame`] for one plane, of a feature whose other planes are already in the frame.
+pub fn plane_to_active_frame(s: &Session, plane: &mut solidcraft_doc::PlaneRef) {
+    if s.active_component == 0 || crate::frames::mapped() {
+        return;
+    }
+    let m = s.active_component_frame();
+    if solidcraft_doc::is_identity(&m) {
+        return;
+    }
+    if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        solidcraft_doc::map_plane_ref(&inv, plane);
+    }
+}
+
 fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.cycle_color";
     let id = component(s, p, "component", cmd)?;
@@ -1361,6 +2504,23 @@ fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     c.identification_color = Some(next);
     s.colored_components = Some(());
     reply(CycleColorResult { component: id, color: next, param_warnings: Vec::new() })
+}
+
+/// Give a component a colour of its own, or put it back to the automatic one (#16677). Unlike
+/// Cycle Component Color this leaves the Component Colors switch as the user set it: the Browser
+/// marks a component that has a colour of its own whether or not the 3D view tints its bodies.
+fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.set_color";
+    let id = component(s, p, "component", cmd)?;
+    let color = match p.get("color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            Some(crate::cmd::inspect::color_param(v).ok_or_else(|| bad(cmd, "color must be \"#rrggbb\" or [r, g, b] with values from 0 to 255"))?)
+        }
+    };
+    let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
+    c.identification_color = color;
+    reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
 
 /// Mark a component's features out of the History bar, or back in (#10393). The features still

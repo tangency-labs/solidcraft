@@ -12,7 +12,8 @@
 //! again. Commands asked for meanwhile wait their turn; a marker moved again
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
-//! configurations table compute the same way (#6777).
+//! configurations table compute the same way (#6777), and so does a dimension's value typed in
+//! its box, which waits closed for the outcome (#29138).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -95,6 +96,92 @@ impl Deferred {
     }
 }
 
+/// Per-tab agent chat control requests and off-thread jobs (used when `agent_shared_session` is
+/// off). Moves with the design's [`DocJobs`] on tab switch so background tabs keep executing tool
+/// calls against their own session without touching the foreground tab.
+#[derive(Default)]
+pub(crate) struct ChatJobs {
+    pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
+    pub(crate) job: Option<crate::control_job::ControlJob>,
+    pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// On a tab in the background, the first held request waits for the SMLib checks its design
+    /// left running ([`crate::control_job::background_checks_hold`]).
+    pub(crate) checks_waiting: bool,
+}
+
+impl ChatJobs {
+    /// Whether this tab has any queued or in-flight control work (agent chat or background MCP).
+    pub(crate) fn is_busy(&self) -> bool {
+        self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+    }
+
+    /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
+    pub(crate) fn has_chat_work(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            || self.answering.iter().any(crate::control_job::ControlJob::is_chat)
+            || self.held.iter().any(|r| r.chat_turn.is_some())
+    }
+
+    /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
+    /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
+    pub(crate) fn chat_work_label(&self) -> Option<String> {
+        let running = self.job.iter().chain(&self.answering).find(|job| job.is_chat()).map(|job| job.label.clone());
+        running.or_else(|| {
+            self.held.iter().find(|r| r.chat_turn.is_some()).map(|r| {
+                let command = r.params.get("command").or_else(|| r.params.get("id")).and_then(Value::as_str);
+                command.unwrap_or(&r.method).to_string()
+            })
+        })
+    }
+
+    /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
+    /// external MCP requests on this tab untouched.
+    pub(crate) fn cancel_chat(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.is_some() {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut i = 0;
+        while i < self.answering.len() {
+            if self.answering[i].is_chat() {
+                self.answering.remove(i).cancel_for_close();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
+    pub(crate) fn cancel_all(&mut self) {
+        for req in self.held.drain(..) {
+            req.ticket.cancel();
+            let reply = if req.chat_turn.is_some() {
+                crate::control::cancelled_chat_response()
+            } else {
+                serde_json::json!({"ok": false, "error": "the design tab was closed"})
+            };
+            let _ = req.reply.send(reply);
+        }
+        if let Some(job) = self.job.take() {
+            job.cancel_for_close();
+        }
+        for job in self.answering.drain(..) {
+            job.cancel_for_close();
+        }
+    }
+}
+
 /// What one design has computing off the window thread or waiting its turn. It belongs to that
 /// design: it waits with its tab while another is shown, holds up nothing there, and goes when
 /// the design closes (the worker runs on to its end and its result is dropped).
@@ -102,8 +189,26 @@ impl Deferred {
 pub struct DocJobs {
     deferred: Option<Deferred>,
     queue: Vec<(String, Value, u64)>,
-    start_after_roll: Option<(String, u64)>,
+    start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
+    dim_waiting: Vec<crate::dim_view::Waiting>,
+    pub(crate) chat_jobs: ChatJobs,
+}
+
+impl DocJobs {
+    /// Whether this tab has no queued or in-flight background work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.deferred.is_none()
+            && self.queue.is_empty()
+            && self.start_after_roll.is_none()
+            && self.delete_check.is_none()
+            && !self.chat_jobs.is_busy()
+            && !self.chat_jobs.has_chat_work()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
 }
 
 /// How a command asked to run off the window thread goes.
@@ -145,7 +250,7 @@ impl Drop for Deferred {
 pub(crate) enum AfterCheck {
     /// The timeline's Delete of these features (a `timeline.dependents` report for each), and
     /// of the timeline folders that go with them.
-    Timeline { features: Vec<u64>, groups: Vec<u64> },
+    Timeline { features: Vec<u64>, groups: Vec<solidcraft_engine::doc::ids::ObjectId> },
     /// Delete with these `selection.delete` parameters (the report of its dry run).
     Selection(Value),
 }
@@ -156,7 +261,7 @@ impl AfterCheck {
         match self {
             AfterCheck::Timeline { features, groups } => {
                 let ids: Vec<u64> = features.into_iter().filter(|id| app.session.doc.feature(*id).is_some()).collect();
-                let groups: Vec<u64> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
+                let groups: Vec<_> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
                 if !groups.is_empty() {
                     crate::timeline::delete_folders(app, groups, ids);
                 } else if !ids.is_empty() {
@@ -182,6 +287,18 @@ impl AfterCheck {
     }
 }
 
+/// The reply a worker sends on `done`, when it comes within `wait`. As with the history's
+/// commands, a wait of zero always leaves the reply for a later frame, and then `done` is not
+/// read at all: a reply that is already in stays in it for that frame. (Read here and not used,
+/// it left the frame nothing to receive but the worker's end, and the delete it was for was
+/// dropped as one that could not be checked.)
+pub(crate) fn reply_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::time::Duration) -> Option<T> {
+    if wait.is_zero() {
+        return None;
+    }
+    done.recv_timeout(wait).ok()
+}
+
 /// Commands a later one of the same kind replaces while they wait: where the marker ends is all
 /// that counts.
 fn replaced_by_a_later_one(id: &str) -> bool {
@@ -197,6 +314,8 @@ impl SolveApp {
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
+            dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
+            chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
     }
 
@@ -212,6 +331,9 @@ impl SolveApp {
             && check.revision == before
         {
             check.revision = after;
+        }
+        if let Some(job) = &mut self.chat_jobs.job {
+            job.view_changed(before, after);
         }
     }
 
@@ -236,7 +358,9 @@ impl SolveApp {
     }
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
-    fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+    pub(crate) fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+        crate::sketch_view::sync(self)?;
+        crate::workspace::command_receiver(self, id, &params)?;
         if id == "timeline.play" {
             return self.run(id, params);
         }
@@ -271,6 +395,12 @@ impl SolveApp {
         }
     }
 
+    /// Whether the operation `serial` ([`Self::run_heavy_as`]) is computing off the window thread
+    /// or waiting its turn.
+    pub(crate) fn heavy_waiting(&self, serial: u64) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.serial == serial) || self.deferred_queue.iter().any(|(_, _, s)| *s == serial)
+    }
+
     /// Run a command for real, taking the features `evaluated` computed for it ahead, and any
     /// other result that evaluation `kept`, so the window thread computes none of them again.
     fn run_evaluated(
@@ -295,6 +425,8 @@ impl SolveApp {
             self.deferred.as_ref().map(|d| d.started),
             self.delete_check.as_ref().map(|c| c.started),
             self.pending_feature_edit.as_ref().map(|edit| edit.started),
+            self.sketch_refreshes.get(&self.session.uid).map(|job| job.started),
+            self.start_after_roll.as_ref().and_then(|_| self.sketch_refreshes.values().map(|job| job.started).reduce(f64::min)),
         ];
         started.into_iter().flatten().reduce(f64::min)
     }
@@ -303,7 +435,10 @@ impl SolveApp {
     /// delete's check computing off the window thread. A feature edit applying has its own
     /// dialog, with its own Cancel.
     pub fn can_cancel_computing(&self) -> bool {
-        self.deferred.is_some() || self.delete_check.is_some()
+        self.deferred.is_some()
+            || self.delete_check.is_some()
+            || self.start_after_roll.is_some()
+            || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
     }
 
     /// Stop waiting for the history command, and the delete check, computing off the window thread
@@ -312,10 +447,13 @@ impl SolveApp {
     /// to the end of what they evaluate and their results are dropped (the same as Cancel while a
     /// feature is applying).
     pub fn cancel_computing(&mut self) {
+        crate::sketch_view::cancel_refresh(self);
         self.deferred = None;
         self.deferred_queue.clear();
         self.delete_check = None;
-        self.start_after_roll = None;
+        if let Some(d) = self.params.as_mut() {
+            d.close_after_apply = false;
+        }
     }
 
     /// Run a delete's check `commands` and carry on with `then` once their replies are in: off
@@ -342,10 +480,9 @@ impl SolveApp {
             });
             if spawned.is_ok() {
                 let check = DeleteCheck { done: rx, started: crate::now_ms(), then, revision: self.session.revision, kept, progress };
-                // As with the history's commands, zero always leaves it for a later frame.
-                match (wait.is_zero(), check.done.recv_timeout(wait)) {
-                    (false, Ok(replies)) => check.then.finish(self, replies, Some(check.kept.clone())),
-                    _ => self.delete_check = Some(check),
+                match reply_within(&check.done, wait) {
+                    Some(replies) => check.then.finish(self, replies, Some(check.kept.clone())),
+                    None => self.delete_check = Some(check),
                 }
                 return;
             }
@@ -383,6 +520,8 @@ impl SolveApp {
 
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
+        crate::sketch_view::poll_refreshes(self, ctx);
+        crate::dim_view::forget_dropped(self);
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -394,12 +533,25 @@ impl SolveApp {
                 let key = format!("history:{}", job.serial);
                 if job.revision != self.session.revision {
                     // The design changed meanwhile: computed again for the design as it is now.
-                    let _ = self.run_heavy_as(&id, params, job.serial);
+                    let r = self.run_heavy_as(&id, params, job.serial);
+                    if !self.heavy_waiting(job.serial) {
+                        crate::dim_view::heavy_finished(self, job.serial, &r);
+                    }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
                     let playback = self.timeline_playback.take();
+                    let param_changes = (id == "parameters.change").then(|| params.clone());
                     let r = self.run_evaluated(&id, params, job.evaluated.take().flatten().as_ref(), job.kept.take());
                     self.timeline_playback = playback;
+                    if let Some(params) = param_changes {
+                        crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+                    }
+                    crate::dim_view::heavy_finished(self, job.serial, &r);
+                    if let Ok(out) = &r
+                        && id == "body.remove_history"
+                    {
+                        crate::context_menu::remove_history_report(self, out);
+                    }
                     let outcome = match r {
                         Ok(_) => crate::operations::Outcome::Done,
                         Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
@@ -413,15 +565,26 @@ impl SolveApp {
         }
         if self.deferred.is_none() && !self.deferred_queue.is_empty() {
             let (id, params, serial) = self.deferred_queue.remove(0);
-            let _ = self.run_heavy_as(&id, params, serial);
+            let param_changes = (id == "parameters.change").then(|| params.clone());
+            let r = self.run_heavy_as(&id, params, serial);
+            if let Some(params) = param_changes
+                && self.deferred.is_none()
+            {
+                crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+            }
+            if !self.heavy_waiting(serial) {
+                crate::dim_view::heavy_finished(self, serial, &r);
+            }
         }
         if self.deferred.is_none()
+            && !self.session.needs_sketch_finish_evaluation()
             && self.deferred_queue.is_empty()
             && let Some((id, sketch)) = self.start_after_roll.take()
             && self.dialog.is_none()
             && self.tool.is_none()
+            && self.prepared_edit_starts.get(&self.session.uid).is_some_and(|prepared| prepared == &id)
         {
-            self.start_interactive(&id, Some(sketch));
+            self.start_interactive(&id, sketch);
         }
     }
 

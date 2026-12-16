@@ -5,35 +5,51 @@
 //! `frame.profile.insert` draws one into a sketch.
 //! `frame.remove_member` takes tubes out of a Frame Member (#15705), and `frame.multi_trim` sets, changes or removes
 //! one of its corner overrides (#17854).
+//! `frame.trim` trims or extends members to other members, planes and planar faces.
 
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Seg2, Vec2};
 use solidcraft_doc::construct::{DatumItem, GeoRef};
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::frame::sizes::{self, Family};
-use solidcraft_doc::frame::{self, Anchor, CornerOverride, CornerType, MemberPair, MemberProfile, MemberRef, Profile, ProfileSpec};
+use solidcraft_doc::frame::{
+    self, Anchor, CornerOverride, CornerType, MemberGroup, MemberPair, MemberProfile, MemberRef, Profile, ProfileSpec, Side, TrimEnd, TrimMemberRef,
+    TrimTarget, UpAxis,
+};
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SketchId};
 use solidcraft_sketch::Sketch;
 
-use super::features::{add_feature, check_expr, sketch_id};
+use super::features::{add_feature, built_length, check_expr, sketch_id};
 use super::sketch::edit;
 use super::{CommandSpec, in_sketch, not_in_sketch};
 use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
-    CORNER_ENTRY, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams, ProfileInsertParams, ProfileInsertResult, ProfileKindInfo,
-    ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams, ProfilePropertiesResult, ProfileSection, RemoveMemberParams,
-    RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, corner_entry, removed_members, trim_kind, trim_members,
+    CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
+    ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams,
+    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry,
+    removed_members, trim_kind, trim_members,
 };
+use crate::schema::frame_plate::{BoltPattern, PlateOutline, PlateParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+#[path = "frame_cope.rs"]
+mod cope;
+
+const TRIM_CONTRACT: TypedContract<TrimParams> = TypedContract::new();
+
+const PLATE_CONTRACT: TypedContract<PlateParams> = TypedContract::new();
 
 #[cfg(test)]
 #[path = "frame_tests.rs"]
 mod tests;
 
+const COPE_CONTRACT: TypedContract<CopeParams> = TypedContract::new();
+const COPE_DXF_CONTRACT: TypedContract<CopeDxfParams> = TypedContract::new();
 const MEMBER_CONTRACT: TypedContract<FrameMemberParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<ProfileListParams> = TypedContract::new();
 const PROPERTIES_CONTRACT: TypedContract<ProfilePropertiesParams> = TypedContract::new();
@@ -49,17 +65,43 @@ macro_rules! profile_doc {
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("frame.member", "Frame Member", crate::checked!("frame.member", member))
+    CommandSpec::new("frame.cope", "Cope Round Tube", crate::checked!("frame.cope", cope::run))
+        .icon("frame_cope")
+        .enabled(not_in_sketch)
+        .contract(&COPE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("member: round-tube frame member; tools: 1..16 distinct straight round-tube members in the same component (a mate already coped at its ends is allowed when this joint is clear of those copes); end: start|end (original path). Retained cut to mating outside cylinders, filling their bores for the cut. Axes must meet the endpoint, mate OD >= member OD; joint sine >= 0.001. Refuses cap/bend interference or other body edits. name?: feature name. Edit with timeline.redefine; undoable; follows upstream edits and body renames."),
+    CommandSpec::new("frame.export_cope_dxf", "Export Cope Template as DXF", crate::checked!("frame.export_cope_dxf", cope::export))
+        .icon("dxf")
+        .noundo()
+        .enabled(not_in_sketch)
+        .contract(&COPE_DXF_CONTRACT)
+        .output(output_schema_for::<CopeDxfResult>)
+        .params("member: retained round-tube member; end: start|end; seam?: angle expression (default 0, relative to terminal x); tolerance?: 0.001..1 mm (default 0.01, bounded flat/wrapped interpolation error); path?: DXF destination (scoped write, otherwise dxf text). 1:1 mm, outer circumference; positive station into surviving stock from original endpoint; right-hand wrap about that inward axis. Open profile with both seam copies; datum, member/end labels and 100 mm scale check. At most 65536 segments; increase tolerance if refused. Returns physical datum, profile and drawing metadata. Does not alter the design."),
+    CommandSpec::new("frame.member", "Frame Member", crate::checked!("frame.member", member)).begins_edit()
         .at("WELDMENTS", "CREATE")
         .icon("frame_member")
-        .enabled(not_in_sketch)
         .contract(&MEMBER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
         "sketch?: the frame sketch (id or name; 2D or 3D); lines?: [curve ids] (one member each; default: every straight line drawn in the sketch: not construction, not projected or otherwise linked, not of no length); pairs?: [{a, b}] (one straight member from point a to point b each, after the lines' members, found again whenever the design changes; a and b are point references: {vertex: [x,y,z]}, {sketch, point} (a 3D sketch node as `wire:index`), {construct_point: name}, a snap point or the origin, as saved ({type, …}) too; typed coordinates are not points here; each pair is named pair1, pair2… and a pair's id is never given again; Edit Feature gives back the pairs it keeps with their `id` and `next_pair`, and an `id` without `next_pair` is refused); give `sketch`, `pairs` or both; ",
+        "continuous?: bool (default false; one member along explicitly selected lines and circular arcs in connected tangent path order, curves reversed as needed, stable member id `$path`; corner None only, without overrides, Fit Ends, Coped, Flip, gap or point pairs); ",
         profile_doc!(),
-        " | profile_sketch: a sketch whose profile is the section, in its own x and y around its origin, with profiles?: picks as solid.extrude takes them (default: its material, nested loops alternating, so two circles make a tube); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point that sits on each line, default origin); locate?: [x,y] (the profile point that sits on each line, in mm from the profile's own origin: a bar's or an angle's bottom-left corner, a channel's web back at mid-height, the centre of other profiles; takes precedence over `anchor` and keeps the member attached at that point when the profile size changes); corner?: auto|none|mitre|butt (how members ending at one point are cut; default none); flip?: bool (a butt's other member runs through); fit_ends?: bool (fit free ends to earlier Frame Members' tubes; default false); coped?: bool (cut every butt joint to the other tube's real shape, radii kept: butts, ends on a tube's middle, crossings, overlaps and fitted ends, mitres left as they are; not under none; default false; an older `coped_butt`, the frame's or an override's, reads as butt with coped); corners?: [{members: [2 to 1000 line or pair ids, or {line}], kind: auto|none|mitre|butt, gap?: length expr}] (that corner's, crossing's or overlap's own type, and its own weld gap; the members in order: the first runs through a butt, or stays whole at a crossing or overlap, and of three or more the first two make the corner; an older script's `corner` reads as `kind`, and its `flip` is saved as the order today's rules give with the first two swapped; an overlap takes no gap); gap?: length expr (the weld gap at every welded end, 0…1000 mm, default 0: each mitre plane half of it back, a butting or fitted end, a crossing's pieces' included, that far off the member it meets; through members keep their length, overlaps are notched without it); angle?: angle expr (the profile turned about the line; default 0: its y as near world up as the line allows, a vertical member's x along world X); mirror?: bool (the profile mirrored across its y axis); name?; body_name? (what the members are named after, then numbered: `Rail`, `Rail (2)`…; default the size's name, `RSC 203x89`, the profile's description, `Rect Tube 40x40x3`, or the profile sketch's name); names?: {line or pair id: name} (names to keep, as Edit Feature keeps them). One body per line or pair, from its start to its end; each member keeps its name when other lines or pairs are added or deleted. Returns the feature and the bodies it made"
+        " | profile_sketch: a sketch whose profile is the section, in its own x and y around its origin, with profiles?: picks as solid.extrude takes them (default: its material, nested loops alternating, so two circles make a tube); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point that sits on each line, default origin); locate?: [x,y] (the profile point that sits on each line, in mm from the profile's own origin: a bar's or an angle's bottom-left corner, a channel's web back at mid-height, the centre of other profiles; takes precedence over `anchor` and keeps the member attached at that point when the profile size changes); corner?: auto|none|mitre|butt (how members ending at one point are cut; default none); flip?: bool (a butt's other member runs through); fit_ends?: bool (fit free ends to earlier Frame Members' tubes; default false); coped?: bool (cut every butt joint to the other tube's real shape, radii kept: butts, ends on a tube's middle, crossings, overlaps and fitted ends, mitres left as they are; not under none; default false; an older `coped_butt`, the frame's or an override's, reads as butt with coped); corners?: [{members: [2 to 1000 line or pair ids, or {line}], kind: auto|none|mitre|butt, gap?: length expr}] (that corner's, crossing's or overlap's own type, and its own weld gap; the members in order: the first runs through a butt, or stays whole at a crossing or overlap, and of three or more the first two make the corner; an older script's `corner` reads as `kind`, and its `flip` is saved as the order today's rules give with the first two swapped; an overlap takes no gap); gap?: length expr (the weld gap at every welded end, 0…1000 mm, default 0: each mitre plane half of it back, a butting or fitted end, a crossing's pieces' included, that far off the member it meets; through members keep their length, overlaps are notched without it); angle?: angle expr (the profile turned about the line; default 0: its y as near world up as the line allows, a vertical member's x along world X); up?: X|-X|Y|-Y|Z|-Z (the world axis that is up for the profile, default Z; a part drawn with Y up takes Y, so its members need no angle and lines along Y are its vertical members, their x along world X, or world Y when X is up); mirror?: bool (the profile mirrored across its y axis); name?; body_name? (what the members are named after, then numbered: `Rail`, `Rail (2)`…; default the size's name, `RSC 203x89`, the profile's description, `Rect Tube 40x40x3`, or the profile sketch's name); names?: {line or pair id: name} (names to keep, as Edit Feature keeps them); turns?: {line or pair id: degrees} (each straight member's own turn about its line, about the centre of the profile's box as Rotate Member turns it, so it stays where it is; `angle` turns the group about the anchor instead; the orientations add; its corners and fits and later features meet it turned; a number within ±3600, a whole turn is none; refused on an arc or a continuous member other than one straight line: not supported yet, as for Rotate Member). One body per line or pair, from its start to its end; each member keeps its name when other lines or pairs are added or deleted. Returns the feature and the bodies it made"
     )),
+    CommandSpec::new("frame.trim", "Trim/Extend", crate::checked!("frame.trim", trim)).contract(&TRIM_CONTRACT).output(output_schema_for::<FeatureResult>).at("WELDMENTS", "MODIFY").icon("frame_trim").enabled(not_in_sketch).params(concat!(
+        "members: [member…] (the members to trim or extend: each a member's body name, or {feature: the frame member feature (name or id), line: its line's id}); ",
+        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, a member's too}: the end run on past the body and coped to its real shape (a solid cut out of the member, a surface body cutting it); a surface or body must cut across the member's whole section, the piece holding the member's middle is kept, takes no gap, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
+        "end?: auto|start|end (which end of each member moves; default auto: for each target the end nearer it); gap?: length expr (the weld gap between each end and its target, default 0, at most 1 m). ",
+        "Each member's end that meets a target is rebuilt flat against it (a slanted face cuts it at a slant); a member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target, and two targets may not move the same end. Returns the feature and the bodies it changed"
+    )),
+    CommandSpec::new("frame.plate", "Mounting Plate", crate::checked!("frame.plate", plate))
+        .at("WELDMENTS", "CREATE")
+        .icon("frame_plate")
+        .enabled(not_in_sketch)
+        .contract(&PLATE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("face: [x,y,z] on a planar support face (world mm); body?, index?, path?: exact face pick; shape?: rectangle (default) | round; width,height: rectangle length expressions | diameter: round length expression; thickness: positive length expression; offset?, x_offset?, y_offset?: signed length expressions, default 0; angle?: angle expression, default 0; holes?: {pattern: none} (default) | {pattern: rectangle, diameter, pitch_x, pitch_y} (four holes) | {pattern: circle, diameter, pitch_diameter, count: 2…128, angle?}. A mounting/base plate or bolted end flange, kept as a separate body centred on the current face's area centroid, extending along its outward normal; holes must be inside its perimeter and separate. Does not drill the support. name?, body_name?, body_names?, participants? (ignored)"),
     CommandSpec::new("frame.profile.list", "Profile Library", crate::checked!("frame.profile.list", list))
         .icon("library")
         .noundo()
@@ -84,7 +126,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ProfileInsertResult>)
         .params(concat!(
         profile_doc!(),
-        "; at?: [x,y] (sketch mm, default the origin); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point placed on `at`: its origin, the default and a built-in profile's centre, its bounding box's centre, its centroid, or a corner or edge middle of its bounding box); angle?: radians, counter-clockwise; fixed?: bool (default true: the curves are locked, so solving the sketch keeps the shape); sketch?: id|name (default: the sketch being edited). Returns the section as frame.profile.properties does",
+        "; at?: [x,y] (sketch mm, default the origin); anchor?: origin|center|centroid|top_left|top|top_right|left|right|bottom_left|bottom|bottom_right (the profile point placed on `at`: its origin, the default and a built-in profile's centre, its bounding box's centre, its centroid, or a corner or edge middle of its bounding box); angle?: radians, counter-clockwise; fixed?: bool (default true: the curves are locked, so solving the sketch keeps the shape)",
+        sketch_target_doc!(),
+        ". Returns the section as frame.profile.properties does",
         created_doc!()
     )),
     // Reached from menus and scripts: no ribbon button.
@@ -102,6 +146,86 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params("feature: the Frame Member (id or name); members: [2 to 1000 line or pair ids, or {feature?: the frame's own name, line}] (a corner, crossing or overlap of the frame, the members in order: the first runs through a butt, or stays whole at a crossing or overlap, and of three or more the first two make the corner); kind?: auto|none|mitre|butt (default auto: the frame's own type, with this order); flip?: bool (the first two in the order today's rules give them, swapped; without it the members are saved as given); gap?: length expr (this corner's weld gap, 0…1000 mm; default the frame's; an overlap takes none); remove?: bool (take the override of these members away, back to the frame's own rules; no kind, flip or gap with it). Replaces the override of the same members (any order) or adds one, as one undo step; the frame stays one timeline entry. Returns the edited feature as frame.member does"),
 ];
+
+/// `frame.plate`: a separate plate body on a planar face, attached to the member that made the face.
+fn plate(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::frame::{PlateHoles, PlateShape};
+    let cmd = "frame.plate";
+    let args: PlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let required = |value: Option<crate::schema::LengthExpr>, name: &str| {
+        value.map(|v| v.0).ok_or_else(|| bad(cmd, format!("`{name}` is required for this plate shape")))
+    };
+    let shape = match args.shape {
+        PlateOutline::Rectangle => {
+            if args.diameter.is_some() {
+                return Err(bad(cmd, "`diameter` is only for round plates"));
+            }
+            PlateShape::Rectangle { width: required(args.width, "width")?, height: required(args.height, "height")? }
+        }
+        PlateOutline::Round => {
+            if args.width.is_some() || args.height.is_some() {
+                return Err(bad(cmd, "`width` and `height` are only for rectangular plates"));
+            }
+            PlateShape::Round { diameter: required(args.diameter, "diameter")? }
+        }
+    };
+    let holes = match args.holes {
+        BoltPattern::None => PlateHoles::None,
+        BoltPattern::Rectangle { diameter, pitch_x, pitch_y } => {
+            PlateHoles::Rectangle { diameter: diameter.0, pitch_x: pitch_x.0, pitch_y: pitch_y.0 }
+        }
+        BoltPattern::Circle { diameter, pitch_diameter, count, angle } => PlateHoles::Circle {
+            diameter: diameter.0,
+            pitch_diameter: pitch_diameter.0,
+            count,
+            angle: angle.map(|v| v.0).unwrap_or_else(|| "0 deg".into()),
+        },
+    };
+    let mut pick = json!({"face": args.face.0});
+    if let Some(body) = args.body {
+        pick["body"] = json!(body);
+    }
+    if let Some(index) = args.index {
+        pick["index"] = json!(index);
+    }
+    if let Some(path) = args.path {
+        pick["path"] = json!(path);
+    }
+    let plane = super::sketch::face::capture(s, &pick, cmd)?;
+    // Lines added after Frame Member was made have generated names. Pin the names its own
+    // result gives them before creating a durable attachment, also for members later removed
+    // by another feature. Preserve reserved names of deleted lines.
+    if let Some(anchor) = super::sketch::face::anchor(&plane)
+        && s.model.state().body(&anchor.target.body).is_some_and(|b| b.feature == anchor.target.origin_feature)
+        && let Some(pins) = super::browser::member_pins(s, anchor.target.origin_feature)
+    {
+        let source = s.doc_mut().feature_mut(anchor.target.origin_feature).ok_or_else(|| bad(cmd, "member producer disappeared"))?;
+        if let FeatureKind::FrameMember { names, .. } = &mut source.kind {
+            if names.len().saturating_add(pins.keys().filter(|line| !names.contains_key(*line)).count()) > frame::MAX_MEMBERS {
+                return Err(bad(cmd, "plate attachment exceeds the frame feature's stored member-name limit"));
+            }
+            names.extend(pins);
+            source.body_names.clear();
+        }
+    }
+    let member = frame::plate_member(&s.doc, &s.model.state(), &plane).map_err(|error| bad(cmd, error.to_string()))?;
+    let kind = FeatureKind::FramePlate {
+        plane: plane.clone(),
+        member,
+        shape,
+        holes,
+        thickness: args.thickness.0,
+        offset: args.offset.map(|v| v.0).unwrap_or_else(|| "0 mm".into()),
+        x_offset: args.x_offset.map(|v| v.0).unwrap_or_else(|| "0 mm".into()),
+        y_offset: args.y_offset.map(|v| v.0).unwrap_or_else(|| "0 mm".into()),
+        angle: args.angle.map(|v| v.0).unwrap_or_else(|| "0 deg".into()),
+    };
+    for (label, expression, kind) in kind.inputs() {
+        check_expr(s, &expression, kind, cmd, label)?;
+    }
+    super::sketch::face::capture_positions(s, &plane)?;
+    super::features::add_feature_local(s, p, kind)
+}
 
 /// The `profile` parameter: its kind and each dimension as given, a number or an expression; or a
 /// standard size by name, alone.
@@ -280,6 +404,17 @@ fn is_point(g: &GeoRef) -> bool {
     }
 }
 
+/// `to[i].line` is a line: a model edge, a sketch curve, a construction or world axis, or a
+/// component's X, Y or Z. Whether an edge or curve is straight is found when the trim is
+/// evaluated.
+fn is_line(g: &GeoRef) -> bool {
+    match g {
+        GeoRef::Edge { .. } | GeoRef::SketchCurve { .. } | GeoRef::Axis { .. } | GeoRef::World { .. } => true,
+        GeoRef::Datum { datum } => matches!(datum.item, DatumItem::X | DatumItem::Y | DatumItem::Z),
+        _ => false,
+    }
+}
+
 /// `pairs` and `next_pair`: each pair `{id?, a, b}`, its ends point references as `construct`
 /// reads them. A given id is kept when it is a `pair<N>` given once, below `next_pair` (Edit
 /// Feature gives back the pairs it keeps, and the feature's `next_pair`); without `next_pair`, a
@@ -351,7 +486,143 @@ fn member_pairs(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<MemberPair>, u
     Ok((pairs, next))
 }
 
-fn member(s: &mut Session, p: &Value) -> Result<Value> {
+/// The keys of one group of members, given beside `profile` for a feature's single group or in
+/// each of its `groups`.
+const GROUP_KEYS: [&str; 7] = ["lines", "anchor", "locate", "angle", "mirror", "body_name", "continuous"];
+
+/// One group of members as `p` (the command's parameters, or one of its `groups`) gives it; `at`
+/// names the group in errors, and a group of several must list its lines.
+fn member_group(s: &Session, cmd: &str, p: &Value, at: &str, several: bool) -> Result<MemberGroup> {
+    if several && p.get("continuous").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "not supported yet: continuous members cannot be combined with groups; use separate Frame Members"));
+    }
+    let lines = match p.get("lines") {
+        None | Some(Value::Null) if !several => Vec::new(),
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= frame::MAX_MEMBERS && a.iter().all(Value::is_string) => {
+            let lines = string_list(cmd, p, "lines")?;
+            let mut seen = std::collections::HashSet::new();
+            if let Some(twice) = lines.iter().find(|l| !seen.insert(l.as_str())) {
+                return Err(bad(cmd, format!("{at}line `{twice}` is listed twice")));
+            }
+            lines
+        }
+        _ => Err(bad(cmd, format!("{at}`lines` must list 1…{} curve ids", frame::MAX_MEMBERS)))?,
+    };
+    let body_name = match p.get("body_name") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(
+            str_(p, "body_name")
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+                .ok_or_else(|| bad(cmd, format!("{at}`body_name` must be 1…128 characters")))?
+                .to_string(),
+        ),
+    };
+    if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
+        return Err(bad(cmd, format!("{at}`body_name` must not contain line breaks or other control characters")));
+    }
+    let anchor: Anchor = match p.get("anchor") {
+        None | Some(Value::Null) => Anchor::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+            bad(
+                cmd,
+                format!("{at}`anchor` must be origin, center, centroid, top_left, top, top_right, left, right, bottom_left, bottom or bottom_right"),
+            )
+        })?,
+    };
+    let locate: Option<[f64; 2]> = match p.get("locate") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| bad(cmd, format!("{at}`locate` must be [x, y] in the profile's own coordinates")))?;
+            let x = a[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("{at}`locate` x must be a finite length")))?;
+            let y = a[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("{at}`locate` y must be a finite length")))?;
+            if x.abs() > frame::MAX_PROFILE_SIZE || y.abs() > frame::MAX_PROFILE_SIZE {
+                return Err(bad(cmd, format!("{at}`locate` is outside the largest profile")));
+            }
+            Some([x, y])
+        }
+    };
+    let angle = match p.get("angle") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let e = expr(p, "angle").ok_or_else(|| bad(cmd, format!("{at}`angle` must be an angle expression")))?;
+            check_expr(s, &e, solidcraft_doc::expr::Kind::Angle, cmd, "angle")?;
+            Some(e)
+        }
+    };
+    let mirror = match p.get("mirror") {
+        None | Some(Value::Null) => false,
+        Some(_) => bool_(p, "mirror").ok_or_else(|| bad(cmd, format!("{at}`mirror` must be true or false")))?,
+    };
+    Ok(MemberGroup { lines, anchor, locate, angle, mirror, body_name })
+}
+
+/// The groups of members `p` asks for: its `groups`, or the one group its own keys make.
+fn member_groups(s: &Session, cmd: &str, p: &Value) -> Result<Vec<MemberGroup>> {
+    let list = match p.get("groups") {
+        None | Some(Value::Null) => return Ok(vec![member_group(s, cmd, p, "", false)?]),
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= frame::MAX_MEMBERS && a.iter().all(Value::is_object) => a,
+        Some(_) => {
+            return Err(bad(
+                cmd,
+                format!("`groups` must list 1…{} groups, each {{lines, anchor?, locate?, angle?, mirror?, body_name?}}", frame::MAX_MEMBERS),
+            ));
+        }
+    };
+    if let Some(key) = GROUP_KEYS.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("give `{key}` in each of `groups`, not beside them")));
+    }
+    let groups = list.iter().enumerate().map(|(k, g)| member_group(s, cmd, g, &format!("group {}: ", k + 1), true)).collect::<Result<Vec<_>>>()?;
+    if groups.iter().map(|g| g.lines.len()).sum::<usize>() > frame::MAX_MEMBERS {
+        return Err(bad(cmd, format!("at most {} members in one feature", frame::MAX_MEMBERS)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(twice) = groups.iter().flat_map(|g| &g.lines).find(|l| !seen.insert(l.as_str())) {
+        return Err(bad(cmd, format!("line `{twice}` is in two groups")));
+    }
+    Ok(groups)
+}
+
+/// The section `frame.member` with these parameters would put on its first line, in world
+/// coordinates, as the member will be made in the active component: for a dialog that shows it
+/// before OK. An error when the command would refuse the parameters or the member cannot be made.
+pub fn member_section_view(s: &Session, p: &Value) -> Result<frame::SectionView> {
+    let cmd = "frame.member";
+    let Parsed { mut kind, .. } = parse_member(s, p)?;
+    // Read as the member is made: in the design's units, shown where the active occurrence is.
+    super::features::in_design_units(s, &mut kind);
+    let f = feature_in_active(s, cmd, &kind)?;
+    let st = s.model.state();
+    frame::section_view(&s.doc, &st, &f, &s.active_component_frame()).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// `kind` as the feature it will be added as: in the active component, whose frame it is laid out in.
+fn feature_in_active(s: &Session, cmd: &str, kind: &FeatureKind) -> Result<Feature> {
+    let mut laid = kind.clone();
+    super::component::to_active_frame(s, &mut laid);
+    let mut v = serde_json::to_value(&laid).map_err(|e| bad(cmd, e.to_string()))?;
+    if let Some(o) = v.as_object_mut() {
+        o.extend([("id".to_string(), json!(0)), ("name".to_string(), json!("")), ("component".to_string(), json!(s.active_component))]);
+    }
+    serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A `frame.member`'s parameters, checked: the feature (its member names not yet pinned and its
+/// corners' Flips not yet saved as orders), the name its members get without their own, the
+/// profile's name a group without its own body name falls back to, the names asked for by line,
+/// and each corner override's Flip where it gives one.
+struct Parsed {
+    kind: FeatureKind,
+    base: String,
+    default_name: String,
+    kept: BTreeMap<String, String>,
+    flips: Vec<Option<bool>>,
+}
+
+fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
     let cmd = "frame.member";
     // A `sketch` that is there is read, `null` included, as before pairs.
     let path_sketch = match p.get("sketch") {
@@ -359,6 +630,7 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(sketch_id(s, Some(v), cmd, "sketch")?),
     };
     let (pairs, next_pair) = member_pairs(s, p, cmd)?;
+    let grouped = p.get("groups").filter(|g| !g.is_null()).map(|_| member_groups(s, cmd, p)).transpose()?;
     if path_sketch.is_none() && pairs.is_empty() {
         return Err(bad(cmd, "give `sketch` (the frame sketch, its lines), `pairs` (pairs of points), or both"));
     }
@@ -377,6 +649,13 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => Err(bad(cmd, format!("`lines` must list 1…{} curve ids", frame::MAX_MEMBERS)))?,
     };
+    let continuous = match p.get("continuous") {
+        None | Some(Value::Null) => false,
+        Some(_) => bool_(p, "continuous").ok_or_else(|| bad(cmd, "`continuous` must be true or false"))?,
+    };
+    if continuous && lines.is_empty() {
+        return Err(bad(cmd, "a continuous member needs explicit `lines` in path order"));
+    }
     let body_name = match p.get("body_name") {
         None | Some(Value::Null) => None,
         Some(_) => Some(
@@ -387,6 +666,9 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
                 .to_string(),
         ),
     };
+    if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
+        return Err(bad(cmd, "`body_name` must not contain line breaks or other control characters"));
+    }
     let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch")) {
         (Some(_), None) => {
             let spec = profile_spec(cmd, p)?;
@@ -401,7 +683,7 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "the profile sketch must not be the frame sketch"));
             }
             let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| "Member".into());
-            (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_profiles(p, cmd)? }, name)
+            (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_sketch_profiles(s, p, id, cmd)? }, name)
         }
         _ => return Err(bad(cmd, "give `profile` (a built-in profile) or `profile_sketch` (a sketch), one of them")),
     };
@@ -417,7 +699,7 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
             let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`locate` must be [x, y] in the profile's own coordinates"))?;
             let x = a[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`locate` x must be a finite length"))?;
             let y = a[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`locate` y must be a finite length"))?;
-            if x.abs() > frame::MAX_PROFILE_SIZE || y.abs() > frame::MAX_PROFILE_SIZE {
+            if !(frame::within_profile_size(x) && frame::within_profile_size(y)) {
                 return Err(bad(cmd, "`locate` is outside the largest profile"));
             }
             Some([x, y])
@@ -475,22 +757,50 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(_) => bool_(p, "mirror").ok_or_else(|| bad(cmd, "`mirror` must be true or false"))?,
     };
+    let up: UpAxis = match p.get("up") {
+        None | Some(Value::Null) => UpAxis::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, UP_MESSAGE))?,
+    };
     let kept: BTreeMap<String, String> = match p.get("names") {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(Value::Object(m)) if m.len() <= frame::MAX_MEMBERS => m
             .iter()
             .map(|(line, v)| {
                 let name = v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 128);
-                name.map(|n| (line.clone(), n.to_string()))
-                    .ok_or_else(|| bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters")))
+                match name {
+                    Some(n) if super::browser::body_name_has_control(n) => {
+                        Err(bad(cmd, format!("`names`: the name of line `{line}` must not contain line breaks or other control characters")))
+                    }
+                    Some(n) => Ok((line.clone(), n.to_string())),
+                    None => Err(bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters"))),
+                }
             })
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, format!("`names` must map up to {} line ids to names", frame::MAX_MEMBERS))),
     };
-    let base = body_name.clone().unwrap_or(default_name);
+    // Each member's own turn, in degrees; a whole turn (0 included) is none.
+    let turns: BTreeMap<String, f64> = match p.get("turns") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(m)) if m.len() <= frame::MAX_MEMBERS => m
+            .iter()
+            .map(|(line, v)| {
+                v.as_f64().filter(|d| d.is_finite() && d.abs() <= crate::schema::frame::MAX_TURN_DEGREES).map(|d| (line.clone(), d)).ok_or_else(
+                    || {
+                        bad(
+                            cmd,
+                            format!("`turns`: the turn of `{line}` must be a number of degrees within ±{}", crate::schema::frame::MAX_TURN_DEGREES),
+                        )
+                    },
+                )
+            })
+            .filter(|t| !matches!(t, Ok((_, d)) if d.rem_euclid(360.0) == 0.0))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad(cmd, format!("`turns` must map up to {} line or pair ids to degrees", frame::MAX_MEMBERS))),
+    };
     let mut kind = FeatureKind::FrameMember {
         path_sketch: path_sketch.map(SketchId),
         lines,
+        continuous,
         profile,
         anchor,
         locate,
@@ -502,21 +812,46 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
         gap,
         angle,
         mirror,
+        up,
         body_name,
         names: BTreeMap::new(),
         pairs,
         next_pair,
+        groups: Vec::new(),
+        turns,
+    };
+    if let Some(mut given) = grouped
+        && let FeatureKind::FrameMember { lines, anchor, locate, angle, mirror, body_name, groups, .. } = &mut kind
+    {
+        if let [one] = given.as_mut_slice() {
+            let g = std::mem::take(one);
+            *lines = g.lines;
+            *anchor = g.anchor;
+            *locate = g.locate;
+            *angle = g.angle;
+            *mirror = g.mirror;
+            *body_name = g.body_name;
+        } else {
+            *groups = given;
+        }
+    }
+    frame::check_group_options(&kind).map_err(|e| bad(cmd, e.to_string()))?;
+    let base = match &kind {
+        FeatureKind::FrameMember { body_name, .. } => body_name.clone().unwrap_or_else(|| default_name.clone()),
+        _ => default_name.clone(),
+    };
+    Ok(Parsed { kind, base, default_name, kept, flips })
+}
+
+fn member(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "frame.member";
+    let Parsed { mut kind, base, default_name, kept, flips } = parse_member(s, p)?;
+    let FeatureKind::FrameMember { corner, .. } = kind else {
+        return Err(bad(cmd, "not a frame member feature"));
     };
     let st = s.model.state();
     if flips.iter().any(Option::is_some) {
-        // The feature as it will be added: in the active component, whose frame it is laid out in.
-        let mut laid = kind.clone();
-        super::component::to_active_frame(s, &mut laid);
-        let mut v = serde_json::to_value(&laid).map_err(|e| bad(cmd, e.to_string()))?;
-        if let Some(o) = v.as_object_mut() {
-            o.extend([("id".to_string(), json!(0)), ("name".to_string(), json!("")), ("component".to_string(), json!(s.active_component))]);
-        }
-        let mut f: Feature = serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))?;
+        let mut f = feature_in_active(s, cmd, &kind)?;
         flips_as_order(&s.doc, &st, &mut f, &flips);
         if let (FeatureKind::FrameMember { corners: ordered, .. }, FeatureKind::FrameMember { corners, .. }) = (f.kind, &mut kind) {
             *corners = ordered;
@@ -525,6 +860,25 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
     // Each member's name is pinned to its line as the feature is made, so deleting or adding a
     // line later leaves the other members' names alone.
     let (ids, later) = frame::member_parts(&st, &kind).map_err(|e| bad(cmd, e.to_string()))?;
+    // A turn names a member by its line or pair, never a piece of one (a piece turns with its line).
+    if let FeatureKind::FrameMember { turns, .. } = &kind
+        && let Some(line) = turns.keys().find(|l| !ids.iter().zip(&later).any(|(id, piece)| id == *l && piece.is_none()))
+    {
+        return Err(bad(cmd, format!("`turns`: `{line}` is not a line or pair of the frame")));
+    }
+    // A turn of its own is on straight stock only, as Rotate Member turns only straight stock: a pair, a straight line,
+    // or a continuous member of one straight line.
+    if let FeatureKind::FrameMember { turns, continuous, path_sketch, pairs, lines, .. } = &kind {
+        let sketch = path_sketch.and_then(|ps| super::sketch_store::read(&s.doc, ps.0).ok());
+        let straight = |l: &str| sketch.is_some_and(|sk| frame::is_straight_curve(sk, l));
+        let curved = |l: &str| match continuous {
+            true => !matches!(lines.as_slice(), [one] if straight(one)),
+            false => !pairs.iter().any(|p| p.id == l) && !straight(l),
+        };
+        if let Some(line) = turns.keys().find(|l| curved(l)) {
+            return Err(bad(cmd, format!("`turns`: not supported yet: rotation on curved frame members (`{line}`)")));
+        }
+    }
     if let FeatureKind::FrameMember { corners, path_sketch, .. } = &kind {
         let mut pairs = std::collections::HashSet::new();
         for c in corners {
@@ -550,7 +904,16 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let mut pinned: BTreeMap<String, String> = ids.iter().cloned().zip(frame::member_names(&st, &ids, &later, &kept, &base)).collect();
+    let named = if matches!(&kind, FeatureKind::FrameMember { groups, .. } if !groups.is_empty()) {
+        let bases: Vec<String> = frame::member_groups(&kind)
+            .iter()
+            .flat_map(|g| std::iter::repeat_n(g.body_name.clone().unwrap_or_else(|| default_name.clone()), g.lines.len()))
+            .collect();
+        frame::group_member_names(&st, &ids, &bases, &kept)
+    } else {
+        frame::member_names(&st, &ids, &later, &kept, &base)
+    };
+    let mut pinned: BTreeMap<String, String> = ids.iter().cloned().zip(named).collect();
     // A piece split off where another tube overlaps it (`L>X`) is found only as the frame is built: a name given or
     // kept for it stays pinned under its id.
     pinned.extend(kept.into_iter().filter(|(id, _)| frame::overlap_parent(&ids, id).is_some()));
@@ -582,7 +945,7 @@ fn no_piece(lines: &[String], ids: &[String], later: &frame::LaterPieces) -> std
 /// design, as a new feature's input is), then checked within 0…[`frame::MAX_GAP`] mm, `what` naming it.
 fn design_gap(s: &Session, e: &str, cmd: &str, what: &str) -> Result<String> {
     let e = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length);
-    let g = s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
+    let g = built_length(s, &e).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
     frame::checked_gap(g, what).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(e)
 }
@@ -621,8 +984,17 @@ fn remove_member(s: &mut Session, p: &Value) -> Result<Value> {
         id = Some(f);
     }
     let f = id.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "`members` must name a Frame Member"))?;
+    if matches!(&f.kind, FeatureKind::FrameMember { continuous: true, .. }) {
+        if members.len() != 1 || members.first().is_none_or(|(_, line)| line != "$path") {
+            return Err(bad(cmd, "a continuous tube is one member, identified by `$path`"));
+        }
+        // This is its only physical member: use main's existing last-tube deletion.
+        let delete = super::find_command("timeline.delete").ok_or_else(|| bad(cmd, "no command `timeline.delete`"))?;
+        delete.run_nested(s, &json!({ "feature": f.id }))?;
+        return frame_reply(cmd, RemoveMemberResult::Deleted(MemberFeatureDeleted { deleted: f.name, param_warnings: Vec::new() }));
+    }
     let mut kind = f.kind.clone();
-    let FeatureKind::FrameMember { path_sketch, lines, names, pairs, corners, .. } = &mut kind else {
+    let FeatureKind::FrameMember { path_sketch, lines, names, pairs, corners, turns, .. } = &mut kind else {
         return Err(bad(cmd, format!("`{}` is not a Frame Member", f.name)));
     };
     // A copy names its tubes by position: each keeps the name it has now on its member, or every
@@ -673,6 +1045,7 @@ fn remove_member(s: &mut Session, p: &Value) -> Result<Value> {
     lines.retain(|l| !gone.contains(l.as_str()));
     pairs.retain(|p| !gone.contains(p.id.as_str()));
     names.retain(|l, _| !gone.contains(l.as_str()) && frame::overlap_parent(&known, l).is_none_or(|l| !gone.contains(l.as_str())));
+    turns.retain(|l, _| !gone.contains(l.as_str()));
     // A corner override of a tube taken out names a corner that is gone with it.
     corners.retain(|c| !c.lines().any(|m| gone.contains(m)));
     // `next_pair` stays: a removed pair's id is never given again.
@@ -779,6 +1152,188 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(FeatureKind::FrameMember { corners, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
         *corners = new_corners;
     }
+    // A gap is an input of the frame, named as when the frame is made with it. Each name stays
+    // with its own corner's gap, as through a timeline edit; a new gap takes a new name.
+    if let Some(changed) = s.doc.feature(id).cloned() {
+        let names = super::edit::matching_input_names(s, &f, &changed);
+        if let Some(slot) = s.doc_mut().feature_mut(id) {
+            slot.param_names = names;
+        }
+    }
+    s.doc_mut().name_feature_inputs(id);
     s.refresh();
     super::features::feature_reply(s, id, &before, true)
+}
+
+/// A member from a parameter: its body name, or `{feature, line}`. It is kept by its feature's
+/// id (#28953) and its line, so a trim follows the member when its body is rebuilt or renamed.
+fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
+    match v {
+        Value::String(body) => {
+            let st = s.model.state();
+            if let Some(rec) = st.frame_member(body.trim()) {
+                let feature = s.doc.feature(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
+                return Ok(TrimMemberRef { feature: feature.id.into(), line: rec.line.clone() });
+            }
+            // A path member has no trim record. Resolve its actual member so evaluation can
+            // explain the unsupported combination explicitly.
+            let source = st
+                .body(body.trim())
+                .and_then(|b| s.doc.feature(b.feature))
+                .filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. }))
+                .ok_or_else(|| bad(cmd, format!("`{}` is not a frame member's body", body.trim())))?;
+            let line = frame::member_of_body(&s.doc, &st, source, body.trim())
+                .map_err(|e| bad(cmd, e.to_string()))?
+                .ok_or_else(|| bad(cmd, format!("`{}` is not a frame member's body", body.trim())))?;
+            Ok(TrimMemberRef { feature: source.id.into(), line })
+        }
+        Value::Object(o) => {
+            let member = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::FrameMember { .. });
+            let f = match o.get("feature") {
+                // A name that several Frame Member features share is refused with their ids (#28953).
+                Some(Value::String(n)) => match s.doc.find_one_feature_in(n.trim(), Some(s.active_component), member) {
+                    Ok(f) => f.or_else(|| s.doc.find_feature(n.trim())),
+                    Err(ids) => {
+                        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        return Err(bad(cmd, format!("several frame member features are called `{}` (ids {ids}): give its id", n.trim())));
+                    }
+                },
+                Some(Value::Number(n)) => n.as_u64().and_then(|id| s.doc.feature(id)),
+                _ => None,
+            }
+            .ok_or_else(|| bad(cmd, "a member's `feature` must name a frame member feature (name or id)"))?;
+            if !matches!(f.kind, FeatureKind::FrameMember { .. }) {
+                return Err(bad(cmd, format!("`{}` is not a frame member feature", f.name)));
+            }
+            let line = o
+                .get("line")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && l.len() <= 128)
+                .ok_or_else(|| bad(cmd, "a member's `line` must be its line's id"))?;
+            Ok(TrimMemberRef { feature: f.id.into(), line: line.to_string() })
+        }
+        _ => Err(bad(cmd, "a member is its body's name or {feature, line}")),
+    }
+}
+
+/// A trim target from a parameter: a member (body name, `{member, side?}` or `{feature, line}`)
+/// or `{plane}`, in the active component's frame. A body face is attached, as a sketch on it is,
+/// and kept in `faces` too.
+fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc::PlaneRef>) -> Result<TrimTarget> {
+    match v {
+        // A plane as the design saves it, as Edit Feature passes a trim's planes back.
+        Value::Object(o) if o.contains_key("plane_ref") => {
+            let plane =
+                serde_json::from_value(o.get("plane_ref").cloned().unwrap_or(Value::Null)).map_err(|e| bad(cmd, format!("`plane_ref`: {e}")))?;
+            Ok(TrimTarget::Plane { plane })
+        }
+        Value::Object(o) if o.contains_key("plane") => {
+            let pv = o.get("plane");
+            let plane = match pv {
+                // Captured in the authoring frame already.
+                Some(face @ Value::Object(po)) if po.contains_key("face") => {
+                    let plane = super::sketch::face::capture(s, face, cmd)?;
+                    faces.push(plane.clone());
+                    plane
+                }
+                _ => {
+                    let mut plane = super::features::plane_param(s, pv, cmd)?;
+                    super::component::plane_to_active_frame(s, &mut plane);
+                    plane
+                }
+            };
+            Ok(TrimTarget::Plane { plane })
+        }
+        // A point or a line, saved as a construction reference so it is found again.
+        Value::Object(o) if o.contains_key("point") => {
+            let g = super::construct::geo(s, o.get("point"), cmd, "to.point")?;
+            if !is_point(&g) {
+                return Err(bad(cmd, "`to.point` must be a point: a vertex, a sketch point, a construction point, a snap point or the origin"));
+            }
+            Ok(TrimTarget::Point { point: solidcraft_doc::ObjectRef(g) })
+        }
+        Value::Object(o) if o.contains_key("line") => {
+            let g = super::construct::geo(s, o.get("line"), cmd, "to.line")?;
+            if !is_line(&g) {
+                return Err(bad(cmd, "`to.line` must be a straight line: a model edge, a sketch line or an axis"));
+            }
+            Ok(TrimTarget::Line { line: solidcraft_doc::ObjectRef(g) })
+        }
+        // A face, flat or curved, the end is coped to (cut by its surface, extended).
+        Value::Object(o) if o.contains_key("surface") => {
+            let g = super::construct::geo(s, o.get("surface"), cmd, "to.surface")?;
+            if !matches!(g, GeoRef::Face { .. }) {
+                return Err(bad(cmd, "`to.surface` must be a face: {face: [x,y,z]} on it, or a face as the design saves it"));
+            }
+            Ok(TrimTarget::Surface { surface: solidcraft_doc::ObjectRef(g) })
+        }
+        // A body the end is coped to: a member's too, cut to its real shape rather than butted
+        // against its side (give the member itself for that).
+        Value::Object(o) if o.contains_key("body") => {
+            let name = o.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`to.body` must be a body's name"))?;
+            if s.model.state().body(name).is_none() {
+                return Err(bad(cmd, format!("no body `{name}`")));
+            }
+            Ok(TrimTarget::Body { body: solidcraft_doc::BodyName(name.to_string()) })
+        }
+        Value::Object(o) if o.contains_key("member") => {
+            let member = member_ref(s, o.get("member").unwrap_or(&Value::Null), cmd)?;
+            let side: Option<Side> = match o.get("side") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`side` must be right, left, top or bottom"))?),
+            };
+            Ok(TrimTarget::Member { member, side })
+        }
+        _ => Ok(TrimTarget::Member { member: member_ref(s, v, cmd)?, side: None }),
+    }
+}
+
+fn trim(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "frame.trim";
+    let members = match p.get("members") {
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= frame::MAX_MEMBERS => {
+            a.iter().map(|v| member_ref(s, v, cmd)).collect::<Result<Vec<_>>>()?
+        }
+        Some(v @ Value::String(_)) => vec![member_ref(s, v, cmd)?],
+        _ => return Err(bad(cmd, format!("`members` must list 1…{} members (body names or {{feature, line}})", frame::MAX_MEMBERS))),
+    };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(twice) = members.iter().find(|m| !seen.insert(*m)) {
+        return Err(bad(cmd, format!("member `{}` of `{}` is listed twice", twice.line, twice.feature)));
+    }
+    let mut faces = Vec::new();
+    let to = match p.get("to") {
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= frame::MAX_TRIM_TARGETS => {
+            a.iter().map(|v| trim_target(s, v, cmd, &mut faces)).collect::<Result<Vec<_>>>()?
+        }
+        Some(v @ (Value::String(_) | Value::Object(_))) => vec![trim_target(s, v, cmd, &mut faces)?],
+        _ => {
+            return Err(bad(
+                cmd,
+                format!("`to` must list 1…{} targets (members, {{plane}}, {{point}}, {{line}}, {{surface}} or {{body}})", frame::MAX_TRIM_TARGETS),
+            ));
+        }
+    };
+    let end: TrimEnd = match p.get("end") {
+        None | Some(Value::Null) => TrimEnd::Auto,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`end` must be auto, start or end"))?,
+    };
+    let gap = match p.get("gap") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
+            let g = built_length(s, &s.doc.with_design_unit(&e, Kind::Length)).map_err(|err| bad(cmd, format!("gap: {err}")))?;
+            if !(0.0..=frame::MAX_TRIM_GAP).contains(&g) {
+                return Err(bad(cmd, format!("`gap` must be 0…{} mm", frame::MAX_TRIM_GAP)));
+            }
+            Some(e)
+        }
+    };
+    // A face's attachment holds the placements it was picked under, as a sketch's does.
+    for face in &faces {
+        super::sketch::face::capture_positions(s, face)?;
+    }
+    // Every target is in the active component's frame already.
+    super::features::add_feature_in(s, p, FeatureKind::FrameTrim { members, to, end, gap }, false)
 }

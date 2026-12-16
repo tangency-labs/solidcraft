@@ -16,12 +16,33 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         if feature.get("type").and_then(Value::as_str) != Some("sketch") {
             continue;
         }
-        let Some(raw) = feature.get_mut("sketch") else { continue };
         // Keep migration work bounded even before the typed document has been validated.
-        if raw.get("curves").and_then(Value::as_array).is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES) {
+        if feature
+            .get("sketch")
+            .and_then(|raw| raw.get("curves"))
+            .and_then(Value::as_array)
+            .is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES)
+        {
             continue;
         }
+        // Only a sketch with a projection of a body is of interest: leave the rest alone, unjudged.
+        let projects_a_body = feature
+            .pointer("/sketch/links")
+            .and_then(Value::as_array)
+            .is_some_and(|links| links.iter().any(|link| link.pointer("/source/type").and_then(Value::as_str) == Some("body")));
+        if !projects_a_body {
+            continue;
+        }
+        // The design is only validated once upgraded: judge this sketch by the same validator first.
+        if crate::format::validate_design_value(&serde_json::json!({"features": [&*feature]})).is_err() {
+            continue;
+        }
+        let Some(raw) = feature.get_mut("sketch") else { continue };
         let Ok(sketch) = serde_json::from_value::<Sketch>(raw.clone()) else { continue };
+        // A whole number past the range reaches a point as written: refuse it before profiles are found.
+        if sketch.validate_point_positions().is_err() {
+            continue;
+        }
         if sketch.links.len().saturating_mul(sketch.curves.len()) > 4_000_000 {
             continue;
         }
@@ -62,4 +83,47 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use serde_json::{Value, json};
+
+    /// A square traced from a body's silhouette: four lines, the projection `j1`'s output.
+    fn traced_square() -> Value {
+        let line = |id: &str, a: u32, b: u32| json!({"a": a, "b": b, "construction": false, "id": id, "link": "j1", "type": "line"});
+        json!({"id": 3, "name": "Sketch2", "type": "sketch", "suppressed": false,
+            "plane": {"type": "named", "name": "XY"},
+            "sketch": {"constraints": [], "counters": {"j": 1, "l": 5, "p": 4},
+                "curves": [line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 4), line("l4", 4, 1)],
+                "links": [{"id": "j1", "kind": "project", "source": {"type": "body", "body": "Body1"}}],
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                    {"fixed": true, "id": "p1", "link": "j1", "pos": [-10.0, -10.0]},
+                    {"fixed": true, "id": "p2", "link": "j1", "pos": [10.0, -10.0]},
+                    {"fixed": true, "id": "p3", "link": "j1", "pos": [10.0, 10.0]},
+                    {"fixed": true, "id": "p4", "link": "j1", "pos": [-10.0, 10.0]}]}})
+    }
+
+    #[test]
+    fn a_traced_silhouette_records_its_outline() {
+        let mut v = json!({"features": [traced_square()]});
+        super::step(&mut v).unwrap();
+        assert_eq!(v["features"][0]["sketch"]["links"][0]["profile_boundary"], json!(["l1", "l2", "l3", "l4"]));
+    }
+
+    /// The sketch is judged before the design is validated, and a point written as a whole number
+    /// past the range (`18446744073709551615`) passes that check: finding its profiles overflowed.
+    #[test]
+    fn a_traced_sketch_with_a_point_past_the_range_is_left_alone() {
+        for far in [json!(18446744073709551615u64), json!(-9223372036854775808i64), json!(10000000000u64)] {
+            let mut sketch = traced_square();
+            sketch["sketch"]["points"][1]["pos"][0] = far.clone();
+            let mut v = json!({"features": [sketch]});
+            let before = v.clone();
+            super::step(&mut v).unwrap();
+            assert_eq!(v, before, "{far}");
+        }
+    }
 }
