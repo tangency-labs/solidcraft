@@ -641,6 +641,23 @@ fn undo_takes_back_the_last_point_of_a_3d_spline_before_a_curve() {
 }
 
 #[test]
+fn the_undo_button_takes_back_the_last_point_of_a_3d_spline_too() {
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoButton");
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    for p in OFF_PLANE {
+        h.step(&json!({"click": {"world": p}})).unwrap();
+    }
+    crate::toolbar::FileAction::Undo.run(&mut h.app);
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "one spline, not undone as a whole");
+    assert_eq!(wires[0].fit.len(), 2, "the third point was taken back: {:?}", wires[0].fit);
+}
+
+#[test]
 fn point3d_tool_places_points_and_stays() {
     let (mut h, sketch) = box_and_3d_sketch("Point3dPicks");
     h.app.start("sketch.point3d");

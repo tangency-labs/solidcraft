@@ -429,10 +429,15 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
 /// not in the tool's own `pts`. A line or arc is not taken back here: each segment is drawn as it
 /// is clicked, so Undo removes the segment.
 pub fn undo_spline_point(app: &SolveApp) -> bool {
-    let Some(tool) = app.tool.as_ref() else { return false };
+    // The chain is the app's, not a design's: only a 3D sketch that is open now owns a pending point.
+    let Some(tool) = app.tool.as_ref().filter(|_| active(app)) else { return false };
     if !matches!(
         tool.cmd,
-        "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"
+        "sketch.spline3d"
+            | "sketch.spline3d.control_point"
+            | "sketch.spline.fit_point"
+            | "sketch.spline.control_point"
+            | "sketch.spline.control_point_5"
     ) {
         return false;
     }
