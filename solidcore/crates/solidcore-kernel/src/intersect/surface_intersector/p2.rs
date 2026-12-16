@@ -1140,7 +1140,13 @@ impl SurfaceIntersector<'_> {
                         for srf in [SrfIndex::First, SrfIndex::Second] {
                             *from.uv_pos_mut(srf) = prev.uv_pos(srf);
                         }
-                        if self.span_keeps_accuracy(k, &from, after)? {
+                        // five samples do not bound the error between them, so the dropped span
+                        // must itself be short: the replacement can differ from the original
+                        // only over the distance the dropped span covers
+                        let dropped = prev.crv_pos().distance(curr.crv_pos());
+                        if dropped <= self.this_approx_tol_3d / 4.0
+                            && self.span_keeps_accuracy(k, &from, after)?
+                        {
                             prev = replaced_start.get_or_init(|| from);
                             curr = after;
                             rest.next();

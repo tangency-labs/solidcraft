@@ -4212,8 +4212,7 @@ mod tests {
     /// would put the replacement span, from the start with the tangents of the departing side, a
     /// quarter-thousandth off both trims at its middle, 25 times what the trace allows: it must
     /// stay, and every point of the curve must agree with both trims.
-    #[test]
-    fn a_start_a_thousandth_from_a_smooth_surface_knot_keeps_its_span() {
+    fn trace_from_a_start_beside_a_smooth_surface_knot(from_x: f64) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
 
         let k = Kernel::default();
@@ -4255,17 +4254,17 @@ mod tests {
             let mut p = TsectPnt::new();
             si.compute_point_values(&k, uvs(x), &mut p, Some(&direction), None)
                 .expect("point");
-            p.curve_parameter = (x - 0.249) / diagonal;
+            p.curve_parameter = (x - from_x) / diagonal;
             p
         };
-        let start = point_at(&si, 0.249);
+        let start = point_at(&si, from_x);
         let after = point_at(&si, 0.30);
         let (mut arrival, mut departure) = si
             .crossing_at_smooth_knot(&k, &start, uvs(0.30))
             .expect("step")
             .expect("across the line");
         for p in [&mut arrival, &mut departure] {
-            p.curve_parameter = (0.25 - 0.249) / diagonal;
+            p.curve_parameter = (0.25 - from_x) / diagonal;
         }
         assert!(departure.corner);
         for p in [start, arrival, departure, after] {
@@ -4275,7 +4274,7 @@ mod tests {
         let mut curves = TsectCurves::default();
         si.flush_curve(&k, &mut curves).expect("flush the trace");
         assert_eq!(curves.curves_3d.len(), 1);
-        let (t0, t1) = (0.0, (0.30 - 0.249) / diagonal);
+        let (t0, t1) = (0.0, (0.30 - from_x) / diagonal);
         for step in 1..40 {
             let t = t0 + (t1 - t0) * f64::from(step) / 40.0;
             let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
@@ -4291,6 +4290,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_start_a_thousandth_from_a_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249);
+    }
+
+    /// A start five millionths from the line: its short span is within tolerance at five
+    /// sample points, but the replacement is not within tolerance between them.
+    #[test]
+    fn a_start_a_hair_from_a_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249_994_75);
     }
 
     #[test]
