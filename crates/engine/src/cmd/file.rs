@@ -4885,6 +4885,27 @@ fn component_parts(s: &Session) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// The bodies named `bodies`, by the names the export gives them where they are placed
+/// ([`solidcraft_doc::WorldNames`]), as the placements and model bodies that
+/// [`solidcraft_io::step_assembly_of`] keeps. A name that no placed body has is skipped, as a
+/// STEP of bodies skips it.
+fn chosen_placements(s: &Session, bodies: &[String]) -> std::collections::HashSet<solidcraft_io::ChosenBody> {
+    let doc = &s.doc;
+    let st = s.model.state();
+    let owners = doc.model_body_components(&st);
+    let names = solidcraft_doc::WorldNames::new(doc, &st);
+    let wanted: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let mut chosen = std::collections::HashSet::new();
+    for (comp, path, _) in doc.placements() {
+        for (i, (b, owner)) in st.bodies.iter().zip(&owners).enumerate() {
+            if *owner == comp && wanted.contains(names.name(&b.name, comp, &path).as_str()) {
+                chosen.insert((path.clone(), i));
+            }
+        }
+    }
+    chosen
+}
+
 fn export_to(
     s: &Session,
     cmd: &str,
@@ -4952,6 +4973,15 @@ fn export_to_stamped(
     } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
         (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        if s.moved_uncaptured() {
+            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+        }
+        bytes
+    } else if format == Format::Step && !s.doc.occurrences.is_empty() {
+        // Chosen bodies of a design with components keep the components they are placed in, by
+        // name, as the whole design's assembly does (#31156).
+        let bytes;
+        (bytes, warnings) = solidcraft_io::step_assembly_of(&s.doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies))?;
         if s.moved_uncaptured() {
             warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
         }

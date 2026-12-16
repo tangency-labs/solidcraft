@@ -2724,6 +2724,168 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
     Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
 }
 
+/// A body chosen for a STEP export where it is placed: the occurrence ids from the design down
+/// to the placement (empty for the design's own bodies), and the body's index in the model
+/// before placing occurrences.
+pub type ChosenBody = (Vec<u64>, usize);
+
+/// STEP assembly of the bodies `chosen` in a design with components (#31156): as
+/// [`step_assembly`], with only the chosen bodies, and only the occurrences that hold one at
+/// some depth, each with the name it has in the design. Placements that keep the same bodies
+/// and children share one product, as every placement of a component shares one in
+/// [`step_assembly`]; a placement that keeps other bodies of its component than another one
+/// does gets a product of its own, with the component's name. Each occurrence is placed where
+/// the world shows it ([`Document::posed_local`]).
+///
+/// Mesh bodies are left out with a note each, as in [`step_assembly`]. Nothing chosen is
+/// [`IoError::Empty`], as for a STEP of bodies.
+pub fn step_assembly_of(
+    doc: &Document,
+    local: &ModelState,
+    name: &str,
+    chosen: &std::collections::HashSet<ChosenBody>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let _span = solidcraft_profile::span("io", "step_assembly_of");
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    let at: std::collections::HashSet<usize> = chosen.iter().map(|(_, i)| *i).collect();
+    let picked: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().enumerate().filter(|(i, _)| at.contains(i)).map(|(_, b)| b).collect();
+    if picked.is_empty() {
+        return Err(IoError::Empty);
+    }
+    let (_, notes) = exact_bodies(&picked, "STEP")?;
+    let framed: Vec<Option<solidcraft_kernel::Body>> = local
+        .bodies
+        .iter()
+        .map(|b| match doc.model_body_offset(b) {
+            Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let owners = doc.model_body_components(local);
+    let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
+    for o in doc.active_occurrences() {
+        children.entry(o.parent).or_default().push(o);
+    }
+    let names: std::collections::HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    let mut chosen_tree = ChosenTree {
+        doc,
+        local,
+        framed: &framed,
+        owners: &owners,
+        chosen,
+        children: &children,
+        names: &names,
+        products: vec![ExportProduct { name: doc.name.clone(), bodies: Vec::new(), children: Vec::new() }],
+        made: std::collections::HashMap::new(),
+        placements: 0,
+    };
+    let (bodies, inner) = chosen_tree.content(0, &mut Vec::new(), 0)?;
+    let mut products = chosen_tree.products;
+    if let Some(root) = products.first_mut() {
+        root.bodies = bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
+        root.children = inner;
+    }
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+}
+
+/// A body of the model before placing occurrences as the STEP writer takes it: in its
+/// component's frame ([`step_assembly`]). Mesh bodies are none: the export leaves them out.
+fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_kernel::Body>], i: usize) -> Option<solidcraft_kernel::ExportBody<'a>> {
+    let b = local.bodies.get(i)?;
+    if b.body.is_mesh() {
+        return None;
+    }
+    let body = framed.get(i).and_then(Option::as_ref).unwrap_or(&b.body);
+    Some(solidcraft_kernel::ExportBody { name: b.name.clone(), body, color: b.body.color() })
+}
+
+/// A product's chosen bodies (indices in the model before placing) and its children, as
+/// [`solidcraft_kernel::ExportProduct::children`] lists them.
+type ChosenContent = (Vec<usize>, Vec<(usize, solidcraft_doc::Mat, String)>);
+
+/// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
+struct ChosenTree<'d, 'a> {
+    doc: &'d Document,
+    local: &'a ModelState,
+    framed: &'a [Option<solidcraft_kernel::Body>],
+    owners: &'d [u64],
+    chosen: &'d std::collections::HashSet<ChosenBody>,
+    /// The active occurrences placed in each component.
+    children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
+    names: &'d std::collections::HashMap<u64, &'d str>,
+    products: Vec<solidcraft_kernel::ExportProduct<'a>>,
+    /// The product made for each component with the same content, so placements that keep the
+    /// same bodies and children share it. A child's placement is keyed by its bits.
+    made: std::collections::HashMap<(u64, Vec<usize>, Vec<(usize, [u64; 16], String)>), usize>,
+    /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
+    placements: usize,
+}
+
+impl<'a> ChosenTree<'_, 'a> {
+    /// What the placement `path` of `component` keeps: its chosen bodies, and each occurrence in
+    /// it that keeps something, with the product made for that occurrence's component there.
+    fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
+        let bodies: Vec<usize> = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, owner)| **owner == component && self.chosen.contains(&(path.clone(), *i)))
+            .map(|(i, _)| i)
+            .collect();
+        let mut inner = Vec::new();
+        if depth >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
+        }
+        let occurrences: Vec<&solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
+        for o in occurrences {
+            // An occurrence that leads back to itself places nothing more.
+            if path.contains(&o.id) {
+                continue;
+            }
+            self.placements += 1;
+            if self.placements > solidcraft_doc::MAX_PLACEMENTS {
+                return Err(IoError::Invalid("the design has more placements than a STEP assembly can hold".into()));
+            }
+            path.push(o.id);
+            let placement = step_placement(&self.doc.posed_local(path, o));
+            let kept = self.content(o.component, path, depth + 1)?;
+            path.pop();
+            if kept.0.is_empty() && kept.1.is_empty() {
+                continue;
+            }
+            let child = self.product(o.component, kept);
+            inner.push((child, placement, o.name.clone()));
+        }
+        Ok((bodies, inner))
+    }
+
+    /// The product for `component` keeping `content`: one already made with the same content,
+    /// else a new one with the component's name.
+    fn product(&mut self, component: u64, (bodies, children): ChosenContent) -> usize {
+        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
+        let key = (component, bodies.clone(), key_children);
+        if let Some(made) = self.made.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let name = self.names.get(&component).map(|n| n.to_string()).unwrap_or_default();
+        let bodies = bodies.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, bodies, children });
+        self.made.insert(key, at);
+        at
+    }
+}
+
+/// A placement's numbers as bits, so two placements that are the same number for number are
+/// one key.
+fn mat_bits(m: &solidcraft_doc::Mat) -> [u64; 16] {
+    let mut bits = [0; 16];
+    for (slot, x) in bits.iter_mut().zip(m.iter().flatten()) {
+        *slot = x.to_bits();
+    }
+    bits
+}
+
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
 /// ([`solidcraft_doc::nearest_rotation`]) and its translation kept. The document takes a
 /// rotation within [`solidcraft_doc::ROTATION_TOLERANCE`] of one (a design file's entries written
