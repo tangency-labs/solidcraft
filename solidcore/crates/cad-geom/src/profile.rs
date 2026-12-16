@@ -1571,7 +1571,8 @@ fn text_retained_cubic(
 /// Replace certified enclosures of sub-minimum-radius portions of a text cubic
 /// by sharp corners. `tolerance` is the caller's text height / 500, in model units.
 /// The radius minimum remains the kernel's true box diagonal / 10000 (unit span).
-/// Other contours must have disjoint control boxes at every changed stretch.
+/// The segments in `others` (other contours, and the rest of this one that does not meet the
+/// cubic) must have disjoint control boxes at every changed stretch.
 /// No change, including subdivision, is returned without a proved bad interval.
 /// Unresolved arithmetic, exhausted subdivision or an unproved deviation retains
 /// the original cubic. Work is bounded by 8192 nodes, depth 24 and 256 expansion steps per range.
@@ -1587,6 +1588,7 @@ pub fn cubic_cleanup_corners(
     {
         return None;
     }
+    let [_, _, _, last_point] = points;
     let original = points.map(TextHullPoint::point);
     let threshold = text_radius_threshold(original).square();
     if !threshold.is_finite() || threshold.lo <= 0.0 {
@@ -1670,7 +1672,9 @@ pub fn cubic_cleanup_corners(
         };
         let corner_point = corner.mid();
         let start = if lo == cursor { end } else { a.mid() };
-        let finish = d.mid();
+        // The cubic's own end stays exactly where it is: the midpoint of its enclosure can be
+        // the next double, and the next segment starts at the original.
+        let finish = if hi >= 1.0 { last_point } else { d.mid() };
         if ![start, corner_point, finish]
             .iter()
             .all(|p| p.x.is_finite() && p.y.is_finite())
@@ -1912,6 +1916,30 @@ mod tests {
             b: Vec2::new(6.1, 9.0),
         }];
         assert!(cubic_cleanup_corners(arch, 0.024, &[nearby]).is_none());
+    }
+
+    /// Whatever is replaced, the pieces start and end at the cubic's own ends to the last bit, so
+    /// they still meet the segments beside it.
+    #[test]
+    fn text_curvature_cleanup_keeps_the_cubics_own_ends() {
+        let mut replaced = 0;
+        let mut d = 16.0_f64;
+        for _ in 0..64 {
+            let points = [
+                Vec2::new(24.0, 32.0),
+                Vec2::new(24.0, 28.0),
+                Vec2::new(12.0001, d),
+                Vec2::new(12.0, d),
+            ];
+            if let Some(pieces) = cubic_cleanup_corners(points, 0.024, &[]) {
+                replaced += 1;
+                assert_eq!(pieces.first().map(Seg2::start), Some(points[0]));
+                assert_eq!(pieces.last().map(Seg2::end), Some(points[3]));
+            }
+            // The next double below.
+            d = f64::from_bits(d.to_bits() - 1);
+        }
+        assert!(replaced > 0, "some end is tight enough to replace");
     }
 
     #[test]

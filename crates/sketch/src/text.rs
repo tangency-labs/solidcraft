@@ -120,12 +120,22 @@ impl Outline {
         }
         let original = self.loops.clone();
         for (index, contour) in self.loops.iter_mut().enumerate() {
-            let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
+            let mut others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
+            let count = contour.len();
             let mut cleaned = Vec::new();
-            for segment in contour.iter() {
-                if let Seg2::Cubic { p0, p1, p2, p3 } = *segment
-                    && let Some(replacement) = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], self.noise, &others)
-                {
+            for (at, segment) in contour.iter().enumerate() {
+                // A corner may not reach the rest of its own contour either; the two segments
+                // beside the cubic meet it at its ends.
+                let replacement = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
+                    let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                    others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
+                    let corners = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], self.noise, &others);
+                    others.pop();
+                    corners
+                } else {
+                    None
+                };
+                if let Some(replacement) = replacement {
                     cleaned.extend(replacement);
                 } else {
                     cleaned.push(*segment);
@@ -1650,6 +1660,29 @@ mod tests {
             let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 19.05).unwrap();
             assert!(solidcraft_kernel::failing_check(&body).unwrap().passed());
         }
+    }
+
+    /// The arch is y = 36 t (1 - t), highest at t = 1/2: (6.0075, 9). A spike of the same contour
+    /// rises inside it to 8.995. The tight stretch has to be 0.0015 wide (the box diagonal, 15, over
+    /// 10000), which the arch is only below 8.984, so the corner's box holds the spike's tip.
+    #[test]
+    fn a_tight_arch_beside_its_own_contour_keeps_its_curve() {
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 12.0 / 500.0,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        let points = [Vec2::ZERO, Vec2::new(12.0, 12.0), Vec2::new(0.02, 12.0), Vec2::new(12.0, 0.0)];
+        ob.cubic(points[1], points[2], points[3]);
+        for to in [Vec2::new(6.25, 0.0), Vec2::new(6.0075, 8.995), Vec2::new(5.75, 0.0), Vec2::ZERO] {
+            ob.line(to);
+        }
+        ob.finish();
+        assert_eq!(ob.loops[0].len(), 5, "nothing is replaced");
+        assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
     }
 
     #[test]
