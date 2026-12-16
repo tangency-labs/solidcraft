@@ -30,7 +30,7 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, SET_STEP_MM, TextDirection, Turn, dragged, paper_group};
+use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
@@ -1346,15 +1346,15 @@ pub fn traced_edge(s: &Session, view: u64, body: &str, face: usize, path: &[u64]
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
     let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    let turn = Turn::of(on.rotation);
-    // Two points of the picked stroke, on the view's own axes: at the click, and a step along.
+    // Two points of the picked stroke, from the view's centre as its frame draws them (turned with the
+    // view): at the click, and a step along.
     let (seg, t) = stroke
         .iter()
         .map(|seg| (seg, seg.closest_param(point_mm)))
         .min_by(|(a, t), (b, u)| a.point_at(*t).dist(point_mm).total_cmp(&b.point_at(*u).dist(point_mm)))?;
     let length = seg.point_at(0.0).dist(seg.point_at(0.5)) + seg.point_at(0.5).dist(seg.point_at(1.0));
     let step = if length > 0.0 { (TRACED_STEP_MM / length).min(0.5) } else { return None };
-    let along = [t, if t < 0.5 { t + step } else { t - step }].map(|t| turn.back(seg.point_at(t) - on.centre));
+    let along = [t, if t < 0.5 { t + step } else { t - step }].map(|t| seg.point_at(t) - on.centre);
 
     let faced = EdgePick::Index { body: body.to_owned(), index: face };
     let id = d.centre_marks.iter().map(|m| m.id).max().map_or(1, |id| id + 1);
@@ -1362,7 +1362,7 @@ pub fn traced_edge(s: &Session, view: u64, body: &str, face: usize, path: &[u64]
     let mut best: Option<(usize, f64)> = None;
     for index in s.doc.face_border_edges(&s.model, &faced, path) {
         let pick = EdgePick::Index { body: body.to_owned(), index };
-        // The edge on the view's own axes, unbroken: a straight edge by its ends, a circle by the
+        // The edge as the frame draws it, unbroken: a straight edge by its ends, a circle by the
         // centre and radius a centre mark on it reads (face on).
         let drawn = match s.doc.edge_line(&s.model, &pick, path) {
             Ok([a, b]) if !round => vec![Seg2::Line { a: on.frame.to_paper(a), b: on.frame.to_paper(b) }],
