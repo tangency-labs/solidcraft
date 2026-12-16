@@ -1158,25 +1158,54 @@ pub(super) fn exact_regions(p: &Value) -> bool {
 /// outline's curves as they are when it is made, so it cannot follow an outline drawn again.
 /// Checked where a feature is made or redefined and on Timeline Edit.
 pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> {
-    // A thin extrude's profiles are not among `profile_sels` (the walker leaves thin walls out).
-    let holds = matches!(kind, FeatureKind::Extrude { profiles: ProfileSel::DrawnMaterial, .. })
-        || kind.profile_sels().iter().any(|(_, sel)| **sel == ProfileSel::DrawnMaterial);
-    if !holds {
+    // Every one the feature holds, wherever it is: as a pick of a mixed list, or in a selection the
+    // geometry walker leaves out (a thin extrude's, a perforation's without a sketch).
+    let saved = serde_json::to_value(kind).map_err(|e| EngineError::Other(e.to_string()))?;
+    let anywhere = drawn_material_count(&saved);
+    if anywhere == 0 {
         return Ok(());
     }
-    match kind {
-        FeatureKind::Extrude { thin: Some(_), .. } => {
-            Err(bad(cmd, r#"a thin extrude takes picked `profiles`, not `{"type": "drawn_material"}` (the default of a solid one)"#))
-        }
-        FeatureKind::Extrude { .. }
-        | FeatureKind::Revolve { .. }
-        | FeatureKind::Sweep { .. }
-        | FeatureKind::Loft { .. }
-        | FeatureKind::CellGrid { .. }
-        | FeatureKind::LivingHinge { .. }
-        | FeatureKind::SheetBase { .. } => Ok(()),
-        _ => Err(bad(cmd, r#"`{"type": "drawn_material"}` is the default of a solid feature's profiles; pick the profiles"#)),
+    if matches!(kind, FeatureKind::Extrude { thin: Some(_), .. }) {
+        return Err(bad(cmd, r#"a thin extrude takes picked `profiles`, not `{"type": "drawn_material"}` (the default of a solid one)"#));
     }
+    let eligible = matches!(
+        kind,
+        FeatureKind::Extrude { .. }
+            | FeatureKind::Revolve { .. }
+            | FeatureKind::Sweep { .. }
+            | FeatureKind::Loft { .. }
+            | FeatureKind::CellGrid { .. }
+            | FeatureKind::LivingHinge { .. }
+            | FeatureKind::SheetBase { .. }
+    );
+    // Each must be a whole selection of the feature's own, as the walker finds them.
+    let whole = kind.profile_sels().iter().filter(|(_, sel)| **sel == ProfileSel::DrawnMaterial).count();
+    if !eligible || whole != anywhere {
+        return Err(bad(
+            cmd,
+            r#"`{"type": "drawn_material"}` is the default of a solid feature's profiles, a whole selection of its own; pick the profiles"#,
+        ));
+    }
+    Ok(())
+}
+
+/// How many `{"type": "drawn_material"}` selections a saved feature holds, at any depth.
+fn drawn_material_count(v: &Value) -> usize {
+    let mut count = 0;
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(fields) => {
+                if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+                    count += 1;
+                }
+                stack.extend(fields.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    count
 }
 
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {

@@ -11678,8 +11678,7 @@ fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
 /// parameters checked strictly, an extrude and a redefinition take it (#33362).
 #[test]
 fn drawn_material_is_taken_only_where_it_is_the_default() {
-    let mut s = Session::default();
-    s.param_check = crate::schema::ParamCheck::Strict;
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
     holed_slab(&mut s);
     let given = json!({"type": "drawn_material"});
     let refused = |r: crate::Result<Value>| r.is_err_and(|e| e.to_string().contains("drawn_material"));
@@ -11699,6 +11698,16 @@ fn drawn_material_is_taken_only_where_it_is_the_default() {
     let wall = json!({"curves": ["l1"], "thickness": "1", "outline": true});
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Slab", "set": {"thin": wall}}))));
     assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    // Nor hide it in a mixed list, or in the profiles a thin wall along curves leaves unread.
+    let mixed = json!({"type": "mixed", "picks": [given]});
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Again", "set": {"profiles": mixed}}))));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Plate", "distance": 5, "start_offset": 20, "thin": true, "thickness": 1, "curves": ["l1"], "name": "Fin"}),
+    );
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Fin", "set": {"profiles": mixed}}))));
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Fin", "set": {"profiles": given}}))));
 }
 
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
