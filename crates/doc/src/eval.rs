@@ -33102,7 +33102,9 @@ fn eval_feature_kind(
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
-        FeatureKind::CableBody { route, corner_radius } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[]),
+        FeatureKind::CableBody { route, corner_radius } => {
+            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+        }
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Pipe { operation, targets, .. }
         | FeatureKind::Revolve { operation, targets, .. }
