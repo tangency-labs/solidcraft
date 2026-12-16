@@ -189,6 +189,13 @@ pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
 /// twice the gap.
 pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
+/// The most an edge's tolerance is given over the body's where the kernel proves its pcurve
+/// gap: the record check refuses an edge whose tolerance passes `LARGE_SMALL_SIZE_RATIO` times
+/// the body's (`SmBrep` Test #59; #29195's `knot_line_slab.step`, a body of 1e-7 mm whose
+/// dropped trim lies 8.7e-5 mm off its edge between the samples). A proved gap that needs more
+/// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
+/// tolerance.
+pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -1095,7 +1102,8 @@ impl<'t> Assembly<'t> {
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
     /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
-    /// gap it does not enclose or one past half [`MAX_TOLERANCE`]) the gap is measured at
+    /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
+    /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
     /// [`EDGE_GAP_SAMPLES`] intervals, and one past the zone is raised with
     /// [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's surface is (solidcore#3388: a
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
@@ -1116,6 +1124,7 @@ impl<'t> Assembly<'t> {
             Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
             Some(Err(_)) | None => None,
         };
+        let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * self.tol);
         for (l, pc) in edge_loops.iter().zip(pcs) {
             for (&(e, _), c) in l.iter().zip(pc) {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
@@ -1134,9 +1143,9 @@ impl<'t> Assembly<'t> {
                 let held = tolerance.min(edge.pcurve_tolerance);
                 let asked = proving
                     .as_ref()
-                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR]));
+                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, most / PROVED_GAP_FACTOR]));
                 let proved = match asked {
-                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= MAX_TOLERANCE => Some(bound),
+                    Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= most => Some(bound),
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                     _ => None,
                 };
