@@ -15174,3 +15174,90 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// solidcraft#33615: two identical boxes rotated by a few microradians and shifted by tens of
+/// micrometres previously got their union and intersection swapped (`Vol(A ∪ B) < Vol(A ∩ B)`),
+/// while `B \ A` was refused as all regions void.
+#[test]
+fn issue_33615_near_parallel_boxes_union_and_intersection() {
+    all_fixes();
+    let dims = [4.565119349038742, 9.907169657794112, 2.600177689307876];
+    let box_vol = dims[0] * dims[1] * dims[2];
+    let x = [0.9999999999717433, 7.083279657678758e-6, 2.51805193544373e-6];
+    let y = [
+        -7.083263052395317e-6,
+        0.9999999999531703,
+        -6.594443218241515e-6,
+    ];
+    let z = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    let t = [
+        3.836136085189068e-5,
+        -2.4741115411508474e-5,
+        2.6918562464617324e-5,
+    ];
+    let make_pair = || {
+        let a = make_box([0.0, 0.0, 0.0], dims).unwrap();
+        let b = make_box([0.0, 0.0, 0.0], dims).unwrap();
+        b.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [y[0], y[1], y[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ])
+        .unwrap();
+        (a, b)
+    };
+
+    let (a, b) = make_pair();
+    let uni = boolean(a, b, BooleanOp::Union)
+        .expect("A ∪ B should succeed")
+        .expect("A ∪ B must be non-empty");
+    assert!(uni.is_manifold_solid().unwrap(), "A ∪ B not manifold solid");
+    let v_uni = uni.volume(1e-12).unwrap();
+
+    let (a, b) = make_pair();
+    let inter = boolean(a, b, BooleanOp::Intersect)
+        .expect("A ∩ B should succeed")
+        .expect("A ∩ B must be non-empty");
+    assert!(
+        inter.is_manifold_solid().unwrap(),
+        "A ∩ B not manifold solid"
+    );
+    let v_inter = inter.volume(1e-12).unwrap();
+
+    let (a, b) = make_pair();
+    let ab = boolean(a, b, BooleanOp::Subtract)
+        .expect("A \\ B should succeed")
+        .expect("A \\ B must be non-empty");
+    assert!(ab.is_manifold_solid().unwrap(), "A \\ B not manifold solid");
+    let v_ab = ab.volume(1e-12).unwrap();
+
+    let (a, b) = make_pair();
+    let ba = boolean(b, a, BooleanOp::Subtract)
+        .expect("B \\ A should succeed")
+        .expect("B \\ A must be non-empty");
+    assert!(ba.is_manifold_solid().unwrap(), "B \\ A not manifold solid");
+    let v_ba = ba.volume(1e-12).unwrap();
+
+    // Fundamental inclusion-exclusion and containment identities for two equal-volume boxes:
+    // Vol(A ∪ B) > Vol(A) > Vol(A ∩ B), Vol(A ∪ B) + Vol(A ∩ B) == 2 * Vol(A),
+    // and Vol(A \ B) == Vol(B \ A) == Vol(A) - Vol(A ∩ B).
+    assert!(
+        v_uni > box_vol && box_vol > v_inter,
+        "expected v_uni ({v_uni}) > box_vol ({box_vol}) > v_inter ({v_inter})"
+    );
+    assert!(
+        ((v_uni + v_inter) - 2.0 * box_vol).abs() < 1e-6,
+        "inclusion-exclusion violated: v_uni={v_uni}, v_inter={v_inter}, 2*V={}",
+        2.0 * box_vol
+    );
+    let expected_diff = box_vol - v_inter;
+    assert!(
+        (v_ab - expected_diff).abs() < 1e-6 && (v_ba - expected_diff).abs() < 1e-6,
+        "diff mismatch: v_ab={v_ab}, v_ba={v_ba}, expected={expected_diff}"
+    );
+}
