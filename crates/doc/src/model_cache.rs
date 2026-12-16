@@ -2180,7 +2180,10 @@ impl Model {
             // Keep the prefix, including the linked sketch. Recompute from the
             // old join so later cached states cannot put the stale sheet back.
             // A thinned record may have no intermediate state to inspect.
-            if !replay_sheet_join
+            // On a cross-build open the window compares the new evaluation
+            // with the saved bodies. Preserve that baseline until Recheck.
+            if fingerprints_match
+                && !replay_sheet_join
                 && !errored
                 && r.get("warning").is_some()
                 && warned_face_join(&f.kind)

@@ -10195,6 +10195,10 @@ fn press_pull_replays_a_stale_flat_from_the_warned_join() {
     last.as_object_mut().unwrap().remove("sheet_rim_joins");
     let sheet = cache.records["states"][state]["surface_sheets"][0].as_u64().unwrap() as usize;
     cache.records["surface_sheets"][sheet]["altered_by"] = json!(s.doc.features.last().unwrap().name);
+    // The saved model from another build remains available for comparison.
+    let shown = Model::adopt_from_another_build(&s.doc, &cache).unwrap();
+    assert_eq!(shown.last_recomputed, 0);
+    assert!(shown.state().surface_sheets[0].flat_matches_body().is_err());
     let restored = Model::adopt(&s.doc, &cache).unwrap();
     assert_eq!(restored.last_recomputed, 1);
     let state = restored.state();
