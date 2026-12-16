@@ -1100,8 +1100,17 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
+    match drawn_sketch(sk) {
+        None => find_profiles(sk),
+        Some(d) => find_profiles(&d),
+    }
+}
+
+/// The sketch with its linked reference curves (projections; not intersections or text) made
+/// construction, as [`find_drawn_profiles`] searches it; `None` when it has none to leave out.
+pub fn drawn_sketch(sk: &Sketch) -> Option<Sketch> {
     if sk.links.iter().all(|l| l.kind == crate::LinkKind::Text) {
-        return find_profiles(sk);
+        return None;
     }
     let intersect_links: std::collections::HashSet<&str> =
         sk.links.iter().filter(|link| link.kind == crate::LinkKind::Intersect).map(|link| link.id.as_str()).collect();
@@ -1111,7 +1120,7 @@ pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
             c.construction = true;
         }
     }
-    find_profiles(&d)
+    Some(d)
 }
 
 /// A closed loop of drawn curves that crosses itself, and where (see [`crossing_loops`]).

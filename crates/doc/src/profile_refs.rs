@@ -215,12 +215,12 @@ const MAX_DEFAULT_PROFILES: usize = 10_000;
 /// [`default_profile_selection`] for a sketch of at most `max_profiles` drawn profiles, with the
 /// gap search's own curve limit (`gap_limit`) or none.
 fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_limit: bool) -> ProfileSel {
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
+    let (ps, searched) = drawn_geometry(ss);
     if ps.len() > max_profiles {
         return ProfileSel::All;
     }
-    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(&ss.sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(&ss.sketch, &ps) };
+    let sketch = searched.as_ref().unwrap_or(&ss.sketch);
+    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps) };
     let Some(material) = material_of(ss, &ps, &gaps) else { return ProfileSel::All };
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
@@ -235,6 +235,16 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
         Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
         _ => ProfileSel::DrawnMaterial,
     }
+}
+
+/// The profiles the default pick works from, and the sketch they were found in where that is not
+/// `ss.sketch`: what was drawn, found with the projected references left out (so the gaps are
+/// looked for among the drawn loops alone, and a projected edge meeting a drawn corner never
+/// hides one), or the solved profiles, references and all, where nothing drawn makes one.
+fn drawn_geometry(ss: &SolvedSketch) -> (Vec<solidcraft_sketch::Profile>, Option<solidcraft_sketch::Sketch>) {
+    let drawn_only = solidcraft_sketch::drawn_sketch(&ss.sketch);
+    let drawn = solidcraft_sketch::find_profiles(drawn_only.as_ref().unwrap_or(&ss.sketch));
+    if drawn.is_empty() { (ss.profiles.clone(), None) } else { (drawn, drawn_only) }
 }
 
 /// The material of `ps` (the drawn profiles, `gaps` theirs): `None` where that is every profile
@@ -264,9 +274,8 @@ pub(crate) enum DrawnPick {
 }
 
 pub(crate) fn drawn_pick(ss: &SolvedSketch) -> DrawnPick {
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let ps = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
-    let gaps = solidcraft_sketch::every_enclosed_gap(&ss.sketch, &ps);
+    let (ps, searched) = drawn_geometry(ss);
+    let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps);
     match material_of(ss, &ps, &gaps) {
         None => DrawnPick::Every,
         Some(material) => DrawnPick::Material(material.into_iter().cloned().collect()),
@@ -638,7 +647,6 @@ fn selection_indices_in(
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
-        // Never itself: `default_profile_selection` gives All, Indices or Curves.
         ProfileSel::DrawnMaterial => match drawn_pick(ss) {
             DrawnPick::Every => drawn_profile_indices(ss),
             DrawnPick::Material(material) => profiles_inside(ss, &material),
@@ -1819,12 +1827,23 @@ mod tests {
             }
         }
         let report = solve(&mut sketch);
-        for k in 0..construction {
-            let y = 1000. + k as f64;
-            let p = sketch.add_point(Vec2::new(0., y), None).unwrap();
-            let q = sketch.add_point(Vec2::new(1., y), None).unwrap();
-            let line = sketch.add_line_pts(p, q, None).unwrap();
+        if construction > 0 {
+            // More curves than a sketch takes by default: one read from a design made with the
+            // limit raised (Preferences › Sketch › Largest sketch), as adding them would refuse.
+            let p = sketch.add_point(Vec2::new(0., 1000.), None).unwrap();
+            let q = sketch.add_point(Vec2::new(1., 1000.), None).unwrap();
+            let line = sketch.add_line_pts(p, q, Some("k0")).unwrap();
             sketch.curves[line].construction = true;
+            let mut saved = serde_json::to_value(&sketch).unwrap();
+            let curves = saved["curves"].as_array_mut().unwrap();
+            let template = curves.last().unwrap().clone();
+            for k in 1..construction {
+                let mut copy = template.clone();
+                copy["id"] = json!(format!("k{k}"));
+                curves.push(copy);
+            }
+            sketch = serde_json::from_value(saved).unwrap();
+            assert_eq!(sketch.curves.iter().filter(|c| c.construction).count(), construction);
         }
         for k in 0..circles {
             sketch.add_circle(Vec2::new(-1000. - 3. * (k % 100) as f64, 3. * (k / 100) as f64), 1., None, None).unwrap();
@@ -1873,6 +1892,18 @@ mod tests {
         assert_eq!(default_profile_selection(&solved_loops(&STRIPS, 20_001, 0)), ProfileSel::All);
         assert_eq!(default_profile_selection(&solved_loops(&HOLED, 0, 10_001)), ProfileSel::All);
         assert_ne!(default_profile_selection(&solved_loops(&STRIPS, 0, 0)), ProfileSel::All);
+        // The # beside the holed square, past the gap search's limit: a feature made now finds
+        // the hole but not the gap, so it saves the default pick, which builds without the gap
+        // from the first evaluation on, as under the limit (44 + 84).
+        let loops: Vec<Vec<[f64; 2]>> =
+            STRIPS.iter().map(|l| l.to_vec()).chain(HOLED.iter().map(|l| l.iter().map(|[x, y]| [x + 20., *y]).collect())).collect();
+        let moved: Vec<&[[f64; 2]]> = loops.iter().map(Vec::as_slice).collect();
+        for construction in [0, 20_001] {
+            let ss = solved_loops(&moved, construction, 0);
+            assert_ne!(default_profile_selection(&ss), ProfileSel::All, "{construction}");
+            let built = built_area(&ss, &ProfileSel::DrawnMaterial);
+            assert!((built - 128.).abs() < 1e-6, "{construction}: {built}");
+        }
         for loops in [&STRIPS[..], &HOLED[..]] {
             let ss = solved_loops(loops, 0, 0);
             assert_eq!(default_profile_selection_within(&ss, 0, true), ProfileSel::All);

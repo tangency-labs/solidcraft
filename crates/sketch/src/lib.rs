@@ -231,7 +231,7 @@ pub use profiles::profile_by_curves;
 pub use profiles::text_counters;
 pub use profiles::without_text_counters;
 pub use profiles::{ENDPOINT_JOIN_TOL, TANGENT_ANGLE_TOL};
-pub use profiles::{enclosed_gaps, every_enclosed_gap};
+pub use profiles::{drawn_sketch, enclosed_gaps, every_enclosed_gap};
 pub use profiles::{merge_regions, with_slivers_between};
 pub use profiles3d::Profile3D;
 pub use profiles3d::find_planar_3d_profiles;

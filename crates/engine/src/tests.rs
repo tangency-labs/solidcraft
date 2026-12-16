@@ -11566,6 +11566,32 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The # of strips drawn on the top face of a block whose corner meets a strip's corner: the
+/// face's projected edges end there too, but the gap among the strips is looked for among the
+/// drawn loops alone, so the default pick still leaves it out: the strips, 4 x 12 less the four
+/// 1 x 1 crossings, not the 6 x 6 gap with them (#19963, #33362).
+#[test]
+fn default_extrude_profiles_leave_the_gap_where_a_projected_corner_meets_a_strip() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 3, "corner": [6, 4, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [11, 9, 3]}, "name": "Strips", "project_edges": true}));
+    for points in [
+        [[-6, 3], [6, 3], [6, 4], [-6, 4]],
+        [[-6, -4], [6, -4], [6, -3], [-6, -3]],
+        [[-4, -6], [-3, -6], [-3, 6], [-4, 6]],
+        [[3, -6], [4, -6], [4, 6], [3, 6]],
+    ] {
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Strips", "distance": 1, "operation": "new", "body_name": "Grid", "name": "Grid"}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let state = s.model.state();
+    let grid = state.bodies.iter().find(|b| b.name == "Grid").unwrap();
+    let v = solidcraft_kernel::measure(&grid.body).unwrap().volume;
+    assert!(rel(v, 4.0 * 12.0 - 4.0) < 1e-6, "{v}");
+}
+
 /// The profiles an extrude saves when `profiles` is left out: the feature named `name`'s.
 fn saved_profiles(s: &Session, name: &str) -> solidcraft_doc::ProfileSel {
     use solidcraft_doc::FeatureKind;
@@ -11942,7 +11968,13 @@ fn the_default_pick_is_what_was_drawn_around_a_projected_rim() {
         let state = s.model.state();
         let ss = state.sketch(id).unwrap();
         let built: f64 = solidcraft_doc::select_profiles(ss, &saved).unwrap().iter().map(|r| r.area()).sum();
-        let named: f64 = solidcraft_doc::profile_selection_indices(ss, &saved).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+        // The default pick names the regions it builds; `All` names every solved profile, the
+        // face's projected outline among them, as it always has.
+        let named: f64 = solidcraft_doc::profile_selection_indices(ss, &solidcraft_doc::ProfileSel::DrawnMaterial)
+            .unwrap()
+            .iter()
+            .map(|i| ss.profiles[*i].area)
+            .sum();
         assert!((built - material).abs() < 1e-6 && (named - material).abs() < 1e-6, "drawn hole {drawn_hole}: built {built}, named {named}");
         let pad = state.bodies.iter().find(|b| b.name == "Pad").unwrap();
         let v = solidcraft_kernel::measure(&pad.body).unwrap().volume;
