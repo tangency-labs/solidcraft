@@ -16,6 +16,7 @@ use crate::patches::Patch;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
+use solidcore::nurbs::knots::MAX_DEGREE;
 use solidcore::nurbs::math::NOW;
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
 use solidcore::surface::surface::{Surface, SurfaceKind};
@@ -132,7 +133,11 @@ fn exact_source_of(net: &NurbSurface, clip_domain: Option<[f64; 4]>) -> Option<E
     for row in net.rows() {
         for c in row {
             let w = if rational && c.w != NOW { c.w } else { 1.0 };
-            if !(w.is_finite() && w > 0.0 && c.x.is_finite() && c.y.is_finite() && c.z.is_finite())
+            if !(w.is_finite()
+                && (clip_domain.is_some() || w > 0.0)
+                && c.x.is_finite()
+                && c.y.is_finite()
+                && c.z.is_finite())
             {
                 return None;
             }
@@ -527,10 +532,22 @@ pub(crate) fn patch_with_exact(
 ) -> Result<(Patch, Option<ExactPatchSource>), Error> {
     let raw_net = nurb(k, surface)?;
     let clip_domain = applied_clip(&raw_net, domain)?;
+    if clip_domain.is_some() {
+        // The original splitter checked both degrees, even for a one-axis cut.
+        let (u_degree, v_degree) = raw_net.degrees();
+        if u_degree.max(v_degree) > MAX_DEGREE {
+            return Err(Error::Unsupported(
+                "a trim above the kernel split degree limit",
+            ));
+        }
+    }
+    // Restriction is homogeneous: the untouched net needs finite poles, not
+    // positive weights. Prove positivity after restriction, before projection.
+    // The coincidence constructor separately checks the untouched weights.
     let mut exact = exact_source_of(&raw_net, clip_domain);
     let mut patch = if let Some(clip) = clip_domain {
         let source = exact.as_mut().ok_or(Error::Unsupported(
-            "a restricted net without finite homogeneous poles and positive weights",
+            "a restricted net without finite homogeneous poles",
         ))?;
         let (patch, restricted) = restrict_exact(source, clip, raw_net.is_rational())?;
         source.restricted = Some(restricted);
@@ -786,5 +803,114 @@ mod tests {
                 ivls[2..].to_vec()
             )
         );
+    }
+
+    #[test]
+    fn restriction_preserves_trim_degree_limit_on_both_axes() {
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let knots = |p: usize| {
+            let mut knots = vec![0.0; p + 1];
+            knots.resize(2 * (p + 1), 1.0);
+            knots
+        };
+        for (u_degree, v_degree) in [(17, 1), (1, 17), (18, 1), (1, 18)] {
+            let poles = (0..=u_degree)
+                .map(|u| {
+                    (0..=v_degree)
+                        .map(|v| CPoint {
+                            x: f64::from(u) / f64::from(u_degree),
+                            y: f64::from(v) / f64::from(v_degree),
+                            z: 0.0,
+                            w: NOW,
+                        })
+                        .collect()
+                })
+                .collect();
+            let raw = NurbSurface::new(
+                poles,
+                u_degree as usize,
+                v_degree as usize,
+                knots(u_degree as usize),
+                knots(v_degree as usize),
+            )
+            .unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(raw, false));
+            let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            assert!(patch_with_exact(&k, &surface, &full).is_ok());
+            for clip in [
+                Extent2d::from_bounds(0.25, 0.0, 0.75, 1.0),
+                Extent2d::from_bounds(0.0, 0.25, 1.0, 0.75),
+            ] {
+                let result = patch_with_exact(&k, &surface, &clip);
+                if u_degree.max(v_degree) > 17 {
+                    assert!(matches!(result, Err(Error::Unsupported(_))));
+                } else {
+                    assert!(result.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restriction_requires_positive_weights_after_clipping() {
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::nurbs::math::CPoint;
+
+        // The raw quadratic weights are [1, -1/2, 1]. The right quarter
+        // has exact restricted weights [7/16, 5/8, 1].
+        let poles = [1.0, -0.5, 1.0]
+            .into_iter()
+            .enumerate()
+            .map(|(u, w)| {
+                [0.0, 1.0]
+                    .into_iter()
+                    .map(|v| CPoint {
+                        x: (u as f64) * 0.5 * w,
+                        y: v * w,
+                        z: 0.0,
+                        w,
+                    })
+                    .collect()
+            })
+            .collect();
+        let raw = NurbSurface::new(
+            poles,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(raw, false));
+        let k = Kernel::default();
+        let right = Extent2d::from_bounds(0.75, 0.0, 1.0, 1.0);
+        let (patch, source) = patch_with_exact(&k, &surface, &right).unwrap();
+        let source = source.unwrap();
+        assert_eq!(source.hom_poles[2][3], -0.5);
+        let restricted = source.restricted.as_ref().unwrap();
+        for (intervals, want) in restricted
+            .intervals
+            .chunks_exact(2)
+            .zip([0.4375, 0.625, 1.0])
+        {
+            for interval in intervals {
+                let (lo, hi) = interval[3];
+                assert!(lo > 0.0 && lo <= want && want <= hi);
+            }
+        }
+        assert_eq!(solver_pieces(&patch, Some(&source), 0).unwrap().len(), 1);
+
+        // This cut has a negative restricted control weight (-1/8).
+        let left = Extent2d::from_bounds(0.0, 0.0, 0.75, 1.0);
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        for domain in [left, full] {
+            assert!(matches!(
+                patch_with_exact(&k, &surface, &domain),
+                Err(Error::Unsupported(_))
+            ));
+        }
     }
 }
