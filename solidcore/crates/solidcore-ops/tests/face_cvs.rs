@@ -269,15 +269,27 @@ fn index_of(net: &Net, p: [f64; 3]) -> (usize, usize) {
 #[test]
 fn a_darts_coons_patch_folding_at_its_reflex_corner_is_refused_and_a_convex_one_is_not() {
     let top_of = |t: f64| {
-        let corners = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [t, t, 0.0], [0.0, 4.0, 0.0]];
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [t, t, 0.0],
+            [0.0, 4.0, 0.0],
+        ];
         let outline: Vec<Curve3> = (0..4)
             .map(|i| Curve3::Line {
                 start: corners[i],
                 end: corners[(i + 1) % 4],
             })
             .collect();
-        let prism = extrude(&outline, [0.0, 0.0, 1.0], 1.0, 0.0, DraftCorner::Curvature, true)
-            .unwrap();
+        let prism = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
         let r = record(&prism);
         let top = face_at_height(&r, 1.0);
         (r, top)
