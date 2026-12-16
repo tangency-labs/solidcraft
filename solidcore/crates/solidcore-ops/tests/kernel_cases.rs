@@ -5,8 +5,8 @@
 //! Each case is one of:
 //! - **pass**: every operation refused or ran as the rig's trace says, and the final bodies'
 //!   count is the rig's, their face, edge and vertex counts are the records' (`outcome.raw_counts`:
-//!   the rig's own merge faces across analytic surfaces), and their volume is within the case's
-//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3);
+//!   the rig's own merge faces across analytic surfaces), and their volume and area are within the
+//!   case's tolerance (`expected.tolerance`, else the rig's relative 1e-3);
 //! - **fail**: otherwise, with what differs;
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
@@ -134,6 +134,11 @@ const DEFAULT_REL: f64 = 1e-3;
 
 /// The volume's relative accuracy asked of the kernel.
 const VOLUME_ACCURACY: f64 = 1e-9;
+
+/// The finest and the coarsest relative accuracy the replay asks of the kernel for an area
+/// ([`area_accuracy`]): the kernel's own finest (`Body::area` clamps below it), and a hundredth
+/// of [`DEFAULT_REL`].
+const AREA_ACCURACY: [f64; 2] = [1e-8, 1e-5];
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -1272,7 +1277,29 @@ fn measure(
     Ok(m)
 }
 
-/// The case's tolerance on a volume: relative, or absolute.
+/// The relative accuracy to measure an area graded as `want` under `tol` at: a hundredth of the
+/// tolerance relative to `want`, within [`AREA_ACCURACY`].
+fn area_accuracy(want: f64, tol: &Value) -> f64 {
+    let rel = match tol["abs_mm"].as_f64() {
+        Some(a) if want != 0.0 => a / want.abs(),
+        Some(_) => 0.0,
+        None => tol["rel"].as_f64().unwrap_or(DEFAULT_REL),
+    };
+    (rel / 100.0).clamp(AREA_ACCURACY[0], AREA_ACCURACY[1])
+}
+
+/// The result bodies' area, summed as their volume is ([`measure`]): every face counted once,
+/// a sheet's included, at `accuracy`.
+fn measured_area(result: &[Slot], accuracy: f64) -> Result<f64, String> {
+    result.iter().try_fold(0.0, |sum, s| {
+        s.body
+            .area(accuracy)
+            .map(|a| sum + a)
+            .map_err(|x| x.to_string())
+    })
+}
+
+/// The case's tolerance on a volume or an area: relative, or absolute.
 fn within(got: f64, want: f64, tol: &Value) -> bool {
     let d = (got - want).abs();
     if let Some(a) = tol["abs_mm"].as_f64() {
@@ -1664,6 +1691,17 @@ fn run_case_with_records(
                 }
             }
             None => diffs.push(format!("volume not measured (rig {v})")),
+        }
+    }
+    // a sheet's volume is 0 whatever its size: its area is what grades its geometry
+    if let Some(rig) = want["area_mm2"].as_f64() {
+        match measured_area(&result, area_accuracy(rig, tol)) {
+            Ok(g) => {
+                if !within(g, rig, tol) {
+                    diffs.push(format!("area {g} (rig {rig})"));
+                }
+            }
+            Err(x) => diffs.push(format!("area not measured (rig {rig}): {x}")),
         }
     }
     let expected = &e["expected"];
@@ -2232,6 +2270,47 @@ fn relative_volume_expectation_requires_a_positive_bounded_increase() {
         .unwrap()
         .remove("volume_increase_upper_mm3");
     assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be provided together")));
+}
+
+/// A sheet's volume is 0 whatever its size, so a wrong size with the right topology shows only
+/// in its area: an L sheet of walls 50 and 80 long and 40 high, 5200 mm², graded both from the
+/// rig's values and from a hand-written case's.
+#[test]
+fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let line = |a: [f64; 3], b: [f64; 3]| serde_json::json!({"line": {"start": a, "end": b}});
+    let mut e = serde_json::json!({
+        "bodies": {},
+        "calls": [{"op": "extrude", "inputs": [], "outputs": ["b1"], "params": {
+            "cap": false, "corner": "curvature", "direction": [0.0, 0.0, 1.0],
+            "distance": 40.0, "draft": 0.0,
+            "profile": [line([0.0, 80.0, 0.0], [0.0; 3]), line([0.0; 3], [50.0, 0.0, 0.0])]
+        }}],
+        "result": [{"made": "b1"}],
+        "outcome": {"raw_counts": {"faces": 2, "edges": 7, "vertices": 6}},
+        "expected": {},
+        "rig": {"status": "pass", "measured":
+            {"body_count": 1, "volume_mm3": 0.0, "area_mm2": 5200.0}}
+    });
+    let run = |e: &Value| run_case_with_records(e, serde_json::Map::new);
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+
+    // the rig's walls 44 high: 5720, the counts and the volume the same
+    e["rig"]["measured"]["area_mm2"] = serde_json::json!(5720.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with("(rig 5720)")),
+        "{:?}",
+        run(&e)
+    );
+
+    // a hand-written case grades its own expected area, with its own tolerance
+    e.as_object_mut().unwrap().remove("rig");
+    e["expected"] = serde_json::json!({"body_count": 1, "area_mm2": 5210.0});
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with("(rig 5210)"))
+    );
+    e["expected"]["tolerance"] = serde_json::json!({"abs_mm": 10.0});
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
 }
 
 #[test]
