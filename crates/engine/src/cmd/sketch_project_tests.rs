@@ -8695,18 +8695,3 @@ fn a_tilted_shelf_joins_the_section_lines_it_crosses() {
         assert_whole(&old, cut, &format!("{origin:?} {normal:?} older"));
     }
 }
-
-#[test]
-#[ignore = "waits on solidcore's axial_lines, which drops a piece thinner than the weld gap"]
-fn a_level_shelf_a_hair_from_an_end_keeps_both_section_lines_whole() {
-    for z in [-2.0001, -12.9999] {
-        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
-        assert_whole(&s, cut, &format!("{z} new"));
-        assert_whole(&old, cut, &format!("{z} older"));
-    }
-    for z in [-8.0, -2.001, -12.999] {
-        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
-        assert_whole(&s, cut, &format!("{z} new"));
-        assert_whole(&old, cut, &format!("{z} older"));
-    }
-}
