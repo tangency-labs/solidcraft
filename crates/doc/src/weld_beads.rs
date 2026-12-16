@@ -48,6 +48,8 @@ struct Laid {
     base: Arc<ModelState>,
     welds: Vec<WeldRecord>,
     beads: Arc<[ModelBody]>,
+    /// `base` with the beads after its bodies, for drawing only; `base` itself when there are none.
+    drawn: Arc<ModelState>,
 }
 
 /// One weld's beads, none when it does not build, and the inputs they were built from: its
@@ -66,6 +68,12 @@ impl Beads {
     pub(crate) fn notices_on(&self, base: &Arc<ModelState>, id: u64) -> Option<&[WeldNotice]> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base))?;
         self.built.get(&id).and_then(|b| b.notices.as_deref())
+    }
+
+    /// `base` with the beads of its welds after its bodies, to draw them; `None` when they were
+    /// not built on it.
+    pub(crate) fn drawn_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
+        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.drawn.clone())
     }
 
     /// The beads of the welds on `base`, when they were built on it.
@@ -113,7 +121,14 @@ impl Beads {
             built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices });
         }
         self.built = built;
-        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into() });
+        // Made once per lay, so a viewport that keys its meshes on the state's identity meshes
+        // the beads once, not at every frame.
+        let drawn = if shown.is_empty() {
+            base.clone()
+        } else {
+            Arc::new(base.with_bodies(base.bodies.iter().cloned().chain(shown.iter().cloned()).collect()))
+        };
+        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into(), drawn });
     }
 }
 

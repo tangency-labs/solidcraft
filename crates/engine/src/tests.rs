@@ -264,6 +264,9 @@ mod weld_tests {
         assert_eq!(names, ["Base", "Stem"]);
         let beads = s.weld_beads();
         assert_eq!(beads.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["W1 bead"]);
+        // drawn (the viewport, snapshots, MCP screenshots) after the bodies
+        let drawn: Vec<String> = s.drawn_world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(drawn, ["Base", "Stem", "W1 bead"]);
         // a flat 4 mm throat: legs of 4√2, a triangle of 16 mm² along the 100 mm joint
         let bead = beads[0].body.volume_at(1e-6).unwrap();
         assert!((bead - 1600.0).abs() < 1.0, "{bead}");

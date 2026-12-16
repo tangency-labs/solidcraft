@@ -10365,6 +10365,15 @@ impl Model {
         self.beads.lay(doc, &base);
     }
 
+    /// What the viewport draws: [`Model::state`] with the welds' beads after its bodies, the same
+    /// state (the same `Arc`) until the beads are laid again. For drawing only: the beads are
+    /// still not bodies of the model, so measuring, exports and the Bodies list read
+    /// [`Model::state`].
+    pub fn drawn_state(&self) -> Arc<ModelState> {
+        let state = self.state();
+        self.beads.drawn_on(&state).unwrap_or(state)
+    }
+
     /// The welds' beads on the final state, shown in the Welds folder: display only, not bodies
     /// of the model. They are not in [`Model::state`], so mass properties and exports leave
     /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.

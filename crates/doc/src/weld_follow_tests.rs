@@ -749,6 +749,12 @@ fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     let bead = &beads[0];
     assert_eq!((bead.name.as_str(), bead.feature), ("W1 bead", 3));
     assert_eq!(bead.body.color(), Some(crate::weld_beads::BEAD_COLOR));
+    // the viewport draws the parts and then the bead, from one state kept until the beads are
+    // laid again
+    let drawn = model.drawn_state();
+    let names = |st: &ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&drawn), [names(&st), vec!["W1 bead".to_owned()]].concat());
+    assert!(std::sync::Arc::ptr_eq(&drawn, &model.drawn_state()));
     // the bead is the weld's own body: the builder's, as weld.status builds it
     let (_, built) = built(&weld, &st);
     let volume = |b: &solidcraft_kernel::Body| b.volume_at(1e-6).unwrap();
@@ -768,10 +774,11 @@ fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     doc.welds[0].settings.size.insert("z".into(), 500.0);
     model.lay_weld_beads(&doc);
     assert!(model.weld_beads().is_empty());
-    // no welds: no beads
+    // no welds: no beads, and the viewport draws the state itself
     doc.welds.clear();
     model.lay_weld_beads(&doc);
     assert!(model.weld_beads().is_empty());
+    assert!(std::sync::Arc::ptr_eq(&model.drawn_state(), &model.state()));
 }
 
 #[test]

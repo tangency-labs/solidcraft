@@ -3613,6 +3613,16 @@ impl Session {
         self.model.weld_beads()
     }
 
+    /// What the viewport draws: [`Session::world_state`] with the welds' beads after its bodies
+    /// ([`solidcraft_doc::Model::drawn_state`]), for drawing only. A design placed through
+    /// component occurrences draws its world without beads for now (#24180 W9 places them).
+    pub fn drawn_world_state(&self) -> Result<Arc<solidcraft_doc::ModelState>> {
+        if self.doc.occurrences.is_empty() {
+            return Ok(self.model.drawn_state());
+        }
+        self.world_state()
+    }
+
     /// The model placed in the world through component occurrences (and uncaptured moves): what
     /// to display, measure, pick and export. The same as `model.state()` without components.
     /// An error when the model cannot be placed (see [`solidcraft_doc::world_state`]).
