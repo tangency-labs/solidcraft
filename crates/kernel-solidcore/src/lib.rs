@@ -144,6 +144,8 @@ mod issue_29879_tests;
 #[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
+mod issue_32240_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
@@ -424,7 +426,7 @@ pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
 pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
-pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
+pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;

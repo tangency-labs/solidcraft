@@ -349,6 +349,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         failed: None,
         calls: 0,
