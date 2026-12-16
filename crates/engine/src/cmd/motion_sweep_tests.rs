@@ -711,6 +711,14 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(v[open].is_null() && v[format!("{open}_by")] == "range", "{r}");
     assert_eq!(v["unit"], "mm");
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
+    // The slide and the wall declared intended: the wall stops neither side, and both are still
+    // searched over the parts' reach (where a loop or another limit could stop them).
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Slide", "Wall", "a buffer it may press into"]]}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+    assert!(num(&v["range"]) > 60.0, "searched over the parts' reach: {r}");
+    assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.

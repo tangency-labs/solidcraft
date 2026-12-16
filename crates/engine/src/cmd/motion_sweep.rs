@@ -328,9 +328,12 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
     // `joint.sweep` refuses them.
     let named = p.get("occurrences").is_some_and(|v| !v.is_null()) || bool_(p, "contact_sets").unwrap_or(false);
     let mut geometry = if named { pairs_to_check(s, p, cmd)? } else { checked_pairs(s, p, cmd)? };
+    // Whether there are parts to search over is decided before pairs declared intended are set
+    // aside: with only those, a distance is still searched over the parts' reach, so a loop or
+    // limit can stop it.
+    let paired = geometry.has_pairs();
     // Pairs declared intended, for the session or saved in the design (#32248), never stop it.
     let intended = set_aside_intended(s, &mut geometry);
-    let paired = geometry.has_pairs();
     let now = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
     // A distance is searched as far as the parts reach: past it, a straight move meets nothing new.
     let reach = if paired { geometry.reach(s)? } else { 0.0 };
