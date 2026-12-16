@@ -14829,7 +14829,7 @@ fn apply_traced_with(
         // rename of one copy keeps its place without changing how later copies are numbered. Other
         // features, and copies whose source body is gone, keep `BodyN`.
         let requested = f.requested_body_names.iter().any(|n| !n.trim().is_empty());
-        let mut copy_names = BodyNames::new(state);
+        let mut copy_names = BodyNames::new_for(state, doc, f);
         for (k, t) in tools.into_iter().enumerate() {
             let slot = name_slots.get(k).copied().unwrap_or(k);
             let seed = seed_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty() && !crate::is_counted_body_name(n));
@@ -24421,7 +24421,7 @@ fn pattern_bodies(
     };
     // Named against an index of the names in use: searching every body for every name tried
     // took time cubic in the copies.
-    let mut names = BodyNames::new(st);
+    let mut names = BodyNames::new_for(st, doc, f);
     let count = bodies.len();
     let mut skipped = Vec::new();
     let mut left_out = Vec::new();
@@ -35724,11 +35724,37 @@ struct BodyNames {
     taken: std::collections::HashSet<String>,
     /// The next suffix worth trying for each base (smaller ones are all taken).
     next: std::collections::HashMap<String, usize>,
+    /// Names other steps have stored for their own bodies. A numbered name made here never takes
+    /// one, so a name a later step stored stays with its body when a count goes up.
+    stored_elsewhere: std::collections::HashSet<String>,
 }
 
 impl BodyNames {
     fn new(st: &ModelState) -> Self {
-        BodyNames { taken: st.bodies.iter().map(|b| b.name.clone()).collect(), next: std::collections::HashMap::new() }
+        BodyNames {
+            taken: st.bodies.iter().map(|b| b.name.clone()).collect(),
+            next: std::collections::HashMap::new(),
+            stored_elsewhere: Default::default(),
+        }
+    }
+
+    /// [`Self::new`], leaving out the names the other features of `doc` have stored (`f` is the
+    /// feature being named).
+    fn new_for(st: &ModelState, doc: &Document, f: &Feature) -> Self {
+        let mut names = Self::new(st);
+        // Only the steps after `f` count: a name an earlier step stores is a body that exists
+        // already, and a feature tried out beside the one it replaces (a redefine) follows it.
+        let Some(at) = doc.feature_index(f.id) else { return names };
+        names.stored_elsewhere = doc
+            .features
+            .iter()
+            .skip(at.saturating_add(1))
+            .flat_map(|g| g.body_names.iter())
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect();
+        names
     }
     /// A mesh import honours the stored names in the same order as copy_body_name.
     fn import_copy(&mut self, stored: &[String], index: usize, source: &str) -> String {
@@ -35745,7 +35771,7 @@ impl BodyNames {
         let name = loop {
             let candidate = disambiguated_body_name(base, i);
             i += 1;
-            if self.taken.insert(candidate.clone()) {
+            if !self.stored_elsewhere.contains(&candidate) && self.taken.insert(candidate.clone()) {
                 break candidate;
             }
         };
@@ -35759,7 +35785,7 @@ impl BodyNames {
         loop {
             let candidate = disambiguated_body_name(base, i);
             i += 1;
-            if self.taken.insert(candidate.clone()) {
+            if !self.stored_elsewhere.contains(&candidate) && self.taken.insert(candidate.clone()) {
                 return candidate;
             }
         }

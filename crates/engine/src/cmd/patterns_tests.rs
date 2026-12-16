@@ -7800,6 +7800,42 @@ fn single_source_pattern_copy_names_survive_quantity_shrink_and_reopen() {
     }
 }
 
+/// Pins along x by one pattern (count `k`), then each copied once along y by another. A later
+/// Move lifts the pin the second pattern named `pin (4)`.
+fn pins_copied_by_a_second_pattern(k: &str) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":k,"unit":""}));
+    run(&mut s, "solid.box", json!({"length":30,"width":10,"height":4,"corner":[-5,-5,-2],"body_name":"plate"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]}));
+    let two = run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    (s, two["feature"].as_u64().unwrap())
+}
+
+fn body_centre(s: &Session, name: &str) -> Option<(i64, i64)> {
+    let b = s.model.state().bodies.iter().find(|b| b.name == name)?.body.exact_bounds().ok()?.center();
+    Some((b.x.round() as i64, b.y.round() as i64))
+}
+
+#[test]
+fn a_name_a_later_step_stored_stays_with_its_body_when_the_pattern_count_goes_up() {
+    let (mut s, _) = pins_copied_by_a_second_pattern("3");
+    assert_eq!(body_centre(&s, "pin (4)"), Some((0, 3)), "the second pattern's copy of the first pin");
+    run(&mut s, "solid.move", json!({"bodies":["pin (4)"],"translate":[0,0,50]}));
+    for k in ["5", "2", "3"] {
+        run(&mut s, "parameters.change", json!({"name":"k","expression":k}));
+        let st = s.model.state();
+        let b = st.bodies.iter().find(|b| b.name == "pin (4)").unwrap_or_else(|| panic!("k={k}: no `pin (4)`"));
+        let c = b.body.exact_bounds().unwrap().center();
+        assert_eq!(
+            (c.x.round() as i64, c.y.round() as i64, c.z.round() as i64),
+            (0, 3, 52),
+            "k={k}: the lifted pin is still the second pattern's copy"
+        );
+        assert!(s.model.state().bodies.iter().filter(|b| b.name.starts_with("pin")).all(|b| b.body.exact_bounds().is_ok()), "k={k}");
+    }
+}
+
 #[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
