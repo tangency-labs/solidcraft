@@ -431,3 +431,33 @@ fn initial_insert_with_unreadable_record_keeps_record_slots_through_open_and_rec
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn structured_import_warns_subcomponent_when_missing_body_has_unrecorded_owner() {
+    let dir = temp_dir("unknown-owner-sub");
+    let (src_path, _) = build_source(&dir);
+
+    let mut s = crate::session();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src_path, "structure": true}));
+    let occ = ins["occurrence"].as_u64().unwrap();
+    let comp = ins["component"].as_u64().unwrap();
+    let sub_occ = s.doc.occurrences.iter().find(|o| o.parent == comp).expect("nested Sub occurrence").id;
+    let fid = s.doc.links.get(&comp).unwrap().feature;
+
+    let _orig = break_record(&mut s, comp, "SubPart");
+    // Simulate a legacy import whose missing SubPart slot has no recorded name or owner mapping.
+    let mut legacy_doc = (*s.doc).clone();
+    legacy_doc.body_components.remove("SubPart");
+    legacy_doc.feature_mut(fid).unwrap().body_names[4].clear();
+
+    let mut cold = crate::session_opened_at(legacy_doc, None, None);
+    let sub_props = run(&mut cold, "occurrence.properties", json!({"occurrence": sub_occ, "path": [occ, sub_occ]}));
+    let sub_warnings: Vec<&str> =
+        sub_props["warnings"].as_array().expect("Sub warnings when owner unknown").iter().filter_map(Value::as_str).collect();
+    assert!(
+        sub_warnings.iter().any(|w| w.contains("SubPart") && w.contains("not imported") && w.contains("adds no mass")),
+        "expected warning on nested Sub when SubPart owner is unrecorded: {sub_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

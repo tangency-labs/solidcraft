@@ -2315,6 +2315,11 @@ impl ModelState {
         if !self.frame_members.is_empty() {
             serde_json::to_string(&self.frame_members).unwrap_or_default().hash(&mut h);
         }
+        // Patterns, mirrors, endplates, and imports whose slots were left unbuilt must affect
+        // downstream whole-state keys even when they built no bodies yet.
+        if !self.pattern_left_out.is_empty() {
+            self.pattern_left_out.hash(&mut h);
+        }
         h.finish()
     }
 

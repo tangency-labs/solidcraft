@@ -346,6 +346,50 @@ fn records_import_feature_keeps_record_slots_when_a_middle_record_fails() {
     assert_eq!(flat[2], "Third");
 }
 
+#[test]
+fn records_import_feature_names_left_out_records_using_requested_naming() {
+    let base = native_cad_records(BLOCK_FCSTD, "block.FCStd").unwrap();
+    let sample = base.records.bodies[0].clone();
+    let mut left_out_rec = sample.clone();
+    left_out_rec.name = "Plate".into();
+    left_out_rec.path = vec!["Bracket".into()];
+    left_out_rec.brep = None;
+    left_out_rec.mesh = None;
+    left_out_rec.face_origin.clear();
+
+    let mut rebuilt = sample;
+    rebuilt.name = "Body1".into();
+    rebuilt.path = vec!["Plate".into()];
+
+    let node = |name: &str, body_idx: usize| solidcraft_kernel::StepNode {
+        name: name.into(),
+        occurrence: None,
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        metadata: Default::default(),
+        bodies: vec![body_idx],
+        items: Vec::new(),
+        left_out: Vec::new(),
+        children: Vec::new(),
+    };
+    let read = crate::RecordsRead {
+        records: solidcraft_kernel::ImportRecords::new(
+            vec![left_out_rec, rebuilt],
+            vec![node("Bracket", 0), node("Plate", 1)],
+            Vec::new(),
+            "FreeCAD".into(),
+        ),
+        warnings: Vec::new(),
+        freecad: false,
+        preprocessor: String::new(),
+        description: String::new(),
+    };
+    let sf = crate::records_import_feature(read, "assembly.FCStd", crate::StepNames::Product).unwrap();
+    assert_eq!(sf.body_names, ["Bracket", "Plate"]);
+
+    let evaluated = solidcraft_doc::import_body_names(&solidcraft_doc::ModelState::default(), &sf.body_names, &sf.import, &[]);
+    assert_eq!(evaluated, vec![Some("Plate".into())]);
+}
+
 fn types(d: &NativeDesign) -> Vec<&'static str> {
     d.doc.features.iter().map(|f| f.kind.type_name()).collect()
 }

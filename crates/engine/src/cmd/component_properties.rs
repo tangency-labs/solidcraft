@@ -794,13 +794,20 @@ fn warn_missing_imported_bodies(
         let left_out = state.pattern_left_out(f.id);
         if !left_out.is_empty() {
             let skip_set: HashSet<u64> = skip.iter().copied().collect();
+            let import_tree = doc.components_within(&std::collections::BTreeSet::from([f.component]));
+            let may_hold = active_components.contains(&f.component)
+                || active_components.iter().any(|c| import_tree.contains(c))
+                || state.bodies.iter().any(|b| b.feature == f.id && doc.body_components.get(&b.name).is_some_and(|c| active_components.contains(c)));
             for &slot in left_out {
                 if skip_set.contains(&(slot as u64)) {
                     continue;
                 }
                 let stored = f.body_names.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty());
-                let owner = stored.and_then(|n| doc.body_components.get(n).copied()).unwrap_or(f.component);
-                if !active_components.contains(&owner) {
+                // A named body without an entry is in the import's own component, as a built one is.
+                // Only a slot without a name (an older file) has an unknown place.
+                let known_owner = stored.map(|n| doc.body_components.get(n).copied().unwrap_or(f.component));
+                let belongs_here = known_owner.map_or(may_hold, |owner| active_components.contains(&owner));
+                if !belongs_here {
                     continue;
                 }
                 let label = stored
@@ -814,9 +821,15 @@ fn warn_missing_imported_bodies(
                         .then(|| issue.detail.split_once(": not imported: ").map_or(issue.detail.as_str(), |(_, why)| why))
                     })
                 });
-                let msg = match reason {
-                    Some(why) if !why.is_empty() => format!("body `{label}` was not imported ({why}): it adds no mass"),
-                    _ => format!("body `{label}` was not imported: it adds no mass"),
+                let msg = match (reason, known_owner.is_some()) {
+                    (Some(why), true) if !why.is_empty() => format!("body `{label}` was not imported ({why}): it adds no mass"),
+                    (None, true) | (Some(_), true) => format!("body `{label}` was not imported: it adds no mass"),
+                    (Some(why), false) if !why.is_empty() => {
+                        format!("body `{label}` was not imported ({why}; exact component unknown): it adds no mass")
+                    }
+                    (None, false) | (Some(_), false) => {
+                        format!("body `{label}` was not imported (exact component unknown): it adds no mass")
+                    }
                 };
                 warnings.push(msg);
             }

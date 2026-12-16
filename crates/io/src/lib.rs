@@ -919,14 +919,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let mut body_names: Vec<String> = records.bodies.iter().map(|r| r.name.clone()).collect();
-    for (k, b) in imp.bodies.iter().enumerate() {
-        let slot = b.record_index.unwrap_or(k);
-        if slot >= body_names.len() {
-            body_names.resize(slot + 1, String::new());
-        }
-        body_names[slot] = body_name(b, names);
-    }
+    let body_names = records_body_names(&records, names);
     let skip: Vec<u64> = if freecad {
         imp.bodies.iter().enumerate().filter(|(_, b)| b.hidden).map(|(k, b)| b.record_index.unwrap_or(k) as u64).collect()
     } else {
