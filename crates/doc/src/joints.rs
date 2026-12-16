@@ -2945,11 +2945,12 @@ fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: 
     }
     let linked = set_values(asm);
     let groups = loop_groups(tree, closing, asm, &linked);
+    let allow_retry = held.is_empty();
     let work = LoopWork::new();
     let mut ran_out = false;
     for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
         let moves = held_moves(asm, held, touches, vals);
-        match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals) {
+        match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals, allow_retry) {
             Some(m) => changed.extend(m),
             None if !moves.is_empty() => {
                 ran_out |= work.ran_out.get();
@@ -3729,6 +3730,7 @@ fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: 
 /// from what is stored, by (joint, index), and updates `vals` (empty when there is nothing to do
 /// or the group is too big to solve), or `None` when the loops can't close, or can't stay closed
 /// on the way.
+#[allow(clippy::too_many_arguments)]
 fn close_group(
     tree: &Tree,
     closing: &[u64],
@@ -3739,11 +3741,12 @@ fn close_group(
     linked: &BTreeSet<(u64, usize)>,
     work: &LoopWork,
     vals: &mut Values,
+    allow_retry: bool,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let scale = loop_scale(tree, around, vals);
     let vars = unknowns(tree, around, asm, linked, held);
     if vars.len() <= MAX_LOOP_VALUES {
-        return close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars);
+        return close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars, allow_retry);
     }
     // Too many to move at once: only the loops that need to move, or none.
     let whole = vars.len() <= MAX_LOOP_VALUES_WHOLE;
@@ -3752,23 +3755,24 @@ fn close_group(
         // of the closed loops those values move. Where that can't follow a held value's motion,
         // the group is solved whole as below: in a ring of hinged parts (#18880) a hinge turned at
         // one place folds the ring at another, through values of loops that are closed and stay so.
-        Some(few) => match close_group_by(tree, closing, around, moves, asm, work, vals, scale, few) {
-            None if whole && !moves.is_empty() && work.left() => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
+        Some(few) => match close_group_by(tree, closing, around, moves, asm, work, vals, scale, few, allow_retry) {
+            None if whole && !moves.is_empty() && work.left() => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars, allow_retry),
             done => done,
         },
         // The group cannot be narrowed: every loop of it runs through the value that moves (a
         // ring of links), or none of them needs to move. It is solved whole when it is small
         // enough to solve, so that closing such a ring moves the model instead of locking it up
         // (#18880).
-        None if whole => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
+        None if whole => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars, allow_retry),
         None => Some(BTreeMap::new()),
     }
 }
 
 /// `close_group` moving the values `vars` (and the held ones), at the loops' size `scale`.
-/// When closing from the current joint values fails with no held value moving (for example after
-/// visiting a dead-centre pose whose Jacobian vanishes, #33421), retry from a defined rest start
-/// before reporting a conflict.
+/// When closing from the current joint values fails with no held value moving in the solve (for
+/// example after visiting a dead-centre pose whose Jacobian vanishes, #33421), retry from a
+/// defined rest start before reporting a conflict.
+#[allow(clippy::too_many_arguments)]
 fn close_group_by(
     tree: &Tree,
     closing: &[u64],
@@ -3779,13 +3783,14 @@ fn close_group_by(
     vals: &mut Values,
     scale: f64,
     vars: Vec<(u64, usize)>,
+    allow_retry: bool,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let bounds = limit_bounds(tree, &vars);
     let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
     if let Some(moved) = close_group_from(tree, closing, around, moves, asm, work, vals, scale, &vars, &bounds, &stored, false) {
         return Some(moved);
     }
-    if !moves.is_empty() || !work.left() {
+    if !allow_retry || !moves.is_empty() || !work.left() {
         return None;
     }
     let base_start: Vec<f64> = vars
@@ -4311,15 +4316,29 @@ fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Op
 }
 
 /// Reset the free (non-expression) DOF values of non-relation joints that belong to a closed
-/// kinematic loop back to their defined start (`captured`, `base_values`, or `0.0`, clamped to
-/// limits), leaving open-tree joints and relation slack DOFs untouched. Used before solving a
-/// configuration row so closed loops always converge to the same branch as a fresh open even after
-/// visiting a dead-centre pose (#33421).
-pub fn reset_loop_joints_to_start(doc: &mut Document) {
+/// kinematic loop (plus any upstream motion-link driver DOFs feeding them) back to their defined
+/// start (`captured`, `base_values`, or `0.0`, clamped to the destination row's evaluated limits),
+/// leaving open-tree joints, unresolvable joints, unrelated DOFs of linked joints, and relation
+/// slack DOFs untouched. Used before solving a configuration row so closed loops always converge
+/// to the same branch as a fresh open even after visiting a dead-centre pose (#33421).
+pub fn reset_loop_joints_to_start(doc: &mut Document, st: &ModelState) {
+    let params = Params::new(doc);
     let grounded: BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
     let node = |occ: u64| if occ == 0 || grounded.contains(&occ) { 0 } else { occ };
-    let active: Vec<(u64, u64, u64)> =
-        doc.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| (j.id, node(j.a.occurrence), node(j.b.occurrence))).collect();
+    // Only include joints whose origins and expressions resolve, matching what the solver places.
+    let active: Vec<(u64, u64, u64)> = doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| {
+            !j.suppressed
+                && resolve_origin(doc, st, &j.a).is_ok()
+                && resolve_origin(doc, st, &j.b).is_ok()
+                && expressed(&params, j).is_ok()
+                && expressed_limits(&params, j).is_ok()
+        })
+        .map(|j| (j.id, node(j.a.occurrence), node(j.b.occurrence)))
+        .collect();
     let rigid = doc.rigid_group_joints();
     let mut adj: BTreeMap<u64, Vec<(u64, usize)>> = BTreeMap::new();
     let mut edge_count = 0usize;
@@ -4385,15 +4404,21 @@ pub fn reset_loop_joints_to_start(doc: &mut Document) {
             dfs(u, None, &adj, &mut disc, &mut low, &mut bridges, &mut timer);
         }
     }
-    let mut loop_ids: BTreeSet<u64> = active.iter().enumerate().filter(|(e, _)| !bridges.contains(e)).map(|(_, &(id, _, _))| id).collect();
-    // Propagate across motion links touching any loop joint.
+    let loop_ids: BTreeSet<u64> = active.iter().enumerate().filter(|(e, _)| !bridges.contains(e)).map(|(_, &(id, _, _))| id).collect();
+    // Track dependencies by `(joint_id, dof_index)` and walk upstream along motion links so a
+    // driver feeding a loop is reseeded without resetting unrelated DOFs of downstream joints.
+    let mut loop_dofs: BTreeSet<(u64, usize)> = BTreeSet::new();
+    for joint in &doc.assembly.joints {
+        if loop_ids.contains(&joint.id) {
+            for i in 0..joint.kind.dofs().len() {
+                loop_dofs.insert((joint.id, i));
+            }
+        }
+    }
     for _ in 0..doc.assembly.links.len() {
         let mut added = false;
         for link in &doc.assembly.links {
-            if loop_ids.contains(&link.a) && loop_ids.insert(link.b) {
-                added = true;
-            }
-            if loop_ids.contains(&link.b) && loop_ids.insert(link.a) {
+            if loop_dofs.contains(&(link.b, link.ib)) && loop_dofs.insert((link.a, link.ia)) {
                 added = true;
             }
         }
@@ -4401,21 +4426,27 @@ pub fn reset_loop_joints_to_start(doc: &mut Document) {
             break;
         }
     }
+    let eval_limits: BTreeMap<u64, Vec<Option<(f64, f64)>>> =
+        doc.assembly.joints.iter().filter_map(|j| expressed_limits(&params, j).ok().map(|l| (j.id, l))).collect();
     for joint in &mut doc.assembly.joints {
-        if !loop_ids.contains(&joint.id) || joint.kind.is_relation() {
+        if joint.kind.is_relation() {
             continue;
         }
         let dofs = joint.kind.dofs().len();
+        if !(0..dofs).any(|i| loop_dofs.contains(&(joint.id, i))) {
+            continue;
+        }
         if joint.values.len() < dofs {
             joint.values.resize(dofs, 0.0);
         }
         let base = joint.captured.as_ref().or(joint.base_values.as_ref());
+        let limits = eval_limits.get(&joint.id);
         for i in 0..dofs {
-            if joint.exprs.values.get(i).and_then(|e| e.as_deref()).is_some() {
+            if !loop_dofs.contains(&(joint.id, i)) || joint.exprs.values.get(i).and_then(|e| e.as_deref()).is_some() {
                 continue;
             }
             let mut v = base.and_then(|vals| vals.get(i)).copied().unwrap_or(0.0);
-            if let Some(Some((lo, hi))) = joint.limits.get(i) {
+            if let Some(Some((lo, hi))) = limits.and_then(|l| l.get(i)) {
                 v = v.max(*lo).min(*hi);
             }
             if let Some(slot) = joint.values.get_mut(i) {

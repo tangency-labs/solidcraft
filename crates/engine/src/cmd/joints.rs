@@ -260,6 +260,10 @@ pub fn resolve(s: &mut Session) -> joints::Solution {
 pub fn place(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
+    if std::mem::take(&mut s.reset_loop_joints_on_next_solve) {
+        let st = s.model.state();
+        joints::reset_loop_joints_to_start(s.doc_mut(), &st);
+    }
     place_holding(s, &BTreeMap::new())
 }
 

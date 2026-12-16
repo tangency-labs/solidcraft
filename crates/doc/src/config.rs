@@ -566,9 +566,6 @@ impl Document {
             })
             .collect();
         next.propagate_copy_appearances(&seeds);
-        if !next.assembly.joints.is_empty() {
-            crate::joints::reset_loop_joints_to_start(&mut next);
-        }
         *self = next;
         Ok(trace)
     }

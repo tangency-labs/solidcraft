@@ -1759,6 +1759,10 @@ pub struct Session {
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
     /// their occurrences keep the parts where they are before it solves them (#26624).
     hold_after_body_move: std::collections::BTreeSet<u64>,
+    /// Set by configuration-row activation/rebuild so the next joint solve reseeds closed-loop
+    /// DOFs to their defined rest start after the destination row's geometry and limit expressions
+    /// are evaluated, without affecting unrelated display edits like `document.units` (#33421).
+    pub(crate) reset_loop_joints_on_next_solve: bool,
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
@@ -2778,6 +2782,7 @@ impl Session {
             joints_settled: None,
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
+            reset_loop_joints_on_next_solve: false,
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -6494,6 +6499,7 @@ impl Session {
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
             hold_after_body_move: self.hold_after_body_move.clone(),
+            reset_loop_joints_on_next_solve: self.reset_loop_joints_on_next_solve,
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
@@ -6741,6 +6747,7 @@ impl Session {
             joints_settled: None,
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
+            reset_loop_joints_on_next_solve: false,
             made_bodies: MadeBodies::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),

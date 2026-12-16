@@ -1006,7 +1006,10 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
     let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
-    let joint_solution = s.settle_value_edit_as(&solved_before, failures.unsolvable())?;
+    s.reset_loop_joints_on_next_solve = !s.doc.assembly.joints.is_empty();
+    let joint_solution = s.settle_value_edit_as(&solved_before, failures.unsolvable());
+    s.reset_loop_joints_on_next_solve = false;
+    let joint_solution = joint_solution?;
     if let Some(sol) = joint_solution
         && (!sol.errors.is_empty() || !sol.conflicts.is_empty())
     {
