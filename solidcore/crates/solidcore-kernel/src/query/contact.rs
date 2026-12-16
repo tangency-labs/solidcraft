@@ -52,7 +52,7 @@ use crate::query::api_queries::{
     edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
-use crate::query::distance_bound::{pieces_about, surface_solve_distance_lower_bound, Piece};
+use crate::query::distance_bound::{pieces_about, plane_distance_lower_bound, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::NetScope;
@@ -1057,6 +1057,51 @@ fn depth_distance_up(p: Point3, q: Point3) -> f64 {
     distance * (1.0 + rounding) + slack
 }
 
+/// Lower bound against the trimmed face. Subdivide only while a piece could
+/// defeat the requested bound, and discard it only where the trim proves it
+/// lies off the face. The nearest remaining piece bounds even an unfinished search.
+fn point_trim_lower(
+    k: &Kernel,
+    body: &mut Brep,
+    face: &FacePieces,
+    point: Point3,
+    want: f64,
+    tested: &mut usize,
+) -> Result<f64> {
+    // A requested lower bound can be unreachable, for example when the closest
+    // point of the supporting surface is on a trim. Keep the current certified
+    // bound and let the enclosing face search reduce its reach instead.
+    const MAX_POINT_PIECES: usize = 64;
+    k.check_cancelled("query::contact::penetration")?;
+    if let SurfaceKind::Plane(plane) = face.surface.kind() {
+        if let Some(lower) = plane_distance_lower_bound(plane, point) {
+            if lower >= want {
+                return Ok(lower);
+            }
+        }
+    }
+    let domain = &body.face(face.face)?.uv_domain;
+    let (pieces, slack) = pieces_about(k, &face.surface, Some(domain), point)?;
+    if pieces.is_empty() {
+        return Ok(0.0);
+    }
+    let mut heap = BinaryHeap::from(pieces);
+    let mut local = 0;
+    while let Some(piece) = heap.pop() {
+        let lower = (piece.lower - slack).max(0.0);
+        k.check_cancelled("query::contact::penetration")?;
+        if lower >= want || local >= MAX_POINT_PIECES || *tested >= MAX_PAIRS {
+            return Ok(lower);
+        }
+        local += 1;
+        *tested += 1;
+        if piece_on_face(k, body, face, &piece)? != Some(false) {
+            heap.extend(piece.quarters()?);
+        }
+    }
+    Ok(f64::INFINITY)
+}
+
 /// Signed distance bracket at a point. Only certified face-distance lower bounds
 /// can prove the size of an interior ball. A closest-point candidate on the target
 /// supplies an upper bound even if another point on the boundary is nearer.
@@ -1114,9 +1159,7 @@ fn signed_depth_at(
         }
         *tested += 1;
         let want = lower.min(target_depth).min(f64::MAX);
-        let domain = &target.face(face.face)?.uv_domain;
-        let distance = surface_solve_distance_lower_bound(k, &face.surface, domain, point, want)?;
-        lower = lower.min(distance.unwrap_or(0.0));
+        lower = lower.min(point_trim_lower(k, target, face, point, want, tested)?);
     }
     Ok(if interior {
         (lower.min(upper), upper)
