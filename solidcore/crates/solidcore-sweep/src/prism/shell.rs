@@ -159,7 +159,7 @@ pub(crate) fn route(
     let made = sm::boolean(k, body, tool, BooleanOperation::Difference)?.result;
     // The shell has the body's faces but the opened one, an inner wall for each side and the
     // floor: anything else is not the shell this route stands for.
-    if made.face_list().len() != 2 * sources.len() || !is_manifold_solid(&made)? {
+    if made.face_list().len() != 2 * sources.len() + 1 || !is_manifold_solid(&made)? {
         return Ok(Err("the cut is not the expected shell"));
     }
     Ok(Ok(made))
