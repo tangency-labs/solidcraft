@@ -422,6 +422,26 @@ fn face_deletes_beside_many_holes_walk_a_few_faces_each() {
     }
 }
 
+/// #6478 (a review finding on `0c3b21cbb6`): the meeting walk of each face delete reads each
+/// asked vertex once, to count it against its walk's set, and then reads one count per turn to
+/// know whether all are joined to its start: 64 and 256 reads on plates of 4 x 4 and 8 x 8
+/// holes, 4 per hole. Rescanning the asked vertices on every turn (until the first not yet
+/// joined) read 768 on the first plate, and fails here (768 > 64).
+#[test]
+fn face_deletes_read_their_asked_vertices_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let reads = k.work_counters.meeting_target_reads();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: meeting walks read {reads} asked vertices");
+        assert!(reads > 0, "{n} x {n}: no meeting walk ran");
+        assert!(
+            reads <= 4 * holes,
+            "{n} x {n}: {reads} asked-vertex reads, over 4 for each of the {holes} holes"
+        );
+    }
+}
+
 /// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
 /// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
 /// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).

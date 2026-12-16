@@ -571,6 +571,7 @@ fn shell_meeting_walk(
         }
     }
     meet.count_asked(asked);
+    k.work_counters.add_meeting_target_reads(asked.len());
     let mut turns: VecDeque<usize> = (0..meet.walks.len()).collect();
     while !meet.all_joined(asked.len()) {
         let Some(w) = turns.pop_front() else { break };
