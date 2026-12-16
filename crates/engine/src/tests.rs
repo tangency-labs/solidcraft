@@ -12154,6 +12154,25 @@ fn extrude_numbers_every_new_body_after_a_name_in_use() {
     assert_eq!(names(&s), ["Black", "Black (2)"]);
 }
 
+/// A name of the full 128 characters has no room for a number: the first new body keeps the
+/// counter's name, as before #33207, instead of a numbered one too long to use elsewhere (a
+/// drawing view's hidden bodies). (The bodies after it get the numbered names they always got.)
+#[test]
+fn extrude_gives_no_numbered_name_past_the_length_a_body_name_may_have() {
+    let long = "N".repeat(128);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new_body", "body_name": long}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": "10", "operation": "new_body", "body_name": long}));
+    let made: Vec<&str> = r["created_bodies"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(made.len(), 3, "{r}");
+    assert_eq!(made.first(), Some(&"Body1"), "{r}");
+}
+
 /// A design saved before format 14 with fewer stored body names than bodies (#373) opens and
 /// evaluates: the first body takes its stored name, and every body has a name of its own. (The
 /// names the others had when it was saved are not promised.)

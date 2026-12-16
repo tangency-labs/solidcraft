@@ -1645,7 +1645,8 @@ fn number_taken_body_names(s: &mut Session, id: u64, asked: &[String]) -> bool {
         taken.insert(next.clone());
         names.push(next);
     }
-    if names == made {
+    // A number can take a name past the length a body name may have: the bodies then keep the names they got.
+    if names == made || names.iter().any(|n| n.chars().count() > super::browser::MAX_BODY_NAME) {
         return false;
     }
     if let Some(f) = s.doc_mut().feature_mut(id) {
