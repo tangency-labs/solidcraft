@@ -637,27 +637,27 @@ pub fn aabb_straddles_plane(
 pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
     let ext = vector::sub(max, min);
     let center = vector::scaled(vector::add(min, max), 0.5);
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| ext[b].total_cmp(&ext[a]).then_with(|| a.cmp(&b)));
-    let mut r = [[0.0f64; 3]; 3];
-    for (new_axis, &old_axis) in order.iter().enumerate() {
-        r[new_axis][old_axis] = 1.0;
-    }
-    if vector::triple_product(r[0], r[1], r[2]) < 0.0 {
-        r[2] = vector::scaled(r[2], -1.0);
+    let mut axes = [
+        (0usize, ext[0], [1.0, 0.0, 0.0]),
+        (1usize, ext[1], [0.0, 1.0, 0.0]),
+        (2usize, ext[2], [0.0, 0.0, 1.0]),
+    ];
+    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let r0 = axes[0].2;
+    let mut r1 = axes[1].2;
+    let mut r2 = axes[2].2;
+    if vector::triple_product(r0, r1, r2) < 0.0 {
+        r2 = vector::scaled(r2, -1.0);
     }
     if flip_z {
-        r[1] = vector::scaled(r[1], -1.0);
-        r[2] = vector::scaled(r[2], -1.0);
+        r1 = vector::scaled(r1, -1.0);
+        r2 = vector::scaled(r2, -1.0);
     }
-    let mut out = [[0.0f64; 4]; 3];
-    for row in 0..3 {
-        out[row][0] = r[row][0];
-        out[row][1] = r[row][1];
-        out[row][2] = r[row][2];
-        out[row][3] = -vector::dot(r[row], center);
-    }
-    out
+    [
+        [r0[0], r0[1], r0[2], -vector::dot(r0, center)],
+        [r1[0], r1[1], r1[2], -vector::dot(r1, center)],
+        [r2[0], r2[1], r2[2], -vector::dot(r2, center)],
+    ]
 }
 
 #[cfg(test)]
