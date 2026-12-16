@@ -1343,7 +1343,17 @@ pub fn pick_shows_turn_of(
 ) -> Option<bool> {
     let mut asked: Option<bool> = None;
     let mut ask = |sided: &[SidedCurve]| {
-        if !sided.iter().any(|s| turned.contains(&s.curve)) {
+        // A line only the finished sketches say turned counts when it turned against the other
+        // curves of the loop: a figure that turns as a whole (a size that swings it round) has
+        // every point on the side it was.
+        let turned_here = |s: &&SidedCurve| {
+            turned.contains(&s.curve)
+                && (!read_off.contains(&s.curve) || {
+                    let others: Vec<&str> = sided.iter().map(|o| o.curve.as_str()).filter(|o| *o != s.curve).collect();
+                    before.line_turned_against(after, &s.curve, &others)
+                })
+        };
+        if !sided.iter().any(|s| turned_here(&s)) {
             return;
         }
         let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
@@ -1351,7 +1361,7 @@ pub fn pick_shows_turn_of(
         let missing = || !all_drawn(before, &want) || !all_drawn(after, &want);
         let shown = sided
             .iter()
-            .filter(|s| turned.contains(&s.curve))
+            .filter(turned_here)
             .all(|s| has_tail(before, &want, &s.curve) != has_tail(after, &want, &s.curve) || (read_off.contains(&s.curve) && missing()));
 
         asked = Some(asked.unwrap_or(true) && shown);

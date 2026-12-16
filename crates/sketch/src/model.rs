@@ -1477,6 +1477,30 @@ impl Sketch {
             .collect()
     }
 
+    /// Whether the line `line` went from one side of a point of the curves `against` to the other
+    /// between here and `after`: the line (as directed, start to end) has such a point on its left
+    /// in one sketch and on its right in the other. A figure that turns as a whole keeps every
+    /// point on the side it was; a line that turns round by itself against the curves it bounds
+    /// a region with does not. The line's own ends are not asked, nor are points the line passes
+    /// through.
+    pub fn line_turned_against(&self, after: &Sketch, line: &str, against: &[&str]) -> bool {
+        let Some(CurveKind::Line { a, b }) = self.curves.iter().find(|c| c.id == line).map(|c| &c.kind) else {
+            return false;
+        };
+        let side = |sketch: &Sketch, p: usize| -> Option<f64> {
+            let (pa, pb) = (sketch.point(*a)?, sketch.point(*b)?);
+            let d = pb - pa;
+            let r = sketch.point(p)? - pa;
+            Some(d.x * r.y - d.y * r.x)
+        };
+        against
+            .iter()
+            .filter_map(|id| self.curves.iter().find(|c| c.id == *id))
+            .flat_map(|c| c.kind.point_ids())
+            .filter(|p| p != a && p != b)
+            .any(|p| side(self, p).zip(side(after, p)).is_some_and(|(was, now)| was * now < 0.0))
+    }
+
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
         if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
     }

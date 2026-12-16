@@ -1848,3 +1848,53 @@ fn a_size_that_turns_a_chord_held_by_distances_is_refused_when_the_pick_does_not
         }
     }
 }
+
+/// A triangle whose one side is turned about a fixed corner by an angle size, the rest following
+/// as lengths allow, picked as a region (by index, and by the sides of its three lines).
+fn turned_triangle(pick: &str) -> Session {
+    let mut s = crate::session();
+    let k = |name: &str| format!("sketch.constraint.{name}");
+    run(&mut s, "parameters.add", json!({"name": "P", "expression": "30 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "construction": true, "connect": false}));
+    for points in [[[0, 0], [35, 20]], [[35, 20], [10, 30]], [[10, 30], [0, 0]]] {
+        run(&mut s, "sketch.line", json!({"points": points, "connect": false}));
+    }
+    run(&mut s, &k("coincident"), json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, &k("fix"), json!({"entity": "l1", "fixed": true}));
+    for (a, b) in [("l2.start", "origin"), ("l2.end", "l3.start"), ("l3.end", "l4.start"), ("l4.end", "origin")] {
+        run(&mut s, &k("coincident"), json!({"a": a, "b": b}));
+    }
+    for (line, size) in [("l2", "40 mm"), ("l3", "26 mm"), ("l4", "32 mm")] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "type": "length", "value": size}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": "P"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = match pick {
+        "index" => json!([0]),
+        _ => json!({"type": "sided_curves", "loops": [[
+            {"curve": "l2", "side": "left"}, {"curve": "l3", "side": "left"}, {"curve": "l4", "side": "left"}
+        ]]}),
+    };
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "profiles": profiles, "distance": "10 mm", "operation": "new", "name": "E1"}));
+    s
+}
+
+/// A whole figure swung round by an angle size past a half turn is the same figure: every point
+/// of it keeps its side of every line, so no line turned round against the others and nothing is
+/// refused. (The test of a turned line asks whether the line's direction reversed, which a
+/// rotation does for all of them.)
+#[test]
+fn a_figure_swung_round_by_an_angle_size_past_a_half_turn_is_not_a_turned_line() {
+    for pick in ["index", "sides"] {
+        let mut s = turned_triangle(pick);
+        let area = volume(&s);
+        assert!(area > 1.0, "{pick}: the triangle builds");
+        for size in ["100", "170", "100", "170", "30", "350", "10"] {
+            let outcome = s.execute("parameters.change", &json!({"name": "P", "expression": format!("{size} deg")}));
+            outcome.unwrap_or_else(|e| panic!("{pick}: {size} deg was refused: {e}"));
+            assert!((volume(&s) - area).abs() < 1e-3, "{pick}: {size} deg: the body is {} not {area}", volume(&s));
+            assert_eq!(result(&s, "E1"), (None, None), "{pick}: {size} deg: the feature says nothing");
+        }
+    }
+}
