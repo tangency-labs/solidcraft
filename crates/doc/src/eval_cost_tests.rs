@@ -45,6 +45,8 @@ pub(crate) struct Counts {
     pub mesh_digested: usize,
     pub joint_faces: usize,
     pub faces_at: usize,
+    /// Measurements [`ModelBody::edge_measures`] made of a body's edges (`model.edges`).
+    pub edge_measures: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
     /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
@@ -123,6 +125,7 @@ thread_local! {
             mesh_digested: 0,
             joint_faces: 0,
             faces_at: 0,
+            edge_measures: 0,
             smooth_edges: 0,
             edge_lookups: 0,
             measures: 0,
@@ -345,6 +348,7 @@ pub(crate) fn add(delta: Counts) {
         mesh_digested,
         joint_faces,
         faces_at,
+        edge_measures,
         smooth_edges,
         edge_lookups,
         measures,
@@ -397,6 +401,7 @@ pub(crate) fn add(delta: Counts) {
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
+        c.edge_measures += edge_measures;
         c.smooth_edges += smooth_edges;
         c.edge_lookups += edge_lookups;
         c.measures += measures;
@@ -701,6 +706,90 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// `model.edges` measures a body's edges once per geometry and tolerance (#29328): every call
+/// answers what measuring them again answers, bit for bit, errors included; snapshots share the
+/// measurement, and a replaced body is measured anew.
+mod edge_measures {
+    use super::*;
+
+    /// What `model.edges` measured on every call before: [`kernel::Body::edges`], then each
+    /// edge's `mid` and `length` on its exact curve where the kernel gives one, from
+    /// `arc_length` and `point_at_arc_length` called one after the other. `Debug` of an `f64`
+    /// round-trips, so equal text is equal bits.
+    fn measured_again(body: &kernel::Body, tol: f64) -> std::result::Result<String, String> {
+        let exact = |index: usize| -> Option<(Vec3, f64)> {
+            let exact = body.edge_exact(index)?;
+            let interval = Some(exact.interval);
+            let curve = exact.form.unwrap_or(exact.curve);
+            let length = kernel::curves::arc_length(&curve, interval).ok()?;
+            if !(length.is_finite() && length > 0.0) {
+                return None;
+            }
+            let mid = Vec3::from(kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point);
+            mid.is_finite().then_some((mid, length))
+        };
+        let edges = body.edges(tol).map_err(|e| e.to_string())?;
+        let old: Vec<EdgeMeasure> = edges
+            .iter()
+            .map(|e| {
+                let (mid, length) = exact(e.index).unwrap_or((e.mid, e.length));
+                EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
+            })
+            .collect();
+        Ok(format!("{old:?}"))
+    }
+
+    fn listed(body: &ModelBody, tol: f64) -> std::result::Result<String, String> {
+        body.edge_measures(tol).map(|edges| format!("{edges:?}")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn edges_are_measured_once_per_body_and_tolerance() {
+        let mut state = ModelState::default();
+        state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
+        let snapshot = state.clone();
+        let expected = measured_again(&state.bodies[0].body, 0.02);
+        let work = counted(|| {
+            for _ in 0..8 {
+                assert_eq!(listed(&state.bodies[0], 0.02), expected);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "every call and every snapshot shares one measurement: {work:?}");
+
+        // Body is public; a clone's old measurement must never mask a direct replacement.
+        state.bodies[0].body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        let replaced = measured_again(&state.bodies[0].body, 0.02);
+        assert_ne!(replaced, expected);
+        let work = counted(|| {
+            for _ in 0..3 {
+                assert_eq!(listed(&state.bodies[0], 0.02), replaced);
+                assert_eq!(listed(&snapshot.bodies[0], 0.02), expected);
+            }
+        });
+        assert_eq!(work.edge_measures, 1, "only the replaced body is measured, and the snapshot keeps its own: {work:?}");
+    }
+
+    /// Straight edges, circles and a hole's rims, at any tolerance (hostile ones included): the
+    /// same answer or the same error as measuring again, and a bounded number kept.
+    #[test]
+    fn edges_answer_as_measuring_them_again_at_any_tolerance() {
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let bore = kernel::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
+        let holed = kernel::boolean(&plate, &bore, kernel::BoolOp::Cut).unwrap().unwrap();
+        for body in [plate, bore, holed] {
+            let model_body = ModelBody::new("B".into(), body.clone(), 0);
+            for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e-3, 0.08, 1e300] {
+                let direct = measured_again(&body, tol);
+                for _ in 0..2 {
+                    assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
+                }
+            }
+            assert_eq!(model_body.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+        }
+    }
 }
 
 /// A point inside display edge `edge` of `body`: halfway along a straight edge, or a middle
@@ -2141,11 +2230,11 @@ fn a_cams_profile_is_meshed_once() {
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 1, "the cam's body is meshed once: {work:?}");
+    assert_eq!(work.cam_meshes, 1, "the retained curves are sampled once: {work:?}");
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 0, "the mesh of the cam's body is kept: {work:?}");
+    assert_eq!(work.cam_meshes, 0, "the retained curve samples are kept: {work:?}");
 }
 
 #[test]
@@ -2517,6 +2606,29 @@ fn placed_bodies_taken_as_before_keep_their_measure() {
     let centroid = before.bodies[0].measure().unwrap().centroid;
     let again = world_state_reusing(&doc, &state, &mut cache).unwrap();
     assert_eq!(counted(|| assert_eq!(again.bodies[0].measure().unwrap().centroid, centroid)).measures, 0);
+}
+
+/// #7961 review: a placed body taken as before keeps the whole edges' table a hover made, so the
+/// next hover after the world is rebuilt (another active component) reads it instead of working
+/// the body's faces out again.
+#[test]
+fn placed_bodies_taken_as_before_keep_their_whole_edge_table() {
+    let mut doc = Document::new("placed whole edges");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Pin".into(), component);
+    doc.occurrences[0].transform = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.3);
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Pin".into(), kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap(), 1));
+    let mut cache = PlacedBodies::default();
+    let before = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    let hovered = before.bodies[0].whole_edge(0);
+    assert!(before.bodies[0].running_on_ready(), "the hover made the table");
+    let again = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(again.bodies[0].running_on_ready(), "the placed body taken again keeps it");
+    assert!(Arc::ptr_eq(&before.bodies[0].running_on(), &again.bodies[0].running_on()), "one table");
+    assert_eq!(again.bodies[0].whole_edge(0), hovered);
 }
 
 #[test]
@@ -4101,6 +4213,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4167,6 +4280,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4269,6 +4383,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     }
@@ -4488,7 +4603,8 @@ fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
         assert_eq!(state.bodies.len(), 1);
         let flanks = state.bodies[0]
             .body
-            .record()
+            .try_record()
+            .unwrap()
             .faces
             .iter()
             .filter(|f| {
@@ -5102,6 +5218,8 @@ fn a_flange_lays_its_sheet_out_once() {
         end_setback: None,
         start_extension: None,
         end_extension: None,
+        k_factor: None,
+        bend_allowance: None,
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -5147,6 +5265,8 @@ fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
             end_setback: None,
             start_extension: None,
             end_extension: None,
+            k_factor: None,
+            bend_allowance: None,
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;
@@ -5508,10 +5628,10 @@ fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
     // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
     // that comes from outside the kernel, not one the kernel builds itself (#23997).
-    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.try_record().unwrap().shells.len()));
     assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
-    let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
+    let shells: Vec<usize> = joined.iter().map(|t| t.body.try_record().unwrap().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);
     assert_eq!(joined.iter().map(|t| t.body.face_count()).sum::<usize>(), 6 * 1100);
 }
@@ -6167,12 +6287,12 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Over".into(), kernel::box_solid(Vec3::new(-5.0, -5.0, 0.5), Vec3::new(5.0, 5.0, 2.0)).unwrap(), 0));
     for reach in [0.0, f64::NAN] {
-        let (top, near) = super::hole_run_on(&state, &Plane::XY, reach, 1.0);
+        let (top, near) = super::hole_run_on(&state, &Plane::XY, reach, 1.0, &[]);
         assert_eq!(top, 1.0, "reach {reach}");
         assert!(near.is_empty(), "reach {reach}");
     }
     // With a column, the body 0.5 over the face halves the run-on to its gap.
-    let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0);
+    let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0, &[]);
     assert!((top - 0.25).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
@@ -6240,7 +6360,8 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None).unwrap();
+    let reach =
+        super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None, &[]).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -7247,6 +7368,73 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }
 
+/// A refused fillet keeping its edges (#30466) is built again rolling past them only where
+/// keeping them changed what the kernel did. A round r 6 of every edge of a 10 mm box is one
+/// blend of twelve edges, which rolls past whatever is asked: asked to keep its edges it is one
+/// refused blend with the refusal rolling past gives, as rolling past is, not built again. The
+/// R7 round of the hollowed case's outer top edge
+/// ([`a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits`]) is a blend of
+/// one edge, which keeps the edges asked to: refused keeping them, then built again rolling
+/// past, one blend more than rolling past alone, and refused as rolling past refuses it.
+#[test]
+fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() {
+    let every_edge_r6 = |overflow| {
+        let mut doc = Document::new("a box");
+        block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let body = model.state().bodies[0].body.clone();
+        let fillet = round_of_every_edge(&mut doc, &body, "6");
+        if let FeatureKind::Fillet { overflow: o, .. } = &mut doc.feature_mut(fillet).unwrap().kind {
+            *o = overflow;
+        }
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges allow")), "{error:?}");
+        (work.blends, error)
+    };
+    let hollow_rim_r7 = |overflow| {
+        let mut doc = Document::new("thin wall");
+        block(&mut doc, "Case", Vec3::new(-52.0, -32.0, 0.0), [104.0, 64.0, 42.0]);
+        let hollow = FeatureKind::Box {
+            corner: point_expr(Vec3::new(-50.0, -30.0, -1.0)),
+            length: "100".into(),
+            width: "60".into(),
+            height: "41".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(hollow, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(0.0, 32.0, 42.0))],
+            radius: "7".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("into the hollow behind it")), "{error:?}");
+        (work.blends, error)
+    };
+    let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
+    assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
+    let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
+    assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
+    assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
+}
+
 /// Whether a pattern's copies take material is read from the cut's own history first (#18396):
 /// a copy whose tool leaves a wall in the body, on a surface the body did not have, took
 /// material, and is neither probed with the kernel's point classifications (#11257) nor
@@ -7954,6 +8142,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8200,6 +8389,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8332,6 +8522,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -8961,7 +9152,14 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
     let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
     let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
     let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
-    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+    let offset = LinkSource::FaceOffset {
+        body: housing_body,
+        at: Vec3::new(1.0, 1.0, 0.0),
+        from: Box::new(from),
+        distance: 2.0,
+        tolerance: None,
+        flip: false,
+    };
 
     let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
         let mut sk = Sketch::new();
@@ -9167,6 +9365,21 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
         assert!(super::replaced(before, after).is_empty());
         assert_eq!(after.added_bytes(before), 0);
     }
+}
+
+/// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
+/// is cloned, sharing nothing), so the cache's estimates count it, and count it in full in what
+/// a state adds over the one before it, even when that one holds the same report.
+#[test]
+fn rebuild_reports_are_counted_in_the_cache_budget() {
+    let plain = super::ModelState::default();
+    let mut reported = super::ModelState::default();
+    let edge = kernel::nets::EdgeEdited { edge: 0, kind: kernel::nets::EdgeEdit::Free, moved_at_most: 0.0, angle_after_deg: None };
+    reported.net_edits.insert(7, kernel::nets::NetEdited { faces: Vec::new(), edges: vec![edge; 1000] });
+    let at_least = 1000 * std::mem::size_of::<kernel::nets::EdgeEdited>();
+    assert!(reported.retained_bytes() >= plain.retained_bytes() + at_least);
+    assert!(reported.added_bytes(&plain) >= at_least);
+    assert!(reported.added_bytes(&reported.clone()) >= at_least, "each state's copy of the map is its own");
 }
 
 /// Fast-path model renames (`rename_body`, `rename_feature`, `rename_param`) update results
@@ -11122,6 +11335,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -11672,6 +11886,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -11760,6 +11975,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -12831,6 +13047,7 @@ fn saved_named_body_pattern_without_marker_rebuilds() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: true,
                 body_name_template: None,
@@ -13060,12 +13277,12 @@ fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
     state.bodies.push(ModelBody::new("Part".into(), part, 0));
     // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
     let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
-    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5, &[]));
     assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
     assert_eq!(work.run_on_frames, 0, "{work:?}");
     // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
     let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
-    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5, &[]));
     assert_eq!(work.run_on_frames, 1, "{work:?}");
 }
 
@@ -13489,6 +13706,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -13764,6 +13982,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -13827,6 +14046,92 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     model.evaluate(&doc);
     assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+}
+
+// Based on the public reproduction and regression in #27073 by aw113sgte.
+fn independent_blocks_for_replay() -> Document {
+    let mut doc = Document::new("replays");
+    doc.set_param("L", "10 mm", None, None).unwrap();
+    let first = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-50.0, 0.0, 0.0)),
+                length: "L".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("First"),
+        )
+        .unwrap();
+    doc.feature_mut(first).unwrap().body_names = vec!["First".into()];
+    for i in 0..5 {
+        block(&mut doc, &format!("Block{i}"), Vec3::new(20.0 * i as f64, 0.0, 0.0), [5.0, 5.0, 5.0]);
+    }
+    doc
+}
+
+/// A replay already has its change in the cache. Storing another whole model after every
+/// replay costs a pass over all bodies and consumes the budget for no new computation.
+#[test]
+fn replayed_features_are_not_kept_again_as_whole_models() {
+    let mut doc = independent_blocks_for_replay();
+    let n = doc.features.len();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.cache.lock().unwrap().len(), n);
+
+    for (edit, length) in [12.0, 10.0, 12.0].into_iter().enumerate() {
+        doc.set_param("L", &format!("{length} mm"), None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let recomputed = usize::from(edit == 0);
+        assert_eq!((model.last_recomputed, model.last_restored), (recomputed, n - recomputed));
+        assert_eq!(model.cache.lock().unwrap().len(), n + 1, "only the changed first box adds a whole model");
+
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert!(fresh.results.iter().all(|r| r.error.is_none()), "{:?}", fresh.results);
+        let state = model.state();
+        let fresh_state = fresh.state();
+        assert_eq!(state.bodies.len(), n);
+        assert_eq!(state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>(), fresh_state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        for body in &state.bodies {
+            let expected = if body.name == "First" { length * 10.0 * 10.0 } else { 5.0 * 5.0 * 5.0 };
+            assert!((volume(&model, &body.name) - expected).abs() < 1e-6, "{} at L={length}", body.name);
+            assert!((volume(&model, &body.name) - volume(&fresh, &body.name)).abs() < 1e-6, "{} at L={length}", body.name);
+        }
+    }
+}
+
+/// An evaluation ahead still holds whole replay results for its following run. Their
+/// added bodies must remain charged even when the ordinary cache stores no new whole model.
+#[test]
+fn replayed_features_kept_for_the_next_run_are_charged() {
+    let mut doc = independent_blocks_for_replay();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let kept = Arc::new(KeptResults::default());
+    model.keep(Some(kept.clone()));
+    doc.set_param("L", "12 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 5));
+    assert_eq!(kept.len(), 6);
+    let mut before = Arc::new(ModelState::default());
+    let mut expected = 0;
+    for result in &model.results {
+        let added = result.state.added_bytes(&before);
+        assert!(added > 0, "each box adds a body, including a replayed box");
+        expected += added;
+        before = result.state.clone();
+    }
+    assert_eq!(kept.bytes(), expected, "replayed bodies count against the ahead-run byte budget");
+    assert_eq!(model.cache.lock().unwrap().len(), 7, "keeping an ahead-run result does not duplicate it in the ordinary cache");
 }
 
 /// A plate, a block away from it, and a rectangle (`y[0]` to `y[1]` across the plate) of a sketch
@@ -14094,6 +14399,76 @@ fn kept_results_are_bounded_by_bytes() {
     assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
     kept.put(2, &e, 1);
     assert_eq!((kept.len(), kept.bytes()), (2, 6));
+}
+
+/// The stores a batch's rebuilds keep their results in (`KeptResults::rebuilt`, one per
+/// `timeline.compute_all`) are charged against the one byte budget of the store they were rebuilt
+/// from: however many rebuilds, what they keep together stays within it. A result kept again is
+/// charged only what it grew by, and a store dropped gives its bytes back.
+#[test]
+fn rebuilt_kept_results_share_one_byte_budget() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(10);
+    let child = parent.rebuilt();
+    assert!(Arc::ptr_eq(&child, &parent.rebuilt()), "one store per rebuild");
+    let grandchild = child.rebuilt();
+    parent.put(1, &e, 4);
+    child.put(2, &e, 4);
+    grandchild.put(3, &e, 4);
+    assert_eq!((grandchild.len(), grandchild.held_bytes()), (0, 8), "past the shared budget, nothing more is kept");
+    grandchild.put(4, &e, 2);
+    assert_eq!((grandchild.len(), parent.held_bytes()), (1, 10), "what still fits is kept");
+    child.put(2, &e, 5);
+    assert_eq!((child.bytes(), child.held_bytes()), (4, 10), "kept again holding more than is left: the earlier one stays");
+    child.put(2, &e, 1);
+    assert_eq!((child.bytes(), child.held_bytes()), (1, 7), "kept again holding less: charged anew");
+    assert_eq!(parent.bytes() + child.bytes() + grandchild.bytes(), parent.held_bytes());
+    drop(parent);
+    assert_eq!(child.held_bytes(), 3, "a store dropped gives back what it held");
+}
+
+/// A rename forgets the kept results that quote the old name, and gives the bytes they held back
+/// to the budget the store shares with the stores rebuilt from it: a rename does not leave the
+/// rest of the batch less room to keep its results in.
+#[test]
+fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
+    use super::CachedEval;
+    let result = |warning: Option<&str>| CachedEval {
+        error: None,
+        error_code: None,
+        warning: warning.map(str::to_string),
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(100);
+    let child = parent.rebuilt();
+    parent.put(1, &result(Some("`Pad` suppressed and not copied")), 30);
+    parent.put(2, &result(None), 20);
+    child.put(3, &result(None), 10);
+    assert_eq!(parent.held_bytes(), 60);
+    parent.forget_renamed(7, "Pad");
+    assert_eq!((parent.len(), parent.bytes()), (1, 20), "the result quoting the old name is forgotten");
+    assert_eq!(child.held_bytes(), 30, "its bytes go back to the shared budget");
+    child.put(4, &result(None), 70);
+    assert_eq!((child.len(), child.held_bytes()), (2, 100), "and a rebuilt store can keep them again");
+    assert_eq!(parent.bytes() + child.bytes(), parent.held_bytes());
 }
 
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
@@ -14564,10 +14939,13 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         kept_separate: None,
         split_off: None,
         cut_split: None,
+        slow_cut: None,
         grown: None,
         tab_slot: None,
+        living_hinge: None,
         mating: None,
         pattern_left_out: None,
+        moved: None,
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
@@ -15334,7 +15712,7 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
         return;
     }
     let mut imported = Document::new("refused round");
-    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = imported.add_feature(kind, Some("Block")).unwrap();
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
@@ -16114,13 +16492,14 @@ fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
     assert!(!together.0[0].3.iter().any(|n| n.contains(":face:")), "{:?}", together.0[0].3);
 }
 
-/// #27889: copies whose rounds sit on one shared face (a round on each hole's rim, all on the
-/// plate's top) are not blended together, and the shortcut finds that before it blends any copy,
-/// so no blend is made twice. It once blended the first copy, then saw the copies meet and left
-/// it to the one-by-one path, which blended that copy again: a chamfer pattern of 96 holes took
-/// 1.7 % longer than before.
+/// #27889, #6478: copies whose rounds sit on one shared face (a round on each hole's rim, all on
+/// the plate's top) are blended together once each copy's blend is seen to stay apart from the
+/// others' (`blends_kept_apart`), and the first copy is not blended twice. #27889 left them to the
+/// one-by-one path, after it once blended the first copy and then saw the copies meet (a chamfer
+/// pattern of 96 holes took 1.7 % longer); since #6478 the pattern's 4 copies are blended in one
+/// call, the reporter's case (a pegboard of hole rims on one plate).
 #[test]
-fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_extra_work() {
+fn copies_of_a_round_on_one_shared_face_are_blended_together_without_extra_work() {
     let mut doc = plate_of_rounded_holes(5);
     let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
     if let FeatureKind::Fillet { edges, radius, .. } = &mut doc.feature_mut(round).unwrap().kind {
@@ -16133,7 +16512,7 @@ fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_
     let mut model = Model::new();
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 0);
+    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 3, "the copies after the first copy, in one call with it");
     assert_eq!(super::FILLET_FIRST_COPIES_REDONE.with(Cell::get), 0);
     // every rim is rounded: the five holes' rims add a face each
     let faces = model.state().bodies[0].body.face_count();
@@ -16145,6 +16524,51 @@ fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_
         m.state().bodies[0].body.face_count()
     };
     assert_eq!(faces, holes_only + 5);
+}
+
+/// #6478: rim rounds of copies on one shared face, blended together, give the body the one-by-one
+/// blends give: the same face count, the same volume within 1e-9 of it, and each copy's round
+/// named by its history, at its own hole. The one-by-one body is the same design with
+/// `blend_copies_together` off, which blends each copy on the body the last one left.
+#[test]
+fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_body() {
+    let made = |together: bool| {
+        let mut doc = plate_of_rounded_holes(5);
+        let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+        if let FeatureKind::Fillet { edges, radius, .. } = &mut doc.feature_mut(round).unwrap().kind {
+            *edges = vec![Position(Vec3::new(13.0, 10.0, 10.0))];
+            *radius = "1".into();
+        }
+        let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+        if let FeatureKind::Pattern { blend_copies_together, .. } = &mut doc.feature_mut(pattern).unwrap().kind {
+            *blend_copies_together = together;
+        }
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let joint = super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get);
+        let b = &m.state().bodies[0];
+        let names = (*crate::naming::face_names(b)).clone();
+        let centres = crate::naming::face_centres(b).unwrap();
+        (b.body.face_count(), b.body.volume_at(1e-3).unwrap(), joint, names, centres, pattern, round)
+    };
+    let (faces_one, volume_one, joint_one, ..) = made(false);
+    let (faces, volume, joint, names, centres, pattern, round) = made(true);
+    assert_eq!(joint_one, 0, "off, each copy is blended on its own");
+    assert_eq!(joint, 3, "on, the 3 copies after the first copy are blended in one call with it");
+    assert_eq!(faces, faces_one, "the same faces");
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "the same volume: {volume} against {volume_one}");
+    assert!(!names.iter().any(|n| n.contains(":face:")), "every round is named by its history: {names:?}");
+    for k in 1..5 {
+        let copy = format!("@F{pattern}.{k}");
+        let at = names.iter().position(|n| n.starts_with(&format!("F{pattern}:blend(")) && n.contains(&copy)).and_then(|i| centres.get(i).copied());
+        let rim = Vec3::new(10.0 + 12.0 * f64::from(k), 10.0, 10.0);
+        assert!(
+            at.is_some_and(|c| (Vec3::new(c.x, c.y, 10.0) - rim).length() < 4.5),
+            "copy {k}'s round (of {round}) at {at:?}, not at its rim: {names:?}"
+        );
+    }
 }
 
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes
@@ -17759,6 +18183,81 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
 }
 
+/// Hovering edge after edge of an imported body asked `whole_edge` of each, and each ask read the
+/// body's exact record again (#7961: 1 to 1.6 s an edge on a ball screw). The pieces now come
+/// from the table [`ModelBody::running_on`] works out once per geometry: the first ask makes it
+/// and later ones read it, with the kernel's own answers. On the old code the asks left the
+/// table unmade.
+#[test]
+fn whole_edges_of_one_body_are_read_from_one_table() {
+    // a slot across a pin's top: the side's seam ends on one rim arc, two pieces of one edge
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let b = ModelBody::new("Pin".into(), slotted.clone(), 0);
+    assert!(!b.running_on_ready());
+    let edges = b.mesh().edges.len();
+    assert!(edges > 0);
+    let first = b.whole_edge(0);
+    assert!(b.running_on_ready(), "the first ask makes the table");
+    let table = b.running_on();
+    let mut gathered = 0;
+    for e in 0..edges + 2 {
+        let got = if e == 0 { first.clone() } else { b.whole_edge(e) };
+        assert_eq!(got, kernel::whole_edge(&slotted, e), "edge {e}");
+        gathered += usize::from(got.len() == 2);
+    }
+    assert_eq!(gathered, 2, "the slotted rim arc's two pieces each gather both");
+    assert!(Arc::ptr_eq(&table, &b.running_on()), "every ask read the one table");
+}
+
+/// A `ModelBody` whose `body` is replaced after its edge table was kept (a configuration clone
+/// does this) answers from the new body, not from the old table: hovering the slotted pin's
+/// rim after it became a plain pin gathers no pieces, and the old table stays as it was.
+#[test]
+fn whole_edges_after_a_body_replacement_follow_the_new_body() {
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut b = ModelBody::new("Pin".into(), slotted.clone(), 0);
+    let edges = b.mesh().edges.len();
+    let _ = b.whole_edge(0);
+    let table = b.running_on();
+    let old: Vec<_> = (0..edges).map(|e| table.whole_edge(e)).collect();
+    assert!(old.iter().any(|g| g.len() == 2), "the slotted body has an edge in two pieces");
+    b.body = pin.clone();
+    assert!(!b.running_on_ready(), "the kept table is for the old body");
+    for e in 0..edges + 2 {
+        assert_eq!(b.whole_edge(e), kernel::whole_edge(&pin, e), "edge {e} follows the new body");
+    }
+    let still: Vec<_> = (0..edges).map(|e| table.whole_edge(e)).collect();
+    assert_eq!(still, old, "the old table is left as it was");
+}
+
+/// #30729 review: after a `ModelBody`'s `body` is replaced, the table worked out for the new body
+/// is kept in the old one's place, so asking again reuses it: before, every `running_on()` on
+/// the replaced body worked a new table out and dropped it. The table is the new body's, and
+/// the old table, held elsewhere, is untouched.
+#[test]
+fn a_replaced_body_keeps_its_own_edge_table() {
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut b = ModelBody::new("Pin".into(), pin.clone(), 0);
+    let old = b.running_on();
+    b.body = slotted.clone();
+    let edges = b.mesh().edges.len();
+    let first = b.running_on();
+    assert!(b.running_on_ready(), "the replaced body's table is kept");
+    assert!(Arc::ptr_eq(&first, &b.running_on()), "asked again, the one table");
+    assert!(!Arc::ptr_eq(&first, &old), "a table of its own");
+    for e in 0..edges + 2 {
+        assert_eq!(first.whole_edge(e), kernel::whole_edge(&slotted, e), "edge {e} is the new body's");
+    }
+    assert!((0..edges).any(|e| first.whole_edge(e).len() == 2), "the slotted body has an edge in two pieces");
+    assert!(first.complete() && old.complete(), "a solidcore body's table reads everything");
+}
+
 /// A 20 mm flange at 90 degrees on the free edge of a sheet at `p`.
 fn sheet_flange(p: Vec3) -> FeatureKind {
     FeatureKind::SheetFlange {
@@ -17780,6 +18279,8 @@ fn sheet_flange(p: Vec3) -> FeatureKind {
         end_setback: None,
         start_extension: None,
         end_extension: None,
+        k_factor: None,
+        bend_allowance: None,
     }
 }
 
@@ -18161,4 +18662,61 @@ fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
     assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
     let solved = joints::solve(&lost, &model.state());
     assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
+}
+
+#[test]
+fn cam_profile_uses_retained_curves() {
+    use crate::joints::cam::CamProfile;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("cam");
+    let comp = doc.add_component(Some("Cam"), 0).unwrap();
+    // A 10 by 10 by 10 box has four retained edges in its top loop.
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "10".into(),
+        width: "10".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let st = model.state();
+    let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    // The joint that turns the cam, and the profile picked on the cam's body.
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let joint = Joint {
+        id: 1,
+        name: "Cam".into(),
+        kind: JointKind::Revolute,
+        a: origin(0),
+        b: origin(occurrence),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+    };
+    let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
+    let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
+    // Intersecting z = 10 with [0, 10]^3 gives precisely these four vertices.
+    // Subdividing the reference mesh's straight edges would add intermediate
+    // points to the old mesh-derived loop, changing this exact list and its length.
+    assert_eq!(placed, occurrence);
+    let mut points = points;
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }

@@ -638,30 +638,18 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 }
 
 /// Delete faces (indices in the body's face order, as in its mesh's `tri_face`) and heal the
-/// gap by extending the neighbours. The result's history is over `[body]`.
+/// gap by extending the neighbours. The result's history is over `[body]`. The lines the body's
+/// faces were split along on purpose stay on the result, so the pieces of another split face
+/// stay apart through a further Delete Face (a pattern's next copy), as a shell's do.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
-    heal_selection(body, faces).map_err(|e| match &e {
+    heal_selection(body, faces).map(|healed| healed.inherit_split_lines(&[body])).map_err(|e| match &e {
         KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(e),
         _ => e,
     })
 }
 
-/// Why [`delete_faces_grown`] deleted faces beyond the pick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Growth {
-    /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
-    Enclosed,
-    /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
-    /// a notch.
-    Emptied,
-    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
-    Stranded,
-    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
-    /// short of a side or its top.
-    Lump,
-}
+pub use solidcraft_kernel_api::op_values::Growth;
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
 /// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
@@ -876,6 +864,16 @@ fn stranded_faces(rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
 }
 
 fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
+    heal_selection_joining(body, faces, &crate::body::planar_regularize::merge_edges)
+}
+
+/// The join of a body's faces across some of its record edges, as
+/// [`crate::body::planar_regularize::merge_edges`] makes it.
+type Join<'a> = &'a dyn Fn(&Body, &[usize]) -> Result<Option<(Body, History)>>;
+
+/// [`heal_selection`] with the join [`rejoin_split_pieces`] asks for given (`join`), so a test
+/// can refuse it.
+fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Result<Body> {
     body.require_brep("Delete Face")?;
     let rec = crate::native::brep_record(body)?;
     let n = rec.faces.len();
@@ -890,6 +888,9 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         return Err(fail("that would delete every face"));
     }
     let size = body.size().max(1e-9);
+    if let Some(joined) = guard("delete face", || rejoin_split_pieces(body, &rec, &del, size, join))? {
+        return Ok(joined);
+    }
     // Classified before any healing: a curved neighbour the healer cannot take goes to fillet
     // removal. A record the healer cannot assemble takes none, so its error stands only when
     // every neighbour is planar.
@@ -926,6 +927,65 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
         outcome => outcome?,
     }
+}
+
+/// Deleted faces that are pieces of split planar faces, each joined (through other deleted pieces
+/// on its plane) to a piece that stays: the piece that stays, extended, covers them exactly, so
+/// the heal is the join of the pieces across the edges between them, and nothing else of the
+/// body moves (#32212). The corner solve does not see that: it closes the gap at the corner of
+/// the neighbours' planes, which takes the end of a split line on the next face along with it
+/// (a block's +X and +Y sides split at half height, the upper +X piece deleted: the +Y split
+/// line's end went from mid height to the top corner, its pieces 300 and 100 mm² for 200 and
+/// 200). `None` where some deleted face is not such a piece, or the join (`join`) does not take
+/// the edges or fails (its check refuses the result, it cannot number the body's edges): the heal
+/// goes on as it did, so no delete the corner solve closed is refused for it. A stop is passed
+/// on. The result's history is over `[body]`: the joined face comes from the pieces it is made of.
+fn rejoin_split_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64, join: Join<'_>) -> Result<Option<Body>> {
+    let n = rec.faces.len();
+    let tol = (size * 1e-7).max(1e-9) * 100.0;
+    let plane = |f: usize| surf_of(rec, f).filter(|s| matches!(s, Surf::Plane { .. }));
+    let mut uses: HashMap<u32, Vec<usize>> = HashMap::new();
+    for f in 0..n {
+        for e in crate::offset::face_edges(rec, f) {
+            uses.entry(e).or_default().push(f);
+        }
+    }
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut seams: Vec<usize> = Vec::new();
+    for (e, fs) in &uses {
+        let [a, b] = fs[..] else { continue };
+        if a == b || !(del.contains(&a) || del.contains(&b)) {
+            continue;
+        }
+        let (Some(pa), Some(pb)) = (plane(a), plane(b)) else { continue };
+        if !pa.same(&pb, tol) {
+            continue;
+        }
+        let (ra, rb) = (crate::heal::find(&mut group, a), crate::heal::find(&mut group, b));
+        if let Some(slot) = group.get_mut(ra) {
+            *slot = rb;
+        }
+        seams.push(*e as usize);
+    }
+    let staying: BTreeSet<usize> = (0..n).filter(|f| !del.contains(f)).map(|f| crate::heal::find(&mut group, f)).collect();
+    if seams.is_empty() || !del.iter().all(|f| staying.contains(&crate::heal::find(&mut group, *f))) {
+        return Ok(None);
+    }
+    seams.sort_unstable();
+    let (joined, history) = match join(body, &seams) {
+        Ok(Some(joined)) => joined,
+        Ok(None) => return Ok(None),
+        Err(e) if stopped() => return Err(e),
+        Err(e) => {
+            log::debug!("delete_faces: joining the split pieces failed, healing by the corner solve: {e}");
+            return Ok(None);
+        }
+    };
+    // Every deleted piece is gone: a join that left one standing is not this heal.
+    if joined.face_count() + del.len() != n {
+        return Ok(None);
+    }
+    Ok(Some(joined.with_split_lines(body.split_lines().cloned()).with_checked_history(Some(history), &crate::record::counts(&[body]))))
 }
 
 /// The planar heal moves the neighbours' corners and stretches their edges by the gap alone, not
@@ -1194,6 +1254,7 @@ fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Re
 /// selections were all refused before), or that is what it would do, so the planar refusal
 /// stands; a stop is passed on.
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
+    let del = &with_faces_left_without_area(body, del)?;
     let neighbours: BTreeSet<usize> =
         rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
     // solidcore tries shorter distances and caps a round that runs on past its end itself
@@ -1217,6 +1278,30 @@ fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Resu
         })
         .collect();
     Ok((0..rec.faces.len()).all(|f| del.contains(&f) || kept.contains(&f)).then_some(healed))
+}
+
+/// `del` with the faces its removal leaves with no area: a band beside a picked chamfer that
+/// the chamfer's other neighbour, run on, covers (the side of a groove round a plug joined back
+/// into a notch, [`solidcore_ops::trim::faces_left_without_area`]). No neighbour extended into
+/// the gap can close over such a band, so it goes with the pick, as a round's end cap left with
+/// no area goes with the round ([`delete_fillet_chain`]). Where solidcore cannot tell, `del`
+/// as it is.
+fn with_faces_left_without_area(body: &Body, del: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
+    let Some(form) = body.ops_body() else { return Ok(del.clone()) };
+    let picks: Vec<usize> = del.iter().copied().collect();
+    let find = || solidcore_ops::trim::faces_left_without_area(&form.0, &form.1, &picks);
+    let found = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, find),
+        None => find(),
+    };
+    match found {
+        Ok(bands) => Ok(del.iter().copied().chain(bands).collect()),
+        Err(e) if stopped() => Err(KernelError::Failed(format!("Delete Face: {e}"))),
+        Err(e) => {
+            log::debug!("delete_faces: finding the faces the pick leaves with no area failed: {e}");
+            Ok(del.clone())
+        }
+    }
 }
 
 /// Does a loop of a face of `rec` run along one edge both ways (a slit into the face, not a
@@ -2381,6 +2466,56 @@ mod tests {
             .collect()
     }
 
+    /// #32212: a 40 × 40 × 10 block with its +X and +Y sides split at half height, the upper +X
+    /// piece deleted. The join of the two +X pieces heals it: one face fewer, the +Y pieces still
+    /// 200 mm² each. Where the join fails (SMLib's check refusing its result) or joins nothing,
+    /// the delete still heals, by the corner solve as before the join was tried: the same block,
+    /// one face fewer.
+    #[test]
+    fn a_split_piece_is_rejoined_and_a_refused_join_still_heals() {
+        use solidcraft_geom::Vec3Geom;
+        let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let side = |b: &crate::Body, at: Vec3, lo: f64, hi: f64| {
+            faces_where(b, |p| (p - at).dot(at).abs() < 1e-9 * 400.0 && p.z > lo - 1e-9 && p.z < hi + 1e-9)
+        };
+        let (px, py) = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0));
+        let sides: Vec<usize> = [px, py].iter().flat_map(|at| side(&block, *at, 0.0, 10.0)).collect();
+        assert_eq!(sides.len(), 2);
+        let plane = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&block, &sides, &crate::SplitTool::Plane(plane)).unwrap();
+        assert_eq!(split.face_count(), 8);
+        let [upper] = side(&split, px, 5.0, 10.0)[..] else { panic!("the upper +X piece") };
+        let area = |b: &crate::Body, f: usize| {
+            let m = b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap();
+            m.triangles
+                .iter()
+                .zip(&m.tri_face)
+                .filter(|(_, x)| **x as usize == f)
+                .map(|(t, _)| m.tri(t).unwrap())
+                .map(|[a, b, c]| (b - a).cross(c - a).dist(Vec3::ZERO) / 2.0)
+                .sum::<f64>()
+        };
+        let y_pieces = |b: &crate::Body| {
+            let mut areas: Vec<f64> = [(0.0, 5.0), (5.0, 10.0)].iter().flat_map(|(lo, hi)| side(b, py, *lo, *hi)).map(|f| area(b, f)).collect();
+            areas.sort_by(f64::total_cmp);
+            areas
+        };
+
+        let joined = delete_faces(&split, &[upper]).unwrap();
+        assert_eq!(joined.face_count(), 7);
+        assert!((volume(&joined) - 16000.0).abs() < 1e-6);
+        let pieces = y_pieces(&joined);
+        assert!(pieces.len() == 2 && pieces.iter().all(|a| (a - 200.0).abs() < 1e-6), "{pieces:?}");
+
+        let refused: super::Join<'_> = &|_, _| Err(crate::KernelError::Failed("SMLib's check refuses the result: a test".into()));
+        let nothing: super::Join<'_> = &|_, _| Ok(None);
+        for join in [refused, nothing] {
+            let healed = super::heal_selection_joining(&split, &[upper], join).unwrap();
+            assert_eq!(healed.face_count(), 7);
+            assert!((volume(&healed) - 16000.0).abs() < 1e-6);
+        }
+    }
+
     /// A vertex loop on a plate face must survive healing its through hole.
     #[test]
     fn delete_face_keeps_a_vertex_loop_when_healing_a_through_hole() {
@@ -3344,6 +3479,56 @@ mod tests {
         assert_eq!(back.face_count(), holed.face_count());
         assert_eq!(back.unmeshed_faces(), 0);
         assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
+    }
+
+    /// A hole's chamfer left as a groove round a plug joined back into the hole: deleting its cone
+    /// fills the groove, giving back the plain block.
+    #[test]
+    fn deleting_a_chamfer_groove_round_a_plug_fills_it() {
+        let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let plain = block.volume_at(1e-3).unwrap();
+        let pin = cylinder(Vec3::ZERO, Vec3::Z, 3.0, 11.0).unwrap();
+        let holed = boolean(&block, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(0.0, -3.0, 10.0)], 1.0).unwrap();
+        let plug = cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        let plugged = boolean(&chamfered, &plug, BoolOp::Union).unwrap().unwrap();
+        let record = crate::brep_record(&plugged).unwrap();
+        let cone: Vec<usize> =
+            (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cone { .. }))).collect();
+        assert_eq!(cone.len(), 1, "{cone:?}");
+        let back = delete_faces(&plugged, &cone).unwrap();
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
+        assert_eq!(back.unmeshed_faces(), 0);
+    }
+
+    /// Three open notches 7 mm apart through a block's side, their top arcs chamfered so the
+    /// chamfers meet in ridges, the middle notch filled by a plug: deleting the middle chamfer
+    /// fills its groove and runs the next chamfers on to the side, as if it had never been made.
+    /// Both ways of joining the plug (the plug the target, or the block) heal.
+    #[test]
+    fn deleting_a_notch_chamfer_groove_between_chamfers_round_a_plug_fills_it() {
+        let notched = |chamfered: &[f64]| {
+            let mut body = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 0.0, 10.0)).unwrap();
+            for x in [-7.0, 0.0, 7.0] {
+                let pocket = cylinder(Vec3::new(x, 0.5, 0.0), Vec3::Z, 3.0, 11.0).unwrap();
+                body = boolean(&body, &pocket, BoolOp::Cut).unwrap().unwrap();
+            }
+            let edges: Vec<Vec3> = chamfered.iter().map(|&x| Vec3::new(x, -2.5, 10.0)).collect();
+            chamfer(&body, &edges, 1.0).unwrap()
+        };
+        let disc = cylinder(Vec3::new(0.0, 0.5, 0.0), Vec3::Z, 3.0, 10.0).unwrap();
+        let half = box_solid(Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 10.0)).unwrap();
+        let plug = boolean(&disc, &half, BoolOp::Intersect).unwrap().unwrap();
+        let want = boolean(&plug, &notched(&[-7.0, 7.0]), BoolOp::Union).unwrap().unwrap().volume_at(1e-3).unwrap();
+        let block = notched(&[-7.0, 0.0, 7.0]);
+        for plugged in [boolean(&plug, &block, BoolOp::Union).unwrap().unwrap(), boolean(&block, &plug, BoolOp::Union).unwrap().unwrap()] {
+            let cone = plugged.nearest_face(Vec3::new(0.0, -3.0, 9.5)).unwrap().1;
+            let back = delete_faces(&plugged, &[cone]).unwrap();
+            let v = back.volume_at(1e-3).unwrap();
+            assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+            assert_eq!(back.unmeshed_faces(), 0);
+        }
     }
 
     fn cylinder_faces(body: &crate::Body) -> Vec<usize> {
@@ -4715,6 +4900,48 @@ mod tests {
             let grown = delete_faces_grown(body, &[face]).unwrap();
             assert!(grown.added.is_empty(), "{name}");
             assert_eq!(grown.body.face_count(), plain.face_count(), "{name}");
+        }
+    }
+
+    /// The lines a box's sides were split along (at z = 5) stay through deleting the +X side's
+    /// upper piece, healed or left open, and through an offset or draft of it: a second Delete
+    /// Face of the +Y side's upper piece, as a pattern's next copy makes it, takes that piece
+    /// alone, not the +Y side's lower piece with it. Before, the result had no split lines, so
+    /// the two pieces of the +Y side, on one plane, were taken together.
+    #[test]
+    fn split_lines_stay_through_delete_offset_and_draft() {
+        let b = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let mut sides = Vec::new();
+        for on in [
+            |p: Vec3| (p.x - 20.0).abs() < 1e-6,
+            |p: Vec3| (p.x + 20.0).abs() < 1e-6,
+            |p: Vec3| (p.y - 20.0).abs() < 1e-6,
+            |p: Vec3| (p.y + 20.0).abs() < 1e-6,
+        ] {
+            sides.extend(faces_where(&b, on));
+        }
+        let plane = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&b, &sides, &crate::SplitTool::Plane(plane)).unwrap();
+        assert_eq!(split.split_lines().map(|l| l.len()), Some(4), "a line round each side");
+        let upper_x = faces_where(&split, |p| (p.x - 20.0).abs() < 1e-6 && p.z > 5.0 - 1e-6);
+        let at = [Vec3::new(20.0, 0.0, 7.5)];
+        let neutral = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..solidcore_record::Plane::XY };
+        let results = [
+            ("left open", crate::remove_faces(&split, &upper_x).unwrap()),
+            ("healed", delete_faces(&split, &upper_x).unwrap()),
+            ("offset", crate::offset_faces(&split, &at, 1.0).unwrap()),
+            ("drafted", crate::draft(&split, &at, &neutral, Vec3::Z, 0.1).unwrap()),
+        ];
+        for (what, after) in results {
+            assert_eq!(after.split_lines(), split.split_lines(), "{what}");
+            if what == "healed" {
+                // The heal moves the corner at (20, 20, 5) up to the top, so the +Y side's pieces
+                // meet on a slanted edge off the split line; that is the heal's own matter.
+                continue;
+            }
+            let upper_y = faces_where(&after, |p| (p.y - 20.0).abs() < 1e-6 && p.z > 5.0 - 1e-6);
+            assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
+            assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
     }
 }
