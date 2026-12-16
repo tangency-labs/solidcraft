@@ -1995,6 +1995,26 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// Write each selected body (all when `bodies` is empty) as its own STEP product under one
+/// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
+/// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let mut products = vec![ExportProduct {
+        name: name.to_string(),
+        bodies: Vec::new(),
+        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+    }];
+    products.extend(bodies.into_iter().map(|b| ExportProduct {
+        name: b.name.clone(),
+        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        children: Vec::new(),
+    }));
+    let header = step_header(format!("{name}.step"), meta);
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+}
+
 /// Names for flat STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
@@ -2872,14 +2892,17 @@ pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 /// that data is kept only in a container, as its own parts, never as text. Saving such a design as
 /// JSON is refused, naming what it holds, rather than leaving the data out.
 pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
-    let binary = doc.binary_data();
-    if !binary.is_empty() {
-        return Err(IoError::Invalid(format!(
-            "this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design",
-            binary.join(" and ")
-        )));
+    if let Some(why) = json_refusal(doc) {
+        return Err(IoError::Invalid(why));
     }
     design::reopens(doc.to_json_checked()?.into_bytes())
+}
+
+/// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
+/// the design, so a window can refuse before it starts a save.
+pub fn json_refusal(doc: &Document) -> Option<String> {
+    let binary = doc.binary_data();
+    (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
