@@ -3665,6 +3665,23 @@ pub fn tube_regularity(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
+    // a circle between two surfaces turned about its axis: `max u . k` is one value all along
+    // it, enclosed at points of the edge (`circle_tube_bounds`); the tube is regular where
+    // `(d + tol) max u . k < 1`, kept a tolerance clear of the pinch, and folds where
+    // `d max u . k >= 1`, both decided in rounded interval arithmetic
+    if let Some(pair) = pair.as_ref() {
+        if let Some((lo, hi)) = circle_tube_bounds(k, b, pair, &cn, sigma, &ivl)? {
+            let tol = Ivl::from(b.tolerance());
+            if ((Ivl::from(d) + tol) * Ivl::from(hi)).hi < 1.0 {
+                return Ok(TubeRegularity::Regular);
+            }
+            if (Ivl::from(d) * Ivl::from(lo)).lo >= 1.0 {
+                return Ok(TubeRegularity::Folds {
+                    largest: largest_clear(hi, b.tolerance()),
+                });
+            }
+        }
+    }
     let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
@@ -3690,6 +3707,105 @@ pub fn tube_regularity(
         }
     }
     Ok(TubeRegularity::Folds { largest })
+}
+
+/// The axis of the surface of `f` where it is turned about a line (a plane square to it, a
+/// cylinder, a cone, a sphere, a torus or any surface of revolution): a point of it and its unit direction. A plane gives
+/// its normal through its origin (any parallel line is an axis of it); `None` for any other surface.
+fn revolution_axis(b: &Brep, f: crate::topology::FaceId) -> Result<Option<(Vec3, Vec3, bool)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let (o, a, plane) = match surface.kind() {
+        SurfaceKind::Plane(p) => (p.position().origin(), p.evaluate_normal(), true),
+        SurfaceKind::Cone(c) => (c.rev.position.origin(), c.rev.position.z_axis(), false),
+        SurfaceKind::Torus(t) => (t.base.position.origin(), t.base.position.z_axis(), false),
+        SurfaceKind::Sphere(s) => (s.base.position.origin(), s.base.position.z_axis(), false),
+        SurfaceKind::SurfOfRevolution(r) => (r.position.origin(), r.position.z_axis(), false),
+        _ => return Ok(None),
+    };
+    let len = a.length();
+    if !(len.is_finite() && len > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((o, a * (1.0 / len), plane)))
+}
+
+/// Not upstream (#13685's closed form): where the edge of `pair` is an arc of a circle on two
+/// surfaces turned about the circle's axis (a plane square to it, a coaxial cylinder, cone,
+/// sphere, torus or other surface of revolution; not two planes), the enclosure `(lo, hi)` of
+/// `max over the arc of u . k`, which is then one value all along the edge; `None` otherwise.
+/// Every point of such an edge is every other turned about the axis, the face normals and the
+/// curvature vector with it, so the value is the same everywhere: `cos(theta) / rho`, `rho` the
+/// edge's distance from the axis and `theta` the least angle between the arc and the direction
+/// to the axis (#13685: the tube folds past `rho / max cos(theta)`). It is enclosed at the
+/// edge's ends, quarters and middle by [`tube_bounds`] over each single point, and the
+/// enclosures are joined (the lowest lower end, the highest upper end), so a decision from it
+/// holds at every one of them. The certificate's bound over pieces of the edge's NURBS form
+/// is wider by the pieces' width (2.818 proved of 3 on a radius-3 rim).
+fn circle_tube_bounds(
+    k: &Kernel,
+    b: &Brep,
+    pair: &Pair,
+    cn: &NurbsCurve,
+    sigma: Ivl,
+    ivl: &crate::geom::extent1d::Extent1d,
+) -> Result<Option<(f64, f64)>> {
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(None);
+    }
+    let (Some(fa), Some(fc)) = (eu1::face(b, pair.a.eu)?, eu1::face(b, pair.c.eu)?) else {
+        return Ok(None);
+    };
+    let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
+        return Ok(None);
+    };
+    // the axis: of the surface that is not a plane (two planes make a line, not a circle)
+    let ((o, a, _), other) = match (sa.2, sc.2) {
+        (true, true) => return Ok(None),
+        (true, false) => (sc, sa),
+        _ => (sa, sc),
+    };
+    let tol = b.tolerance().max(1e-12);
+    let parallel = a.cross(other.1).length() <= 1e-12;
+    let off = other.0 - o;
+    let on_axis = (off - a * off.dot(a)).length() <= tol;
+    // a plane's normal only needs to be along the axis; another surface's axis is the same line
+    if !parallel || (!other.2 && !on_axis) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for j in 0..=4u32 {
+        let s = ivl.evaluate(f64::from(j) / 4.0);
+        let Some((l, h)) = tube_bounds(cn, Some(pair), sigma, Ivl::from(s), Some(0.0)) else {
+            return Ok(None);
+        };
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    // (a lower end of minus infinity: the normals not read, no fold proved)
+    Ok(hi.is_finite().then_some((lo, hi)))
+}
+
+/// The largest radius `r` proved to keep a tube a tolerance `tol` clear of its fold where
+/// `max u . k <= hi`: `(r + tol) hi < 1` in rounded interval arithmetic; `None` for none.
+fn largest_clear(hi: f64, tol: f64) -> Option<f64> {
+    if !(hi.is_finite() && hi > 0.0) {
+        return None;
+    }
+    let mut r = (Ivl::from(1.0) / Ivl::from(hi)).lo - tol;
+    for _ in 0..64 {
+        if r.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        if ((Ivl::from(r) + Ivl::from(tol)) * Ivl::from(hi)).hi < 1.0 {
+            return Some(r);
+        }
+        // a few units in the last place down
+        r -= r * 4.0 * f64::EPSILON;
+    }
+    None
 }
 
 /// Edge `e`'s curve as NURBS data (a line, a conic or a B-spline curve); `None` for a curve with

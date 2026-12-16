@@ -86,6 +86,8 @@ fn load(source: &Source) -> Result<Session, String> {
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
+            let copy = if without_model_cache() { without_cache(path)? } else { None };
+            let path = copy.as_deref().unwrap_or(path);
             s.execute("doc.open", &json!({"path": path.to_string_lossy()})).map_err(|e| e.to_string())?;
             return Ok(s);
         }
@@ -116,6 +118,52 @@ fn load(source: &Source) -> Result<Session, String> {
         let _ = s.execute("sketch.finish", &json!({}));
     }
     Ok(s)
+}
+
+/// Whether design files are opened without their model cache: when comparing with another
+/// kernel (`NAMING_CORPUS_KERNEL`, and its run on the kernel, which this test starts with
+/// `NAMING_CORPUS_WITHOUT_MODEL_CACHE`). A file's cache is taken only by the kernel route that
+/// wrote it (#31679, `native_cache` standing): opened on solidcore, a cache an older build wrote
+/// on solidcore stands and the open keeps the bodies it saved where the rebuild differs (appended
+/// "Saved Model" features), while on another kernel the same file is built from its history. Both
+/// sides build from history instead, so the comparison is of the kernels' builds.
+fn without_model_cache() -> bool {
+    std::env::var_os("NAMING_CORPUS_KERNEL").is_some_and(|k| !k.is_empty()) || std::env::var_os("NAMING_CORPUS_WITHOUT_MODEL_CACHE").is_some()
+}
+
+/// Where this run keeps the design files it copies without their model cache.
+fn copies_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("naming-corpus-without-cache-{}", std::process::id()))
+}
+
+/// A copy of the design container at `path` without its model cache (its `cache/` parts), under
+/// [`copies_dir`] with the same file name, or `None` when it has no cache (also a design file
+/// that holds JSON, not a container).
+fn without_cache(path: &Path) -> Result<Option<PathBuf>, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !solidcraft_engine::io::is_design_container(&bytes) {
+        return Ok(None);
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !archive.file_names().any(|name| name.is_ok_and(|name| name.starts_with("cache/"))) {
+        return Ok(None);
+    }
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let part = archive.by_index_raw(i).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cache = part.name().map_err(|e| format!("{}: {e}", path.display()))?.starts_with("cache/");
+        if !cache {
+            out.raw_copy_file(part).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    let copy = out.finish().map_err(|e| format!("{}: {e}", path.display()))?.into_inner();
+    // A folder for each copy: the file keeps its name, and two builds of one design never share a file.
+    let dir = copies_dir().join(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let to = dir.join(path.file_name().unwrap_or_default());
+    std::fs::write(&to, copy).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(Some(to))
 }
 
 /// What decides a name beyond its text: `[geometric]` when it was worked out from geometry, not
@@ -460,6 +508,43 @@ fn kernels_compare_places_to_the_meshs_rounding() {
     assert_eq!(compare(&lines("F7:blend", a), &refs).0, Compared::VerifiedDiffer);
 }
 
+/// fixtures/t4812-spline-cut-sliver-rim-round, built five times side by side in one process,
+/// places every face and edge alike to the bit: each face's area and centre, each edge's length
+/// and middle. Its feature checks run beside its evaluation and share one memo of the
+/// neighbourhoods they found clean (solidcore's check memo). A check that skipped a
+/// neighbourhood another check had found clean before writing to it left its body without the
+/// tolerances that check's trims had raised, so the fillets after the cut came out with other
+/// last bits from one build to the next.
+#[test]
+fn t4812_builds_side_by_side_place_alike_to_the_bit() {
+    let name = "fixtures/t4812-spline-cut-sliver-rim-round";
+    let (_, source) = designs().into_iter().find(|(n, _)| n == name).expect("t4812 is in the corpus");
+    let places = || -> Vec<(String, [u64; 4])> {
+        let s = load(&source).unwrap_or_else(|e| panic!("{name} does not load: {e}"));
+        build(&s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
+    };
+    let builds: Vec<Vec<(String, [u64; 4])>> = std::thread::scope(|scope| {
+        let builds: Vec<_> =
+            (0..5).map(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, places).expect("a thread for a build")).collect();
+        builds.into_iter().map(|b| b.join().expect("a build of t4812")).collect()
+    });
+    assert!(!builds[0].is_empty(), "{name} places no face or edge");
+    for (i, b) in builds.iter().enumerate().skip(1) {
+        let apart: Vec<String> = builds[0]
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x != y)
+            .take(8)
+            .map(|((n, x), (_, y))| format!("{n}: {:?} then {:?}", x.map(f64::from_bits), y.map(f64::from_bits)))
+            .collect();
+        assert!(
+            b.len() == builds[0].len() && apart.is_empty(),
+            "build {i} of {name} placed its faces and edges otherwise than the first:\n{}",
+            apart.join("\n")
+        );
+    }
+}
+
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
 /// run of this test in a child process, so nothing a build caches crosses between the kernels),
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
@@ -523,7 +608,9 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
         .env_remove("NAMING_CORPUS_KERNEL_REPORT")
         .env_remove("NAMING_CORPUS_KERNEL_STRICT")
         .env_remove("NAMING_CORPUS_KERNEL_ROUTE")
-        .env("NAMING_CORPUS_DUMP", &other_dump);
+        .env("NAMING_CORPUS_DUMP", &other_dump)
+        // Its designs open without their model cache, as they do here ([`without_model_cache`]).
+        .env("NAMING_CORPUS_WITHOUT_MODEL_CACHE", "1");
     // With a route, solidcore makes every body the route does not send to the kernel, and the
     // kernel takes only the operations the route names (importing their operands).
     match route {
@@ -741,6 +828,7 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
             });
         }
     });
+    let _ = std::fs::remove_dir_all(copies_dir());
     let mut builds = builds.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut results: Vec<(String, Result<(Build, Build), String>)> = designs
         .iter()

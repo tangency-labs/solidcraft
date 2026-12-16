@@ -468,6 +468,9 @@ fn same(a: Point3, b: Point3, tol: f64) -> bool {
 /// `edge_mid`, the middle of the filleted edge. A kept new piece becomes the geometry's face
 /// in `faces`. Refused (`NoRoom`, in `note`) for an end face that is not planar and not
 /// `continued`, and for a rib that does not split a face in two or part it from its middle.
+/// With `several` (not the fork's, #24779: a concave chamfer the concave overflow trim
+/// builds), a continued surface that cuts a face in more than two keeps the one piece holding
+/// the fillet's middle.
 /// The section is fitted to `fit_tol` and merged at `tol` (the fork uses `tol` for both;
 /// the crease trim fits it tighter, #17673).
 ///
@@ -482,6 +485,7 @@ pub fn cut_fillet_at_open_end(
     faces: &mut [Option<FaceId>],
     end_surface: &Surface,
     continued: bool,
+    several: bool,
     vertex_point: Point3,
     edge_mid: Point3,
     tol: f64,
@@ -629,10 +633,53 @@ pub fn cut_fillet_at_open_end(
                 Some(cut_surface.clone()),
             )
         })?;
-        let [new_face] = new_faces[..] else {
-            if new_faces.is_empty() {
-                continue; // the section only touches it
+        if new_faces.is_empty() {
+            continue; // the section only touches it
+        }
+        // Not the fork's (#24779): a continued end surface whose section touches the fillet
+        // face's far side as it crosses (a concave chamfer whose far rail is tangent to the
+        // end face's cylinder at one point) cuts the face in more than two: the piece holding
+        // the fillet's middle is kept as below, every other lies beyond the end.
+        if several && new_faces.len() > 1 && cut.is_none() {
+            let mut pieces = vec![f];
+            pieces.extend(new_faces.iter().copied());
+            let mut kept = None;
+            for &piece in &pieces {
+                if holds_point(k, region, piece, keep)? {
+                    if kept.is_some() {
+                        kept = None;
+                        break;
+                    }
+                    kept = Some(piece);
+                }
             }
+            let Some(kept) = kept else {
+                return refuse(
+                    note,
+                    NoRoomReason::CliffEndNotCut,
+                    "Fillet Error: the end face's plane does not part a fillet that overflows its end from its middle",
+                );
+            };
+            *slot = Some(kept);
+            for piece in pieces.into_iter().filter(|&p| p != kept) {
+                with_kernel_callbacks(k, region, |k, b, env| {
+                    let mut marks = Marks::default();
+                    delete_face(
+                        k,
+                        b,
+                        env,
+                        &mut marks,
+                        piece,
+                        DeleteFaceOptions {
+                            delete_edges_vertices: true,
+                            ..DeleteFaceOptions::default()
+                        },
+                    )
+                })?;
+            }
+            continue;
+        }
+        let [new_face] = new_faces[..] else {
             return refuse(
                 note,
                 NoRoomReason::CliffEndNotCut,
@@ -686,6 +733,27 @@ pub fn cut_fillet_at_open_end(
         })?;
     }
     Ok(())
+}
+
+/// Whether `point` lies on the face `piece` of `region` (in it or on its boundary, within the
+/// face's tolerance), as [`cut_fillet_at_open_end`] tells the piece holding the fillet's middle.
+///
+/// # Errors
+/// Those of the face's tolerance and the classification.
+fn holds_point(k: &mut Kernel, region: &mut Brep, piece: FaceId, point: Point3) -> Result<bool> {
+    let zone = face::p2::tolerance(region, piece)?;
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        region,
+        piece,
+        point,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(class.point_class() != PointClassType::Unknown)
 }
 
 /// The curves where the end's plane or surface sections a fillet face, for
