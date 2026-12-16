@@ -123,6 +123,9 @@ pub(super) struct Shape {
     bbox_max: [f64; 3],
 }
 
+/// No motion: [`solidcraft_doc::kernel::Body::is_moved_from`] by it reads two records as the same.
+const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
 pub(super) fn shape(body: &ModelBody) -> Result<Shape> {
     let m = solidcraft_kernel::measure(&body.body)?;
     Ok(Shape {
@@ -438,17 +441,27 @@ fn trial(
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
     // Only this body's names are looked for: the other bodies' names are read, never copied.
-    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    // And only those the design's text holds: `moved` rewrites the strings of the features as
+    // they are written out, and an attachment is found by its name or its unsplit stem (a prefix
+    // of it), so a name the text does not hold renames nothing. The other bodies' names, slow to
+    // work out on a large design (a third of a second at 743 bodies, #33250), are then read only
+    // when one is held. A name with a character JSON writes escaped is taken as held.
+    let text = serde_json::to_string(&*s.doc).ok();
+    let held = |n: &str| text.as_deref().is_none_or(|t| n.chars().any(|c| c == '"' || c == '\\' || c.is_control()) || t.contains(n));
+    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty() && held(n)).collect();
     let state_now = s.model.state();
     let mut other_names: BTreeSet<&str> = BTreeSet::new();
-    let other_faces: Vec<_> =
-        state_now.bodies.iter().filter(|b| b.name != name && !b.body.is_mesh()).map(solidcraft_doc::naming::face_names).collect();
+    let other_faces: Vec<_> = if own.is_empty() {
+        Vec::new()
+    } else {
+        state_now.bodies.iter().filter(|b| b.name != name && !b.body.is_mesh()).map(solidcraft_doc::naming::face_names).collect()
+    };
     for faces in &other_faces {
         other_names.extend(faces.iter().filter_map(|n| own.get(n.as_str()).copied()));
     }
     let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (k, old) in frozen.names.iter().enumerate() {
-        if old.is_empty() || other_names.contains(old.as_str()) {
+        if !own.contains(old.as_str()) || other_names.contains(old.as_str()) {
             continue;
         }
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
@@ -526,9 +539,10 @@ fn trial(
     }
     for b in after.bodies.iter().filter(|b| b.name != name) {
         let Some((was, component)) = others.get(&b.name) else { continue };
-        // The very same kernel body (shared data) is unchanged by construction; only a body the
-        // trial built again is measured and compared.
-        let unchanged = b.body.same_shape(&was.body) || same_shape(shape(was)?, shape(b)?);
+        // The very same kernel body (shared data) is unchanged by construction, and so is one
+        // whose record is the same, read without measuring (a pattern's copies built again from
+        // the base feature's record); only a body built again differently is measured.
+        let unchanged = b.body.same_shape(&was.body) || b.body.is_moved_from(&was.body, &IDENTITY) || same_shape(shape(was)?, shape(b)?);
         if !unchanged || doc.model_body_component(b) != *component {
             return Err(bad(CMD, format!("{} is built from {name}'s history, so it would change", b.name)));
         }
