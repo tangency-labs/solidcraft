@@ -2103,7 +2103,8 @@ pub fn is_inner_shell_of_tri(
 /// sample points, the ray solve, the classification insert and the crossing face's
 /// evaluations. Here (fork 4038552, WR-497) it returns [`SM_UNSURE`] when the closure,
 /// the box, the sample points or a crossing face's point or normal cannot be computed,
-/// and goes on to the next ray when the ray cannot be solved or classified.
+/// and goes on to the next ray when the ray cannot be solved or classified. A face
+/// with no usable sampling iso line contributes no rays. The other faces may still decide.
 ///
 /// # Errors
 ///
@@ -2202,6 +2203,7 @@ pub fn is_inner_shell_of(
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
     while ii < cnt && !found_solution {
+        k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
         if is_fu_shell {
@@ -2216,6 +2218,16 @@ pub fn is_inner_shell_of(
             // SmFaceuse::GetPointsInFace (which resets its outputs first; a failure
             // here leaves them empty)
             let r = crate::topology::face::p2::points_in_face_drawing(k, b, f, smp_cnt, &mut rng);
+            if matches!(
+                &r,
+                Err(error) if error.failure().is_some_and(|failure| matches!(
+                    failure.reason,
+                    crate::error::Reason::Topology(TopologyFailure::NoIsoLineCrossesFace)
+                ))
+            ) {
+                ii += 1;
+                continue;
+            }
             match checked(r)? {
                 Checked::Value(points) => {
                     let mut pv = points.pv;

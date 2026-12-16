@@ -52,7 +52,8 @@
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
 //! (`clear_torus_gap_seams`), so extending the torus past its trimmed rims never crosses
 //! the tube's periodic seam; a refused operation is tried again with the same done round the
-//! torus's axis (an elbow's end face on that seam).
+//! torus's axis (an elbow's end face on that seam), and with a tube seam that lies along a
+//! rim moved off it (`clear_torus_rim_seams`).
 //! (not upstream, tangency-labs/solidcore#3478) A kept sphere
 //! face whose pole is a vertex it shares with a moved face gets its sphere placed again
 //! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
@@ -203,7 +204,7 @@ pub(crate) fn contract_complete_cone(
     let new = new.copy(k)?;
     b.with_rollback_untouched(
         |b| {
-            let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+            let mut input = InputStanding::of(b)?;
             let (tool, inner, _) = radial_sweep(k, &old, &new, &slab, b.tolerance(), None)?;
             let mut tool = (tool, inner);
             // The inner wall is the only drafted face, and must inherit its source's marks;
@@ -238,7 +239,7 @@ pub(crate) fn contract_complete_cone(
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            refuse_unsound(k, b, &input)
+            refuse_unsound(k, b, &mut input)
         },
         Result::is_ok,
     )?;
@@ -376,7 +377,7 @@ pub fn offset_complete_cylinder(
     let adds = distance > 0.0;
     b.with_rollback_untouched(
         |b| {
-            let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+            let mut input = InputStanding::of(b)?;
             let (mut tool, inner, outer) =
                 radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
             // the wall at the new radius: the ring's outer wall where the wall grows
@@ -407,7 +408,7 @@ pub fn offset_complete_cylinder(
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            refuse_unsound(k, b, &input)
+            refuse_unsound(k, b, &mut input)
         },
         Result::is_ok,
     )?;
@@ -1534,8 +1535,8 @@ enum Attempt {
     /// The faces' surfaces and seams as they came in.
     AsGiven,
     /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
-    /// and a torus's seam round its axis moved off the edges that move
-    /// ([`clear_torus_gap_seams`]).
+    /// and a torus's seams taken off the edges that move ([`clear_torus_gap_seams`] round its
+    /// axis, [`clear_torus_rim_seams`] round its tube).
     SeamsTurnedClear,
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
@@ -1636,9 +1637,9 @@ fn local_operation_on(
     attempt: Attempt,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
-    // (not upstream) the input's standing, measured once before anything changes: the
-    // final gate (`refuse_unsound`) holds the operation to what it adds
-    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    // (not upstream) the input as it was before anything changes, its standing measured only
+    // where the final gate (`refuse_unsound`) needs it to hold the operation to what it adds
+    let mut input = InputStanding::of(b)?;
     // Make a new list of all surfaces in this Brep: for every face, the new surface if it
     // is in the list to be replaced (turned to the original's side), else a copy of its own.
     let all_faces = bp1::faces(b, None)?;
@@ -1664,7 +1665,8 @@ fn local_operation_on(
     if attempt == Attempt::SeamsTurnedClear {
         let cones = clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
         let rings = clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Axis)?;
-        if !(cones || rings) {
+        let rims = clear_torus_rim_seams(k, b, &all_faces, &moving, faces, &mut given)?;
+        if !(cones || rings || rims) {
             return Ok(None);
         }
     }
@@ -1943,7 +1945,7 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    refuse_unsound(k, b, &input)?;
+    refuse_unsound(k, b, &mut input)?;
     Ok(Some(()))
 }
 
@@ -1984,11 +1986,17 @@ fn local_operation_on(
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Result<()> {
+fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let mut copy = b.clone_standing_for_self()?;
     let found = validation::standing(k, &mut copy)?;
-    let added = found.check.failures_beyond(&input.check);
+    // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
+    // input is measured only where the body fails something
+    let added = if found.check.failure_classes().is_empty() {
+        Vec::new()
+    } else {
+        found.check.failures_beyond(&input.standing(k)?.check)
+    };
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
@@ -2005,7 +2013,9 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Res
         // the pointer check failed, so `AssertValid` did not run: the body's geometry is
         // not checked at all, whatever the input's pointer failures were
         Unsoundness::GeometryUnchecked
-    } else if let Some(lost) = validation::lost_manifold(found.manifold, || Ok(input.manifold))? {
+    } else if let Some(lost) =
+        validation::lost_manifold(found.manifold, || Ok(input.standing(k)?.manifold))?
+    {
         lost
     } else if found.manifold {
         match validation::volume_sign(k, &mut copy)? {
@@ -2017,6 +2027,49 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Res
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (not upstream) The input of a local operation as it was before anything changed, for its
+/// final gate ([`refuse_unsound`]): a private copy, its [`validation::standing`] measured
+/// the first time the gate asks for it and kept. The gate asks only where the body built
+/// fails the check or is no manifold solid, so a sound result never pays for the input's
+/// check: that was a second whole-body check on every face edit.
+pub(crate) struct InputStanding {
+    /// The private copy, until it is measured.
+    copy: Option<Brep>,
+    /// Its standing, once measured.
+    measured: Option<validation::Standing>,
+}
+
+impl InputStanding {
+    /// `b` as it is now, not yet measured.
+    ///
+    /// # Errors
+    ///
+    /// Those of the copy.
+    pub(crate) fn of(b: &Brep) -> Result<Self> {
+        Ok(Self {
+            copy: Some(b.clone_standing_for_self()?),
+            measured: None,
+        })
+    }
+
+    /// The input's standing, measured on its copy the first time.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`validation::standing`].
+    fn standing(&mut self, k: &mut Kernel) -> Result<&validation::Standing> {
+        if self.measured.is_none() {
+            let mut copy = self.copy.take().ok_or_else(|| {
+                SolidError::invalid_input(OP, "the input's copy was taken without its standing")
+            })?;
+            self.measured = Some(validation::standing(k, &mut copy)?);
+        }
+        self.measured
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the input's standing was not kept"))
+    }
 }
 
 /// A plane, cylinder or cone about one axis cut by a half-plane through the axis: the line
@@ -2736,6 +2789,162 @@ fn clear_torus_gap_seams(
         b.set_editing_enabled(editing);
         replaced?;
         moved_any = true;
+    }
+    Ok(moved_any)
+}
+
+/// (not upstream, #16449) Takes the tube seam of a torus face off a rim that lies along it. A
+/// ring whose middle plane is the flat face it stands on (a ring through a block's edge, its
+/// centre at the top's height) has its outer rim on the outer equator, where the tube's seam
+/// runs, and the seam goes on as the face's own edge from the corner where the rim ends. Where
+/// the rim leaves that circle (the ring, the flat face or the side at the corner moves), the
+/// seam's end and the rim's part, which no piece of the one circle follows.
+///
+/// For every moved torus face, and every kept one beside a moved face, whose tube is closed,
+/// which has a seam edge, and one of whose other edges lies along the tube's seam (both its
+/// ends and its middle, within the tolerance): the same torus is given the face again with
+/// the tube's seam in the middle of the widest gap that its other edges' ends and middles
+/// leave round the tube, and its seams are put in there ([`turn_seam`]; no point of the body
+/// moves). A moved face's new surface in `given` has its seam moved with it, where it is a
+/// torus closed round the tube in the same placement; otherwise the face is left.
+///
+/// Returns whether a seam was moved.
+///
+/// [`turn_seam`]: crate::topology::brep::seam_turn::turn_seam
+///
+/// # Errors
+///
+/// Those of the topology queries, the curves' evaluation and the torus's construction; a
+/// cancelled or unported turn (a turn that fails otherwise leaves the face as it was).
+fn clear_torus_rim_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    all_faces: &[FaceId],
+    moving: &[FaceId],
+    faces: &[FaceId],
+    given: &mut [Option<Surface>],
+) -> Result<bool> {
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{EFF_ZERO_DEG, PI};
+    use crate::offset::shell_seams::turn_on_copy;
+    use crate::surface::torus::{Torus, TorusOptions};
+    use crate::topology::brep::seam_turn::widest_gap;
+    use crate::topology::{edge, vertex};
+
+    // a torus closed round its tube, with no procedural definition
+    let closed = |s: &Surface| -> Option<Torus> {
+        let SurfaceKind::Torus(torus) = s.kind() else {
+            return None;
+        };
+        let round = torus.base().step_uv_domain().v_interval().length();
+        (s.procedural_definition().is_none()
+            && torus.base().have_polar_conversion()
+            && (round - 360.0).abs() <= EFF_ZERO_DEG)
+            .then(|| Torus::clone(torus))
+    };
+    // the same torus with its tube's seam at `seam` degrees
+    let seamed = |k: &Kernel, torus: &Torus, seam: f64| -> Result<Surface> {
+        let round = torus.base().step_uv_domain().u_interval();
+        let over = Extent2d::from_bounds(round.min(), seam, round.max(), seam + 360.0);
+        Ok(Surface::from(Torus::create_canonical(
+            k,
+            torus.base().position(),
+            torus.major_radius(),
+            torus.minor_radius(),
+            TorusOptions {
+                swap_uv: torus.base().swap_uv(),
+                inside_out: torus.inside_out(),
+                circle_nurb: None,
+            },
+            Some(&over),
+        )?))
+    };
+
+    let mut moved_any = false;
+    for &face in all_faces {
+        let Some(own) = face_ops::surface(b, face)?.and_then(closed) else {
+            continue;
+        };
+        let edges = face4::edges(b, face, None, false, None)?;
+        let is_moving = moving.contains(&face);
+        let mut near = is_moving;
+        let mut has_seam = false;
+        let mut others = Vec::new();
+        for e in edges {
+            let beside = edge::faces(b, e, None)?;
+            near |= beside.iter().any(|n| *n != face && moving.contains(n));
+            if beside.as_slice() == [face] && edge::is_seam(k, b, e)? {
+                has_seam = true;
+            } else {
+                others.push(e);
+            }
+        }
+        if !(near && has_seam) {
+            continue;
+        }
+        let slot = if is_moving {
+            let index = faces.iter().position(|&f| f == face);
+            let new = index.and_then(|i| given.get(i)).and_then(Option::as_ref);
+            let (Some(index), Some(new)) = (index, new.and_then(closed)) else {
+                continue;
+            };
+            if !new.base().position().approx_eq(own.base().position()) {
+                continue;
+            }
+            Some((index, new))
+        } else {
+            None
+        };
+
+        // the angle round the tube of a point on the torus, from the outer equator
+        let placement = *own.base().position();
+        let (origin, axis) = (placement.origin(), placement.z_axis());
+        let round = |p: Point3| {
+            let d = p - origin;
+            let up = d.dot(axis);
+            det::atan2(up, (d - axis * up).length() - own.major_radius()).rem_euclid(2.0 * PI)
+        };
+        let seam = own.base().step_uv_domain().v_interval().min().to_radians();
+        let mut angles = Vec::new();
+        let mut along = false;
+        for e in others {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+            let mut on = vec![round(middle)];
+            let (from, to) = edge::start_end_vertices(b, e)?;
+            for v in [from, to].into_iter().flatten() {
+                on.push(round(vertex::point(b, v)?));
+            }
+            let off = (b.edge(e)?.tolerance.max(b.tolerance())) / own.minor_radius();
+            along |= on.iter().all(|a| {
+                let past = (a - seam).rem_euclid(2.0 * PI);
+                past.min(2.0 * PI - past) <= off
+            });
+            angles.extend(on.into_iter().map(|a| (a, 0.0)));
+        }
+        if !along {
+            continue;
+        }
+        let Some((start, gap)) = widest_gap(&mut angles) else {
+            continue;
+        };
+        let clear = (start + 0.5 * gap).rem_euclid(2.0 * PI).to_degrees();
+        let placed = seamed(k, &own, clear)?;
+        let new = match slot {
+            Some((index, new)) => Some((index, seamed(k, &new, clear)?)),
+            None => None,
+        };
+        if turn_on_copy(k, b, face, placed)?.is_some() {
+            continue;
+        }
+        moved_any = true;
+        if let Some((index, new)) = new {
+            if let Some(slot) = given.get_mut(index) {
+                *slot = Some(new);
+            }
+        }
     }
     Ok(moved_any)
 }
@@ -6413,6 +6622,19 @@ mod tests {
         );
     }
 
+    /// A sound result never has its input measured: a 2 x 2 x 2 box passes the gate as the
+    /// body built, and the input's copy is never checked (its standing stays unmeasured, the
+    /// copy kept), so a face edit that builds runs one whole-body check, not two. The input is
+    /// the box itself, so the gate's verdict is the one the eager measurement gave.
+    #[test]
+    fn a_sound_result_leaves_its_input_unmeasured() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let mut input = InputStanding::of(&b).unwrap();
+        refuse_unsound(&mut k, &b, &mut input).unwrap();
+        assert!(input.measured.is_none() && input.copy.is_some());
+    }
+
     /// A body whose volume's sign is not proved is refused as such: the quarter shell R 10,
     /// t 1e-6 passes the check, but its faces' boundaries lie apart by about its thickness,
     /// so the strips between them hold 0 in its enclosure whatever its cells become.
@@ -6429,9 +6651,8 @@ mod tests {
             90.0,
         )
         .unwrap();
-        let input =
-            validation::standing(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
-        let e = refuse_unsound(&mut k, &b, &input).unwrap_err();
+        let mut input = InputStanding::of(&b).unwrap();
+        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
@@ -6452,14 +6673,15 @@ mod tests {
         let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
         let e = b.edges().ids().next().unwrap();
         b.edge_mut(e).unwrap().curve = None;
-        let input =
-            validation::standing(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
+        let mut input = InputStanding::of(&b).unwrap();
+        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        // a body that fails the check has the input measured, to hold it to what it adds
+        let measured = input.measured.as_ref().expect("the input measured");
         assert!(
-            input.check.assert_valid.is_none(),
+            measured.check.assert_valid.is_none(),
             "{:?}",
-            input.check.lines()
+            measured.check.lines()
         );
-        let e = refuse_unsound(&mut k, &b, &input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
