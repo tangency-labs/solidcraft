@@ -564,10 +564,7 @@ pub(crate) fn facet_inside(b: &solidcraft_doc::ModelBody, facet: u32) -> Option<
     if !b.body.is_mesh() {
         return None;
     }
-    let m = b.mesh();
-    cad_geom::retained_triangle::largest_triangle_centroid(
-        m.triangles.iter().zip(&m.tri_face).filter(|(_, tf)| **tf == facet).filter_map(|(t, _)| m.tri(t)),
-    )
+    cad_geom::retained_triangle::largest_triangle_centroid(b.mesh().face_corners(facet))
 }
 
 /// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep

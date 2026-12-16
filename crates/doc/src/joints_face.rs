@@ -130,7 +130,7 @@ impl NamedFace<'_> {
         let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(body, self.face)? else {
             return None;
         };
-        let extent = solidcraft_kernel::Query::of(body).cylinder_axial_extent(self.face, 1e-9)?;
+        let extent = solidcraft_kernel::query::Query::of(body).cylinder_axial_extent(self.face, 1e-9)?;
         if !extent.within_tolerance {
             return None;
         }
