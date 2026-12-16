@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_tolerance_takes_a_segment_that_near_an_outline() {
+    fn a_negative_tolerance_takes_a_segment_near_an_outline() {
         let (text, foot) = (square(0.0, 0.0, 2.0), seg(-1.0, 0.0, 3.0, 0.0));
         assert!(!convex_overlap(&foot, &text, 1e-3));
         assert!(convex_overlap(&foot, &text, -0.25));

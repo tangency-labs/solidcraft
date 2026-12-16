@@ -26,7 +26,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
-use super::drawing_dimension::{CLASH_MM, runs_on, segments};
+use super::drawing_dimension::{CLASH_MM, TOUCH_MM, runs_on, segments};
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetScene, Status as ViewStatus, TableState, ViewState};
 use crate::drawing_view::Room;
@@ -223,12 +223,18 @@ fn over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>, lines: &BTree
         })
         .collect();
     texts.sort_unstable_by_key(|(dimension, _)| *dimension);
+    // The box round each dimension's lines: a text outside it has none of them on it.
+    let reach: BTreeMap<u64, Aabb2> = lines.iter().map(|(dimension, lines)| (*dimension, lines.iter().flatten().copied().collect())).collect();
     let mut out = Vec::new();
     for (dimension, boxes) in &texts {
         let others = texts.iter().filter(|(other, _)| other != dimension);
         let (mut over, mut crossed) = (Vec::new(), Vec::new());
+        let around = boxes.iter().flatten().copied().collect::<Aabb2>().inflated(TOUCH_MM);
         for (other, others) in others {
             let line_on_it = || {
+                if !reach.get(other).is_some_and(|reach| reach.overlaps(&around)) {
+                    return false;
+                }
                 let mut pieces = lines.get(other).into_iter().flatten().flat_map(|line| segments(line));
                 pieces.any(|piece| boxes.iter().any(|b| runs_on(&piece, b)))
             };

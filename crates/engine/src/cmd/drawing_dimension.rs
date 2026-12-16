@@ -501,6 +501,8 @@ impl<'a> OnItsView<'a> {
 
 /// How many set spacings [`clear_offset`] steps a new dimension out, on each side, at most.
 const CLEAR_STEPS: u32 = 16;
+/// How many it steps out, on its own side, to get a line off a text it only crosses.
+const CROSSING_STEPS: u32 = 2;
 
 /// A new dimension's offset clear of the dimensions already on its view (#29387), or none when it is
 /// clear where it is, or when it finds no clear place (it stays where it is then). Only a dimension
@@ -509,7 +511,9 @@ const CLEAR_STEPS: u32 = 16;
 /// ([`crate::drawing_dimension_paper::stack_mm_for`]) at a time, as a baseline set's lines stand,
 /// until no text of it shares area with another's text, no dimension line of one runs along a text of
 /// the other, and none of its dimension lines runs nearer a parallel one of another's than its text
-/// height and a gap ([`clash`]). One that fits in its sheet's room must still fit there; one that keeps to it by
+/// height and a gap ([`clash`]). A line that only crosses a text ([`crossed`]) is stepped off where
+/// one of the first [`CROSSING_STEPS`] places is clear of that too, and otherwise left: a dimension
+/// doesn't go far for it, so Check Drawing may still list it. One that fits in its sheet's room must still fit there; one that keeps to it by
 /// default (`fit_sheet`) tries the other side when its own has no clear place that fits.
 fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, fit_sheet: bool, cmd: &str) -> Option<f64> {
     if !matches!(
@@ -550,31 +554,36 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
         .collect();
     // Two parallel lines stand at least a text set above the lower one apart.
     let apart = crate::drawing_dimension_paper::text_height_mm(d, dimension) + crate::drawing_dimension_paper::GAP_MM;
-    let clear = |dimension: &Dimension| {
+    // Whether it is clear of every clash, and, when `crossings` count, of every crossed text too.
+    let clear = |dimension: &Dimension, crossings: bool| {
         let laid = on_view.paper(dimension, resolved, shape_of(dimension))?.layout;
-        Some(!taken.iter().any(|other| clash(&laid, other, apart)))
+        Some(!taken.iter().any(|other| clash(&laid, other, apart) || (crossings && crossed(&laid, other))))
     };
-    if clear(dimension)? {
+    if clear(dimension, true)? {
         return None;
     }
     // Kept to its sheet's room when it fits there now: a step never takes it out. One that doesn't
     // fit now only moves clear of the others. A place that can't be laid out isn't clear.
     let keep_in_room = on_view.fits(dimension, resolved) == Some(true);
     let mut candidate = dimension.clone();
-    let mut clear_at = |offset: f64| {
+    let mut clear_at = |offset: f64, crossings: bool| {
         candidate.offset_mm = offset;
-        clear(&candidate) == Some(true) && (!keep_in_room || on_view.fits(&candidate, resolved) == Some(true))
+        clear(&candidate, crossings) == Some(true) && (!keep_in_room || on_view.fits(&candidate, resolved) == Some(true))
     };
     let offset = dimension.offset_mm;
     let step = crate::drawing_dimension_paper::stack_mm_for(crate::drawing_dimension_paper::text_height_mm(d, dimension));
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
+    let near = (1..=CROSSING_STEPS).map(|k| side * (offset.abs() + step * f64::from(k))).find(|&at| clear_at(at, true));
+    if near.is_some() || clear(dimension, false)? {
+        return near;
+    }
     // Only one that keeps to its sheet's room by default turns to the other side, as [`fitting_offset`] does.
     let sides: &[f64] = if fit_sheet && keep_in_room { &[1.0, -1.0] } else { &[1.0] };
     for turn in sides {
         let first = if *turn > 0.0 { 1 } else { 0 };
         for k in first..=CLEAR_STEPS {
             let at = side * turn * (offset.abs() + step * f64::from(k));
-            if clear_at(at) {
+            if clear_at(at, false) {
                 return Some(at);
             }
         }
@@ -606,6 +615,16 @@ fn clash(a: &Layout, b: &Layout, apart: f64) -> bool {
     let beside = a_lines.iter().any(|l| b_lines.iter().any(|o| segments_along(*l, *o, apart - CLASH_MM, CLASH_MM)));
     let on_numbers = a_lines.is_empty() && b_lines.iter().any(|l| a.text_boxes.iter().any(|t| runs_on(l, t)));
     texts_meet || on_texts(&a_lines, &b.text_boxes) || on_texts(&b_lines, &a.text_boxes) || beside || on_numbers
+}
+
+/// Whether a dimension line of layout `a` or `b` runs on a text of the other, at whatever angle: what
+/// Check Drawing lists, so placement gets off it too where a short step can.
+fn crossed(a: &Layout, b: &Layout) -> bool {
+    let on = |lines: &Layout, texts: &Layout| {
+        let mut pieces = lines.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).flat_map(|(_, line)| segments(line));
+        pieces.any(|piece| texts.text_boxes.iter().any(|t| runs_on(&piece, t)))
+    };
+    on(a, b) || on(b, a)
 }
 
 /// The straight pieces of `line`, each by its ends.

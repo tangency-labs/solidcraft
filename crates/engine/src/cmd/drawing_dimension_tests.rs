@@ -378,7 +378,8 @@ fn a_new_dimension_sits_away_from_what_it_measures() {
 }
 
 /// An L-shape's view isn't centred on its outline's middle, so the material decides: right of the
-/// step's upright edge (on the middle's own upright line) and above its flat one. A line with
+/// step's upright edge (on the middle's own upright line) and above its flat one, whose line stands two
+/// set spacings farther out, off the upright one's text (#29387). A line with
 /// material on both sides goes away from the middle of the view's box.
 #[test]
 fn an_l_shapes_inner_edges_take_the_open_side() {
@@ -388,7 +389,7 @@ fn an_l_shapes_inner_edges_take_the_open_side() {
     let (mut s, view) = drawn_from_the_front(s);
     let mut offset = |kind: Value| offset_of(&mut s, view, kind, json!({}));
     assert_eq!(offset(json!({"length": {"edge": [40, 0, 45]}})), -10.0, "right of the upright inner edge");
-    assert_eq!(offset(json!({"length": {"edge": [60, 0, 30]}})), 10.0, "above the flat inner edge");
+    assert_eq!(offset(json!({"length": {"edge": [60, 0, 30]}})), 24.0, "above the flat inner edge, past the upright one's text");
     let across = json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 30], "direction": "horizontal"}});
     assert_eq!(offset(across), -10.0, "inside the part, away from the box's middle (40, 30)");
     let bottom = json!({"chain": {"points": [[0, 0, 0], [40, 0, 30], [80, 0, 0]], "direction": "horizontal"}});
@@ -409,6 +410,22 @@ fn a_slots_floor_and_walls_take_the_open_side() {
     assert_eq!(offset(json!({"length": {"edge": [30, 0, 10]}})), 10.0, "above the floor, below the box's middle (30, 20)");
     assert_eq!(offset(json!({"length": {"edge": [20, 0, 25]}})), -10.0, "right of the left wall");
     assert_eq!(offset(json!({"length": {"edge": [40, 0, 25]}})), 17.0, "left of the right wall, past the left wall's line");
+}
+
+/// The slot's walls, then its floor, with no offset (#29387): at the usual 10 mm the floor's line
+/// crosses both walls' texts at right angles. Two set spacings on it is clear of them, and Check
+/// Drawing lists nothing.
+#[test]
+fn a_slots_floor_added_after_its_walls_steps_off_their_texts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 50, "height": 35, "corner": [20, -5, 10], "operation": "cut", "targets": ["Block"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let offsets = [[20, 0, 25], [40, 0, 25], [30, 0, 10]].map(|edge| offset_of(&mut s, view, json!({"length": {"edge": edge}}), json!({})));
+    let reply = run_check(&mut s);
+    let listed: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overlapping_annotations").collect();
+    assert!(listed.is_empty(), "{offsets:?} {listed:?}");
+    assert_eq!(offsets, [-10.0, 17.0, 24.0]);
 }
 
 /// A line through the middle of the view's box with material on both sides (a symmetric pair of
