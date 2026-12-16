@@ -715,8 +715,11 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
     // kernel case start ticked only when the person ticked them on their last report: their
     // choice, kept for the next. A ticked kernel case starts building when the form first shows.
     let offered = offers_kernel_case(draft, failing.as_ref());
-    let mut ticks =
-        payload::Ticks { design: app.preferences.report_include_design, kernel_case: offered && app.preferences.report_kernel_case, ..Default::default() };
+    let mut ticks = payload::Ticks {
+        design: app.preferences.report_include_design,
+        kernel_case: offered && app.preferences.report_kernel_case,
+        ..Default::default()
+    };
     if let Some(ask) = &draft.agent {
         // What the agent asked for, but the crash report stays the person's to tick, and the model
         // box starts as the person left it, whatever the agent asked.
