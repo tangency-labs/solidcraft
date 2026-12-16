@@ -1409,6 +1409,8 @@ impl AgentChat {
                             stamp.elapsed = None;
                         } else if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                             && !matches!(prev_status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                            // A call declined while it waited never ran: its wait is no run time.
+                            && (status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending))
                             && stamp.known()
                         {
                             stamp.elapsed = Some((crate::now_ms() - stamp.at).max(0.0));
@@ -1592,8 +1594,10 @@ impl AgentChat {
                     if let Item::Tool { status, .. } = item
                         && !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                     {
+                        let waiting = *status == Some(ToolStatus::Pending);
                         *status = Some(ToolStatus::Failed);
                         if aligned
+                            && !waiting
                             && let Some(stamp) = self.times.get_mut(idx)
                             && stamp.known()
                             && stamp.elapsed.is_none()

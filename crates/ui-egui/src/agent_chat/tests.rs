@@ -8891,6 +8891,21 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
         input: None,
         output: None,
     });
+    // A call declined after a wait never ran, and neither did one still waiting when the agent
+    // exits: no duration.
+    for id in ["t_declined", "t_waiting"] {
+        script.report(Event::Tool {
+            id: id.into(),
+            title: Some("file.save".into()),
+            kind: None,
+            status: Some(ToolStatus::Pending),
+            input: None,
+            output: None,
+        });
+    }
+    h.frames(2);
+    age(&mut h.app.agent_chat, 60_000.0);
+    script.report(Event::Tool { id: "t_declined".into(), title: None, kind: None, status: Some(ToolStatus::Failed), input: None, output: None });
     // Running tool interrupted by agent exit freezes its elapsed duration.
     script.report(Event::Tool {
         id: "t_exited".into(),
@@ -8912,6 +8927,8 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
     assert_eq!(times::duration(&find_stamp("t_pending")).as_deref(), Some("7 s"));
     assert!(times::duration(&find_stamp("t_oneshot")).is_none(), "single-shot completed tool has no measured duration");
     assert_eq!(times::duration(&find_stamp("t_exited")).as_deref(), Some("12 s"));
+    assert!(times::duration(&find_stamp("t_declined")).is_none(), "a declined call never ran");
+    assert!(times::duration(&find_stamp("t_waiting")).is_none(), "a call that waited until the agent exited never ran");
 }
 
 /// #11986: while the agent works with nothing running, the conversation counts how long since it
