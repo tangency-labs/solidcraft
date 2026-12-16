@@ -1,0 +1,1 @@
+blend: fillet corners use both one-sided tangents when a trim crosses a smooth spline knot (tangency-labs/solidcore#3691)
