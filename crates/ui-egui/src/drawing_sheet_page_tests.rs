@@ -2563,10 +2563,14 @@ fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
     crate::drawing_workspace::centre_line::apply(&mut h.app);
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
     h.frames(4);
-    // A centre mark on the top hole, its arms 2.75 mm about (140, 183).
+    // A centre mark on the top hole, its arms 2.75 mm about (140, 183). The line put a mark on each
+    // side hole, so the top hole's is the one this click adds.
+    let marks = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_marks.iter().map(|m| m.id).collect::<Vec<_>>();
+    let side_marks = marks(&h);
     click_paper(&mut h, RIMS[1].0, RIMS[1].1);
-    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    let added: Vec<u64> = marks(&h).into_iter().filter(|id| !side_marks.contains(id)).collect();
+    let [mark] = added[..] else { panic!("one mark added on the top hole: {added:?}") };
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
 
@@ -2598,28 +2602,43 @@ fn dimension_tool_picks_a_centre_lines_own_end() {
     use crate::drawing_workspace::dimension::picked_centres;
     use solidcraft_engine::drawing_scene::CentreObject;
     let (mut h, _) = bolt_circle_plate();
-    // A centre line from the right hole's centre (143, 180), its end `a`, to the left one's (137, 180), `b`.
+    // A centre line between the side holes' centres, (137, 180) and (143, 180), with a mark on each
+    // side hole; which of its ends is `a` is the line's own order, not the clicks'.
     click_paper(&mut h, RIMS[0].0, RIMS[0].1);
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
     crate::drawing_workspace::centre_line::apply(&mut h.app);
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
     h.frames(4);
+    let marks = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_marks.iter().map(|m| m.id).collect::<Vec<_>>();
+    let side_marks = marks(&h);
     click_paper(&mut h, RIMS[1].0, RIMS[1].1);
-    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    let added: Vec<u64> = marks(&h).into_iter().filter(|id| !side_marks.contains(id)).collect();
+    let [mark] = added[..] else { panic!("one mark added on the top hole: {added:?}") };
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
 
     click_paper(&mut h, 137.0, 180.0);
-    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1))], "the line's end `b`, over the hole");
+    let end = match picked_centres(&h.app).as_slice() {
+        [Some(CentreObject::LineEnd(picked, end))] if *picked == line => *end,
+        picks => panic!("the line's own end over the left hole: {picks:?}"),
+    };
     click_paper(&mut h, 142.5, 183.0);
-    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1)), Some(CentreObject::Mark(mark))]);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, end)), Some(CentreObject::Mark(mark))]);
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 150.0, 190.0);
     let added = added_dimension(&mut h, &before);
     let ends = &added["record"]["kind"]["centres"];
-    assert_eq!(ends["a"]["line_end"], json!({"line": solidcraft_engine::doc::ids::encode(line), "end": 1}), "{added}");
+    assert_eq!(ends["a"]["line_end"], json!({"line": solidcraft_engine::doc::ids::encode(line), "end": end}), "{added}");
     assert_eq!(added["status"], "ok", "{added}");
+    // Measured from the left hole's centre, where the clicked end is: an extension line reaches it.
+    let near = |x: f64| {
+        added["layout"]["extension_lines"].as_array().into_iter().flatten().flat_map(|line| line.as_array().into_iter().flatten()).any(|p| {
+            let (px, py) = (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN));
+            (px - x).abs() < 1.0 && (py - 180.0).abs() < 1.0
+        })
+    };
+    assert!(near(137.0) && !near(143.0), "from the left hole's centre: {added}");
 }
 
 /// A centre dimension the drawing refuses keeps the tool and its picks, and the status line says why
@@ -8790,7 +8809,7 @@ fn a_click_picks_an_automatic_centre_mark_and_delete_hides_it() {
     // The middle hole's arm: its circle is 1.5 mm round on paper and the arm runs 2 mm past it.
     let arm = ((c.x + 2.5) as f32, c.y as f32);
     click_paper(&mut h, arm.0, arm.1);
-    assert!(h.app.drawing_workspace.auto_mark.is_some(), "the mark is picked");
+    assert!(crate::drawing_workspace::picked_auto_mark(&h.app).is_some(), "the mark is picked, as of this revision");
     assert!(crate::drawing_workspace::selected_objects(&h.app).is_empty(), "nothing else is selected");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
