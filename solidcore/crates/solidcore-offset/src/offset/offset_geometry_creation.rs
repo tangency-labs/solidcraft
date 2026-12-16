@@ -8462,12 +8462,13 @@ impl OffsetGeometryCreation {
         // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
-        // (C33 prototype, ported from SolidCraft 8e8329994e) a full round given a new cylinder
-        // together with its drafted walls: the new plane and cylinder touch along a line the
-        // old edge's UV curve no longer lifts onto (the touching line moves along both). Where
-        // the two new surfaces are a plane and a cylinder tangent to it, the UV curve slides
-        // onto that line first, so the lift lands on it and the drop onto the other surface
-        // meets it.
+        // Not upstream (tangency-labs/solidcore#3754): where the edge's two faces both move and
+        // their new surfaces are a plane and a cylinder still tangent (a full round following
+        // its drafted walls, `draft::full_round_followers`), they touch along a new line the
+        // old edge's UV curve no longer lifts onto. The UV curve slides onto that line first,
+        // so the lift lands on it and the drop onto the other surface meets it; the drop's own
+        // check below (`LooseTangentEdge`) still refuses an edge that does not meet. Faces that
+        // did not both move are not tangent so, and their curve is left as it is.
         if executive.is_local_operation() {
             // the two faces' own new surfaces: their extensions are not read as analytic
             if let (Some(one), Some(two)) = (offset_edgeuse, other_offset_edgeuse) {
@@ -8481,15 +8482,16 @@ impl OffsetGeometryCreation {
                     surface_of(brep, h)
                 };
                 let (a, b) = (surface_on(one)?, surface_on(two)?);
-                if let Some((foot, along)) = plane_cylinder_tangent_line(a, b) {
+                let touch_tol = smos_max(edge_tol, self.this_approx_tol_3d());
+                if let Some((foot, along)) = plane_cylinder_tangent_line(a, b, touch_tol) {
                     shift_onto_line::<O>(
                         k,
                         &ext_surface,
                         &ext_domain,
                         &mut uv_curve_extended,
                         &ext_ivl,
-                        foot,
-                        along,
+                        (foot, along),
+                        touch_tol,
                     )?;
                 }
             }
@@ -11500,23 +11502,25 @@ fn closed_curve_signed_area(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result
     Ok(area)
 }
 
-/// (C33 prototype, ported from SolidCraft 8e8329994e) The line along which plane and cylinder
-/// surfaces `a` and `b` (either way round) touch: a point on it (the foot of the cylinder's axis
-/// origin on the plane) and its direction (the axis). `None` unless one is a plane and the other
-/// a cylinder whose axis is parallel to the plane at the cylinder's radius from it.
-fn plane_cylinder_tangent_line(a: &Surface, b: &Surface) -> Option<(Point3, Vec3)> {
-    let (plane, cylinder) = match (AnalyticSupport::of(a)?, AnalyticSupport::of(b)?) {
-        (p @ AnalyticSupport::Plane { .. }, c @ AnalyticSupport::Cylinder { .. })
-        | (c @ AnalyticSupport::Cylinder { .. }, p @ AnalyticSupport::Plane { .. }) => (p, c),
-        _ => return None,
-    };
-    let (
+/// The line along which plane and cylinder surfaces `a` and `b` (either way round) touch: a
+/// point on it (the foot of the cylinder's axis origin on the plane) and its direction (the
+/// axis). `None` unless one is a plane and the other a cylinder whose axis is parallel to the
+/// plane (`draft::FULL_ROUND_AXIS_ACROSS`) at the cylinder's radius from it within `tol`.
+fn plane_cylinder_tangent_line(a: &Surface, b: &Surface, tol: f64) -> Option<(Point3, Vec3)> {
+    let ((
         AnalyticSupport::Plane { placement: pp, .. },
         AnalyticSupport::Cylinder {
             placement: cp,
             radius,
         },
-    ) = (plane, cylinder)
+    )
+    | (
+        AnalyticSupport::Cylinder {
+            placement: cp,
+            radius,
+        },
+        AnalyticSupport::Plane { placement: pp, .. },
+    )) = (AnalyticSupport::of(a)?, AnalyticSupport::of(b)?)
     else {
         return None;
     };
@@ -11526,20 +11530,22 @@ fn plane_cylinder_tangent_line(a: &Surface, b: &Surface) -> Option<(Point3, Vec3
     };
     let n = unit(pp.x_axis().cross(pp.y_axis()))?;
     let along = unit(cp.x_axis().cross(cp.y_axis()))?;
-    if n.dot(along).abs() > 1e-9 {
+    if n.dot(along).abs() > super::draft::FULL_ROUND_AXIS_ACROSS {
         return None;
     }
     let origin = cp.origin();
     let height = (origin - pp.origin()).dot(n);
-    if (height.abs() - radius).abs() > 1e-7 * radius.max(1.0) {
+    if (height.abs() - radius).abs() > tol {
         return None;
     }
     Some((origin - n * height, along))
 }
 
-/// (C33 prototype, ported from SolidCraft 8e8329994e) Slides UV curve `uv` on `surface` (a plane
-/// or a cylinder, where a line along the axis is a straight UV line) so the point lifted from its
-/// middle lands on the line through `foot` along `along`.
+/// Slides UV curve `uv` on `surface` (a plane or a cylinder, where a line along the axis is a
+/// straight UV line, so a shift of the curve moves every point of it by the same step along the
+/// surface) so the point lifted from its middle lands on the line `(foot, along)`: the point
+/// of the surface nearest the line's point beside it (found within `tol`), unless the middle
+/// already lies within `tol` of the line.
 #[allow(clippy::too_many_arguments)]
 fn shift_onto_line<O: SolutionObject>(
     k: &Kernel,
@@ -11547,14 +11553,14 @@ fn shift_onto_line<O: SolutionObject>(
     domain: &Extent2d,
     uv: &mut BSplineCurve,
     ivl: &Extent1d,
-    foot: Point3,
-    along: Vec3,
+    (foot, along): (Point3, Vec3),
+    tol: f64,
 ) -> Result<()> {
     let mid = Curve::from(uv.clone()).evaluate_point(k, ivl.evaluate(0.5))?;
     let uv_mid = Point2::new(mid.x, mid.y);
     let lifted = surface.evaluate_point(k, uv_mid)?;
     let target = foot + along * (lifted - foot).dot(along);
-    if (target - lifted).length() < 1e-12 {
+    if (target - lifted).length() <= tol {
         return Ok(());
     }
     let sols: SolutionArray<O> = surface.global_point_solve(
@@ -11563,7 +11569,7 @@ fn shift_onto_line<O: SolutionObject>(
         domain,
         SolverOperation::Minimize,
         target,
-        1e-12,
+        tol,
         None,
         SolutionRequested::Single,
     )?;

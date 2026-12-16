@@ -1314,8 +1314,8 @@ pub fn draft_with(
         // effort: a check that fails itself leaves the kernel's own refusal, and never refuses
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
-        // (C33 prototype, ported from SolidCraft 8e8329994e) full-round ends beside the drafted
-        // walls follow them, given their new cylinders in the same move
+        // the full rounds between drafted walls follow them (tangency-labs/solidcore#3754): each
+        // given its new cylinder by the kernel and moved with the walls in the same call
         let (picked, surfaces) = {
             let (mut picked, mut surfaces) = (picked, surfaces);
             match solidcore::offset::draft::full_round_followers(

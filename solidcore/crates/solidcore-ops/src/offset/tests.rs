@@ -16811,9 +16811,9 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
     );
 }
 
-/// C33 prototype (ported from SolidCraft 8e8329994e): a full-round end whose flat walls are
-/// drafted gets a new cylinder at the same time, tangent to both drafted walls and keeping its
-/// tip, in one local operation with the walls.
+/// Full rounds between drafted walls (tangency-labs/solidcore#3754): a full-round end whose
+/// flat walls are drafted gets a new cylinder at the same time, tangent to both drafted walls
+/// and keeping its tip, in one local operation with the walls.
 mod full_round_follow {
     use super::*;
     use crate::prism::extrude_planar_regions;
@@ -16948,6 +16948,10 @@ mod full_round_follow {
 
     /// 3 degrees, radians.
     const THREE: f64 = 0.052_359_877_559_829_89;
+    /// 25 degrees, radians.
+    const TWENTY_FIVE: f64 = 0.436_332_312_998_582_4;
+    /// 30 degrees, radians.
+    const THIRTY: f64 = 0.523_598_775_598_298_8;
     /// The slot's +x end after its walls are drafted 3° about its tip x = 20 (pull +x): tangent to
     /// both drafted walls y = ±(10 + (20 − x) tan 3°), through the tip (20, 0), so the radius is
     /// (10 + 20 t − 20 t) / (sec 3° − tan 3°) and the axis x = 20 − r.
@@ -16997,11 +17001,12 @@ mod full_round_follow {
     }
 
     /// Every face of `b` that is no plane, as its cylinder about an axis along z (axis x,
-    /// radius), or `None` for a face on no such cylinder. A round that grows past its old half
-    /// turn is extended by its own net (`surface::extend::analytic`): on its cylinder, but
-    /// carried as a rational B-spline whose extra spans the record's labelling does not read
-    /// back. Such a face counts where 21 × 5 points over its box all lie on the circle through
-    /// three of them at mid-height, within 1e-9 of its radius.
+    /// squared radius: ops computes no roots), or `None` for a face on no such cylinder. A round
+    /// that grows past its old half turn is extended by its own net (`surface::extend::analytic`):
+    /// on its cylinder, but carried as a rational B-spline whose extra spans the record's
+    /// labelling does not read back. Such a face counts where 21 × 5 points over its box all lie
+    /// on the circle through three of them at mid-height, their squared distances from its
+    /// centre within 2e-9 of its squared radius (1e-9 of the radius).
     fn curved(b: &Body) -> Vec<Option<(f64, f64)>> {
         let (record, _) = b.to_record().unwrap();
         record
@@ -17010,7 +17015,7 @@ mod full_round_follow {
             .filter_map(|f| match &f.surface {
                 solidcore_record::brep::Surface::Plane { .. } => None,
                 solidcore_record::brep::Surface::Cylinder { frame, radius } => {
-                    Some(Some((frame.origin[0], *radius)))
+                    Some(Some((frame.origin[0], radius * radius)))
                 }
                 _ => {
                     let form = f.nurbs.as_ref().unwrap_or(&f.surface);
@@ -17027,14 +17032,15 @@ mod full_round_follow {
                     let sq = |a: Vec3| a.x * a.x + a.y * a.y;
                     let cx = (sq(p) * (q.y - s.y) + sq(q) * (s.y - p.y) + sq(s) * (p.y - q.y)) / d;
                     let cy = (sq(p) * (s.x - q.x) + sq(q) * (p.x - s.x) + sq(s) * (q.x - p.x)) / d;
-                    let r = ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt();
+                    let from = |a: Vec3| (a.x - cx) * (a.x - cx) + (a.y - cy) * (a.y - cy);
+                    let r2 = from(p);
                     let on = (0..=20).all(|i| {
                         (0..=4).all(|j| {
                             let a = at(f64::from(i) / 20.0, f64::from(j) / 4.0);
-                            (((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt() - r).abs() < 1e-9 * r
+                            (from(a) - r2).abs() < 2e-9 * r2
                         })
                     });
-                    Some(on.then_some((cx, r)))
+                    Some(on.then_some((cx, r2)))
                 }
             })
             .collect()
@@ -17063,7 +17069,7 @@ mod full_round_follow {
         let ends = curved(b);
         assert!(!ends.is_empty());
         for end in ends {
-            let Some((x, r)) = end else {
+            let Some((x, r2)) = end else {
                 panic!("an end round is not on a cylinder along z: {:?}", curved(b));
             };
             let (want_x, want_r) = if x > 0.0 {
@@ -17072,8 +17078,8 @@ mod full_round_follow {
                 (BACK_AXIS_X, BACK_RADIUS)
             };
             assert!(
-                rel(r, want_r) < 1e-9 && (x - want_x).abs() < 1e-9 * want_r,
-                "{x} {r}"
+                rel(r2, want_r * want_r) < 2e-9 && (x - want_x).abs() < 1e-9 * want_r,
+                "{x} {r2}"
             );
         }
     }
@@ -17160,7 +17166,6 @@ mod full_round_follow {
     #[test]
     fn a_full_round_whose_walls_meet_before_its_tip_is_refused() {
         all_fixes();
-        const TWENTY_FIVE: f64 = 0.436_332_312_998_582_4;
         let b = half_pad();
         let o = order(&b);
         let walls: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0]]
@@ -17194,7 +17199,6 @@ mod full_round_follow {
     #[test]
     fn a_full_round_that_would_take_its_walls_whole_is_refused() {
         all_fixes();
-        const THIRTY: f64 = 0.523_598_775_598_298_8;
         let v = Vec2::new;
         let region = Region2 {
             outer: Loop2 {
