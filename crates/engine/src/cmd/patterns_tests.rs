@@ -7907,6 +7907,27 @@ fn an_extrudes_new_bodies_never_take_a_name_a_later_pattern_stored_when_the_sket
 }
 
 #[test]
+fn a_two_body_pattern_with_a_skipped_copy_keeps_the_names_of_copies_it_stops_making() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"4","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,-4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"peg"}));
+    let mut params = json!({"bodies":["pin","peg"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+    // The peg's copy two places along is left out.
+    let to_omit = markers.iter().find(|m| m.positions.iter().any(|p| (p.x - 10.0).abs() < 1e-6 && (p.y + 4.0).abs() < 1e-6)).unwrap();
+    params["skip_members"] = json!([to_omit.member]);
+    run(&mut s, "solid.pattern.rectangular", params);
+    run(&mut s, "solid.move", json!({"bodies":["pin (4)"],"translate":[0,0,50]}));
+    let at = body_centre(&s, "pin (4)");
+    assert_eq!(at, Some((15, 0)));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"4"}));
+    assert_eq!(body_centre(&s, "pin (4)"), at, "the lifted pin is still the fourth pin of the first pattern");
+}
+
+#[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
         ("solid.pattern.rectangular", json!({"features":["Seed"],"dir1":[1,0,0],"count1":2,"spacing1":30})),
