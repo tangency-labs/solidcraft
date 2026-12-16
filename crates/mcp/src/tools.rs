@@ -260,6 +260,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
+                    "coalesce_edits": {"type": "boolean", "description": "Defer design rebuilds across consecutive edits on the strict positive list (parameters.change / set_parameter, timeline.edit, timeline.delete) so a mixed run rebuilds once before the next step that reads the model and at the end; if a combined run fails, replay it step by step so the reply names the failing step with the same error and state. Disabled when `delta: true` (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
                     "delta": {"type": "boolean", "description": format!("Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default {})", default_word(opts.step_mode))},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
@@ -3092,9 +3093,13 @@ fn batch_run(
     // (#743). One too long for a control line goes step by step: the app would refuse it unrun.
     // The margin covers the envelope and the `allow_paths` the backend adds.
     let coalesce = a.get("coalesce_parameters").and_then(Value::as_bool).unwrap_or(false);
+    let coalesce_edits = !step_deltas && a.get("coalesce_edits").and_then(Value::as_bool).unwrap_or(false);
     let mut params = json!({"commands": steps, "rollback": rollback});
     if coalesce && let Some(o) = params.as_object_mut() {
         o.insert("coalesce_parameters".into(), Value::Bool(true));
+    }
+    if coalesce_edits && let Some(o) = params.as_object_mut() {
+        o.insert("coalesce_edits".into(), Value::Bool(true));
     }
     if timed && let Some(o) = params.as_object_mut() {
         o.insert("timings".into(), Value::Bool(true));
@@ -3265,56 +3270,125 @@ fn batch_run(
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
-    // whose combined edit is refused goes step by step.
-    for run in solidcraft_engine::batch_params::plan(steps, coalesce) {
+    // whose combined edit is refused goes step by step. With `coalesce_edits` on an in-process
+    // session, consecutive edits on the positive list defer refreshes until the end of the run
+    // (or the next model-reading step), replaying step by step from a local checkpoint on error.
+    #[derive(Copy, Clone)]
+    struct ActiveEditRun {
+        plan_idx: usize,
+        checkpoint: u64,
+        results_len: usize,
+        rows_len: usize,
+    }
+    let plan = solidcraft_engine::batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = coalesce_edits && b.in_process();
+    let mut after_deferred = false;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run {
-            solidcraft_engine::batch_params::BatchRun::Step(i) => vec![i],
+            solidcraft_engine::batch_params::BatchRun::Step(i) => vec![*i],
             solidcraft_engine::batch_params::BatchRun::Params { steps: indices, changes } => {
                 if ctx.is_cancelled() {
+                    let _ = b.set_defer_edit_refreshes(false);
+                    if let Some(ar) = active_run.take() {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let at = indices.first().copied().unwrap_or(results.len());
                     return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && solidcraft_engine::batch_params::defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
                 let watch = step_deltas.then(|| step_before(b, &mut last));
-                let combined = solidcraft_engine::batch_params::combined_params(&changes);
+                let combined = solidcraft_engine::batch_params::combined_params(changes);
+                let _ = b.set_defer_edit_refreshes(deferring);
                 let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
+                let _ = b.set_defer_edit_refreshes(false);
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
                         let d = watch.map(|ms| step_after(b, &mut last, "parameters.change", &v, ms));
-                        let mut run: Vec<Value> = solidcraft_engine::batch_params::step_results(steps, &indices, &v)
+                        let mut run_res: Vec<Value> = solidcraft_engine::batch_params::step_results(steps, indices, &v)
                             .into_iter()
                             .map(|v| if verbose { v } else { compact(v) })
                             .collect();
                         if let Some((d, ms)) = d {
                             let index = indices.last().copied();
                             ctx.log_step(batch_row(index, "parameters.change", &combined, Ok(&d)));
-                            attach_delta(run.last_mut(), d);
+                            attach_delta(run_res.last_mut(), d);
                             note_delta_ms(timed, &mut rows, ms);
                         }
-                        results.extend(run);
+                        results.extend(run_res);
+                        if in_run
+                            && !deferring
+                            && let Some(ar) = active_run.take()
+                        {
+                            let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                        }
                         let done = results.len();
                         ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: parameters.change", steps.len())));
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => {
+                        if in_run
+                            && let Some(ar) = active_run.take()
+                            && exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint})).is_ok()
+                        {
+                            results.truncate(ar.results_len);
+                            rows.truncate(ar.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = ar.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
         for i in singles {
             if ctx.is_cancelled() {
+                let _ = b.set_defer_edit_refreshes(false);
+                if let Some(ar) = active_run.take() {
+                    let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                }
                 return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
             }
             let Some(step) = steps.get(i) else { continue };
+            let mut deferring = defer_edits && solidcraft_engine::batch_params::defers_to_next_edit(steps, i, true);
+            if !after_deferred && deferring {
+                if let Some(rc) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
             let switches = changes_design(step);
             let watch = (step_deltas && !switches && command.is_some_and(crate::step_delta::applies_to)).then(|| step_before(b, &mut last));
             let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
+            let _ = b.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command {
                 Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
+            let _ = b.set_defer_edit_refreshes(false);
             if timed {
                 rows.push(took.to_json(i, command.unwrap_or_default()));
             }
@@ -3336,11 +3410,32 @@ fn batch_run(
                         note_delta_ms(timed, &mut rows, ms);
                     }
                     results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(ar) = active_run.take()
+                    {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let done = i + 1;
                     let label = command.unwrap_or("step");
                     ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: {label}", steps.len())));
                 }
                 Err(e) => {
+                    if in_run
+                        && let Some(ar) = active_run.take()
+                        && exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint})).is_ok()
+                    {
+                        results.truncate(ar.results_len);
+                        rows.truncate(ar.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = ar.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(ar) = active_run.take() {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     if watch.is_some() {
                         ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Err(&e)));
                     }
@@ -3391,6 +3486,12 @@ fn batch_run(
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(ar) = active_run.take() {
+        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {

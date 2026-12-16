@@ -441,8 +441,8 @@ fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -
         return None;
     }
     let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
-    let defers_edits =
-        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let defers_edits = (q.coalesce_edits || (q.rollback && crate::control::defer_edit_runs()))
+        && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i, q.coalesce_edits));
     let copied = !defers_edits
         && q.commands.len() <= crate::control::MAX_BATCH
         && crate::control::batch_refusal(&q.commands).is_none()
@@ -889,7 +889,8 @@ fn evaluate_ahead_for(
     let ahead = if commands.is_empty() {
         session.ahead()
     } else {
-        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+        let coalesce_edits = request.get("coalesce_edits").and_then(Value::as_bool).unwrap_or(false);
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands)).with_coalesce_edits(coalesce_edits)
     };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
@@ -4427,5 +4428,39 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    /// #33320: `discarded_batch` stays coherent with `coalesce_edits`: a dry-run batch with
+    /// `coalesce_edits: true` and a mixed deferrable run (`parameters.change` + `timeline.edit` /
+    /// `timeline.delete`) stays on the window path (`None`), while without `coalesce_edits` a
+    /// non-consecutive edit pair still runs on a copy (`Some`).
+    #[test]
+    fn discarded_batch_stays_on_window_when_coalesce_edits_defers_mixed_run() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "w", "expression": "10 mm"}}));
+        let box_id =
+            h.call("engine.execute", json!({"command": "solid.box", "params": {"length": "w", "width": 10, "height": 10}}))["result"]["feature"]
+                .as_u64()
+                .unwrap();
+        let mixed = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "timeline.edit", "params": {"feature": box_id, "set": {"height": "15"}}},
+        ]);
+        let (req_coalesced, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true, "coalesce_edits": true}));
+        assert!(discarded_batch(&h.app.session, &req_coalesced).is_none(), "mixed run deferred by coalesce_edits:true must stay on the window path");
+        let (req_default, _) = ControlRequest::new("engine.batch", json!({"commands": mixed, "discard": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_default).is_some(),
+            "default (coalesce_edits:false) does not defer param+edit and still runs on a copy"
+        );
+        let no_run = json!([
+            {"command": "parameters.change", "params": {"name": "w", "expression": "20 mm"}},
+            {"command": "inspect.measure", "params": {}},
+        ]);
+        let (req_no_run, _) = ControlRequest::new("engine.batch", json!({"commands": no_run, "discard": true, "coalesce_edits": true}));
+        assert!(
+            discarded_batch(&h.app.session, &req_no_run).is_some(),
+            "coalesce_edits:true with no consecutive deferrable edits still runs on a copy"
+        );
     }
 }

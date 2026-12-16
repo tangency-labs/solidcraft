@@ -11462,6 +11462,107 @@ fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_befo
     }
 }
 
+/// #33320: deferring refreshes across a mixed run of `parameters.change`, `timeline.edit`, and
+/// `timeline.delete` evaluates the design once and matches executing the same 12 steps one by one
+/// (bodies, volumes, names, parameters, timeline, undo history).
+#[test]
+fn deferred_mixed_param_edit_delete_evaluates_once_and_matches_step_by_step() {
+    let build = |s: &mut Session| {
+        for (name, expr) in [("p1", "10 mm"), ("p2", "12 mm"), ("p3", "14 mm"), ("p4", "16 mm")] {
+            run(s, "parameters.add", json!({"name": name, "expression": expr}));
+        }
+        let b1 = run(s, "solid.box", json!({"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}))["feature"].as_u64().unwrap();
+        let b2 = run(
+            s,
+            "solid.box",
+            json!({"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Block2"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let b3 =
+            run(s, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Block3"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let b4 =
+            run(s, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "Block4"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d1 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "Drop1"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d2 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "Drop2"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d3 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "Drop3"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        (b1, b2, b3, b4, d1, d2, d3)
+    };
+    let mut coalesced = Session::default();
+    let (b1, b2, b3, b4, d1, d2, d3) = build(&mut coalesced);
+    let mut reference = Session::default();
+    let (rb1, rb2, rb3, rb4, rd1, rd2, rd3) = build(&mut reference);
+    assert_eq!((b1, b2, b3, b4, d1, d2, d3), (rb1, rb2, rb3, rb4, rd1, rd2, rd3));
+
+    let steps: Vec<(&str, Value)> = vec![
+        ("parameters.change", json!({"name": "p1", "expression": "15 mm"})),
+        ("timeline.edit", json!({"feature": b3, "set": {"height": "11"}})),
+        ("timeline.delete", json!({"feature": d1})),
+        ("parameters.change", json!({"name": "p2", "expression": "18 mm"})),
+        ("timeline.edit", json!({"feature": b4, "set": {"length": "9"}})),
+        ("parameters.change", json!({"name": "p3", "expression": "20 mm"})),
+        ("timeline.delete", json!({"feature": d2})),
+        ("timeline.edit", json!({"feature": b3, "set": {"width": "13"}})),
+        ("parameters.change", json!({"name": "p4", "expression": "22 mm"})),
+        ("timeline.delete", json!({"feature": d3})),
+        ("timeline.edit", json!({"feature": b4, "set": {"height": "12"}})),
+        ("parameters.change", json!({"name": "p1", "expression": "25 mm"})),
+    ];
+    assert_eq!(steps.len(), 12);
+
+    let evals_before = coalesced.evaluation_count();
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap_or_else(|e| panic!("coalesced step {i} ({cmd}) failed: {e}"));
+    }
+    let coalesced_evals = coalesced.evaluation_count() - evals_before;
+    assert_eq!(coalesced_evals, 1, "12 mixed edits must evaluate once, got {coalesced_evals}");
+
+    let ref_evals_before = reference.evaluation_count();
+    for (cmd, params) in &steps {
+        run(&mut reference, cmd, params.clone());
+    }
+    let ref_evals = reference.evaluation_count() - ref_evals_before;
+    assert_eq!(ref_evals, 12, "uncoalesced baseline should evaluate 12 times");
+
+    // Bit-for-bit equivalence: document, bodies, volumes, bounds, params, timeline, undo history.
+    assert_eq!(*coalesced.doc, *reference.doc, "documents must match");
+    assert_eq!(coalesced.undo.len(), reference.undo.len(), "undo history length must match");
+    let m_c = run(&mut coalesced, "inspect.measure", json!({}));
+    let m_r = run(&mut reference, "inspect.measure", json!({}));
+    assert_eq!(m_c, m_r, "measured bodies and volumes must match bit-for-bit");
+
+    // A non-deferrable reading (`inspect.measure`) flushes deferred edits immediately so it never
+    // returns stale values.
+    coalesced.set_defer_edit_refreshes(true);
+    run(&mut coalesced, "parameters.change", json!({"name": "p1", "expression": "30 mm"}));
+    coalesced.set_defer_edit_refreshes(false);
+    let after_read = run(&mut coalesced, "inspect.measure", json!({}));
+    run(&mut reference, "parameters.change", json!({"name": "p1", "expression": "30 mm"}));
+    let ref_read = run(&mut reference, "inspect.measure", json!({}));
+    assert_eq!(after_read, ref_read, "reading after deferred parameter change must not be stale");
+}
+
 #[test]
 fn adopting_a_computed_component_keeps_its_warm_world_geometry() {
     let mut s = Session::default();

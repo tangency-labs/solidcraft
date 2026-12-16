@@ -298,16 +298,41 @@ fn rename_pending_move_records(s: &mut Session, old: &str, new: &str) -> usize {
     n
 }
 
+/// Whether the design has driven dimension parameters whose values come from `s.model`.
+/// When true, `parameters.change` rebuilds immediately so evaluated values are never stale.
+fn has_driven_params(s: &Session) -> bool {
+    !s.model.state().driven_params().is_empty() || !s.doc.driven_params().is_empty()
+}
+
+/// Whether changing any parameter in `names` drives a body-copying feature (`Pattern`/`Mirror`/`Move`)
+/// whose body count or names may change before a later `timeline.delete` pins body names.
+fn drives_body_copy_feature(doc: &solidcraft_doc::Document, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        doc.features_using_param(name).into_iter().any(|fid| {
+            doc.feature(fid).is_some_and(|f| matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Move { .. }))
+        })
+    })
+}
+
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
+    let driven = has_driven_params(s);
+    if driven {
+        s.flush_deferred_edits_checked()?;
+    }
+    let defer = s.defers_edit_refresh() && !driven;
     let solved = s.solved_sketches();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved);
+        return change_many(s, changes, &solved, defer);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
-        s.settle_value_edit(&solved)?;
+        if defer {
+            s.defer_value_edit(solved);
+        } else {
+            s.finish_deferred_edits(Some(&solved))?;
+        }
         return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
     }
     let mut name = param_name(cmd, p)?.to_string();
@@ -391,7 +416,32 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if e.is_some() {
         keep_dimension_start(s, &name);
     }
-    s.settle_value_edit(&solved)?;
+    if !switched.is_empty() || drives_body_copy_feature(&s.doc, &[name.as_str()]) {
+        s.note_deferred_body_names_may_change();
+    }
+    if defer {
+        let (vals, _) = s.doc.param_values();
+        let text = match text_now(s, cmd, &name, &vals) {
+            Err(why) if e.is_some() => return Err(why),
+            r => r.ok().flatten().or_else(|| s.doc.text_param(&name).map(|t| t.text.clone())),
+        };
+        s.defer_value_edit(solved);
+        let one = ParamChangedOne {
+            renamed,
+            changed_through,
+            switched,
+            text,
+            value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
+            display_value: s.doc.param_display_value(&vals, &name).map(expr::round_reported),
+            recomputed: 0,
+            restored: 0,
+            errors: Vec::new(),
+            name,
+            expression: e,
+        };
+        return reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new() });
+    }
+    s.finish_deferred_edits(Some(&solved))?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -608,7 +658,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -> Result<Value> {
+fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, defer: bool) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -634,7 +684,18 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
     }
-    s.settle_value_edit(solved)?;
+    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    if !switched.is_empty() || drives_body_copy_feature(&s.doc, &names) {
+        s.note_deferred_body_names_may_change();
+    }
+    if defer {
+        let (vals, _) = s.doc.param_values();
+        let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
+        s.defer_value_edit(solved.clone());
+        let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), switched };
+        return reply(cmd, ParamChanged { body, param_warnings: Vec::new() });
+    }
+    s.finish_deferred_edits(Some(solved))?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
