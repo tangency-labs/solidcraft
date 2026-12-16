@@ -1594,7 +1594,7 @@ fn make_compatible_mapped(
 ///
 /// Errors are the same as [`make_compatible_knot_tol`].
 pub fn make_compatible_exact(curves: &mut [Curve]) -> Result<()> {
-    make_compatible_mapped(curves, None, None).map(|_| ())
+    make_compatible_mapped(curves, None, false, None).map(|_| ())
 }
 
 /// [`make_compatible_knot_tol`] with the default knot tolerance `0`

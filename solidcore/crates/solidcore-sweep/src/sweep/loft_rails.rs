@@ -1493,8 +1493,7 @@ impl<'a> Loft<'a> {
         k: &Kernel,
         planar_hits: &[Vec<Option<(f64, Point3)>>],
     ) -> Result<Vec<Vec<Anchor>>> {
-        let tol = k.tolerances.zone_tol_3d;
-        let space_tol = tol.max(self.tolerance);
+        let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
         let any_space = self.sources.iter().any(|s| s.plane.is_none());
         let mut out = Vec::new();
         for (rail, hits) in self.rails.iter().zip(planar_hits) {
