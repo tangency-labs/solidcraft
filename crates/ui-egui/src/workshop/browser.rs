@@ -125,9 +125,10 @@ struct Host {
 impl WorkshopHost for Host {
     fn install_library(&self, id: &str) -> Result<String, String> {
         let link = Link { kind: Kind::Part, target: Target::Id(id.to_string()), version: None };
+        let floor = lock(&self.shared).catalog.sequence;
         let result = (|| {
             let item =
-                super::lookup(index::KEYS, &|url| (self.get)(url), &link, super::sequence_file().as_deref(), super::unix_now(), &app_version())?;
+                super::lookup(index::KEYS, &|url| (self.get)(url), &link, super::sequence_file().as_deref(), floor, super::unix_now(), &app_version())?;
             let root = super::library::root().ok_or_else(|| Refusal::Download("no data folder".into()))?;
             let dir = super::download_dir()?;
             let result = super::fetch(&self.download, &item, &dir).and_then(|(path, file)| {
@@ -434,7 +435,6 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if ui_kit::button(ui, tr!("parts_library.refresh_index"), ui_kit::Button::Normal).clicked() {
         refresh(app);
     }
-    request_artwork(app, ui.ctx());
     let shared = app.workshop.browser.shared.clone();
     let mut s = lock(&shared);
     for (hash, picture) in s.pictures.iter_mut() {
@@ -448,8 +448,11 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         ui_kit::status_line(ui, error, ui_kit::StatusTone::Error);
     }
     let mut chosen = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let mut visible_artwork = Vec::new();
+    let top = ui.cursor().top();
+    let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
         for item in kept.iter().filter_map(|at| s.catalog.items.get(*at)).take(MAX_ROWS) {
+            let card_top = ui.cursor().top();
             if let Some(texture) =
                 item.artwork.as_ref().and_then(|a| app.workshop.browser.artwork.get(&a.sha256.to_ascii_lowercase())).and_then(Option::as_ref)
             {
@@ -470,9 +473,17 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 chosen = Some(item.id.clone());
             }
             ui.separator();
+            let card = egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), card_top), egui::pos2(ui.max_rect().right(), ui.cursor().top()));
+            if ui.clip_rect().intersects(card)
+                && let Some(art) = &item.artwork
+            {
+                visible_artwork.push(art.clone());
+            }
         }
     });
+    crate::panel_runtime::report_content_extent(ui, top, scroll.content_size.y, false);
     drop(s);
+    request_artwork(app, ui.ctx(), &visible_artwork);
     if let Some(id) = chosen {
         choose(app, catalog::Kind::Part, &id);
     }
@@ -508,12 +519,13 @@ pub(crate) fn fixture(app: &mut SolveApp) -> Result<(), String> {
     }
     let items = items(&index, &app_version());
     settle(&mut lock(&app.workshop.browser.shared), Ok((index, items)));
+    lock(&app.workshop.browser.shared).index = None;
     app.workshop.browser.open = true;
     Ok(())
 }
 
 /// `ui.library` `index_fixture: {"items": [...]}`: shows these items, in the signed index's item shape,
-/// in place of the fetched index. The real downloader stays, so a library's picture is fetched and
+/// in place of the fetched index, without an installable index. The real downloader stays, so a library's picture is fetched and
 /// verified as usual. This lets a screenshot show a real library before the signed index lists it.
 pub(crate) fn fixture_items(app: &mut SolveApp, items: &serde_json::Value) -> Result<(), String> {
     if !items.is_array() {
@@ -531,6 +543,7 @@ pub(crate) fn fixture_items(app: &mut SolveApp, items: &serde_json::Value) -> Re
     .map_err(|e| e.to_string())?;
     let items = self::items(&index, &app_version());
     settle(&mut lock(&app.workshop.browser.shared), Ok((index, items)));
+    lock(&app.workshop.browser.shared).index = None;
     app.workshop.browser.open = true;
     Ok(())
 }
@@ -581,18 +594,27 @@ pub(crate) fn fetch_artwork(download: &crate::update::install::HttpDownload, a: 
     result
 }
 
-fn request_artwork(app: &mut SolveApp, ctx: &egui::Context) {
+const ARTWORK_CACHE_LIMIT: usize = 16;
+
+pub(crate) fn artwork_wanted(visible: &[catalog::Artwork]) -> std::collections::HashSet<String> {
+    visible.iter().take(ARTWORK_CACHE_LIMIT).map(|a| a.sha256.to_ascii_lowercase()).collect()
+}
+
+fn request_artwork(app: &mut SolveApp, ctx: &egui::Context, visible: &[catalog::Artwork]) {
     if !offered(app) {
         return;
     }
     let Some(download) = app.services.http_download.clone() else { return };
     let shared = app.workshop.browser.shared.clone();
     let mut s = lock(&shared);
+    let wanted = artwork_wanted(visible);
+    s.pictures.retain(|hash, _| wanted.contains(hash));
+    app.workshop.browser.artwork.retain(|hash, _| wanted.contains(hash));
     if s.picture_loading {
         return;
     }
     let next =
-        s.catalog.items.iter().filter_map(|item| item.artwork.as_ref()).find(|a| !s.pictures.contains_key(&a.sha256.to_ascii_lowercase())).cloned();
+        visible.iter().take(ARTWORK_CACHE_LIMIT).find(|a| !s.pictures.contains_key(&a.sha256.to_ascii_lowercase())).cloned();
     let Some(a) = next else { return };
     s.picture_loading = true;
     s.pictures.insert(a.sha256.to_ascii_lowercase(), None);
@@ -604,7 +626,9 @@ fn request_artwork(app: &mut SolveApp, ctx: &egui::Context) {
         .spawn(move || {
             let picture = fetch_artwork(&download, &a);
             let mut s = lock(&worker_shared);
-            s.pictures.insert(a.sha256.to_ascii_lowercase(), picture);
+            if let Some(slot) = s.pictures.get_mut(&a.sha256.to_ascii_lowercase()) {
+                *slot = picture;
+            }
             s.picture_loading = false;
             ctx.request_repaint();
         })

@@ -96,6 +96,7 @@ fn run(answer: Signed, link: &str, seen: Option<&Path>) -> Result<index::Resolve
         },
         &link,
         seen,
+        0,
         NOW,
         &semver::Version::parse("0.48.0-nightly.20261126.1").unwrap(),
     )
@@ -226,7 +227,7 @@ fn a_failed_signature_is_refused() {
     let keys = keys();
     let keys: Vec<(&str, &str)> = keys.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let link = link::parse("solidcraft://workshop/plugin/maker/gears").unwrap();
-    let offline = lookup(&keys, &|_| Err("offline".into()), &link, None, NOW, &semver::Version::new(0, 48, 0));
+    let offline = lookup(&keys, &|_| Err("offline".into()), &link, None, 0, NOW, &semver::Version::new(0, 48, 0));
     assert_eq!(offline, Err(Refusal::Unreachable("offline".into())));
 }
 
@@ -617,25 +618,23 @@ fn library_browser_choosing_uses_the_existing_question() {
     let mut h = crate::scenario::Harness::new();
     super::browser::fixture(&mut h.app).unwrap();
     super::browser::choose_after(&mut h.app, solidcraft_engine::workshop::Kind::Part, "fasteners", None);
-    let item = h.app.workshop.ask.as_ref().expect("existing confirmation");
-    assert_eq!(item.kind, Kind::Part);
-    assert_eq!(item.id, "fasteners");
+    assert!(h.app.workshop.ask.is_none(), "preview items cannot be installed");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hostile_library_indexes_are_refused_without_panicking() {
+    let (id, public) = test_key();
     for body in [b"null".as_slice(), b"[]", b"{", b"{\"items\":[null]}"] {
         assert!(
             super::browser::read(
-                &[],
-                &|_| Ok(Signed { body: body.to_vec(), signature: None, key_id: None }),
+                &[(id.as_str(), public.as_str())],
+                &|_| Ok(Signed { body: body.to_vec(), signature: Some(sign(body)), key_id: Some(id.clone()) }),
                 None,
                 0,
                 0,
                 &semver::Version::new(1, 0, 0)
-            )
-            .is_err()
+            ).is_err_and(|error| matches!(error, Refusal::BadIndex(_)))
         );
     }
 }
@@ -679,4 +678,45 @@ fn library_artwork_uses_injected_download() {
     let mut bad = art;
     bad.url = "https://example.org/a.png".into();
     assert!(super::browser::fetch_artwork(&download, &bad).is_none());
+}
+
+#[test]
+fn library_lookup_keeps_the_in_memory_sequence_floor() {
+    let (id, public) = test_key();
+    let answer = signed(&index_json(&id));
+    let link = link::parse("solidcraft://workshop/part/tangency-labs/fasteners").unwrap();
+    assert!(lookup(
+        &[(id.as_str(), public.as_str())],
+        &|_| Ok(answer.clone()),
+        &link,
+        None,
+        43, // The signed fixture is sequence 42, below this already observed sequence.
+        NOW,
+        &semver::Version::new(1, 0, 0),
+    ).is_err());
+}
+
+#[test]
+fn library_item_previews_cannot_open_an_install_confirmation() {
+    let mut h = crate::scenario::Harness::new();
+    let preview = index_json(&test_key().0);
+    super::browser::fixture_items(&mut h.app, &preview["items"]).unwrap();
+    super::browser::choose_after(&mut h.app, solidcraft_engine::workshop::Kind::Part, "tangency-labs.fasteners", None);
+    assert!(h.app.workshop.ask.is_none());
+    assert!(super::browser::lock(&h.app.workshop.browser.shared).index.is_none());
+}
+
+#[test]
+fn library_artwork_budget_tracks_only_visible_items() {
+    let (art, _) = super::browser::fixture_artwork().unwrap();
+    let visible: Vec<_> = (0..600).map(|i| {
+        let mut art = art.clone();
+        art.sha256 = std::format!("{i:064x}");
+        art
+    }).collect();
+    let wanted = super::browser::artwork_wanted(&visible);
+    assert_eq!(wanted.len(), 16); // At most sixteen full-size images are retained.
+    let next = super::browser::artwork_wanted(&visible[20..]);
+    assert!(wanted.is_disjoint(&next));
+    assert!(super::browser::artwork_wanted(&[]).is_empty());
 }

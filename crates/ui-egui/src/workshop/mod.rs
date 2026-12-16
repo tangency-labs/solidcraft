@@ -112,9 +112,10 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
     let seen = sequence_file();
     let (send, done) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
+    let floor = browser::lock(&app.workshop.browser.shared).catalog.sequence;
     let spawned = std::thread::Builder::new().name("workshop-lookup".into()).spawn(move || {
         let app_version = crate::update::parse_version(crate::help::VERSION).unwrap_or_else(|| semver::Version::new(0, 0, 0));
-        let _ = send.send(lookup(index::KEYS, &|url: &str| get(url), &link, seen.as_deref(), unix_now(), &app_version));
+        let _ = send.send(lookup(index::KEYS, &|url: &str| get(url), &link, seen.as_deref(), floor, unix_now(), &app_version));
         ctx.request_repaint();
     });
     if spawned.is_ok() {
@@ -125,15 +126,17 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
 
 /// Fetch the index, check it and find the item. `seen` keeps the highest sequence verified, so a
 /// replayed older snapshot is refused next time too.
+#[allow(clippy::too_many_arguments)] // Keep the sequence floor explicit beside the persisted sequence.
 pub(crate) fn lookup(
     keys: &[(&str, &str)],
     get: &dyn Fn(&str) -> Result<Signed, String>,
     link: &Link,
     seen: Option<&Path>,
+    floor: u64,
     now: i64,
     app_version: &semver::Version,
 ) -> Result<Resolved, Refusal> {
-    let index = fetch_index(keys, get, seen, 0, now)?;
+    let index = fetch_index(keys, get, seen, floor, now)?;
     index::resolve(&index, link, app_version)
 }
 
