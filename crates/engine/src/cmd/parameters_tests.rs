@@ -513,6 +513,81 @@ fn completion_matches_parameters_anywhere_in_their_name() {
     assert_eq!(each, asked);
 }
 
+/// #29569: the driving dimension, its measured diagonal and the extrusion each belong to
+/// the feature that defines them. The user parameter supplies 3 cm and the sketch reads 30 mm.
+#[test]
+fn export_include_model_reports_owners_expressions_and_values_in_each_rows_unit() {
+    let mut s = Session::default();
+    let sketch = "@Base, \"XY\"";
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3 cm", "unit": "cm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    let width = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "span"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": width["param"], "new_name": "panel_width"}));
+    run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+    let before = s.doc.to_json();
+
+    let plain = run(&mut s, "parameters.export", json!({"format": "json"}));
+    let user: Vec<Value> = serde_json::from_str(plain["text"].as_str().unwrap()).unwrap();
+    assert_eq!(user, [json!({"name": "span", "expression": "3 cm", "unit": "cm", "value": 3.0, "comment": "", "favorite": false})]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.json");
+    let report = run(&mut s, "parameters.export", json!({"include_model": true, "path": path}));
+    assert_eq!(report["text"], std::fs::read_to_string(path).unwrap());
+    let rows: Vec<Value> = serde_json::from_str(report["text"].as_str().unwrap()).unwrap();
+    let named = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    let span = named("span");
+    assert_eq!(span["source"], "user");
+    assert!(span["owner"].is_null());
+    assert_eq!(span["unit"], "cm");
+    assert_eq!(span["value"], 3.0);
+    let width = named("panel_width");
+    assert_eq!(width["source"], "sketch");
+    assert_eq!(width["owner"], sketch);
+    assert_eq!(width["expression"], "span");
+    assert_eq!(width["value"], 30.0);
+    assert_eq!(width["unit"], "mm");
+    let diag = named("diag");
+    assert_eq!(diag["source"], "driven");
+    assert_eq!(diag["owner"], sketch);
+    assert_eq!(diag["expression"], "(driven)");
+    assert_eq!(diag["value"], 50.0);
+    let depth = rows.iter().find(|r| r["input"] == "Distance").unwrap();
+    assert_eq!(depth["source"], "feature");
+    assert_eq!(depth["owner"], "Extrude1");
+    assert_eq!(depth["expression"], "diag / 2");
+    assert_eq!(depth["value"], 25.0);
+    let name = depth["name"].as_str().unwrap();
+
+    let table = run(&mut s, "parameters.export", json!({"include_model": true}));
+    let csv = table["text"].as_str().unwrap();
+    assert!(csv.starts_with("name,unit,expression,value,comment,favorite,source,owner,input\n"));
+    assert!(csv.contains("span,cm,3 cm,3,,false,user,,\n"), "{csv}");
+    // Owners get the same formula guard and quoting as the other text columns.
+    assert!(csv.contains(r#"panel_width,mm,span,30,,false,sketch,"'@Base, ""XY""","#), "{csv}");
+    assert!(csv.contains(r#"diag,mm,(driven),50,,false,driven,"'@Base, ""XY""",Driven Dimension"#), "{csv}");
+    assert!(csv.contains(&format!("{name},mm,diag / 2,25,,false,feature,Extrude1,Distance\n")), "{csv}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn export_include_model_is_opt_in_even_without_user_parameters() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    for (format, empty) in [("csv", "name,unit,expression,value,comment,favorite\n"), ("json", "[]")] {
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format}))["text"], empty);
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format, "include_model": false}))["text"], empty);
+        let full = run(&mut s, "parameters.export", json!({"format": format, "include_model": true}));
+        assert!(full["text"].as_str().unwrap().contains("Box1"), "{full}");
+    }
+    assert!(err(&mut s, "parameters.export", json!({"include_model": "all"})).contains("include_model"));
+}
+
 #[test]
 fn csv_and_json_round_trip() {
     let mut s = Session::default();
@@ -545,6 +620,60 @@ fn csv_and_json_round_trip() {
     run(&mut v, "parameters.import", json!({"path": path.to_string_lossy()}));
     assert_eq!(v.doc.param("len").map(|p| p.expr.as_str()), Some("80 mm"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
+/// distance) exports an empty table, since export writes user parameters only. The reply says
+/// so: how many dimension parameters were left out, and a note on what to do (#28815). With
+/// `include_model` none is left out and there is no note. With a user parameter in the design
+/// the export has rows and no note, and the count is the same.
+#[test]
+fn an_export_with_only_dimension_parameters_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    // The extrude's distance at least.
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch");
+    assert!(dimensions >= 1, "{dimensions}");
+    let note = format!(
+        "No user parameters to export. This design has {dimensions} dimension parameters (feature or sketch), which export \
+         writes only with `include_model` (a report, not for import); add user parameters in the Parameters window to export \
+         them."
+    );
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert_eq!(csv["note"], note.as_str(), "{csv}");
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}));
+    assert_eq!(json_text["text"], "[]", "{json_text}");
+    assert_eq!(json_text["note"], note.as_str(), "{json_text}");
+    // The report writes them all: nothing is left out and there is nothing to explain.
+    for format in ["csv", "json"] {
+        let r = run(&mut s, "parameters.export", json!({"format": format, "include_model": true}));
+        assert_eq!(r["not_exported"], 0, "{r}");
+        assert!(r.get("note").is_none(), "{r}");
+    }
+
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    for format in ["csv", "json"] {
+        let r = run(&mut s, "parameters.export", json!({"format": format}));
+        assert!(r["text"].as_str().is_some_and(|t| t.contains("gap")), "{r}");
+        assert!(r.get("note").is_none(), "{r}");
+        assert_eq!(r["not_exported"], dimensions, "{r}");
+    }
+}
+
+/// One dimension parameter is named in the singular.
+#[test]
+fn the_export_note_counts_one_dimension_parameter_in_the_singular() {
+    assert!(super::export_note(1).contains("This design has 1 dimension parameter (feature or sketch)"));
+    assert!(super::export_note(2).contains("This design has 2 dimension parameters (feature or sketch)"));
 }
 
 #[test]

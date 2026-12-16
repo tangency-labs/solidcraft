@@ -1,1 +1,0 @@
-exchange: a STEP sphere face whose bound runs through a pole of its sphere is read on its own side of the bound, not the other part of the sphere (#31934)

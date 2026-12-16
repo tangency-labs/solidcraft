@@ -87,6 +87,12 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+To let another CAD program pick each body as a separate part, call `file.export_step` with
+`{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
+the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
+to include only those bodies. This also works for designs with no components, which normally
+export as a single product. For face names or semantic PMI, omit `structure` and use a flat export.
+
 To export a [sketch](sketching.md) with real circles, arcs, and lines, right-click the sketch
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as

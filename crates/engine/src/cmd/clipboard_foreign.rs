@@ -348,7 +348,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            // A copy in the root reads its sources live, like any root sketch.
+            if component == 0 {
+                // Every source is copied with it, so no link names a placement of the other design.
+                solidcraft_doc::project::release_link_sketch_placements(sketch, transform, |_| true);
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            }
             solidcraft_doc::reframe_plane_placements(plane, transform, source)?;
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
@@ -430,13 +436,23 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         // the paste's shift along it (a point on the plane is then that far from it).
         // One the paste turns onto no origin plane goes, and so does one held to a plane
         // or face of the design it came from (#10616), which this design does not have.
-        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane } => {
+        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane }
+        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => {
             match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
                 Some((to, _, _)) => {
                     *plane = to.into();
                     true
                 }
                 None => false,
+            }
+        }
+        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
             }
         }
         solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => {
