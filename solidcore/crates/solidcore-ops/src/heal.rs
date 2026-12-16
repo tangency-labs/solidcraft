@@ -102,19 +102,36 @@ impl Ahead {
     }
 }
 
-/// `edit()`, and `ahead()` beside it where `join` runs work beside the caller's and the stop
-/// does not count its polls; else `edit()` alone, nothing worked out ahead. Where the edit's
-/// answer does not need what is worked out ahead (`needs`), that work is stopped and dropped.
+/// Whether a heal whose run met `e` answers without what is worked out ahead: it gives a stop and
+/// a run out of fuel back at once, and inside another kernel call ([`Error::Reentered`]) its own
+/// check of the body is refused as its run was, where one made on another thread is not.
+fn answers_at_once(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::Reentered
+    )
+}
+
+/// `edit()` of `body`, and `ahead()` beside it where `join` runs work beside the caller's, the
+/// stop does not count its polls and the heal's calls (`call`) have no fuel limit (what is worked
+/// out ahead would spend a tank of its own); else `edit()` alone, nothing worked out ahead. Where
+/// the edit's answer does not need what is worked out ahead (`needs`), that work is stopped and
+/// dropped. So is what was worked out while `body` was written to: it may not be of the body the
+/// edit copied.
 fn beside<T>(
     join: Option<&dyn Join>,
+    call: &str,
+    body: &Body,
     edit: impl FnOnce() -> Result<T>,
     needs: impl Fn(&Result<T>) -> bool,
     ahead: impl FnOnce() -> Ahead + Send,
 ) -> (Result<T>, Ahead) {
     let settings = crate::session::ThreadSettings::here();
-    let Some(join) = join.filter(|_| !settings.counts_polls()) else {
+    let alone = settings.counts_polls() || crate::fuel::limit(call).is_some();
+    let Some(join) = join.filter(|_| !alone) else {
         return (edit(), Ahead::default());
     };
+    let stamp = body.stamp();
     let unneeded = solidcore::kernel::CancelToken::new();
     let (mut edit, mut ahead) = (Some(edit), Some(ahead));
     let (mut made, mut worked) = (None, None);
@@ -131,7 +148,7 @@ fn beside<T>(
                 .map(|ahead| settings.within_also(&unneeded, ahead));
         },
     );
-    if unneeded.is_cancelled() {
+    if unneeded.is_cancelled() || body.stamp() != stamp {
         worked = None;
     }
     // (a `join` that did not run `here` leaves the edit to run now)
@@ -450,10 +467,11 @@ pub fn heal_tolerance_defects_beside(
     let needs = |made: &Result<Result<std::result::Result<_, String>>>| match made {
         Ok(Ok(Ok((_, _, _, healed, _, _)))) => !nothing_healed(healed),
         Ok(Ok(Err(_))) => false,
-        Ok(Err(e)) | Err(e) => !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }),
+        Ok(Err(e)) | Err(e) => !answers_at_once(e),
     };
-    let (made, mut ahead) = beside(join, edit, needs, || {
-        Ahead::of(body, "heal_tolerance_defects", true)
+    let call = "heal_tolerance_defects";
+    let (made, mut ahead) = beside(join, call, body, edit, needs, || {
+        Ahead::of(body, call, true)
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -1016,10 +1034,11 @@ pub fn heal_curve_cusps_beside(
     let needs = |made: &Result<Result<std::result::Result<_, String>>>| match made {
         Ok(Ok(Ok((_, _, healed, _, _, _)))) => CurveCuspHealed::any_changed(healed),
         Ok(Ok(Err(_))) => false,
-        Ok(Err(e)) | Err(e) => !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }),
+        Ok(Err(e)) | Err(e) => !answers_at_once(e),
     };
-    let (made, mut ahead) = beside(join, edit, needs, || {
-        Ahead::of(body, "heal_curve_cusps", false)
+    let call = "heal_curve_cusps";
+    let (made, mut ahead) = beside(join, call, body, edit, needs, || {
+        Ahead::of(body, call, false)
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -1603,7 +1622,8 @@ mod tests {
 
 #[cfg(test)]
 mod beside_tests {
-    use super::{beside, Ahead, Join};
+    use super::{beside, Ahead, Body, Join};
+    use crate::fuel::Fuel;
     use crate::Error;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1638,12 +1658,27 @@ mod beside_tests {
         }
     }
 
+    fn unit_box() -> Body {
+        crate::make_box([0.0; 3], [1.0; 3]).unwrap()
+    }
+
     fn run(there_first: bool, needed: bool) -> (usize, bool) {
+        run_with(there_first, needed, |_| {})
+    }
+
+    /// `edit` on the box the heal would be of, with ten units of work ahead beside it.
+    fn run_with(there_first: bool, needed: bool, edit: impl FnOnce(&Body)) -> (usize, bool) {
         let done = AtomicUsize::new(0);
         let join = InTurn { there_first };
+        let body = unit_box();
         let (made, worked) = beside(
             Some(&join as &dyn Join),
-            || Ok(7),
+            "heal_tolerance_defects",
+            &body,
+            || {
+                edit(&body);
+                Ok(7)
+            },
             |_| needed,
             || ahead(&done),
         );
@@ -1665,9 +1700,58 @@ mod beside_tests {
         assert_eq!(run(true, true), (10, true));
     }
 
+    /// Work ahead would spend a fuel tank of its own, so a call with a limit has none.
+    #[test]
+    fn a_heal_with_a_fuel_limit_has_nothing_worked_out_ahead() {
+        let limited = |fuel| crate::fuel::within(fuel, || run(true, true));
+        assert_eq!(limited(Fuel::Limit(1_000_000)), (0, false));
+        assert_eq!(limited(Fuel::Unlimited), (10, true));
+    }
+
+    #[test]
+    fn work_ahead_is_dropped_where_the_body_was_written_to_meanwhile() {
+        let write = |body: &Body| {
+            let mut b = body.lock();
+            let e = b.edge_list()[0];
+            let _ = b.edge_mut(e).unwrap();
+        };
+        assert_eq!(run_with(true, true, write), (10, false));
+        let read = |body: &Body| assert!(body.check(super::CheckLevel::All).unwrap().is_valid());
+        assert_eq!(run_with(true, true, read), (10, true));
+    }
+
+    /// Runs `there` on a thread of its own.
+    struct OnAThread;
+
+    impl Join for OnAThread {
+        fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+            std::thread::scope(|s| {
+                s.spawn(there);
+                here();
+            });
+        }
+    }
+
+    /// Inside another kernel call the heals are refused, also where their check, made on a thread
+    /// that is in no call, passes the body.
+    #[test]
+    fn a_heal_inside_a_kernel_call_is_refused_with_work_beside_it_too() {
+        let (record, _) = unit_box().to_record().unwrap();
+        let (body, order) = Body::from_record(&record, true).unwrap();
+        let join = Some(&OnAThread as &dyn Join);
+        let refused = crate::session::run("a call around the heals", |_| {
+            Ok(Some((
+                super::heal_tolerance_defects_beside(&body, &order, join).err(),
+                super::heal_curve_cusps_beside(&body, &order, join).err(),
+            )))
+        });
+        let reentered = || Some(Error::Reentered);
+        assert_eq!(refused, Ok(Some((reentered(), reentered()))));
+    }
+
     #[test]
     fn a_body_the_check_passes_has_no_proof_worked_out_ahead() {
-        let body = crate::make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let body = unit_box();
         for held in [true, false] {
             let worked = Ahead::of(&body, "heal_tolerance_defects", held);
             assert!(matches!(&worked.check, Some(Ok(c)) if c.is_valid()));
@@ -1678,7 +1762,14 @@ mod beside_tests {
     #[test]
     fn without_a_join_nothing_is_worked_out_ahead() {
         let done = AtomicUsize::new(0);
-        let (made, worked) = beside(None, || Ok(7), |_| true, || ahead(&done));
+        let (made, worked) = beside(
+            None,
+            "heal_tolerance_defects",
+            &unit_box(),
+            || Ok(7),
+            |_| true,
+            || ahead(&done),
+        );
         assert_eq!(made.ok(), Some(7));
         assert_eq!(
             (done.load(Ordering::Relaxed), worked.check.is_some()),
