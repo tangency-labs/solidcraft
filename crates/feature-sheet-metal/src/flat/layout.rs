@@ -75,6 +75,14 @@ impl JointFrame {
     fn at(&self, along: f64, across: f64) -> Vec2 {
         self.origin + self.along * along + self.toward_b * across
     }
+
+    /// Where `q` lies in the frame: how far along the joint from its origin, and how far across
+    /// it toward the `b` panel. The vector from the origin is turned back by the turn that takes
+    /// the x axis along the joint; `toward_b` is that turn's y axis reversed.
+    fn coords(&self, q: Vec2) -> (f64, f64) {
+        let p = Rigid2::along_unit(self.along, Vec2::ZERO).inverse().vector(q - self.origin);
+        (p.x, -p.y)
+    }
 }
 
 /// How far the `b` anchor lies from the `a` one in the flat, toward the `b` panel, for a joint
@@ -1370,7 +1378,7 @@ fn add_zone(
                 let span = segs
                     .iter()
                     .flat_map(|s| extremes(s, &[frame.along]))
-                    .map(|q| (q - frame.origin).dot(frame.along))
+                    .map(|q| frame.coords(q).0)
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
                 let why = |why| Refusal::Joint { joint: j, why };
                 let mut cuts = under(sheet, joint.a.panel, placed.0, frame, &map, false, span).map_err(why)?;
@@ -2004,18 +2012,15 @@ fn under(
     // Read off the points that hold each segment, which reach at least as far as it does.
     let reaches = |l: &[Seg2]| {
         let pts: Vec<Vec2> = l.iter().flat_map(|s| extremes(s, &[frame.along, frame.toward_b])).collect();
-        let along = |q: &Vec2| (*q - frame.origin).dot(frame.along);
-        let into = |q: &Vec2| ((*q - frame.origin).dot(frame.toward_b) - tangent) * way;
+        let along = |q: &Vec2| frame.coords(*q).0;
+        let into = |q: &Vec2| (frame.coords(*q).1 - tangent) * way;
         let lo = pts.iter().map(along).fold(f64::INFINITY, f64::min);
         let hi = pts.iter().map(along).fold(f64::NEG_INFINITY, f64::max);
         pts.iter().any(|q| into(q) > EDGE_TOL) && hi > span.0 + EDGE_TOL && lo < span.1 - EDGE_TOL
     };
     // Past the sharp, as `notches` reads it.
-    let past = |l: &[Seg2]| {
-        l.iter()
-            .flat_map(|s| extremes(s, &[frame.toward_b]))
-            .any(|q| ((q - frame.origin).dot(frame.toward_b) - tangent) * way - map.setback > EDGE_TOL)
-    };
+    let past =
+        |l: &[Seg2]| l.iter().flat_map(|s| extremes(s, &[frame.toward_b])).any(|q| (frame.coords(q).1 - tangent) * way - map.setback > EDGE_TOL);
     let mut gaps: Vec<Vec<Seg2>> = p.region.holes.iter().map(placed).filter(|h| reaches(h) && !past(h)).collect();
     let outline = placed(&p.region.outer.clone().ccw());
     gaps.extend(notches(&outline, frame, tangent + way * map.setback, way).into_iter().filter(|n| reaches(n)));
@@ -2034,7 +2039,7 @@ fn under(
 /// as the outline goes round its material the other way) and stays on the panel's side of the
 /// sharp. The stretch that goes round the rest of the panel goes round its material.
 fn notches(segs: &[Seg2], frame: &JointFrame, sharp: f64, way: f64) -> Vec<Vec<Seg2>> {
-    let across = |q: Vec2| (q - frame.origin).dot(frame.toward_b);
+    let across = |q: Vec2| frame.coords(q).1;
     let off = |s: &Seg2| extremes(s, &[frame.toward_b]).into_iter().map(|q| across(q) - sharp);
     let on_sharp = |s: &Seg2| off(s).all(|d| d.abs() <= EDGE_TOL);
     let past = |s: &Seg2| off(s).any(|d| d * way > EDGE_TOL);
@@ -2078,8 +2083,8 @@ fn notches(segs: &[Seg2], frame: &JointFrame, sharp: f64, way: f64) -> Vec<Vec<S
 /// within the last quarter. `None` where no such pieces are had.
 fn laid_under(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec<Seg2>> {
     let (tangent, way) = map.side(on_b);
-    let along = |q: Vec2| (q - frame.origin).dot(frame.along);
-    let across = |q: Vec2| (q - frame.origin).dot(frame.toward_b);
+    let along = |q: Vec2| frame.coords(q).0;
+    let across = |q: Vec2| frame.coords(q).1;
     let mut out: Vec<Seg2> = Vec::new();
     for s in segs {
         // Where it crosses the tangent line, short of its ends.
