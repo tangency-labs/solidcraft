@@ -462,11 +462,14 @@ impl Canvas<'_> {
                 .and_then(|(point, view)| {
                     let at = self.at.paper(point);
                     let found = drawing_scene::automatic_mark_at(&mut app.session, view, at, band).ok().flatten()?;
-                    Some(crate::drawing_workspace::PickedAutoMark { hit: found, at, band_mm: band, revision: app.session.revision })
+                    Some((found, at))
                 });
             let picked = automatic.is_some();
-            app.drawing_workspace.auto_mark = automatic;
+            // The ordinary selection is cleared first: `select.clear` moves the revision on, and the
+            // automatic pick is stamped with the revision it then holds, so Delete doesn't find it stale.
             crate::viewport::select(app, hit.filter(|_| !picked).map(|object| pick(self.drawing.id, object)), add, toggle);
+            app.drawing_workspace.auto_mark =
+                automatic.map(|(hit, at)| crate::drawing_workspace::PickedAutoMark { hit, at, band_mm: band, revision: app.session.revision });
         }
 
         if let Some(region) = state.region {
