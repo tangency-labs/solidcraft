@@ -2221,6 +2221,36 @@ pub fn locate_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: V
     locate_face_on_body_with(st, body, name, p, false)
 }
 
+/// Offset may recover the whole wall of an unchanged standalone cylinder. Keep this
+/// separate from general face lookup: removing that wall in a shell would remove
+/// material outside the old numbered piece.
+pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    if let Some(hit) = locate_face_on_body(st, body, name, p) {
+        return Some(hit);
+    }
+    let mut found = None;
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|owner| b.name == owner)) {
+        let Some(origin) = b.names.origin.as_ref() else { continue };
+        let Some(producer) = doc.feature(b.feature) else { continue };
+        if origin.feature.id != producer.id || origin.before.body(&b.name).is_some() {
+            continue;
+        }
+        if !matches!(producer.kind, crate::FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }) {
+            continue;
+        }
+        let Some((face, stem)) = numbered_whole_face(b, name, p) else { continue };
+        if stem != format!("F{}:side", producer.id) || !naming::names(b).verified(face) {
+            continue;
+        }
+        let Some((face, point)) = on_face(b, face, p) else { continue };
+        if found.is_some() {
+            return None;
+        }
+        found = Some(FaceHit { body: i, face, point, verified: true, on_point: true });
+    }
+    found
+}
+
 /// Look up a face strictly on its recorded owner. A missing or split face cannot be replaced
 /// by a face of a different body that inherited the same name.
 pub(crate) fn locate_owned_face(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<FaceHit> {
@@ -2231,9 +2261,9 @@ pub(crate) fn locate_owned_face(st: &ModelState, body: &str, name: &str, p: Vec3
 /// [`locate_face_on_body`] with the recovery of a thread's face: a round side (cylinder or cone) saved by
 /// 0.30.1 as a numbered piece (`F1:side#2`) or a round tool's wall under a later index
 /// (`F4:bore:side:1`) is found as the whole face it is now, when it is the only face of its stem
-/// and the saved pick lies on it (#16602). Only a thread asks for this: a thread wants the whole
-/// face whatever piece it was saved on, while any other feature would take in material the old
-/// piece never covered.
+/// and the saved pick lies on it (#16602). A thread wants the whole
+/// face whatever piece it was saved on. Offset has a separate, constructor-proven recovery;
+/// features such as Shell must not take in material the old piece never covered.
 pub fn locate_thread_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
     locate_face_on_body_with(st, body, name, p, true)
 }
@@ -3288,7 +3318,7 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 }
 
 /// Whether `body` is, as it stands, the new body of the feature that made the face named `stem`
-/// (`F8:side:s1`): a box, a cylinder, an extrusion or a solid loft (#25084: along three or more rails a
+/// (`F8:side:s1`): a box, an extrusion or a solid loft (#25084: along three or more rails a
 /// loft made one wall per span of a drawn curve, and makes one per curve now), with nothing
 /// built on it since. Then a piece that feature numbered once is part of that face. A changed
 /// body may keep the same face name while the face absorbs a smaller piece: projecting that

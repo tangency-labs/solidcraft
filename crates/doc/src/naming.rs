@@ -903,13 +903,12 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
 }
 
 /// Whether a feature of this kind makes a new body on its own, so that the body, until a later
-/// feature changes it, carries only that feature's faces: a box, a cylinder, an extrusion or a solid loft
+/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
 /// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
 pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
-            | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
     )
@@ -922,8 +921,12 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     if !b.names.retains_ancestors() || b.frame_member_line.is_some() {
         return None;
     }
+    // Cylinder offset recovery needs the original constructor and its input state.
     if let Some(o) = b.names.origin.as_ref()
-        && matches!(o.feature.kind, FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. })
+        && matches!(
+            o.feature.kind,
+            FeatureKind::Cylinder { .. } | FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. }
+        )
     {
         return None;
     }
@@ -1015,7 +1018,6 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     let independent_solid = matches!(
         o.feature.kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
-            | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
