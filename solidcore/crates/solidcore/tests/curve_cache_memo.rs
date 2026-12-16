@@ -218,6 +218,23 @@ fn edge_loops_build_the_source_cache_again_only_after_a_write() {
     );
 }
 
+/// These sections are single interpolated curves, with no drawn interior vertices.
+/// Their fitted span joints must leave one wall, just as the ordinary skin builder did.
+#[test]
+fn elliptic_skin_fitted_joints_do_not_add_walls() {
+    let mut k = kernel(true);
+    let cs = (0..5)
+        .map(|i| {
+            let s = i as f64 / 4.0;
+            section(20.0 * (1.0 - 0.3 * s), 12.0 * (1.0 - 0.2 * s), 40.0 * s, 12)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let refs = cs.iter().map(Some).collect::<Vec<_>>();
+    let made = create_skin_primitive(&mut k, &[1; 5], &refs, 1, true).unwrap();
+    assert_eq!(made.side_faces.len(), 1);
+}
+
 #[test]
 fn curves_and_breps_stay_send() {
     // `Brep` shares its edge arenas with a classification snapshot through an `Arc`,

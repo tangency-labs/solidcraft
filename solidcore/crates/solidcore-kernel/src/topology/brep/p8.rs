@@ -418,13 +418,13 @@ pub fn create_faces_from_surface(
     continuity: ContinuityType,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
-    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, fenv)
+    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], fenv)
 }
 
 /// Not upstream: [`create_faces_from_surface`] with, for `Some(angle_deg)`, the surface's
-/// tangent directions across a knot taken as one only where they differ by no more than
-/// `angle_deg` degrees (`None`: upstream's half a degree, which reads a corner of a polyline
-/// turning by less as no corner, so a wall over it stays one face).
+/// tangent directions at the given section `vertices` in V taken as one only where they
+/// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
+/// rule, including every knot in U (across sections).
 ///
 /// # Errors
 ///
@@ -436,6 +436,7 @@ pub fn create_faces_from_surface_within(
     uv_domain: &Extent2d,
     continuity: ContinuityType,
     angle_deg: Option<f64>,
+    vertices: &[f64],
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
@@ -444,8 +445,15 @@ pub fn create_faces_from_surface_within(
 
     with_editing(b, |b| {
         // find surface knots where continuity is less than or equal to the given one
-        let (u_knots, v_knots) =
-            surface.find_knots_by_max_continuity_within(k, continuity, false, angle_deg)?;
+        let (u_knots, mut v_knots) =
+            surface.find_knots_by_max_continuity(k, continuity, false)?;
+        if !vertices.is_empty() {
+            let (_, corners) =
+                surface.find_knots_by_max_continuity_within(k, continuity, false, angle_deg)?;
+            v_knots.extend(corners.into_iter().filter(|v| vertices.contains(v)));
+            v_knots.sort_by(f64::total_cmp);
+            v_knots.dedup();
+        }
 
         let mut splitted: Vec<Surface> = Vec::new();
         if u_knots.is_empty() {

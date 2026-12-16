@@ -166,17 +166,16 @@ pub trait PrimitiveAccess: SweepAccess {
         faces.extend(made);
         Ok(())
     }
-    /// Not upstream: [`Self::surface_faces`] for a skin's wall, split at every knot where the
-    /// sections' curves turn by more than [`SKIN_CORNER_ANGLE_DEG`], not only where they turn by
-    /// more than upstream's half a degree. A polyline's vertex where the drawn lines turn by 0.3
-    /// degrees is a vertex of the section the walls join to its pair, not a place a wall carries on
-    /// (tangency-labs/solidcraft#29313); a spline's spans, which meet in one direction, stay one
-    /// wall.
+    /// A skin wall retains the ordinary continuity splits, and also splits at drawn
+    /// section vertices whose turn exceeds [`SKIN_CORNER_ANGLE_DEG`]. `vertices` contains
+    /// the original loop breaks mapped to the surface's V parameters; fitted span joints
+    /// and knots across sections must not introduce additional walls.
     fn skin_faces(
         &mut self,
         brep: BrepId,
         surface: Surface,
         domain: Extent2d,
+        vertices: &[f64],
         faces: &mut Vec<FaceId>,
     ) -> Result<()> {
         faces.clear();
@@ -188,6 +187,7 @@ pub trait PrimitiveAccess: SweepAccess {
                 &domain,
                 ContinuityType::G1,
                 Some(SKIN_CORNER_ANGLE_DEG),
+                vertices,
                 fenv,
             )
         })?;
