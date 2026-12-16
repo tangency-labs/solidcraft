@@ -14179,3 +14179,108 @@ fn dedicated_background_worker_rechecks_linked_reservation_before_apply() {
     poll(&mut app, &ctx);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cache-two-owners-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_a = dir.join("owner_a");
+    let dir_b = dir.join("owner_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    for folder in [&dir_a, &dir_b] {
+        let mut part = solidcraft_engine::Session::default();
+        part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        part.execute("file.save_as", &json!({"path": folder.join("part.solidcraft")})).unwrap();
+    }
+
+    let asm_a_path = dir_a.join("asm.solidcraft").to_string_lossy().into_owned();
+    let asm_b_path = dir_b.join("asm.solidcraft").to_string_lossy().into_owned();
+    let part_a_resolved = resolve_link_path(Some(&asm_a_path), "part.solidcraft");
+    let part_b_resolved = resolve_link_path(Some(&asm_b_path), "part.solidcraft");
+    assert_ne!(part_a_resolved, part_b_resolved);
+
+    let open_tabs = vec![
+        OpenTabRef {
+            tab: 10,
+            document_id: "asm-a".into(),
+            path: Some(asm_a_path),
+            name: "AsmA".into(),
+            has_dedicated: true,
+            links: vec![(1, part_a_resolved.clone())],
+        },
+        OpenTabRef {
+            tab: 11,
+            document_id: "asm-b".into(),
+            path: Some(asm_b_path),
+            name: "AsmB".into(),
+            has_dedicated: true,
+            links: vec![(1, part_b_resolved.clone())],
+        },
+        OpenTabRef { tab: 12, document_id: "part-a".into(), path: Some(part_a_resolved), name: "PartA".into(), has_dedicated: false, links: Vec::new() },
+        OpenTabRef { tab: 13, document_id: "part-b".into(), path: Some(part_b_resolved), name: "PartB".into(), has_dedicated: false, links: Vec::new() },
+    ];
+    let subtrees = build_dedicated_subtrees(&open_tabs);
+    let sub_a = subtrees.iter().find(|s| s.owner_tab == 10).unwrap();
+    let sub_b = subtrees.iter().find(|s| s.owner_tab == 11).unwrap();
+    assert!(sub_a.member_tabs.contains(&12) && !sub_a.member_tabs.contains(&13), "owner A isolates relative link");
+    assert!(sub_b.member_tabs.contains(&13) && !sub_b.member_tabs.contains(&12), "owner B isolates relative link");
+
+    #[cfg(unix)]
+    {
+        let target_file = dir.join("target_real.solidcraft");
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        s.execute("file.save_as", &json!({"path": &target_file})).unwrap();
+        let alias_file = dir.join("alias_link.solidcraft");
+        std::os::unix::fs::symlink(&target_file, &alias_file).unwrap();
+
+        let alias_str = alias_file.to_string_lossy().into_owned();
+        assert!(alias_str.starts_with('/'), "temp dir must be rooted at /: {alias_str}");
+        let network_alias = format!("/{alias_str}");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let owner_on_host_path = format!("/{dir_str}/owner_host.solidcraft");
+        let local_owner_path = dir.join("owner_local.solidcraft").to_string_lossy().into_owned();
+
+        let mut cache = PathIdentityCache::new();
+        let refused_key = cache.key(&network_alias, Some(&local_owner_path));
+        let host_key = cache.key(&network_alias, Some(&owner_on_host_path));
+        assert_ne!(refused_key, host_key, "PathIdentityCache must isolate keys by (path, context)");
+
+        let host_tabs = vec![
+            OpenTabRef {
+                tab: 20,
+                document_id: "owner-local".into(),
+                path: Some(local_owner_path),
+                name: "LocalOwner".into(),
+                has_dedicated: true,
+                links: vec![(1, network_alias.clone())],
+            },
+            OpenTabRef {
+                tab: 21,
+                document_id: "owner-host".into(),
+                path: Some(owner_on_host_path),
+                name: "HostOwner".into(),
+                has_dedicated: true,
+                links: vec![(1, network_alias)],
+            },
+            OpenTabRef {
+                tab: 22,
+                document_id: "real-target".into(),
+                path: Some(target_file.to_string_lossy().into_owned()),
+                name: "RealTarget".into(),
+                has_dedicated: false,
+                links: Vec::new(),
+            },
+        ];
+        let host_subtrees = build_dedicated_subtrees(&host_tabs);
+        let local_sub = host_subtrees.iter().find(|s| s.owner_tab == 20).unwrap();
+        let host_sub = host_subtrees.iter().find(|s| s.owner_tab == 21).unwrap();
+        assert!(!local_sub.member_tabs.contains(&22), "local owner cannot follow unallowed network alias");
+        assert!(host_sub.member_tabs.contains(&22), "same-host owner must resolve network alias after local owner");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
