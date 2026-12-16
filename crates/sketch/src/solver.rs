@@ -56,8 +56,9 @@ const SPARSE_MIN_VARS: usize = 64;
 pub const MAX_COMPONENT_VARS: usize = 4_000;
 /// Converged when every residual is below this (mm).
 const TOL: f64 = 1e-9;
-/// A solution is accepted when every residual is below this (mm).
-const ACCEPT: f64 = 1e-6;
+/// A solution is accepted when every residual is below this (mm). It is also how far a solved
+/// coordinate can be trusted: a distance below it between two solved things is not a sign.
+pub(crate) const ACCEPT: f64 = 1e-6;
 /// A solve that only asks whether it succeeds ([`Analysis::StatusOnly`], the held solves of a
 /// drag) gives up on a component once LM has stalled far from a solution: over the last
 /// `STALL_ITERS` iterations the sum of squared residuals fell by at most `STALL_DECREASE` of

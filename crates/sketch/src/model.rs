@@ -1228,9 +1228,6 @@ pub struct Sketch {
     pub view: SketchView,
 }
 
-/// How far from a line (mm) a point counts as standing off it, for telling which side it is on.
-const NEAR_LINE: f64 = 1e-6;
-
 impl Sketch {
     /// Everything of the sketch a numerical solve's residuals can read besides its constraints
     /// (which a solve reads through its residual blocks, with the values it is solving for), as
@@ -1464,8 +1461,9 @@ impl Sketch {
         self.points.get(i).map(|p| p.pos)
     }
 
-    /// The lines (curve ids) that point the other way in `after` than they do here: the angle between
-    /// their directions is over 120 degrees. A line that is a point in either sketch, or is not in
+    /// The lines (curve ids) that point the other way in `after` than they do here: the new direction
+    /// has a negative component along the old (the line was turned past a right angle). This only
+    /// nominates: it neither proves a reversal through zero length nor a refusal. A line that is a point in either sketch, or is not in
     /// both, is not named. This reads the finished geometry only, whatever held the line's ends.
     pub fn lines_turned_round(&self, after: &Sketch) -> Vec<String> {
         let direction = |sketch: &Sketch, id: &str| match sketch.curves.iter().find(|c| c.id == id)?.kind {
@@ -1475,7 +1473,7 @@ impl Sketch {
         self.curves
             .iter()
             .filter(|c| matches!(c.kind, CurveKind::Line { .. }))
-            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| was.dot(now) < -0.5))
+            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| was.dot(now) < 0.0))
             .map(|c| c.id.clone())
             .collect()
     }
@@ -1503,7 +1501,7 @@ impl Sketch {
             against.iter().filter_map(|id| self.curves.iter().find(|c| c.id == *id)).flat_map(|c| c.kind.point_ids()).filter(|p| p != a && p != b)
         {
             let Some((was, now)) = side(self, p).zip(side(after, p)) else { continue };
-            if was.abs() <= NEAR_LINE || now.abs() <= NEAR_LINE {
+            if was.abs() <= crate::solver::ACCEPT || now.abs() <= crate::solver::ACCEPT {
                 continue;
             }
             if was * now < 0.0 {
@@ -1514,46 +1512,44 @@ impl Sketch {
         seen.then_some(false)
     }
 
-    /// Whether a size ties the line `line` to another line of `turned` (curve ids of lines that point
-    /// the other way in the finished sketch) that no size swings: an angle between the two, where
-    /// the other line has no angle of its own from the sketch's +X, nor from a line that stayed.
-    /// Such a line is turned by the other's ends passing through each other, and the angle takes it
-    /// round with them. A line an angle from +X holds, or one angled to a line that stayed or that a
-    /// size swings, turns by being swung round.
-    pub fn line_follows_a_turned_line(&self, line: &str, turned: &[String]) -> bool {
+    /// Whether the line `line` is held level (or plumb) and runs the other way along that axis in
+    /// `after` than here. Its other direction component is held at nothing, so any way from the
+    /// one to the other passes through zero length: a proved collapse, whatever else is known of
+    /// it. A direction within the accepted accuracy of the solve is no sign (`ACCEPT`), and the line
+    /// is not named then.
+    pub fn line_held_through_zero(&self, after: &Sketch, line: &str) -> bool {
         let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
-        let mut seen = vec![l];
-        self.angled_to_a_turned_line(l, turned, &mut seen)
-    }
-
-    /// The other line of each angle size on the line at index `l`, as an index.
-    fn angled_to(&self, l: usize) -> impl Iterator<Item = usize> + '_ {
-        self.constraints.iter().filter(|c| !c.driven).filter_map(move |c| match c.kind {
-            ConstraintKind::Angle { a, b, .. } if a == l => Some(b),
-            ConstraintKind::Angle { a, b, .. } if b == l => Some(a),
-            _ => None,
+        let Some(CurveKind::Line { a, b }) = self.curves.get(l).map(|c| &c.kind) else { return false };
+        let along = |sketch: &Sketch, x: bool| -> Option<f64> {
+            let d = sketch.point(*b)? - sketch.point(*a)?;
+            Some(if x { d.x } else { d.y })
+        };
+        self.constraints.iter().filter(|c| !c.driven).any(|c| {
+            let x = match c.kind {
+                ConstraintKind::Horizontal { l: k } if k == l => true,
+                ConstraintKind::Vertical { l: k } if k == l => false,
+                ConstraintKind::HorizontalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => true,
+                ConstraintKind::VerticalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => false,
+                _ => return false,
+            };
+            along(self, x)
+                .zip(along(after, x))
+                .is_some_and(|(was, now)| was.abs() > crate::solver::ACCEPT && now.abs() > crate::solver::ACCEPT && was * now < 0.0)
         })
     }
 
-    fn angled_to_a_turned_line(&self, l: usize, turned: &[String], seen: &mut Vec<usize>) -> bool {
-        self.angled_to(l).any(|m| {
-            let named = self.curves.get(m).is_some_and(|c| turned.contains(&c.id));
-            named && !self.swung_by_a_size(m, turned, seen)
+    /// Whether an angle size ties the line `line` to a line of `nominated` that was held through
+    /// zero length (`line_held_through_zero`): the angle takes this line round with it.
+    pub fn line_follows_a_collapsed_line(&self, after: &Sketch, line: &str, nominated: &[String]) -> bool {
+        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
+        self.constraints.iter().filter(|c| !c.driven).any(|c| {
+            let other = match c.kind {
+                ConstraintKind::Angle { a, b, .. } if a == l => b,
+                ConstraintKind::Angle { a, b, .. } if b == l => a,
+                _ => return false,
+            };
+            self.curves.get(other).is_some_and(|o| nominated.contains(&o.id) && self.line_held_through_zero(after, &o.id))
         })
-    }
-
-    /// Whether a size swings the line at index `l`: an angle from +X, or an angle to a line that
-    /// stayed or is itself swung.
-    fn swung_by_a_size(&self, l: usize, turned: &[String], seen: &mut Vec<usize>) -> bool {
-        if seen.contains(&l) {
-            return false;
-        }
-        seen.push(l);
-        self.constraints.iter().any(|c| !c.driven && matches!(c.kind, ConstraintKind::LineAngle { l: m, .. } if m == l))
-            || self.angled_to(l).collect::<Vec<_>>().into_iter().any(|m| {
-                let named = self.curves.get(m).is_some_and(|c| turned.contains(&c.id));
-                !named || self.swung_by_a_size(m, turned, seen)
-            })
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {

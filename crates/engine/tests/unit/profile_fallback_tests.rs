@@ -2157,6 +2157,98 @@ fn a_diameter_angled_to_a_line_that_an_angle_size_swings_round_takes_its_half_wi
     }
 }
 
+/// A diameter angled to a construction line, `l2`, that sizes along the axes swing round the
+/// circle's middle without it ever shrinking: its ends are `(A, 100 - H)` and `(200 - A, 100 + H)`,
+/// `H = sqrt(1600 mm^2 - (A - 100 mm)^2)`, so `A` from 60.1 to 139.9 turns it a half turn and the
+/// diameter at 30 degrees to it follows. Nothing holds `l2` level, so the solve names no line as
+/// having passed through zero length and the finished sketches show no reversal through it: the
+/// edit goes through, both halves, in one step or over a size already taken.
+#[test]
+fn a_diameter_angled_to_a_line_that_sizes_along_the_axes_swing_round_takes_its_half_with_it() {
+    for piece in ["right", "left"] {
+        for path in [&["139.9"][..], &["100", "139.9"][..], &["80", "120", "139.9"][..]] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60.1 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "H", "expression": "sqrt(1600 mm^2 - (A - 100 mm)^2)"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[66.85891579, 77.60204167], [133.14108421, 122.39795833]]}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
+            run(&mut s, "sketch.line", json!({"points": [[60.1, 97.17334], [139.9, 102.82666]], "construction": true, "connect": false}));
+            for (point, kind, value) in [
+                ("l2.start", "distance_x", "A"),
+                ("l2.start", "distance_y", "100 mm - H"),
+                ("l2.end", "distance_x", "200 mm - A"),
+                ("l2.end", "distance_y", "100 mm + H"),
+            ] {
+                run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": kind, "value": value}));
+            }
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "30 deg"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let half = volume(&s);
+            assert!((half - 4500.0 * std::f64::consts::PI).abs() < 1.0, "{piece} {path:?}: the half is {half}");
+            for size in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                outcome.unwrap_or_else(|e| panic!("{piece} {path:?}: {size} was refused: {e}"));
+                assert!((volume(&s) - half).abs() < 1e-3, "{piece} {path:?}: {size}: the body is {}", volume(&s));
+                assert_eq!(result(&s, "E1"), (None, None), "{piece} {path:?}: {size}: the feature says nothing");
+                // A half of a circle has its centre 40 / pi from the circle's own, whatever way it faces.
+                let now = middle(&s);
+                let reach = (now.0 - 100.0).det_hypot(now.1 - 100.0);
+                assert!((reach - 40.0 / std::f64::consts::PI).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}");
+            }
+        }
+    }
+}
+
+/// A chord whose ends are held by sizes along x and whose line runs through the circle's middle but
+/// for `offset` (mm): the circle's middle is the only point that tells the piece "right of the line"
+/// from "left of it" after the ends pass each other. The solve places the middle only to within
+/// the accuracy it accepts a solution to, so an offset inside that accuracy is no sign and the
+/// edit goes through as it did before the turned-line rule (the other piece); one outside it is a
+/// sign, and the edit is refused.
+#[test]
+fn a_chord_through_the_middle_to_within_the_accuracy_of_the_solve_is_let_through() {
+    for (offset, refused) in [(0.0, false), (5e-7, false), (2e-6, true), (-2e-6, true), (1e-3, true)] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [100.0, 100.0 + offset], "radius": 30}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+        for (point, kind, value) in [
+            ("l1.start", "distance_x", "A"),
+            ("l1.start", "distance_y", "100 mm"),
+            ("l1.end", "distance_x", "200 mm - A"),
+            ("l1.end", "distance_y", "100 mm"),
+        ] {
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": kind, "value": value}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "right"}]]});
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+        );
+        let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": "140 mm"}));
+        match (refused, outcome) {
+            (true, Ok(_)) => panic!("offset {offset}: 140 was let through"),
+            (true, Err(e)) => assert!(e.to_string().contains("the values were not changed"), "offset {offset}: {e}"),
+            (false, Ok(_)) => assert_eq!(result(&s, "E1").0, None, "offset {offset}: the feature keeps its body"),
+            (false, Err(e)) => panic!("offset {offset}: 140 was refused: {e}"),
+        }
+    }
+}
+
 /// The design written out with the length parameter `name` set to `mm` millimetres and opened
 /// again, as an older release left it: the sizes were taken before this build's rules, which
 /// refuse a size that turns the line round.
