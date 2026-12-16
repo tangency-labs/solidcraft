@@ -111,7 +111,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          properties, children?, static? ([\"material\"]: a value typed in for the component, shown in place of the worked-out \
          one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
-         (the view's item numbers are saved: assembly.bom.renumber). In a numbered view each level is listed by item number \
+         (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
+         counted until Update Links reads them). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -526,6 +527,23 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
+        // Only warn for linked parts in this view. A list of another component may have none.
+        let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
+        let mut warnings = Vec::new();
+        for component in &s.doc.components {
+            let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
+            if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
+                warnings.push(format!(
+                    "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
+                    component.name
+                ));
+            }
+        }
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
+        }
+    }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
             Some(f) => f,
