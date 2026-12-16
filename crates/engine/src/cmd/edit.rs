@@ -271,7 +271,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
-         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
+         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm), \
+         created_bodies?, changed_bodies?, removed_bodies? (the bodies the feature made, changed and removed, from the model just before and \
+         just after it; left out when the feature is rolled back, suppressed or fails)",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
@@ -1993,6 +1995,15 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    // What the feature did to the bodies, from the model just before it and just after it. A
+    // feature that built nothing (rolled back, suppressed, failed) gives none.
+    let changes = r
+        .filter(|r| !rolled_back && !f.suppressed && !r.skipped && r.error.is_none())
+        .map(|r| Session::body_changes(id, &s.model.state_before(id), &r.state, false));
+    let (created_bodies, changed_bodies, removed_bodies) = match changes {
+        Some(c) => (Some(c.created), Some(c.changed), Some(c.removed)),
+        None => (None, None, None),
+    };
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -2009,6 +2020,9 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(solidcraft_doc::FeatureResult::info_note),
         report: feature_report(s, &f.kind, id),
+        created_bodies,
+        changed_bodies,
+        removed_bodies,
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }

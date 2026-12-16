@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
+use solidcraft_doc::ModelState;
+use solidcraft_doc::kernel::Body;
 
 use crate::params::{bad, str_};
 use crate::schema::inspect::{BodyFeature, BodyFeatures, ModelBodyFeatures};
@@ -58,6 +60,42 @@ impl Session {
             .map(|b| (b.name.clone(), before.get(&b.name).map(|(_, _, list)| list.clone()).unwrap_or_else(|| vec![b.feature])))
             .collect()
     }
+
+    /// What feature `id` did to the bodies: the model `after` it against the model `before` it,
+    /// by body name and exact body identity, never a mesh. The creating commands' reply and
+    /// `timeline.inspect` both read it. A body is created when `id` made it or its name is new (a
+    /// piece a cut left keeps its body's feature), changed when it was there and is not the same
+    /// record, and removed when it is gone. With `existing` (a feature built again by an edit),
+    /// the feature's own bodies count as created only when new, and a B-rep built again equal to
+    /// the one before is unchanged.
+    pub(crate) fn body_changes(id: u64, before: &ModelState, after: &ModelState, existing: bool) -> BodyChanges {
+        let old: HashMap<&str, &Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let now: HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
+        let differs = |o: &Body, b: &Body| !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b));
+        BodyChanges {
+            created: after
+                .bodies
+                .iter()
+                .filter(|b| (b.feature == id && !existing) || !old.contains_key(b.name.as_str()))
+                .map(|b| b.name.clone())
+                .collect(),
+            changed: after
+                .bodies
+                .iter()
+                .filter(|b| (b.feature != id || existing) && old.get(b.name.as_str()).is_some_and(|o| differs(o, &b.body)))
+                .map(|b| b.name.clone())
+                .collect(),
+            removed: before.bodies.iter().filter(|b| !now.contains(b.name.as_str())).map(|b| b.name.clone()).collect(),
+        }
+    }
+}
+
+/// The bodies a feature created, changed and removed, by model name ([`Session::body_changes`]).
+#[derive(Debug, Default)]
+pub(crate) struct BodyChanges {
+    pub created: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 /// `list` with the features of what was consumed and the feature `id` added, once each, in
