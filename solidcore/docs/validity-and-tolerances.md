@@ -149,6 +149,9 @@ there is one loop: along the first to the vertex, round the second and on along 
 makes a file's loops that touch at one vertex that one loop
 ([import-assembly.md](import-assembly.md), `finish`).
 
+A containment ray starts from a sampled face. A face with no interior sampling iso line supplies
+no ray. The containment test can still use the other faces to decide (Brep 12).
+
 A shell is closed (`Shell::is_closed`, `topology/shell.rs`) when a face use's mate lies in another
 shell: in the radial-edge structure the two sides of a closed shell's faces belong to the shells of
 two different regions.
