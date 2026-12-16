@@ -7837,6 +7837,76 @@ fn a_name_a_later_step_stored_stays_with_its_body_when_the_pattern_count_goes_up
 }
 
 #[test]
+fn a_pattern_of_two_bodies_keeps_the_names_of_copies_it_stops_making_when_its_count_goes_down() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"3","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,-4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"peg"}));
+    let one = run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin","peg"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]}));
+    let one = one["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["pin (3)"],"translate":[0,0,50]}));
+    assert_eq!(body_centre(&s, "pin (3)"), Some((10, 0)), "the pin two places along");
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"1"}));
+    assert_eq!(s.doc.feature(one).unwrap().body_names.len(), 4, "the names of the copies it no longer makes stay stored");
+    // A later step takes a free name while the count is low.
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "pin (3)"), Some((10, 0)), "the lifted pin is the third pin of the first pattern again");
+    let st = s.model.state();
+    let lifted = st.bodies.iter().find(|b| b.name == "pin (3)").unwrap().body.exact_bounds().unwrap().center();
+    assert_eq!(lifted.z.round() as i64, 52);
+}
+
+#[test]
+fn a_two_body_pattern_reopened_after_its_count_went_down_and_up_keeps_a_moved_copy() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"3","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"pin"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,-4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"peg"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin","peg"],"count1":"k","spacing1":"5 mm","dir1":[1,0,0]}));
+    run(&mut s, "solid.move", json!({"bodies":["pin (3)"],"translate":[0,0,50]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(body_centre(&s, "pin (3)"), Some((10, 0)));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(body_centre(&reopened, "pin (3)"), Some((10, 0)), "the moved copy is still found after reopening");
+}
+
+#[test]
+fn a_feature_patterns_named_copies_never_take_a_name_a_later_pattern_stored() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"n","expression":"2","unit":""}));
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[0,0,0],"name":"Seed feature","body_name":"Seed body"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Seed feature"],"count1":"n","spacing1":10,"dir1":[1,0,0],"body_name":"Copy"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Copy"],"count1":2,"spacing1":3,"dir1":[0,1,0]}));
+    assert_eq!(body_centre(&s, "Copy (2)"), Some((12, 5)), "the second pattern's copy of the first copy");
+    for n in ["3", "2", "3"] {
+        run(&mut s, "parameters.change", json!({"name":"n","expression":n}));
+        assert_eq!(body_centre(&s, "Copy (2)"), Some((12, 5)), "n={n}: the name stays with the second pattern's copy");
+    }
+}
+
+#[test]
+fn an_extrudes_new_bodies_never_take_a_name_a_later_pattern_stored_when_the_sketch_pattern_count_goes_up() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"3","unit":""}));
+    run(&mut s, "solid.box", json!({"length":30,"width":10,"height":4,"corner":[-5,-5,-2],"body_name":"plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S","offset":-2}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"diameter":1.5}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["c1"],"count":"k","spacing":"5 mm","dir":[1,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":8,"body_name":"pin"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0]}));
+    run(&mut s, "solid.move", json!({"bodies":["pin (4)"],"translate":[0,0,50]}));
+    let at = body_centre(&s, "pin (4)");
+    for k in ["5", "3", "5"] {
+        run(&mut s, "parameters.change", json!({"name":"k","expression":k}));
+        assert_eq!(body_centre(&s, "pin (4)"), at, "k={k}: the lifted pin stays the second pattern's copy");
+    }
+}
+
+#[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
         ("solid.pattern.rectangular", json!({"features":["Seed"],"dir1":[1,0,0],"count1":2,"spacing1":30})),
