@@ -1991,9 +1991,10 @@ pub struct ModelState {
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
-    /// What each cut that split a body says about the pieces (by feature id): absent when it split
-    /// none. Information, not a warning: cutting a part in two is often meant (#29302).
-    cut_splits: BTreeMap<u64, String>,
+    /// The pieces each cut split a body into (by feature id), worded with their volumes when the
+    /// note is read ([`FeatureResult::cut_split_note`]): absent when it split none. Information,
+    /// not a warning: cutting a part in two is often meant (#29302).
+    cut_splits: BTreeMap<u64, CutSplit>,
     /// How many cells each Cell Grid past [`cell_grid::SLOW_CUT_CELLS`] cut when this evaluation built it (by
     /// feature id): absent for a smaller grid. Said once, by the command that made or edited the
     /// grid, not kept as the feature's warning: a grid the user is content with has nothing to put
@@ -4009,7 +4010,7 @@ impl FeatureResult {
         if self.skipped || self.error.is_some() {
             return None;
         }
-        self.state.cut_splits.get(&self.id).cloned()
+        self.state.cut_splits.get(&self.id).map(CutSplit::note)
     }
 
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
@@ -7531,8 +7532,8 @@ struct ModelChange {
     living_hinge: Option<living_hinge::HingeReport>,
     /// The names of the pieces a join split off.
     split_off: Option<Vec<String>>,
-    /// What a cut that split a body says about the pieces.
-    cut_split: Option<String>,
+    /// The pieces a cut split a body into.
+    cut_split: Option<CutSplit>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -32473,27 +32474,68 @@ fn eval_feature(
     result
 }
 
-/// What a cut that split a body into pieces says (#29302): the piece that kept the body's name and
-/// the ones named `<name> (n)`, with their volumes. A script that targets the body by name then
-/// notices which piece it works on. None when no body of `before` was split.
-fn cut_split_note(before: &[String], st: &ModelState) -> Option<String> {
+/// The pieces a cut split bodies into (#29302): the piece that kept the body's name and the ones
+/// named `<name> (n)`, said with their volumes ([`CutSplit::note`]). A script that targets the
+/// body by name then notices which piece it works on. None when no body of `before` was split.
+fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
     if st.bodies.len() <= before.len() {
         return None;
     }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
-    let volume = |b: &ModelBody| b.body.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()));
-    let notes: Vec<String> = before
+    let splits: Vec<(String, Vec<(String, kernel::Body)>)> = before
         .iter()
         .filter_map(|base| {
             let prefix = format!("{base} (");
-            let pieces: Vec<&ModelBody> = st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).collect();
-            (pieces.len() > 1).then(|| {
-                let each = pieces.iter().map(|b| format!("`{}` ({})", b.name, volume(b))).collect::<Vec<_>>().join(", ");
-                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
-            })
+            let pieces: Vec<(String, kernel::Body)> = st
+                .body(base)
+                .into_iter()
+                .chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix)))
+                .map(|b| (b.name.clone(), b.body.clone()))
+                .collect();
+            (pieces.len() > 1).then(|| (base.clone(), pieces))
         })
         .collect();
-    (!notes.is_empty()).then(|| notes.join("; "))
+    (!splits.is_empty()).then(|| CutSplit(Arc::new(splits)))
+}
+
+/// The pieces a cut split each body into (#29302): each body's name with its pieces, the one that
+/// kept the name first, as [`cut_split_note`] found them. Worded only when read
+/// ([`CutSplit::note`]): each piece's volume is an exact integration of its mass properties, a
+/// fifth of the time of a spline cut through two rounds (161 ms of 861), which every evaluation
+/// of the cut paid for a note only `timeline.inspect` and `inspect.timeline` read. The bodies are
+/// the state's own (shared), so a piece measured for the note is measured for the others asking.
+#[derive(Clone, Debug)]
+pub(crate) struct CutSplit(Arc<Vec<(String, Vec<(String, kernel::Body)>)>>);
+
+impl CutSplit {
+    /// What the cut says: the piece that kept the body's name and the ones named `<name> (n)`,
+    /// with their volumes.
+    fn note(&self) -> String {
+        let volume = |b: &kernel::Body| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.measures += 1);
+            b.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()))
+        };
+        self.0
+            .iter()
+            .map(|(base, pieces)| {
+                let each = pieces.iter().map(|(name, body)| format!("`{name}` ({})", volume(body))).collect::<Vec<_>>().join(", ");
+                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// The same pieces of the same bodies, by name and shape.
+impl PartialEq for CutSplit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.len() == other.0.len()
+                && self.0.iter().zip(other.0.iter()).all(|((a, pa), (b, pb))| {
+                    a == b && pa.len() == pb.len() && pa.iter().zip(pb).all(|((na, ba), (nb, bb))| na == nb && ba.same_shape(bb))
+                }))
+    }
 }
 
 /// The world axis was refused before any body changed. Test the suggested axis against the
