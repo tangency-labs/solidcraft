@@ -2237,16 +2237,24 @@ fn map_local_with_input(
     }
     let split_face_bodies = (id == "solid.split_face").then(|| obj.get("face_bodies")?.as_array()).flatten().filter(|bodies| !bodies.is_empty());
     if let Some(targets) = split_face_bodies {
+        if obj.get("faces").and_then(Value::as_array).is_some_and(|faces| {
+            faces
+                .iter()
+                .zip(targets)
+                .any(|(face, target)| face.get("body").and_then(Value::as_str).is_some_and(|embedded| Some(embedded) != target.as_str()))
+        }) {
+            refuse("a face pick's body must match its entry in `face_bodies`");
+            return None;
+        }
         let cutter = obj.get("tool").and_then(|tool| tool.get("body")).and_then(Value::as_str);
         let bodies = m.f.bodies(s);
         for name in targets.iter().filter_map(Value::as_str).chain(cutter) {
-            // The multi-body feature stores definition names and evaluates them in their first
-            // placement. A different occurrence cannot be collapsed to its definition safely.
-            if let Some((_, definition, _)) = bodies.iter().find(|(world, _, _)| world == name)
-                && let Some((first, _, _)) = bodies.iter().find(|(_, own, _)| own == definition)
-                && first != name
+            // Only the canonical placement uses the definition's name. Tree traversal can
+            // enumerate a nested copy first, while evaluation still uses the canonical path.
+            if let Some((world, definition, _)) = bodies.iter().find(|(world, _, _)| world == name)
+                && world != definition
             {
-                refuse(format!("Split Face on several bodies cannot use `{name}`: select `{first}` instead"));
+                refuse(format!("Split Face on several bodies cannot use `{name}`: select `{definition}` instead"));
                 return None;
             }
         }

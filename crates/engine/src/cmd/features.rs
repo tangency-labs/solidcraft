@@ -6856,6 +6856,9 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
 
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_face";
+    if p.get("face_bodies").filter(|v| !v.is_null()).is_some_and(|v| v.as_array().is_none_or(Vec::is_empty)) {
+        return Err(bad(cmd, "`face_bodies` must be a non-empty list of body names"));
+    }
     let face_bodies = string_list(cmd, p, "face_bodies")?;
     let (faces, picked) = if face_bodies.is_empty() {
         let faces = face_points(s, p, cmd)?;
@@ -6873,6 +6876,9 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .zip(&face_bodies)
             .map(|(value, body)| {
+                if value.get("body").and_then(Value::as_str).is_some_and(|embedded| embedded != body) {
+                    return Err(bad(cmd, "a face pick's body must match its entry in `face_bodies`"));
+                }
                 if s.model.state().body(body).is_none() {
                     return Err(bad(cmd, format!("no body `{body}`")));
                 }
