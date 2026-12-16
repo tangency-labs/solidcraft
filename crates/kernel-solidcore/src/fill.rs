@@ -2100,20 +2100,24 @@ mod tests {
     #[test]
     fn stations_read_from_a_kept_grid_are_those_of_a_fresh_one() {
         let size_of = |b: &Body| b.size().max(solidcraft_geom::LINEAR_TOL);
-        let mut lids = Vec::new();
+        // A `Beside` borrows its record, so every record is built before any face beside it.
+        let mut records = Vec::new();
         for (corners, inside) in [(regular(5, 0.3), Vec2::ZERO), (regular(7, 1.1), Vec2::new(1.0, -2.0))] {
             let (_, open, rim) = cup(&corners, inside);
             let lid = patch_edges(&open, &rim).unwrap();
             assert!(matches!(first_surface(&lid), b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "{:?}", first_surface(&lid));
-            let r = record(&lid);
+            records.push((record(&lid), size_of(&lid)));
+        }
+        let mut lids = Vec::new();
+        for (r, size) in &records {
             let mut kept = Vec::new();
             for e in 0..r.edges.len() {
                 assert_eq!(r.edges[e].uses.len(), 1, "the lid on its own: one face beside each edge");
                 for forward in [true, false] {
-                    kept.push((e, forward, super::Beside::new(&r, e, forward, super::Continuity::G2, size_of(&lid)).unwrap()));
+                    kept.push((e, forward, super::Beside::new(r, e, forward, super::Continuity::G2, *size).unwrap()));
                 }
             }
-            lids.push((r, size_of(&lid), kept));
+            lids.push((r, *size, kept));
         }
         let mut read = 0;
         for k in 0..=16 {
