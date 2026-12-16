@@ -1,0 +1,1 @@
+boolean: curve/curve intersection trims ivl2 rather than ivl1 when a coincident range ends at ivl2.max (#33642)

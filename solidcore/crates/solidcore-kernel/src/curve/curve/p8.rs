@@ -1522,9 +1522,8 @@ impl Curve {
 
             // when solution ends at ivl2.max and starts after ivl2.min
             if are_same(ivl2.max(), ivl_tmp.max()) && ivl2.min() < ivl_tmp.min() {
-                // trim (upstream: sIvl1) to remove solution range (status ignored
-                // upstream)
-                ivl1.set_min_max(ivl2.min(), ivl_tmp.min())?;
+                // trim ivl2 to remove the coincident range (#33642)
+                ivl2.set_min_max(ivl2.min(), ivl_tmp.min())?;
 
                 // for zero length regions - curve is entirely coincident - no more work
                 if ivl2.length().abs() < EFF_ZERO {
