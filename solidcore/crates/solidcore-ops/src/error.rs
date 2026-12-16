@@ -2003,12 +2003,12 @@ impl std::fmt::Display for Error {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
             }
             Error::ChamferAngleTooLarge {
-                edge,
-                angle,
-                largest,
+                angle, largest, ..
             } => write!(
                 f,
-                "the chamfer angle {angle} rad of edge {edge} runs past the other face: below {largest} rad fits"
+                "the chamfer angle {} runs past the other face: below {} fits",
+                degrees(*angle),
+                degrees(*largest)
             ),
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
@@ -3594,5 +3594,28 @@ mod remedy_tests {
                 assert_eq!(e.remedy(), kind, "{e:?}");
             }
         }
+    }
+}
+
+/// An angle given in radians, as degrees to two decimals: `90°`, not `1.5707963267948966 rad`.
+fn degrees(radians: f64) -> String {
+    format!("{}°", (radians.to_degrees() * 100.0).round() / 100.0)
+}
+
+#[cfg(test)]
+mod chamfer_angle_message_tests {
+    use super::Error;
+
+    #[test]
+    fn a_too_large_chamfer_angle_is_worded_in_degrees() {
+        let e = Error::ChamferAngleTooLarge {
+            edge: 1,
+            angle: 100f64.to_radians(),
+            largest: std::f64::consts::FRAC_PI_2,
+        };
+        assert_eq!(
+            e.to_string(),
+            "the chamfer angle 100° runs past the other face: below 90° fits"
+        );
     }
 }
