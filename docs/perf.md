@@ -109,16 +109,16 @@ Tests:
 
 Cold `solidcraft-cli run` imports of one file each (`SOLIDCRAFT_NO_MODEL_CACHE=1`, `profiling`
 build, then `inspect.measure`), before and after alternating, 3 runs each, on macOS, Apple M2 Max
-(12 cores), 64 GB. Before is #33062, which this change starts from:
+(12 cores), 64 GB. Before is #33062 with main merged in, which this change starts from:
 
 | File | Faces | Before | After | Heal before → after | Peak memory before → after |
 |---|---:|---:|---:|---:|---:|
-| A private single-solid part (its tolerance heal is kept) | | 50.1–52.1 s | 15.1–15.8 s | 25.1–26.0 s → 3.6–3.8 s | 1,025–1,031 → 1,305–1,319 MB |
-| A generated ring of 32 × 32 spline faces that fails the check (its heal is kept) | 1,024 | 38.3–38.9 s | 9.4–9.6 s | 12.7–12.9 s → 0.21–0.22 s | 418–421 → 533–535 MB |
-| The same ring, well formed (the check passes, nothing is healed) | 1,024 | 2.13–2.15 s | 1.76–1.79 s | | 181–186 → 240–241 MB |
+| A private single-solid part (its tolerance heal is kept) | | 48.1–48.2 s | 14.4–14.7 s | 24.4–24.5 s → 3.5–3.6 s | 1,052–1,065 → 1,284–1,304 MB |
+| A generated ring of 32 × 32 spline faces that fails the check (its heal is kept) | 1,024 | 38.4–38.5 s | 8.5–8.6 s | 12.3–12.4 s → 0.21 s | 418–425 → 533–540 MB |
+| The same ring, well formed (the check passes, nothing is healed) | 1,024 | 2.06–2.08 s | 1.77–1.79 s | | 187–189 → 237–240 MB |
 
-The CPU time of the private part's import fell too (61.9–62.8 → 53.2–54.8 s): the heal does less
-work over all. That of the rings grew by 15–25%, the work ahead that was stopped. The peak memory
+The CPU time of the private part's import fell too (62.1–62.2 → 53.2–53.6 s): the heal does less
+work over all. That of the rings grew by 14–20%, the work ahead that was stopped. The peak memory
 is that of the work held together: the two reads of the solid, each with up to 8 copies of its
 record (4 copies make the failing ring's import about a fifth slower), and the heal's copies
 beside the check's.
