@@ -50,6 +50,8 @@ use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
 
 mod edit;
+mod field;
+pub use field::field_face;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,

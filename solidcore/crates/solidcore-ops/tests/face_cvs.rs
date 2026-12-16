@@ -2001,3 +2001,68 @@ fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
     );
     Body::from_record(&after, false).unwrap();
 }
+
+/// Edit Face (`field_face`): a wavy wall's spline face bulged by an offset field made on its own,
+/// finer net, every side locked (the field's boundary rows zero). The wall bulges, its edges and
+/// every other face stay exactly as they were, and the body is still a closed solid. A plane cap
+/// is refused: an analytic face is never converted to a spline to be edited.
+#[test]
+fn an_offset_field_bulges_a_spline_wall_in_place_and_leaves_its_edges() {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let r = wavy_wall();
+    let wall = wall_face(&r);
+    // A bicubic field over the wall's box on its own knots, zero on its two outer rows and
+    // columns (a G1 lock all round), pushing the middle out along -y (away from the wave's arch
+    // is +y, so this flattens it) and up.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let vectors: Vec<Vec<Vec3>> = (0..7)
+        .map(|i| {
+            (0..7)
+                .map(|j| {
+                    if (2..=4).contains(&i) && (2..=4).contains(&j) {
+                        Vec3::new(0.0, -0.4, 0.1)
+                    } else {
+                        Vec3::new(0.0, 0.0, 0.0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let field = OffsetField {
+        degrees: (3, 3),
+        u_knots: knots.clone(),
+        v_knots: knots,
+        vectors,
+    };
+    let out = solidcore_ops::surface_cvs::field_face(&r, wall, &field).unwrap();
+    assert_eq!(out.faces.len(), r.faces.len());
+    assert_eq!(
+        out.edges, r.edges,
+        "no edge moved: every side of the field is still"
+    );
+    for (i, (a, b)) in r.faces.iter().zip(&out.faces).enumerate() {
+        if i != wall {
+            assert_eq!(a, b, "face {i} is not touched");
+        }
+    }
+    assert_ne!(
+        out.faces[wall].surface, r.faces[wall].surface,
+        "the wall moved"
+    );
+    let (body, _) = Body::from_record(&out, true).unwrap();
+    let report = body.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let cap = r
+        .faces
+        .iter()
+        .position(|f| !matches!(f.surface, Surface::Spline { .. }))
+        .unwrap();
+    assert!(
+        matches!(
+            solidcore_ops::surface_cvs::field_face(&r, cap, &field),
+            Err(Error::Argument)
+        ),
+        "a plane is not edited"
+    );
+}
