@@ -510,7 +510,6 @@ dependencies = [
  "cad-mesh",
  "cad-values",
  "solidcore-kernel",
- "solidcore-tess",
  "thiserror",
 ]
 
@@ -665,6 +664,7 @@ version = "0.1.0"
 dependencies = [
  "cad-geom",
  "cad-mesh",
+ "cad-values",
  "flate2",
  "rayon",
  "serde",
