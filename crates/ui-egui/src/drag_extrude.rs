@@ -37,7 +37,7 @@ fn grid_step_ladder(ladder: GridLadder, scale: f64, drawn_mm: f64) -> Vec<f64> {
     let mut lo = -4i32;
     for _ in 0..64 {
         let next = lo - 1;
-        let geometric = ladder.base_unit * n.powi(next);
+        let geometric = ladder.base_unit * n.det_powi(next);
         let fine = geometric / n;
         if !(geometric.is_finite() && geometric > 0.0 && fine >= FINEST_DRAG_RUNG_MM) {
             break;
@@ -47,11 +47,11 @@ fn grid_step_ladder(ladder: GridLadder, scale: f64, drawn_mm: f64) -> Vec<f64> {
     let mut hi = 6i32;
     if drawn_mm.is_finite() && drawn_mm > 0.0 {
         for _ in 0..64 {
-            let geometric = ladder.base_unit * n.powi(hi);
+            let geometric = ladder.base_unit * n.det_powi(hi);
             if !(geometric.is_finite() && geometric > 0.0) || geometric * (1.0 + 1e-9) >= drawn_mm {
                 break;
             }
-            let next = ladder.base_unit * n.powi(hi + 1);
+            let next = ladder.base_unit * n.det_powi(hi + 1);
             if !(next.is_finite() && next > 0.0) {
                 break;
             }
