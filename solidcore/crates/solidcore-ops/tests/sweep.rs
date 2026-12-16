@@ -5714,8 +5714,8 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
 }
 
 /// A loft sheet between two opposite-running coplanar lines forms a self-crossing
-/// bowtie ruled surface (`S(u, v) = (1 - v) * L0(u) + v * L1(u)` with `S_u × S_v = 0`
-/// along `v = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
+/// bowtie ruled surface (`S(u, v) = (1 - u) * L0(v) + u * L1(v)` with `S_u × S_v = 0`
+/// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
 #[test]
 fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
     let a = vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
@@ -5725,11 +5725,58 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         "degree-1 loft_sheet between opposite coplanar lines must be refused"
     );
 
-    // Positive control: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
+    // Parallel opposite lines shifted out of plane still pinch along u = 0.5.
+    let b_shifted_opposite = vec![line([10.0, 1.0, 5.0], [0.0, 1.0, 5.0])];
+    assert!(
+        loft_sheet(&[a.clone(), b_shifted_opposite], 1).is_err(),
+        "opposite parallel lines shifted in Y still pinch and must be refused"
+    );
+
+    // Angled coplanar crossing lines fold along 80u + 20v = 50 inside (0,1)^2.
+    let b_angled_crossing = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 3.0])];
+    assert!(
+        loft_sheet(&[a.clone(), b_angled_crossing], 1).is_err(),
+        "angled coplanar crossing lines fold inside the patch and must be refused"
+    );
+
+    // Extreme asymmetric opposite lines whose pinch lies at u = 1e-9 (inside the boundary strip).
+    let a_tiny = vec![line([0.0, 0.0, 0.0], [1e-8, 0.0, 0.0])];
+    let b_wide_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert!(
+        loft_sheet(&[a_tiny, b_wide_opposite], 1).is_err(),
+        "asymmetric opposite lines folding near the boundary must be refused"
+    );
+
+    // 3-section degree-2 loft folding across opposite middle section.
+    let c_same = vec![line([0.0, 0.0, 10.0], [10.0, 0.0, 10.0])];
+    let b_mid_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert!(
+        loft_sheet(&[a.clone(), b_mid_opposite, c_same], 2).is_err(),
+        "degree-2 loft_sheet folding through an opposite middle section must be refused"
+    );
+
+    // Positive control 1: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
     let b_same = vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])];
-    let (rect, _) = loft_sheet(&[a, b_same], 1).expect("parallel lines should loft");
+    let (rect, _) = loft_sheet(&[a.clone(), b_same], 1).expect("parallel lines should loft");
     let chk = rect.check(CheckLevel::All).unwrap();
     assert!(chk.is_valid(), "parallel sheet invalid:\n{}", chk.text);
     let area = rect.area(1e-9).unwrap();
     assert!((area - 50.0).abs() < 1e-6, "expected area 50.0, got {area}");
+
+    // Positive control 2: 90-degree skew lines build a valid regular hyperbolic paraboloid saddle.
+    let b_skew = vec![line([0.0, 0.0, 5.0], [0.0, 10.0, 5.0])];
+    let (saddle, _) = loft_sheet(&[a.clone(), b_skew], 1).expect("90-deg skew lines should loft");
+    let chk = saddle.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "skew saddle invalid:\n{}", chk.text);
+
+    // Positive control 3: two lines sharing a start corner build a valid right triangle (area 50).
+    let b_tri = vec![line([0.0, 0.0, 0.0], [0.0, 10.0, 0.0])];
+    let (tri, _) = loft_sheet(&[a, b_tri], 1).expect("shared-corner triangle should loft");
+    let chk = tri.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "triangle sheet invalid:\n{}", chk.text);
+    let tri_area = tri.area(1e-9).unwrap();
+    assert!(
+        (tri_area - 50.0).abs() < 1e-6,
+        "expected triangle area 50.0, got {tri_area}"
+    );
 }
