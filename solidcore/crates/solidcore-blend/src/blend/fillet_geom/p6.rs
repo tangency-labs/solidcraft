@@ -288,7 +288,10 @@ fn has_planar_side_supports(target: &Brep, edge_id: EdgeId) -> Result<bool> {
     }
     for face in faces {
         if !target.face(face)?.surface.as_ref().is_some_and(|surface| {
-            matches!(surface.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+            matches!(
+                surface.kind(),
+                crate::surface::surface::SurfaceKind::Plane(_)
+            )
         }) {
             return Ok(false);
         }
@@ -3768,7 +3771,13 @@ mod tests {
             .unwrap();
         let result = edge::curve(pseudo.brep(), side).unwrap().unwrap();
         let ivl = result.natural_interval();
-        assert!(result.evaluate_point(&k, ivl.min()).unwrap().distance(start) < 1.0e-12);
+        assert!(
+            result
+                .evaluate_point(&k, ivl.min())
+                .unwrap()
+                .distance(start)
+                < 1.0e-12
+        );
         assert!(result.evaluate_point(&k, ivl.max()).unwrap().distance(end) < 1.0e-12);
         // Geometry replaces the curve on the shared edge, preserving both uses.
         for use_ in uses {
