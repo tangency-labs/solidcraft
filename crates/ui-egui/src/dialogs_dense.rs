@@ -115,6 +115,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
+        Kind::LivingHinge(_) => Some("solid.living_hinge"),
         Kind::Weld(_) => Some("weld.create"),
         Kind::RotateMember(_) => Some("frame.rotate_member"),
         Kind::FrameTrim(_) => Some("frame.trim"),
@@ -2364,6 +2365,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
+        Kind::LivingHinge(k) => enter |= crate::dialogs_living_hinge::rows(app, host, k, &mut d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(host, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
@@ -2519,6 +2521,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
+        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
@@ -2528,6 +2531,20 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
+                }
+                // The deleted section's planes left the section with it (#32599). A dialog that
+                // was editing one of them, or the section itself, goes on as a new plane: Done
+                // would otherwise replace a plane that is gone, and save the deleted name back.
+                if let Some(name) = deleted {
+                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
+                        d.extra.remove("saved");
+                    }
+                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
+                        && edit.is_some_and(|id| !here(id))
+                    {
+                        *edit = None;
+                    }
                 }
             }
             Err(e) => draft.error = e,
