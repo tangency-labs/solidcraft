@@ -651,11 +651,12 @@ fn approve_program(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|g| g.package_hash.as_ref() == Some(&p.approval))
         .cloned()
         .ok_or_else(|| bad("plugin.approve_program", "install and approve this package first"))?;
+    let reviewed = grants.clone();
     let approved = plugin::programs::approve(declaration, &p.program).map_err(|e| bad("plugin.approve_program", e.to_string()))?;
     grants.programs.retain(|g| g.name != approved.name);
     grants.programs.push(approved);
     let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.approve_program", "plugins folder unavailable"))?;
-    plugin::grant_store::write(&root, &package.manifest.id, &grants).map_err(|e| bad("plugin.approve_program", e))?;
+    plugin::grant_store::replace_if_unchanged(&root, &package.manifest.id, &reviewed, &grants).map_err(|e| bad("plugin.approve_program", e))?;
     let id = package.manifest.id;
     s.plugin_state.grants.insert(id.clone(), grants);
     Ok(serde_json::json!({"approved":true,"id":id}))

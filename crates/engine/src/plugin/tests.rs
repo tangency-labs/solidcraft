@@ -230,6 +230,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: vec![],
         view: None,
@@ -622,6 +623,7 @@ fn design_host(session: Session) -> SolidCraftHost {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -831,6 +833,7 @@ fn panel_host() -> SolidCraftHost {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -998,6 +1001,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1037,6 +1041,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1104,6 +1109,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
@@ -1185,6 +1191,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1234,6 +1241,7 @@ fn read_only_grant_refuses_step_split_to_files() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1304,6 +1312,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         messages: Vec::new(),
         usage: None,
         user_data: None,
@@ -1372,6 +1381,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         messages: Vec::new(),
         usage: None,
         user_data: None,
@@ -1451,6 +1461,7 @@ fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() 
             program_declarations: Vec::new(),
             program_approvals: Vec::new(),
             program_dirs: Vec::new(),
+            program_attempts: 0,
             view: None,
             evaluation: None,
             forms: Vec::new(),
@@ -1493,6 +1504,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1535,6 +1547,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1581,6 +1594,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -3852,6 +3866,7 @@ mod native {
             program_declarations: Vec::new(),
             program_approvals: Vec::new(),
             program_dirs: Vec::new(),
+            program_attempts: 0,
             session,
             transaction: None,
             sketch_exits: Vec::new(),
@@ -4029,6 +4044,7 @@ mod native {
                     program_declarations: Vec::new(),
                     program_approvals: Vec::new(),
                     program_dirs: Vec::new(),
+                    program_attempts: 0,
                     session: s,
                     transaction: None,
                     sketch_exits: Vec::new(),
@@ -5264,6 +5280,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -5340,6 +5357,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         session,
         transaction: None,
         sketch_exits: Vec::new(),
@@ -5392,6 +5410,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         messages: Vec::new(),
         usage: None,
         user_data: None,
@@ -8013,6 +8032,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         forms: Vec::new(),
         form_source: None,
         session,
@@ -8479,6 +8499,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -8883,6 +8904,7 @@ fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -8928,6 +8950,7 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -8998,6 +9021,7 @@ fn program_test_host() -> SolidCraftHost {
         program_declarations: Vec::new(),
         program_approvals: Vec::new(),
         program_dirs: Vec::new(),
+        program_attempts: 0,
         transaction: None,
         sketch_exits: vec![],
         view: None,
@@ -9046,6 +9070,12 @@ fn installed_program_permission_identity_output_and_limits() {
         super::programs::approve(&declaration, &Approval { name: "worker".into(), path: exe.to_str().unwrap().into(), ..Default::default() })
             .unwrap();
     host.program_approvals.push(approval.clone());
+    host.session.plugin_state.workspace_hook = true;
+    assert_eq!(host.run_program("worker", &[], Duration::from_secs(3)).unwrap_err().code, "permission_denied");
+    host.session.plugin_state.workspace_hook = false;
+    host.session.plugin_state.listener_design = Some(None);
+    assert_eq!(host.run_program("worker", &[], Duration::from_secs(3)).unwrap_err().code, "permission_denied");
+    host.session.plugin_state.listener_design = None;
     let output = host.run_program("worker", &[], Duration::from_secs(3)).unwrap();
     assert_eq!(output.exit_code, Some(17));
     assert_eq!(output.stdout, "ready");
@@ -9058,6 +9088,12 @@ fn installed_program_permission_identity_output_and_limits() {
     }
     std::fs::write(&stamp, b"2").unwrap();
     assert_eq!(host.run_program("worker", &[], Duration::from_secs(3)).unwrap_err().code, "approval_needed");
+    // Failed probes consume the same sixteen-call budget as successful executions.
+    while host.program_attempts < 16 {
+        assert_eq!(host.run_program("worker", &[], Duration::from_secs(3)).unwrap_err().code, "approval_needed");
+    }
+    assert_eq!(host.run_program("worker", &[], Duration::from_secs(3)).unwrap_err().code, "limit_exceeded");
+    host.program_attempts = 0;
     std::fs::write(&stamp, b"1").unwrap();
     assert_eq!(super::programs::run(&declaration, &approval, &["hang".into()], Duration::from_millis(100), || false).err().unwrap().code, "timeout");
     assert_eq!(super::programs::run(&declaration, &approval, &[], Duration::from_secs(3), || true).err().unwrap().code, "cancelled");
@@ -9084,4 +9120,21 @@ fn installed_program_platform_refusals_explain_the_boundary() {
         assert_eq!(error.code, "unavailable");
         assert!(error.reason.contains(if web { "browsers" } else { "sandboxes" }));
     }
+}
+
+#[test]
+fn program_approval_does_not_restore_revoked_or_changed_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = Grants::default();
+    grant_store::write(dir.path(), "worker", &original).unwrap();
+    grant_store::delete(dir.path(), "worker").unwrap();
+    assert!(grant_store::replace_if_unchanged(dir.path(), "worker", &original, &original).is_err());
+    assert!(grant_store::read_all(dir.path()).is_empty());
+    let mut changed = original.clone();
+    changed.fuel = Some(100);
+    grant_store::write(dir.path(), "worker", &changed).unwrap();
+    assert!(grant_store::replace_if_unchanged(dir.path(), "worker", &original, &original).is_err());
+    assert_eq!(grant_store::read_all(dir.path()).get("worker"), Some(&changed));
+    grant_store::replace_if_unchanged(dir.path(), "worker", &changed, &original).unwrap();
+    assert_eq!(grant_store::read_all(dir.path()).get("worker"), Some(&original));
 }

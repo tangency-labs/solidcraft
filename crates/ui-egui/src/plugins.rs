@@ -90,6 +90,7 @@ pub struct Plugin {
     pub approval: String,
     pub disabled: bool,
     pub groups: std::collections::BTreeSet<String>,
+    pub programs: Vec<craft_plugin::programs::Program>,
     pub entries: Vec<solidcraft_engine::plugin::Entry>,
     pub ribbon_groups: Vec<solidcraft_engine::plugin::RibbonGroup>,
     /// The entries a docked panel of its `runtime.ui` runs (buttons, form changes, list and table
@@ -186,6 +187,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         approval: String::new(),
         disabled: false,
         groups: Default::default(),
+        programs: Vec::new(),
         entries: Vec::new(),
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),
@@ -309,6 +311,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
+        plugin.programs = runtime.permissions.programs;
     }
     plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations));
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
@@ -1134,11 +1137,13 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         ui.label(RichText::new(approved).size(t.font_small).color(t.text_dim));
     });
     let program_grants = app.session.plugin_state.grants.get(&plugin.id).map(|g| g.programs.clone()).unwrap_or_default();
-    for program in program_grants {
+    for declaration in &plugin.programs {
+        let path = solidcraft_engine::plugin::programs::resolve(declaration)
+            .or_else(|| program_grants.iter().find(|p| p.name == declaration.name).map(|p| p.path.clone()))
+            .unwrap_or_default();
         if ui_kit::button(ui, tr!("plugin_program.review"), ui_kit::Button::Normal).clicked() {
-            app.plugin_install.program_review = Some(
-                serde_json::json!({"path":plugin.path,"approval":plugin.approval,"program":{"name":program.name,"path":program.path,"version":""}}),
-            );
+            app.plugin_install.program_review =
+                Some(serde_json::json!({"path":plugin.path,"approval":plugin.approval,"program":{"name":declaration.name,"path":path,"version":""}}));
         }
     }
     if let Some(error) = app.session.plugin_state.listener_failures.get(&plugin.id) {
@@ -2694,6 +2699,7 @@ mod tests {
             approval: String::new(),
             disabled: false,
             groups: Default::default(),
+            programs: Vec::new(),
             entries: Vec::new(),
             ribbon_groups: Vec::new(),
             panel_entries: Default::default(),

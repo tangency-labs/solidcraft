@@ -410,7 +410,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = (if ask.update { tr!("plugin_update.title") } else { tr!("plugin_install.title") }).to_string();
     let install = if ask.update { tr!("plugin_update.update") } else { solidcraft_ui_text::tr_by_id(install_action(plugin)) }.to_string();
     let cancel = tr!("plugin_install.cancel").to_string();
-    let valid = crate::plugins::valid_grants(&ask.grants) && !crate::plugins::busy(app);
+    let valid = valid_pending_grants(&ask.grants) && !crate::plugins::busy(app);
     let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
     let mut browse = None;
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install"), "import", &title)
@@ -1139,6 +1139,7 @@ fn permission_comparison_checks_exact_access_and_ignores_paths() {
 #[cfg(test)]
 #[test]
 fn installed_program_consent_names_path_and_replacement_permission() {
+    crate::i18n::install();
     let _language = solidcraft_ui_text::scope("en");
     let permissions = json!({"permissions":{"programs":[{"name":"worker","environment":"WORKER_PROGRAM"}]}});
     let lines = permission_lines(&permissions);
@@ -1149,4 +1150,31 @@ fn installed_program_consent_names_path_and_replacement_permission() {
     let (added, removed) = permission_changes(&old, &new);
     assert!(added.iter().any(|s| s.contains("worker") && s.contains("/opt/worker")));
     assert!(removed.is_empty());
+}
+
+// Pending consent has no fingerprint: only the engine may create one after approval.
+fn valid_pending_grants(grants: &solidcraft_engine::plugin::Grants) -> bool {
+    let mut pending = grants.clone();
+    for program in &mut pending.programs {
+        if program.identity.is_none() {
+            program.identity = Some(craft_plugin::programs::Identity { size: 0, modified_ns: 0, sha256: "0".repeat(64) });
+        }
+    }
+    crate::plugins::valid_grants(&pending)
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn pending_program_consent_does_not_require_a_stored_identity() {
+    let mut grants = solidcraft_engine::plugin::Grants::default();
+    grants.programs.push(craft_plugin::programs::Approval {
+        name: "worker".into(),
+        path: std::env::current_dir().unwrap().join("worker").to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    assert!(valid_pending_grants(&grants));
+    assert!(!crate::plugins::valid_grants(&grants));
+    grants.programs[0].path.clear();
+    assert!(!valid_pending_grants(&grants));
 }

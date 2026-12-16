@@ -773,6 +773,7 @@ fn update_dialog_with_schema(
             program_declarations: Vec::new(),
             program_approvals: Vec::new(),
             program_dirs: Vec::new(),
+            program_attempts: 0,
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
@@ -1008,6 +1009,7 @@ fn run_package(
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
         if read_only {
             // After the last grant-store refresh, so nothing can restore write access.
+            grants.programs.clear();
             for folder in &mut grants.folders {
                 folder.write = false;
             }
@@ -1029,6 +1031,7 @@ fn run_package(
             program_declarations: rt.permissions.programs.clone(),
             program_approvals: grants.programs.clone(),
             program_dirs: Vec::new(),
+            program_attempts: 0,
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
@@ -1121,6 +1124,7 @@ pub struct SolidCraftHost {
     program_declarations: Vec<craft_plugin::programs::Program>,
     program_approvals: Vec<craft_plugin::programs::Approval>,
     program_dirs: Vec<programs::Scratch>,
+    program_attempts: usize,
     transaction: Option<Session>,
     sketch_exits: Vec<Option<u64>>,
     /// The last view command in this run. Cleared on rollback, like `sketch_exits`.
@@ -1471,6 +1475,9 @@ impl PluginHost for SolidCraftHost {
         args: &[String],
         limit: std::time::Duration,
     ) -> std::result::Result<craft_plugin::programs::Output, craft_plugin::programs::Error> {
+        if self.session.plugin_state.workspace_hook || self.session.plugin_state.listener_design.is_some() {
+            return Err(craft_plugin::programs::Error::new("permission_denied", "automatic hooks cannot run programs"));
+        }
         let declaration = self
             .program_declarations
             .iter()
@@ -1481,9 +1488,10 @@ impl PluginHost for SolidCraftHost {
             .iter()
             .find(|p| p.name == name)
             .ok_or_else(|| craft_plugin::programs::Error::new("permission_denied", "program not granted"))?;
-        if self.program_dirs.len() >= 16 {
+        if self.program_attempts >= 16 {
             return Err(craft_plugin::programs::Error::new("limit_exceeded", "at most 16 program calls per run"));
         }
+        self.program_attempts += 1;
         let (output, scratch) = programs::run(declaration, approval, args, limit, || self.is_cancelled())?;
         self.program_dirs.push(scratch);
         Ok(output)

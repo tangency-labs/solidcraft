@@ -1807,6 +1807,7 @@ mod tests {
             approval: "reviewed-cam".into(),
             disabled: false,
             groups: Default::default(),
+            programs: Vec::new(),
             entries: runtime.entries,
             panel_entries: Default::default(),
             ribbon_groups: Vec::new(),

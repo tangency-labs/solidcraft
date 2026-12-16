@@ -184,11 +184,25 @@ fn capture(path: &str, args: &[String], limit: Duration, cancelled: impl Fn() ->
         let _ = child.kill();
         let _ = child.wait();
     }
+    let exit_code = result?;
     for _ in 0..2 {
-        let _ = done_rx.recv_timeout(Duration::from_millis(50));
+        loop {
+            if cancelled() {
+                return Err(err("cancelled", "output capture cancelled"));
+            }
+            let remaining = limit.saturating_sub(began.elapsed());
+            if remaining.is_zero() {
+                return Err(err("timeout", "output capture exceeded the plugin run deadline"));
+            }
+            match done_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => return Err(err("io", e)),
+            }
+        }
     }
     let output = |data: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&data.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
-    Ok((Output { exit_code: result?, stdout: output(&stdout), stderr: output(&stderr), folder: dir.0.to_string_lossy().into_owned() }, dir))
+    Ok((Output { exit_code, stdout: output(&stdout), stderr: output(&stderr), folder: dir.0.to_string_lossy().into_owned() }, dir))
 }
 fn version(p: &Program, path: &str, limit: Duration, cancelled: impl Fn() -> bool) -> Result<String, Error> {
     let Some(args) = &p.version_args else {
