@@ -239,12 +239,37 @@ mod platform {
         window: Option<Window>,
         webview: Option<wry::WebView>,
         error: Option<String>,
+        /// macOS: the Edit menu, kept for as long as the window runs.
+        #[cfg(target_os = "macos")]
+        menu: Option<muda::Menu>,
+    }
+
+    /// macOS: an Edit menu (and Close Window), so the usual shortcuts reach the web view: AppKit
+    /// finds Cmd+C, Cmd+V, Cmd+X, Cmd+A, Cmd+Z in the main menu, which an accessory app does not
+    /// show but still uses. `None` if it could not be made (the shortcuts then do nothing).
+    #[cfg(target_os = "macos")]
+    fn edit_menu() -> Option<muda::Menu> {
+        use muda::{Menu, PredefinedMenuItem as P, Submenu};
+        let window = Submenu::with_items("McMaster-Carr", true, &[&P::close_window(None)]).ok()?;
+        let edit = Submenu::with_items(
+            "Edit",
+            true,
+            &[&P::undo(None), &P::redo(None), &P::separator(), &P::cut(None), &P::copy(None), &P::paste(None), &P::select_all(None)],
+        )
+        .ok()?;
+        let menu = Menu::with_items(&[&window, &edit]).ok()?;
+        menu.init_for_nsapp();
+        Some(menu)
     }
 
     impl ApplicationHandler for App {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_some() {
                 return;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.menu = edit_menu();
             }
             let attributes =
                 Window::default_attributes().with_title(&self.options.title).with_inner_size(winit::dpi::LogicalSize::new(1280.0, 860.0));
@@ -299,10 +324,22 @@ mod platform {
         {
             use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
             builder.with_activation_policy(ActivationPolicy::Accessory);
+            // Ours replaces it (`edit_menu`).
+            builder.with_default_menu(false);
         }
         let event_loop = builder.build().map_err(|e| e.to_string())?;
         let context = WebContext::new(Some(options.folders.profile.clone()));
-        let mut app = App { options, requests, state: Rc::default(), context, window: None, webview: None, error: None };
+        let mut app = App {
+            options,
+            requests,
+            state: Rc::default(),
+            context,
+            window: None,
+            webview: None,
+            error: None,
+            #[cfg(target_os = "macos")]
+            menu: None,
+        };
         event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
         app.error.map_or(Ok(()), Err)
     }

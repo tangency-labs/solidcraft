@@ -7639,6 +7639,7 @@ name = "solidcraft-mcmaster"
 version = "0.65.0"
 dependencies = [
  "gtk",
+ "muda",
  "serde",
  "serde_json",
  "winit",

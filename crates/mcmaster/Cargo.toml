@@ -14,7 +14,7 @@ workspace = true
 # Linux (needs libwebkit2gtk-4.1), WebView2 on Windows, WKWebView on macOS. Off by default, so the
 # rest of the crate (part names, the recent list, the line protocol, the launcher) builds anywhere,
 # the browser build included.
-webview = ["dep:wry", "dep:gtk", "dep:winit"]
+webview = ["dep:wry", "dep:gtk", "dep:winit", "dep:muda"]
 
 [dependencies]
 serde = { workspace = true }
@@ -31,6 +31,12 @@ gtk = { version = "0.19", optional = true }
 # Windows and macOS: a plain window from winit (already in the tree through eframe) holds it.
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
+
+# macOS: the window's Edit menu, without which Cmd+C, Cmd+V, Cmd+X and Cmd+A do nothing in the web
+# view (AppKit sends key equivalents through the main menu). Already in the tree for the app's
+# native menu bar.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.21.2", default-features = false, optional = true }
 
 # The window as a program of its own. Linux packages ship it beside `solidcraft`, so the app itself
 # never links WebKitGTK and starts where it is missing; there the button opens the site in the
