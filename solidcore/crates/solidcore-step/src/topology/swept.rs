@@ -666,12 +666,15 @@ fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
 }
 
 /// A spline (a B-spline, or a sweep read as one) moved `d` along its natural normal
-/// `S_u × S_v`, STEP's surface normal: the kernel's certified bicubic offset of it over the
-/// spline's own (u, v), so the file's pcurves stay on it. Taken only where its certified
-/// bound from the exact offset is within `tol`, the file's distance uncertainty (#15527).
+/// `S_u × S_v`, STEP's surface normal: certified regular first so an offset past the base's
+/// curvature is refused rather than returned folded (#33611), then the kernel's certified
+/// bicubic offset of it over the spline's own (u, v), so the file's pcurves stay on it. Taken
+/// only where its certified bound from the exact offset is within `tol`, the file's distance
+/// uncertainty (#15527).
 fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
     use solidcore::nurbs::math::{CPoint, NOW};
     use solidcore::nurbs::srf_basic::Surface as Nurb;
+    use solidcore::offset::construction::sheets::{Regularity, certify_regular, least_wall};
     if d == 0.0 {
         return Ok(s.clone());
     }
@@ -694,6 +697,20 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
     let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
     let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
     let kernel = solidcore::kernel::Kernel::default();
+    match certify_regular(&kernel, &base, d, None).map_err(|e| format!("an offset spline: {e}"))? {
+        Regularity::Regular => {}
+        Regularity::Folds { largest, .. } => {
+            return Err(format!("an offset spline that folds past its curvature (largest regular offset {largest:.6})"));
+        }
+        Regularity::NotCertified => {
+            if let Some(largest) = least_wall(&base, d, None).map_err(|e| format!("an offset spline: {e}"))?
+                && largest <= d.abs() + tol
+            {
+                return Err(format!("an offset spline that collapses or folds past its curvature (largest regular offset {largest:.6})"));
+            }
+            return Err(unsupported("an OFFSET_SURFACE of a spline whose offset cannot be certified regular"));
+        }
+    }
     let made = solidcore::offset::construction::sheets::certified_offset(&kernel, &base, d, tol)
         .map_err(|e| unsupported(format!("an OFFSET_SURFACE of a spline the kernel cannot offset within the file's tolerance: {e}")))?;
     if !(made.bound <= tol) {
