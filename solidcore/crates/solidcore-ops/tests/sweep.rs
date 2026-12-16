@@ -1786,9 +1786,14 @@ fn hemisphere_sections_keep_the_shared_equator_in_both_orders() {
         for face in 0..2 {
             let curves = face_section(&body, &order, face, [0.0; 3], Z, 1e-6).unwrap();
             assert!(!curves.is_empty(), "pole {pole}, face {face}");
-            assert_eq!(all.iter().filter(|(index, _, _)| *index == face).count(), curves.len());
+            assert_eq!(
+                all.iter().filter(|(index, _, _)| *index == face).count(),
+                curves.len()
+            );
             for (curve, _) in curves {
-                let Curve::Nurbs { points, .. } = curve else { panic!("expected rational equator") };
+                let Curve::Nurbs { points, .. } = curve else {
+                    panic!("expected rational equator")
+                };
                 assert!(points.iter().all(|p| p[2].abs() < 1e-9));
                 assert!(points.iter().any(|p| p[0].abs() + p[1].abs() > 1.0));
             }

@@ -3867,6 +3867,7 @@ pub fn body_sections(
                 uv_curves: true,
                 faces: true,
             },
+            shared_for_each_face: true,
             force_uv_classify: true,
             ..PlanarSectionOptions::default()
         };

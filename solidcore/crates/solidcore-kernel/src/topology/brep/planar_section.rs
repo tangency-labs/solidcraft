@@ -329,13 +329,16 @@ pub struct SectionOutputs {
     pub curves_3d: bool,
     /// `pOptUVSectionCurves`.
     pub uv_curves: bool,
-    /// `pOptFacesOfUVCurves`. Retains shared boundary curves separately for each face.
+    /// `pOptFacesOfUVCurves`.
     pub faces: bool,
 }
 
 /// The optional arguments of [`create_planar_section_curves`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlanarSectionOptions {
+    /// Not upstream: keep a curve on an edge two faces share once for each of them, so a
+    /// section of either face has it. Upstream keeps it for the first face alone.
+    pub shared_for_each_face: bool,
     /// `cpdOpt3DApproximationTol`: the largest distance between a section curve and the
     /// surface. `None` takes each face's tolerance, for the coincidence checks and for
     /// the section itself (WR-723; upstream's intersector default is 1/1000 of the
@@ -497,9 +500,7 @@ pub fn create_planar_section_curves(
 
             // for all accumulated 3dSection curves - check for coincidence
             let mut coin_with_section = false;
-            // Face-labelled output retains each face's own boundary. Culling a shared
-            // curve here would erase the later face's ownership before trimming it.
-            for other in section_3d.iter().filter(|_| !opts.outputs.faces) {
+            for other in section_3d.iter().filter(|_| !opts.shared_for_each_face) {
                 if is_full_coincidence(other, &other.natural_interval())? {
                     coin_with_section = true;
                     break;
