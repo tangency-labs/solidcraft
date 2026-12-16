@@ -5,7 +5,9 @@
 //! - The leader runs from the label to the middle of the bend on its inner face.
 //! - The label faces the screen and keeps its size at any zoom, as notes and weld symbols do; by
 //!   default it sits up and to the right of the bend.
-//! - A note whose bend is gone stays where it was last drawn, marked lost (✕).
+//! - A note whose bend is gone stays where it was last drawn in this design, marked lost (✕).
+//!   One already lost when its design opened has never been drawn, so it has no place to stay:
+//!   it is not drawn, and its browser row names it as a lost bend note.
 //! - The Annotations folder's Bend Notes kind (its menu, and the group's eye) shows or hides them
 //!   all; a note's own `hidden` hides it alone, and a note on an annotation plane (the one that
 //!   sees its bend end-on, `Document::bend_note_plane`) hides with that plane. They stay out of
@@ -47,9 +49,9 @@ pub(crate) struct Shown {
 thread_local! {
     /// The notes as last worked out, keyed by the design and the model they were worked out on.
     static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
-    /// Where each note's bend last was and what it said, so a note whose bend goes stays there,
-    /// lost.
-    static LAST: RefCell<BTreeMap<u64, (Vec3, String)>> = const { RefCell::new(BTreeMap::new()) };
+    /// Where each note's bend last was and what it said, by its design (session uid; note ids
+    /// are per design) and note id, so a note whose bend goes stays there, lost.
+    static LAST: RefCell<BTreeMap<(u64, u64), (Vec3, String)>> = const { RefCell::new(BTreeMap::new()) };
     /// Where each label was drawn last (screen): its id and box, for tests and scripts.
     static DRAWN: RefCell<Vec<(u64, egui::Rect)>> = const { RefCell::new(Vec::new()) };
 }
@@ -68,12 +70,13 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
         .map(|note| {
             let now = doc.bend_note_shown(&app.session.model, note).ok();
             let lost = now.is_none();
+            let key = (app.session.uid, note.id);
             let last = LAST.with(|last| {
                 let mut last = last.borrow_mut();
                 if let Some(b) = now {
-                    last.insert(note.id, (b.anchor, b.text));
+                    last.insert(key, (b.anchor, b.text));
                 }
-                last.get(&note.id).cloned()
+                last.get(&key).cloned()
             });
             let (anchor, text) = last.map_or((None, None), |(a, t)| (Some(a), Some(t)));
             // A note on an annotation plane hides with its plane.

@@ -1470,6 +1470,57 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// A sheet with an edge flange and one bend note on its bend; the note's id.
+fn sheet_with_a_bend_note(h: &mut Harness) -> u64 {
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+        ("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.run("sheet.bend_notes.add", json!({})).unwrap()["notes"][0].as_u64().unwrap()
+}
+
+/// Takes the bend away: the sheet's last feature, its edge flange, suppressed.
+fn lose_the_bend(h: &mut Harness) {
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    h.app.run("timeline.suppress", json!({"feature": flange, "suppressed": true})).unwrap();
+}
+
+/// A note whose bend goes stays where it was last drawn, with its text, marked lost, in its own
+/// design only: another design's note with the same id (ids are per design) whose bend was lost
+/// before it was ever drawn gets none of it. That note has no place to be drawn, and its row
+/// names it as a lost bend note.
+#[test]
+fn a_lost_bend_note_keeps_its_own_designs_place_and_one_never_drawn_is_named_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let a = sheet_with_a_bend_note(&mut h);
+    h.frames(3);
+    assert!(crate::model_bend_notes::drawn_rect(a).is_some());
+    lose_the_bend(&mut h);
+    h.frames(3);
+    let note = |h: &Harness, id: u64| crate::model_bend_notes::worked(&h.app).iter().find(|n| n.id == id).cloned().unwrap();
+    let lost = note(&h, a);
+    assert!(lost.lost && lost.text.as_deref() == Some("B1 UP 90° R1"), "{lost:?}");
+    assert!(crate::model_bend_notes::drawn_rect(a).is_some(), "drawn where it last was");
+    // Another design: the same note id, its bend lost before any frame drew it.
+    crate::documents::new_tab(&mut h.app);
+    let b = sheet_with_a_bend_note(&mut h);
+    assert_eq!(a, b, "the two designs' notes share an id");
+    lose_the_bend(&mut h);
+    h.frames(3);
+    let unseen = note(&h, b);
+    assert!(unseen.lost && unseen.text.is_none(), "not the other design's text: {unseen:?}");
+    assert!(crate::model_bend_notes::drawn_rect(b).is_none(), "no place to draw it");
+    assert!(crate::scenario::handle_at("row:Bend note (its bend was not found)").is_some(), "{:?}", crate::browser::drawn_rows());
+}
+
 /// RFC 0025 §4.6: a sheet's bend notes are drawn at their bends with the bend's own text, and listed
 /// under Bend Notes in the root's Annotations folder; that group's eye hides them all, one undo step.
 #[test]

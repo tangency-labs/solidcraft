@@ -463,7 +463,11 @@ pub(crate) fn browser_rows(
         if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
     // Bend notes are the root's too: they are saved with the design.
     let bends: Vec<(u64, String, bool)> = if component == 0 {
-        crate::model_bend_notes::worked(app).iter().map(|b| (b.id, b.text.clone().unwrap_or_default(), b.lost)).collect()
+        // A note already lost when its design opened has no text this session: named as lost.
+        crate::model_bend_notes::worked(app)
+            .iter()
+            .map(|b| (b.id, b.text.clone().unwrap_or_else(|| tr!("ui.bend_note_lost").to_string()), b.lost))
+            .collect()
     } else {
         Vec::new()
     };
