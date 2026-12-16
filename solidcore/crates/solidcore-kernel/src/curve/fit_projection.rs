@@ -1310,7 +1310,7 @@ pub fn bspline_closest(
     // span of a closed spline follows its last).
     let (first_span, last_span) = if periodic { (k, n + k - 1) } else { (k, n - 1) };
     let has_length = |s: &usize| knot(s + 1) > knot(*s);
-    let corner = if is_interior && at_left_c0 {
+    let corner = if at_left_c0 {
         let before = (first_span..best.span).rev().find(has_length).or_else(|| {
             (best.span + 1..=last_span)
                 .rev()
@@ -1320,7 +1320,7 @@ pub fn bspline_closest(
         before
             .and_then(|s| span_tangent(s, true))
             .map(|arriving| (arriving, best.d1))
-    } else if is_interior && at_right_c0 {
+    } else if at_right_c0 {
         let after = (best.span + 1..=last_span).find(has_length).or_else(|| {
             (first_span..best.span)
                 .find(has_length)
@@ -1332,24 +1332,22 @@ pub fn bspline_closest(
     } else {
         None
     };
-    // Left of the curve is positive. At a corner the point can be left of one tangent and right
-    // of the other: it is then in the corner's normal cone, outside the bend, which is the right
-    // side where the curve turns left and the left side where it turns right (#33568: the sign
-    // was that of the span searched first).
+    // Left of the curve is positive. A point whose foot is the corner itself is in the corner's
+    // normal cone: not behind the end of the arriving span and not ahead of the start of the
+    // leaving one. That is outside the bend, the right side where the curve turns left and the
+    // left side where it turns right, whatever side of either tangent the point is on (#33568:
+    // the sign was that of the span searched first). A foot inside a span, however near the
+    // corner, is not in the cone and keeps its span's side; so does an open spline's end, which
+    // has no span on its other side.
     let on_left = match corner {
-        Some((arriving, leaving)) => {
-            let (a, l) = (
-                cross2(arriving, delta) >= 0.0,
-                cross2(leaving, delta) >= 0.0,
-            );
-            let turn = cross2(arriving, leaving);
-            if a == l || turn == 0.0 {
-                cross2(best.d1, delta) >= 0.0
-            } else {
-                turn < 0.0
-            }
+        Some((arriving, leaving))
+            if dot2(arriving, delta) >= 0.0
+                && dot2(leaving, delta) <= 0.0
+                && cross2(arriving, leaving) != 0.0 =>
+        {
+            cross2(arriving, leaving) < 0.0
         }
-        None => cross2(best.d1, delta) >= 0.0,
+        _ => cross2(best.d1, delta) >= 0.0,
     };
     let signed_dist = if on_left { d } else { -d };
     let ortho_ok = t_len > 1e-12 && dot2(delta, best.d1).abs() <= 1e-6 * t_len * (1.0 + d);
@@ -1582,6 +1580,19 @@ mod tests {
             closed.reverse();
             assert!(side(&closed, true, q), "turned {turn}, reversed");
         }
+        // a corner 5e-8 of the way along the knots is a corner all the same (it was taken for
+        // the end of the curve): a left turn at (0, 0), the point outside it
+        let ctrl = [Vec2::new(-1., -1.), Vec2::ZERO, Vec2::new(-2., 0.)];
+        let knots = [0., 0., 5e-8, 1., 1.];
+        let hit = bspline_closest(&ctrl, 1, false, Some(&knots), None, Vec2::new(1., 2.)).unwrap();
+        assert!((hit.signed_dist + det::sqrt(5.0)).abs() < 1e-12, "{hit:?}");
+        // a foot inside a span, very near the corner, keeps that span's side: left of the
+        // first leg here, where the turn rule would say right
+        let big = 1048576.0;
+        let ctrl = [Vec2::new(-big, 0.), Vec2::ZERO, Vec2::new(-big, big)];
+        let q = Vec2::new(-0.015625, 0.0009765625);
+        let hit = bspline_closest(&ctrl, 1, false, None, None, q).unwrap();
+        assert_eq!(hit.signed_dist, 0.0009765625, "{hit:?}");
     }
 
     #[test]
