@@ -2915,8 +2915,15 @@ fn align_by_frames_follows_its_target() {
 
 /// A groove of 120 turns coiled round a plain cylinder is cut (#32635). The groove meets the
 /// cylinder in hundreds of short curves, and following them was stopped by a bound on the steps
-/// of all of them together, fixed for a few dozen. Each turn takes away what the 80 turns
-/// that always built take: 163.4 mm³.
+/// of all of them together, fixed for a few dozen.
+///
+/// The volume cut is known without building anything. The section is a circle of radius 1.5 whose
+/// centre is on the cylinder's wall (radius 8), carried round the axis by a screw motion, which
+/// sweeps 2π times the section's first moment about the axis for each turn, whatever the pitch.
+/// Inside the cylinder is the half of the circle nearer the axis: area π 1.5² / 2 = 3.534292, its
+/// centroid 4 × 1.5 / (3π) = 0.636620 inside the wall, so 2π × 3.534292 × (8 − 0.636620) =
+/// 163.5158 mm³ a turn, and 120 whole turns end on flat sections: 19621.90 mm³. The build takes
+/// 19611.37, 0.054 % less (its swept faces are fitted, not exact); 0.2 % is allowed.
 #[test]
 fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
     let mut s = Session::default();
@@ -2929,7 +2936,7 @@ fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
             "revolutions": "120", "section_size": "3 mm", "targets": ["Body1"]}),
     );
     let cut = whole - volume(&mut s);
-    assert!(rel(cut, 120.0 * 163.4) < 2e-3, "{cut}");
+    assert!(rel(cut, 120.0 * 163.5158) < 2e-3, "{cut}");
 }
 
 #[test]
