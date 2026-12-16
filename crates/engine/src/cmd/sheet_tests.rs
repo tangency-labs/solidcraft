@@ -14887,6 +14887,30 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
     assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
+    assert!(lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(guide), .. } = lost.doc.sketch_face_attachment(id, &lost.model) else {
+        panic!("an unresolved sheet attachment must retain its saved repair guide");
+    };
+    assert_eq!(guide, reopened.model.state().sketch(id).unwrap().plane);
+    // The guide follows the unique author occurrence even though no sketch solved.
+    let mut moved_lost = (*moved.doc).clone();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, .. }, .. } =
+        &mut moved_lost.feature_mut(id).unwrap().kind
+    else {
+        panic!("expected a face sketch");
+    };
+    *at = cad_values::Vec3::new(500.0, 500.0, 500.0);
+    let moved_lost = Session::new(moved_lost);
+    assert!(moved_lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(moved_guide), .. } =
+        moved_lost.doc.sketch_face_attachment(id, &moved_lost.model)
+    else {
+        panic!("the saved guide must follow its author occurrence");
+    };
+    // The occurrence's translation is +200 mm along X, with no rotation.
+    let mut expected_guide = guide;
+    expected_guide.origin.x += 200.0;
+    assert_eq!(moved_guide, expected_guide);
 }
 
 /// A Join operation does not bridge empty space between a tab and a sheet panel.
