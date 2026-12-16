@@ -183,6 +183,50 @@ pub fn date_for(locale: Option<&str>, date: Date) -> String {
     }
 }
 
+/// The date `text` reads, written as the region of `locale` writes dates ([`date_for`]): its three
+/// numbers in that region's order, whatever separates them. None when it isn't a date.
+pub fn date_from(locale: Option<&str>, text: &str) -> Option<Date> {
+    let numbers: Vec<i64> = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).filter_map(|n| n.parse().ok()).collect();
+    let [a, b, c] = numbers[..] else { return None };
+    let probe = date_for(locale, Date { year: 2000, month: 11, day: 22 });
+    let order: Vec<i64> = probe.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).filter_map(|n| n.parse().ok()).collect();
+    let pick = |value: i64| order.iter().position(|n| *n == value).and_then(|i| [a, b, c].get(i).copied());
+    let (year, month, day) = (pick(2000)?, pick(11)?, pick(22)?);
+    ui_kit::calendar::Day::new(year, month, day).map(|_| Date { year, month, day })
+}
+
+/// A new revision row's texts when nothing else is given: dated today, Drawn the name given for the
+/// last row added (when there is one), and with `description`.
+pub fn new_row(app: &SolveApp, description: Option<&str>) -> serde_json::Value {
+    let mut set = serde_json::Map::new();
+    set.insert("date".into(), json!(today_text()));
+    let designer = app.preferences.revision_drawn_last.trim();
+    if !designer.is_empty() {
+        set.insert("designer".into(), json!(designer));
+    }
+    if let Some(description) = description {
+        set.insert("description".into(), json!(description));
+    }
+    serde_json::Value::Object(set)
+}
+
+/// The first row a placed revision table adds to a drawing with none: First Issue, as [`new_row`].
+pub fn first_row(app: &SolveApp) -> serde_json::Value {
+    new_row(app, Some(tr!(app, "revision.first_issue")))
+}
+
+/// Today written as this computer's region writes dates: what a new revision row is dated.
+pub fn today_text() -> String {
+    date_for(solidcraft_ui_text::system_locale().as_deref(), Date::today())
+}
+
+impl Date {
+    /// The calendar's day for this date.
+    pub fn day(self) -> ui_kit::calendar::Day {
+        ui_kit::calendar::Day { year: self.year, month: self.month, day: self.day }
+    }
+}
+
 /// Open the window for the drawing shown, its date today, unless the open design shows no drawing.
 pub fn open(app: &mut SolveApp) {
     open_on(app, Date::today());
@@ -228,7 +272,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, true, |ui| {
             ui_kit::text_row(ui, tr!("revision.description"), &mut window.description, "");
-            ui_kit::text_row(ui, tr!("revision.date"), &mut window.date, "");
+            let locale = solidcraft_ui_text::system_locale();
+            let selected = date_from(locale.as_deref(), &window.date).map(Date::day);
+            let picked = ui_kit::date_row(ui, tr!("revision.date"), &mut window.date, "revision_date", selected, Date::today().day());
+            if let Some(day) = picked {
+                window.date = date_for(locale.as_deref(), Date { year: day.year, month: day.month, day: day.day });
+            }
             ui_kit::text_row(ui, tr!("revision.drawn"), &mut window.designer, "");
             ui_kit::text_row(ui, tr!("revision.checked"), &mut window.checker, "");
             if let Some(error) = &window.error {

@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&REVISION_TABLE_CONTRACT)
         .output(output_schema_for::<TableResult>)
-        .params("sheet: id or name → as drawing.table.add with kind revision: the drawing's revision rows, at the sheet's bottom left. One undo step; no model is evaluated."),
+        .params("sheet: id or name; first?: {revision?, description?, designer?, checker?, date?, hidden?}: when the drawing has no revision yet, its first row, added with the table (the revision, when not given, the drawing's first number) → as drawing.table.add with kind revision: the drawing's revision rows, at the sheet's bottom left. The ribbon's button gives the first row First Issue, today's date and Drawn the name last given. One undo step; no model is evaluated."),
     CommandSpec::new(EDIT, "Edit Table", crate::checked!("drawing.table.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
@@ -103,12 +103,26 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// `drawing.revision_table`: `drawing.table.add` with kind `revision`, the ribbon's Revision Table.
+/// With `first`, a drawing with no revision yet gets its first row too, in the same undo step.
 fn add_revision_table(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionTableParams = crate::schema::read(REVISION_TABLE, p)?;
-    add(s, &serde_json::json!({"sheet": request.sheet, "kind": "revision"}))
+    let first = match request.first {
+        Some(set) if s.drawing(REVISION_TABLE)?.revisions.rows().is_empty() => {
+            let id = s.drawing(REVISION_TABLE)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
+            Some((id, set))
+        }
+        _ => None,
+    };
+    let add_params = serde_json::json!({"sheet": request.sheet, "kind": "revision"});
+    add_with(s, &add_params, first)
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    add_with(s, p, None)
+}
+
+/// `drawing.table.add`, and with `first` a revision row added in the same undo step.
+fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawing_revision::RowSet)>) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
     let sheet = sheet_id(&record, &request.sheet, ADD)?;
@@ -126,6 +140,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let list = listed(&table);
     s.edit_drawing(ADD, |d| {
         d.tables.add([Arc::new(table)]);
+        if let Some((row, set)) = &first {
+            let record = Arc::make_mut(&mut d.revisions);
+            record.add(None, *row).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
+            super::drawing_revision::apply(record, *row, set, REVISION_TABLE)?;
+        }
         Ok(())
     })?;
     answer(s, ADD, id, list)
