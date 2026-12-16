@@ -26747,3 +26747,92 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.join("\n")
     );
 }
+
+/// #33398: equal-radius flange-foot fillet across prior hub-to-bar corner blends
+/// (NIST MBE PMI CTC-05 geometry: R = 11 in flange, R = 6 in hub, 5.5 in cross-bar,
+/// all rounds R = 0.25 in = 6.35 mm).
+///
+/// Step 1 rounds the four vertical concave hub-to-bar edges at R = 6.35 mm.
+/// Step 2 rounds the six flange-foot edges at z = 25.4 mm (two hub-foot arcs and four
+/// bar-wall foot lines) at the same radius R = 6.35 mm, crossing the four prior R = 6.35 mm
+/// vertical corner blends.
+#[test]
+fn issue_33398_equal_radius_flange_foot_fillet_across_prior_hub_bar_blends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    rig_fixes();
+    let r = 6.35;
+    let flange_r = 279.4;
+    let flange_h = 25.4;
+    let hub_r = 152.4;
+    let bar_half_x = 269.24;
+    let bar_half_y = 69.85;
+    let rise_h = 60.0;
+
+    let flange = make_cylinder([0.0, 0.0, 0.0], flange_r, flange_h).unwrap();
+    let hub = make_cylinder([0.0, 0.0, flange_h], hub_r, rise_h).unwrap();
+    let bar = make_box(
+        [-bar_half_x, -bar_half_y, flange_h],
+        [2.0 * bar_half_x, 2.0 * bar_half_y, rise_h],
+    )
+    .unwrap();
+    let body = boolean(flange, hub, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(body, bar, BooleanOp::Union).unwrap().unwrap();
+
+    // Step 1: fillet the 4 vertical concave hub-to-bar edges at R = 6.35 mm.
+    let jx = (hub_r * hub_r - bar_half_y * bar_half_y).sqrt();
+    let hub_bar_edges = [
+        edge_at(&body, [jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+    ];
+    let opts = BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Round,
+        &hub_bar_edges,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 1 hub-to-bar fillet should succeed");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let vol_before = volume(&body);
+
+    // Step 2: fillet the 6 flange-foot edges at z = 25.4 mm at the same R = 6.35 mm.
+    let foot_edges = [
+        edge_at(&body, [0.0, hub_r, flange_h]),
+        edge_at(&body, [0.0, -hub_r, flange_h]),
+        edge_at(&body, [200.0, bar_half_y, flange_h]),
+        edge_at(&body, [-200.0, bar_half_y, flange_h]),
+        edge_at(&body, [200.0, -bar_half_y, flange_h]),
+        edge_at(&body, [-200.0, -bar_half_y, flange_h]),
+    ];
+    blend_with(
+        &body,
+        Blend::Round,
+        &foot_edges,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 equal-radius flange-foot fillet should succeed");
+
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "invalid solid: {}", check.text);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let added = volume(&body) - vol_before;
+    // Upper bound: total foot loop length (~1430 mm) * quarter-circle corner area (1 - pi/4) r^2.
+    let upper = 1430.0 * (1.0 - PI / 4.0) * r * r;
+    assert!(
+        added > 1000.0 && added < upper,
+        "unexpected flange-foot fillet volume increase: {added:.3} mm^3 (upper bound {upper:.3})"
+    );
+    all_fixes();
+}
