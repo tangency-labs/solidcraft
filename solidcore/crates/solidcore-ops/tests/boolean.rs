@@ -103,6 +103,38 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
         Body::from_record(&record, true).unwrap().0
     };
     let (block, pocket) = (0.6 * 0.4 * 0.25, 0.1 * 0.1 * 0.08);
+    // Just past the tolerance (by 1e-10, far more than the drop's rounding) the rim corners are
+    // off the block's top edge: the edge stays whole and the wall is kept. The full check is
+    // left out here, as for every wall between the tolerance and twice it (above); a split taken
+    // any looser than the tolerance to its rounding would put a vertex on that edge.
+    let w = tolerance + 1e-10;
+    let cut = boolean(
+        made([0.0, 0.0, 0.6, 0.4], 0.0, 0.25),
+        made([0.5, 0.15, 0.6 - w, 0.25], 0.17, 0.25 - 0.17),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap_or_else(|| panic!("w = {w}: the cut is empty"));
+    let (record, _) = cut
+        .to_record()
+        .unwrap_or_else(|e| panic!("w = {w}: no record: {e:?}"));
+    for y in [0.15, 0.25] {
+        let drop = [0.6, y, 0.25];
+        assert!(
+            !record.vertices.iter().any(|v| (0..3)
+                .map(|i| (v.point[i] - drop[i]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                < w / 2.0),
+            "w = {w}: the block's top edge is split at y = {y}"
+        );
+    }
+    let want = block - pocket + 0.1 * 0.08 * w;
+    let got = volume(&cut);
+    assert!(
+        (got - want).abs() <= 1e-12,
+        "w = {w}: volume {got:.15} != {want:.15}"
+    );
     for (w, kept) in [
         (0.00001, false),
         (0.000019999, false),
