@@ -108,6 +108,31 @@ fn arc_and_tangent_line() -> (Session, String, String) {
     (s, arc, line)
 }
 
+/// Offsetting the arc and the line one at a time, each by 0.01 mm on its own left, leaves a
+/// 0.02 mm gap. That gap is not a fitted miss, so the line stays at x = 10.01 instead of being
+/// pulled across the arc to x = 9.99.
+#[test]
+fn separate_tiny_offsets_of_a_tangent_arc_and_line_keep_their_own_places() {
+    let (mut s, arc, line) = arc_and_tangent_line();
+    run(&mut s, "sketch.offset", json!({"curves": [arc], "distance": 0.01, "chain": false}));
+    run(&mut s, "sketch.offset", json!({"curves": [line], "distance": 0.01, "chain": false}));
+    let sk = sketch_of(&s);
+    let mut saw = false;
+    for curve in &sk.curves {
+        if curve.id == line {
+            continue;
+        }
+        let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
+        let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+        if (a.y + 40.0).abs() > 1e-4 && (b.y + 40.0).abs() > 1e-4 {
+            continue;
+        }
+        saw = true;
+        assert!((a.x - 10.01).abs() < 1e-4 && (b.x - 10.01).abs() < 1e-4, "the line was pulled off its own offset: {a:?} {b:?}");
+    }
+    assert!(saw, "the offset line is missing");
+}
+
 /// The arc decides the side. Positive 5 mm is to the arc's left, so the offset arc has
 /// radius 5 and the line, which would otherwise step the other way, stands at x = 5 with
 /// its contact on that arc. Flip keeps both on the grown side, radius 15 and x = 15.

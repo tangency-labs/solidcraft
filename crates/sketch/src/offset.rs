@@ -595,6 +595,11 @@ impl Sketch {
         // can still miss one by more than a profile joins, and the next rebuild would undo a
         // move made anywhere else.
         candidate.join_tangent_offset_contacts();
+        // A later offset of the joined line was rebuilt above, before the end moved. Rebuild
+        // the fitted ones from the line they now see. The analytic rebuild is not repeated:
+        // it would put the joined line back on its exact parallel.
+        candidate.refresh_freeform_offsets()?;
+        candidate.refresh_freeform_chain_offsets()?;
         *self = candidate;
         Ok(())
     }
@@ -629,17 +634,13 @@ impl Sketch {
         // (contact point, spur curve id, host curve id)
         let mut contacts: Vec<(usize, String, String)> = Vec::new();
         for (p, host) in held {
-            let Some(spur) = self
-                .curves
-                .iter()
-                .enumerate()
-                .find_map(|(index, curve)| (index != host && curve.kind.ends().is_some_and(|(a, b)| a == p || b == p)).then_some(index))
-            else {
+            let Some(spur) = self.curves.iter().enumerate().find_map(|(index, curve)| {
+                let shares_contact = curve.kind.ends().is_some_and(|(a, b)| a == p || b == p);
+                let tangent_to_host = tangents.iter().any(|&(a, b)| (a == index && b == host) || (a == host && b == index));
+                (index != host && shares_contact && tangent_to_host).then_some(index)
+            }) else {
                 continue;
             };
-            if !tangents.iter().any(|&(a, b)| (a == spur && b == host) || (a == host && b == spur)) {
-                continue;
-            }
             let (Some(spur_id), Some(host_id)) =
                 (self.curves.get(spur).map(|curve| curve.id.clone()), self.curves.get(host).map(|curve| curve.id.clone()))
             else {
@@ -681,7 +682,21 @@ impl Sketch {
                 }
                 let Some(pos) = self.point(end).filter(|pos| pos.x.is_finite() && pos.y.is_finite()) else { continue };
                 let Some((gap, on)) = self.closest_on_curves(&host_outputs, pos) else { continue };
-                if gap < MAX_GAP && on.x.is_finite() && on.y.is_finite() {
+                // Only a fitted miss: the nearest point of the other offset lies within the
+                // fit of this line. A separate offset on the other side is farther, and moving
+                // to it would pull the line across its source.
+                let (la, lb) = match self.curves.get(output).map(|curve| &curve.kind) {
+                    Some(CurveKind::Line { a, b }) => (*a, *b),
+                    _ => continue,
+                };
+                let (Some(pa), Some(pb)) = (self.point(la), self.point(lb)) else { continue };
+                let along = pb - pa;
+                if along.len() <= 1e-9 {
+                    continue;
+                }
+                let toward = on - pos;
+                let off_the_line = toward.len() * along.angle_between(toward).sin();
+                if gap < MAX_GAP && off_the_line <= crate::freeform_offset::OFFSET_TOLERANCE && on.x.is_finite() && on.y.is_finite() {
                     match moves.iter_mut().find(|(point, _, _)| *point == end) {
                         Some((_, best, best_gap)) if gap < *best_gap => {
                             *best = on;
