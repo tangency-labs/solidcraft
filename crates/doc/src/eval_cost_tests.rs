@@ -19086,7 +19086,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
 /// evaluation builds it.
 #[test]
 fn a_thread_beside_a_part_the_joint_moves_matches_a_fresh_evaluation_on_every_drive() {
-    let (mut doc, fixed, _turned) = grounded_and_turned_parts("screw beside the arm");
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("screw beside the arm");
     let screw = doc
         .add_feature(
             FeatureKind::Cylinder {
@@ -19104,6 +19104,30 @@ fn a_thread_beside_a_part_the_joint_moves_matches_a_fresh_evaluation_on_every_dr
         let f = doc.feature_mut(screw).unwrap();
         f.component = fixed;
         f.body_names = vec!["Screw".into()];
+    }
+    // The root part's cut into the turned part, which reads where the part is: the drive evaluates.
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned).map(|b| b.name.clone()).unwrap();
+    let pocket = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(50.0, -103.0, 47.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "4".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("Pocket"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(pocket).unwrap();
+        f.component = 0;
+        f.body_names = Vec::new();
+        f.participants = vec![arm];
     }
     let mut thread = marking(Vec3::new(153.0, -100.0, 50.0));
     if let FeatureKind::Thread { modeled, designation, target_bodies, continuous_flanks, .. } = &mut thread {
@@ -19127,7 +19151,7 @@ fn a_thread_beside_a_part_the_joint_moves_matches_a_fresh_evaluation_on_every_dr
     let first = counted(|| assert!(model.evaluate_shared(&doc)));
     assert!(first.thread_cuts >= 1, "{first:?}");
     for deg in [20.0, 45.0, 10.0, 0.0] {
-        assert!(turn_joint(&mut doc, &mut model, deg));
+        assert!(turn_joint(&mut doc, &mut model, deg), "deg={deg}: the cut across parts makes the drive evaluate");
         assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
         assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
