@@ -1830,11 +1830,8 @@ fn group_visible(s: &Session, prefix: &str, id: ObjectId) -> bool {
 }
 
 fn sketch_row_visible(s: &Session, prefix: &str, component: u64, path: Option<&[u64]>, id: u64) -> bool {
-    if let Some(path) = path {
-        return crate::view::sketch_shown_at(s, id, path);
-    }
-    if prefix == "c0" {
-        return crate::view::sketch_shown_at(s, id, &[]);
+    if path.is_some_and(|p| !s.occurrence_visible(p)) {
+        return false;
     }
     !s.item_folder_hidden(prefix, component, "sketches", &id.to_string())
         && !s.visibility.hidden_sketches.contains(&id)
@@ -1920,6 +1917,55 @@ fn has_native_features(s: &Session, component: u64) -> bool {
     s.doc.features.iter().any(|f| f.component == component && !matches!(f.kind, FeatureKind::Sketch { .. }))
 }
 
+fn collect_annotation_keys(s: &Session, component: u64, mode: FoldMode, keys: &mut FoldKeys) {
+    let planes: Vec<_> = s.doc.annotations.planes.iter().filter(|p| p.component == component).collect();
+    let has_unattached_notes =
+        s.doc.notes.iter().any(|n| {
+            n.component == component && n.plane.filter(|id| s.doc.annotations.plane(*id).is_some_and(|p| p.component == component)).is_none()
+        });
+    let has_welds = component == 0 && s.doc.welds.iter().any(|r| r.symbol.is_some() || r.settings.symbol().is_ok());
+    if planes.is_empty() && !has_unattached_notes && !has_welds {
+        return;
+    }
+    let visible_only = mode == FoldMode::ExpandVisible;
+    let folder_key = format!("c{component}/annotations");
+    let folder_visible = !visible_only || !s.folder_hidden(&folder_key);
+    if folder_visible {
+        keys.open.insert(folder_key);
+    } else {
+        keys.close.insert(folder_key);
+    }
+    for plane in planes {
+        let has_children =
+            !plane.datums.is_empty() || !plane.frames.is_empty() || s.doc.notes.iter().any(|n| n.component == component && n.plane == Some(plane.id));
+        if !has_children {
+            continue;
+        }
+        let key = format!("annotation_plane:{}", plane.id);
+        if folder_visible && (!visible_only || !plane.hidden) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+    if has_unattached_notes {
+        let key = format!("c{component}/annotations/notes");
+        if folder_visible && (!visible_only || !s.folder_hidden(&key)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+    if has_welds {
+        let key = "c0/annotations/welds".to_string();
+        if folder_visible && (!visible_only || !s.folder_hidden(&key)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+}
+
 fn collect_component_keys(s: &Session, prefix: &str, component: u64, path: Option<&[u64]>, root_extras: bool, mode: FoldMode, keys: &mut FoldKeys) {
     let visible_only = mode == FoldMode::ExpandVisible;
     keys.open.insert(prefix.to_string());
@@ -1957,6 +2003,8 @@ fn collect_component_keys(s: &Session, prefix: &str, component: u64, path: Optio
         } else {
             keys.closed.insert(key);
         }
+    } else {
+        collect_annotation_keys(s, component, mode, keys);
     }
     for f in s.doc.features.iter().filter(|f| f.component == component) {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind
@@ -7387,6 +7435,71 @@ mod tests {
         // Hostile scopes are refused just like expand_all.
         assert!(s.execute("browser.expand_visible", &json!({"path": []})).is_err());
         assert!(s.execute("browser.expand_visible", &json!({"folder": "origin"})).is_err());
+    }
+
+    #[test]
+    fn expand_visible_handles_annotations_and_rollback_sketches() {
+        // A consumed sketch right before the history marker has its eye off in the Browser, so
+        // Expand All Visible closes its children row instead of following the viewport marker override.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[20, 0], [25, 0]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.pattern.circular", json!({"entities": [line], "center": [20, 5], "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch_id = s.doc.features.last().unwrap().id;
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        let sketch_key = format!("s:{sketch_id}/patterns");
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "close").contains(&sketch_key), "consumed sketch before marker closes: {r}");
+        assert!(!strs(&r, "open_by_default").contains(&sketch_key), "{r}");
+        run(&mut s, "browser.visibility", json!({"items": [sketch_id], "visible": true}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "open_by_default").contains(&sketch_key), "explicitly shown sketch opens: {r}");
+        assert!(!strs(&r, "close").contains(&sketch_key), "{r}");
+
+        // Annotations folder, planes with children, and unattached notes follow their Browser eyes.
+        let mut s = Session::default();
+        let plane_vis = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let plane_hid = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let plane_empty = run(&mut s, "annotation.plane.add", json!({"on": {"view": "right"}}))["plane"].as_u64().unwrap();
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Visible plane note", "plane": plane_vis}));
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Hidden plane note", "plane": plane_hid}));
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Unattached note"}));
+        run(&mut s, "annotation.plane.edit", json!({"plane": plane_hid, "set": {"hidden": true}}));
+
+        let vis_key = format!("annotation_plane:{plane_vis}");
+        let hid_key = format!("annotation_plane:{plane_hid}");
+        let empty_key = format!("annotation_plane:{plane_empty}");
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        let open = strs(&r, "open_by_default");
+        let close = strs(&r, "close");
+        assert!(open.contains(&"c0/annotations".into()), "{open:?}");
+        assert!(open.contains(&vis_key), "{open:?}");
+        assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
+        assert!(close.contains(&hid_key), "{close:?}");
+        assert!(!open.contains(&empty_key) && !close.contains(&empty_key), "empty plane has no fold row: {r}");
+
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/notes"], "visible": false}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "close").contains(&"c0/annotations/notes".into()), "{r}");
+        assert!(!strs(&r, "open_by_default").contains(&"c0/annotations/notes".into()), "{r}");
+
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations"], "visible": false}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        let close = strs(&r, "close");
+        assert!(close.contains(&"c0/annotations".into()), "{close:?}");
+        assert!(close.contains(&vis_key), "{close:?}");
+        assert!(close.contains(&hid_key), "{close:?}");
+        assert!(close.contains(&"c0/annotations/notes".into()), "{close:?}");
+
+        let collapsed = run(&mut s, "browser.collapse_all", json!({}));
+        let open = strs(&collapsed, "open_by_default");
+        assert!(open.contains(&"c0/annotations".into()), "{open:?}");
+        assert!(open.contains(&vis_key), "{open:?}");
+        assert!(open.contains(&hid_key), "{open:?}");
+        assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
     }
 
     /// #5099: a feature's bodies show and hide by the feature, in every placement or one.
