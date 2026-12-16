@@ -256,6 +256,13 @@ pub static COMMANDS: &[CommandSpec] = &[
              then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
              and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
         ),
+    CommandSpec::new("engine.script_types", "Script Types", crate::checked!("engine.script_types", script_types)).any_part()
+        .icon("list")
+        .noundo()
+        .doc_only()
+        .contract(&SCRIPT_TYPES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::inspect::ScriptTypesResult>)
+        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]. Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -1138,7 +1145,16 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 name: names.get(f.index).cloned(),
                 exact: solidcraft_doc::naming::face_name_exact(b, f.index),
                 area: super::measure_exact::face_area(&b.body, f.index).unwrap_or(f.area),
-                centroid: f.centroid.into(),
+                // A flat face's centroid is that of its exact area: the display polygon of a round
+                // hole runs inside the circle and moves it. The display mesh's for a curved face,
+                // a mesh body or a face the kernel cannot integrate.
+                centroid: f
+                    .plane_normal
+                    .and_then(|_| b.body.face_centroid(f.index).ok().flatten())
+                    .map(|(_, c)| c)
+                    .filter(|c| c.is_finite())
+                    .unwrap_or(f.centroid)
+                    .into(),
                 plane_normal: f.plane_normal.map(Into::into),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
@@ -1184,6 +1200,24 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
         FaceSurfaceKind::Other => only(SurfaceType::Other),
     }
+}
+
+const SCRIPT_TYPES_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::ScriptTypesParams> = crate::schema::TypedContract::new();
+
+/// The `.d.ts` of a code-mode script's globals (`crate::script_api::declarations`).
+fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::inspect::ScriptTypesParams = serde_json::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
+    let only: Vec<String> = p.commands.unwrap_or_default();
+    for o in &only {
+        if crate::script_api::selected(&[o.as_str()]).is_empty() {
+            let o = o.trim_end_matches('.');
+            return Err(bad("engine.script_types", format!("`{o}` is no command or command family a script can call{}", super::did_you_mean(o))));
+        }
+    }
+    let only: Vec<&str> = only.iter().map(String::as_str).collect();
+    let declarations = crate::script_api::declarations(&only);
+    let commands = crate::script_api::selected(&only).len();
+    typed_reply("engine.script_types", crate::schema::inspect::ScriptTypesResult { declarations, commands })
 }
 
 const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::DescribeParams> = crate::schema::TypedContract::new();

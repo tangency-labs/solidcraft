@@ -3559,17 +3559,21 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
 /// A 20 x 20 x 10 box in the home view, with a plugin whose one command has [`pick_schema`].
 fn box_and_pick_plugin() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.app.run("select.clear", json!({})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
+    box_in_home_view(&mut h);
     let mut seats = entry("seats", "edit", json!([]));
     seats.input_schema = pick_schema();
     h.app.plugin_menu.listed = vec![listed("inserts", vec![seats])];
     // The test's own list: the installed plugins are not read over it.
     h.app.plugin_menu.loaded = true;
     h
+}
+
+fn box_in_home_view(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
 }
 
 /// Open the plugin's dialog. Its window is in the middle of the view: the picks below are made
@@ -3646,6 +3650,106 @@ fn the_selection_fills_only_the_first_field_and_a_design_change_clears_the_picks
     h.settle();
     assert_eq!(picks(&h)[0].len(), 1, "the camera is not the design");
     assert!(!h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+fn sketch_with_plugin_face(h: &mut Harness) -> Vec<Vec<Sel>> {
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({
+        "type":"object","required":["face"],"properties":{
+            "face":{"type":"array","title":"Face","minItems":1,"maxItems":1,
+                "x-solidcraft-selection":{"version":1,"accept":["face"]}}
+        }
+    });
+    open_dialog(h);
+    h.step(&json!({"click":{"world":[20,10,5]}})).unwrap();
+    h.frames(2);
+    let before = picks(h);
+    assert!(matches!(&before[0][..], [Sel::Face { .. }]), "{before:?}");
+    h.app.run("sketch.create", json!({"plane":{"face":[20,10,5]},"project_edges":false})).unwrap();
+    h.frames(2);
+    assert!(picking(&h.app).is_none());
+    assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_none());
+    assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err());
+    before
+}
+
+#[test]
+fn plugin_face_pick_checks_pending_position_after_sketch_cancel() {
+    let mut h = box_and_pick_plugin();
+    h.app.run("component.from_bodies", json!({"bodies":["Body1"]})).unwrap();
+    let occurrence = h.app.session.doc.occurrences[0].id;
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    sketch_with_plugin_face(&mut h);
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[10,0,0],"move_grounded":true,"capture":false})).unwrap();
+    h.app.run("sketch.cancel", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.pending_moves.contains_key(&occurrence));
+    assert!(picks(&h)[0].is_empty());
+    assert!(h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+#[test]
+fn closing_a_design_drops_its_paused_plugin_dialog_but_switching_keeps_it() {
+    let mut h = box_and_pick_plugin();
+    sketch_with_plugin_face(&mut h);
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    h.frames(2);
+    assert!(h.app.plugin_menu.dialog().unwrap().sketch_faces.is_some());
+    box_in_home_view(&mut h);
+    sketch_with_plugin_face(&mut h);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
+    crate::documents::close(&mut h.app, 0, true);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 1);
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().session, h.app.session.uid);
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn closing_a_design_leaves_a_running_plugin_dialog_to_finish() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","properties":{}});
+    open_entry(&mut h.app, 0, 0);
+    run(&mut h.app).unwrap();
+    let request = h.app.control_held.pop_front().unwrap();
+    check_dispatch(&mut h.app, &request).unwrap();
+    request.ticket.computing(false);
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    let other = h.app.session.doc.clone();
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(request.ticket.back(), "closing the original tab must not stop the worker");
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert_eq!(h.app.session.doc, other, "the reply must not change the other design");
+}
+
+/// #29075: drawing a sketch on the selected face should not cost the plugin
+/// its selection. A different body under the same name must still lose it.
+#[test]
+fn plugin_face_pick_waits_for_a_sketch_and_checks_the_body_before_returning() {
+    for move_body in [false, true] {
+        let mut h = box_and_pick_plugin();
+        let before = sketch_with_plugin_face(&mut h);
+        let [Sel::Face { body, .. }] = &before[0][..] else { panic!("{before:?}") };
+        h.app.run("sketch.circle.center", json!({"center":[3,3],"radius":1})).unwrap();
+        h.frames(2);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        if move_body {
+            h.app.run("solid.move", json!({"bodies":[body],"axis":[0,1,0],"angle":"30 deg"})).unwrap();
+        }
+        h.settle();
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_some());
+        assert_eq!(dialog.picks_cleared, move_body);
+        if move_body {
+            assert!(picks(&h)[0].is_empty());
+            assert!(dialog.ready(&h.app).is_err());
+        } else {
+            assert_eq!(picks(&h), before);
+            assert_eq!(dialog.ready(&h.app).unwrap()["face"][0]["type"], "face");
+        }
+    }
 }
 
 #[test]
