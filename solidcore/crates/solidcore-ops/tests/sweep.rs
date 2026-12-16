@@ -5735,8 +5735,8 @@ fn issue_33625_loft_volume_is_invariant_under_translation() {
                     axis: Z,
                     reference: [1.0, 0.0, 0.0],
                     radius: r,
-                    start: i as f64 * FRAC_PI_2,
-                    end: (i + 1) as f64 * FRAC_PI_2,
+                    start: f64::from(i) * FRAC_PI_2,
+                    end: f64::from(i + 1) * FRAC_PI_2,
                 })
                 .collect()
         };
