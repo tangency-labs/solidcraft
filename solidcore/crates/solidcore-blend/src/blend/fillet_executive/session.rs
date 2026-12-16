@@ -3267,8 +3267,7 @@ impl<'target> FilletSession<'target> {
                 }) {
                     *met_a_turn = true;
                 }
-                let corner_turn =
-                    resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
+                let corner_turn = resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
                     corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
