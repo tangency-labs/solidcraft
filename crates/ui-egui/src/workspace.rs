@@ -76,6 +76,38 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     enter_legacy(app, workspace)
 }
 
+/// The workspace shown, as [`enter`] takes it: `design`, `drawing`, `render`, or a plugin
+/// workspace's namespaced id.
+pub fn current_workspace(app: &crate::SolveApp) -> &str {
+    if let Some(id) = crate::plugin_workspaces::active_id(app) {
+        id
+    } else if crate::drawing_workspace::active(app) {
+        "drawing"
+    } else if crate::render_workspace::active(app) {
+        "render"
+    } else {
+        "design"
+    }
+}
+
+/// Where the user is now, most specific first, for a device that shows a screen for each place
+/// (a device app on the navigation bridge): `SKETCH` while a sketch is being edited, then the
+/// ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
+/// tab such as SKETCH goes back to, then the workspace ([`current_workspace`]). Each name once,
+/// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL").
+pub fn where_now(app: &crate::SolveApp) -> Vec<&str> {
+    let sketching = app.session.active_sketch.is_some() || app.session.sheet_sketching();
+    let tab = crate::plugin_workspaces::ribbon_tab(app).unwrap_or(&app.ui.tab);
+    let places = [sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
+    let mut names: Vec<&str> = Vec::new();
+    for name in places.into_iter().flatten() {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     match workspace {
         "drawing" => {
@@ -1811,6 +1843,25 @@ mod tests {
             screen_shader: None,
             screen_frames: false,
         }
+    }
+
+    /// Where the user is, most specific first: an open sketch, the tab it was opened from, the
+    /// workspace; in a plugin workspace, its ribbon's tab and its id.
+    #[test]
+    fn where_now_names_the_sketch_the_tab_and_the_workspace() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(where_now(&h.app), ["MODEL", "design"]);
+        h.app.ui.tab = "SHEET METAL".into();
+        assert_eq!(where_now(&h.app), ["SHEET METAL", "design"]);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app), ["SKETCH", "SHEET METAL", "design"]);
+        h.app.session.active_sketch = None;
+        h.app.ui.tab = "INSPECT".into();
+        h.app.ui.mode_return_tab = None;
+        crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        assert_eq!(current_workspace(&h.app), "plugin:manufacture/cam");
+        assert_eq!(where_now(&h.app), ["Machining", "plugin:manufacture/cam"]);
     }
 
     #[test]
