@@ -1395,10 +1395,8 @@ impl Sewer {
                     ed.v[0] == a
                 } else {
                     // A closed edge: which way round does the segment go the edge's curve?
-                    solidcore_ops::curve::closest_point_over(&ac.0, ac.1, s.q, self.tol)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|q| ((q.parameter - ac.1[0]) / (ac.1[1] - ac.1[0]) < 0.5) != ed.rev)
+                    solidcore_ops::curve::closed_runs_forward(&ac.0, ac.1, &bc.0, bc.1)
+                        .is_ok_and(|forward| forward != (ed.rev != s.rev))
                 };
                 return (e, fwd);
             }
@@ -1708,7 +1706,7 @@ fn gap_text(g: f64) -> String {
     if g >= 0.01 { format!("{g:.3}") } else { format!("{g:.3e}") }
 }
 
-/// What keeps `faces` from closing: the edges only one face uses, and how far apart the nearest
+/// What keeps `faces` from closing: edges without one use in each direction, and how far apart the nearest
 /// of their ends are, so that a gap wider than the sewing tolerance is named (empty when every
 /// edge is shared).
 fn open_edges_text(sw: &Sewer, faces: &[FaceB]) -> String {
@@ -1729,6 +1727,12 @@ fn open_edges_text(sw: &Sewer, faces: &[FaceB]) -> String {
     let mut ends: Vec<usize> = loose.iter().filter_map(|e| sw.edges.get(*e)).flat_map(|ed| ed.v).collect();
     ends.sort_unstable();
     ends.dedup();
+    let count = format!("{} edge{} without one face use in each direction", loose.len(), if loose.len() == 1 { " is" } else { "s are" });
+    // Diagnostics must not turn a large open boundary into quadratic import work.
+    // At most 1024 * 1023 distances; retain the edge count for larger boundaries.
+    if ends.len() > 1024 {
+        return format!(" ({count}; nearest-end distances omitted for a large boundary)");
+    }
     // Each loose end's distance to the nearest other loose end.
     let mut near: Vec<f64> = Vec::new();
     for &a in &ends {
@@ -1738,7 +1742,6 @@ fn open_edges_text(sw: &Sewer, faces: &[FaceB]) -> String {
             near.push(nearest);
         }
     }
-    let count = format!("{} edge{} used by one face only", loose.len(), if loose.len() == 1 { " is" } else { "s are" });
     if near.is_empty() {
         return format!(" ({count})");
     }
@@ -1831,7 +1834,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
         i
     }
     // The gaps between loop pieces that are too wide to close.
-    let mut open_gaps: Vec<f64> = Vec::new();
+    let mut open_gaps: Vec<(usize, usize, f64)> = Vec::new();
     for (f, fe) in faces.iter().zip(&ends) {
         for (l, le) in f.loops.iter().zip(fe) {
             for (k, (prev, e)) in l.iter().zip(le).enumerate() {
@@ -1839,7 +1842,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                 let gap = norm(sub(next.a, prev.b));
                 if gap > MAX_TRIM_GAP || gap > MAX_TRIM_GAP_SHARE * prev.length().min(next.length()) {
                     if gap > sw.tol {
-                        open_gaps.push(gap);
+                        open_gaps.push((e[1], next_ends[0], gap));
                     }
                     continue;
                 }
@@ -1850,8 +1853,9 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
             }
         }
     }
+    open_gaps.retain(|(a, b, _)| root(&mut same, *a) != root(&mut same, *b));
     if !open_gaps.is_empty() {
-        let (lo, hi) = open_gaps.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+        let (lo, hi) = open_gaps.iter().map(|(_, _, g)| g).fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
         t.warn(format!(
             "{} trim-loop joins stay open: their pieces miss each other by {} mm (smallest) to {} mm (largest), more than the sewing tolerance of {} mm and too wide to close",
             open_gaps.len(),
@@ -2209,6 +2213,15 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     // The edge runs from its start vertex to its end vertex; the curve may run the other way.
     let along = norm(sub(s.a, a)) + norm(sub(s.b, b)) <= norm(sub(s.a, b)) + norm(sub(s.b, a));
     let mut s = if along { *s } else { s.reversed() };
+    let geometry = t.curves.get(&s.curve).ok_or_else(|| "edge curve has no geometry".to_string())?;
+    let fractions: Vec<f64> = (0..SAMPLES).map(|k| k as f64 / (SAMPLES - 1) as f64).collect();
+    let samples = solidcore_ops::curve::edge_vertex_samples(&geometry.0, geometry.1, [a, b], t.tol, &fractions)
+        .map_err(|e| format!("edge vertices cannot bound their curve: {e:?}"))?;
+    let points: Vec<V3> = samples.iter().map(|p| p.point).collect();
+    s.pts = points.try_into().map_err(|_| "edge sample count differs".to_string())?;
+    s.q = s.pts[SAMPLES / 4];
+    s.mid = s.pts[SAMPLES / 2];
+    s.q3 = s.pts[3 * SAMPLES / 4];
     s.a = a;
     s.b = b;
     Ok(sw.edge(&s, t))

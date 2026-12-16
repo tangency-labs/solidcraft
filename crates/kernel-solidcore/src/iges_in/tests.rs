@@ -1152,3 +1152,45 @@ fn different_curves_between_the_same_corners_do_not_sew() {
     let lower_curve = (circle.0.clone(), [std::f64::consts::PI, std::f64::consts::TAU]);
     assert!(!same_curve(&half.pts, &circle, &lower.pts, &lower_curve, 1e-6));
 }
+
+#[test]
+fn open_edge_diagnostics_bound_work_and_describe_invalid_uses() {
+    let mut sw = Sewer { tol: 1e-6, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
+    let mut face = FaceB { surface: 0, sense: true, loops: vec![Vec::new()], color: None, name: None };
+    for k in 0..1025 {
+        sw.verts.push([k as f64, 0., 0.]);
+        sw.edges.push(Edge { curve: 0, rev: false, v: [k, (k + 1) % 1025], pts: [[0.; 3]; SAMPLES] });
+        face.loops[0].push((k, true));
+    }
+    let text = open_edges_text(&sw, &[face]);
+    assert!(text.contains("1025 edges"));
+    assert!(text.contains("distances omitted"));
+    let face = FaceB { surface: 0, sense: true, loops: vec![vec![(0, true), (0, true), (0, false)]], color: None, name: None };
+    let text = open_edges_text(&sw, &[face]);
+    assert!(text.contains("without one face use in each direction"));
+    assert!(!text.contains("one face only"));
+}
+
+#[test]
+fn trim_gap_closed_by_later_unions_is_not_reported_open() {
+    let text = iges_file(&[]);
+    let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
+    let mut t = Tr {
+        f: &f, o: Out { lines: Vec::new() }, warnings: Vec::new(), tol: 1e-5,
+        surf_cache: HashMap::new(), curve_work: 0, composites: Vec::new(),
+        splines: Vec::new(), curves: HashMap::new(),
+    };
+    let mut sw = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
+    // A--B is 0.150 mm; A--C and C--B are each 0.075 mm. All incident
+    // pieces exceed 3 mm, so the two short joins unite all three vertices.
+    let mut drafts = Vec::new();
+    for (a, b) in [(0., 0.15), (0., 0.075), (0.075, 0.15)] {
+        let p = [a, 0., 0.];
+        let q = [b, 0., 0.];
+        let far = [0., 10., 0.];
+        let line = |a, b| Seg::along(0, |u| add(a, mul(sub(b, a), u))).with(Shape::Line);
+        drafts.push(Draft { surface: 0, loops: vec![vec![line(p, far), line(far, q)]], color: None, name: None });
+    }
+    sew(&mut t, &mut sw, drafts);
+    assert!(!t.warnings.iter().any(|w| w.contains("trim-loop joins stay open")), "{:?}", t.warnings);
+}
