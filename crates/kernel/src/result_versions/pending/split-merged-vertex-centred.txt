@@ -1,0 +1,1 @@
+split: a split whose Boolean merge merged a corner onto a plane-face edge a hair away centres that corner and builds where it was refused
