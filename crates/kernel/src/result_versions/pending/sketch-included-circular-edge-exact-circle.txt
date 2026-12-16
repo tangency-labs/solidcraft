@@ -1,1 +1,0 @@
-sketch: an included circular model edge is stored as its exact Circle curve over edge_curve_interval instead of its NURBS form (#25294)
