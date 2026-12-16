@@ -119,11 +119,11 @@ fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
         ];
         let refs: Vec<&Body> = faces.iter().collect();
         for tolerance in [1e-4, 1e-6, 1e-9] {
-            let gathered = solidcore_ops::stitch::gather(&refs).unwrap();
+            let gathered = gather(&refs).unwrap();
             let (body, closed) =
                 solidcore_ops::stitch::stitch_at_requested_tolerance(gathered, tolerance).unwrap();
             let sewn = solidcore_ops::stitch::Sewn {
-                open_edges: solidcore_ops::stitch::open_edges(&body).unwrap(),
+                open_edges: open_edges(&body).unwrap(),
                 body,
                 closed,
             };
