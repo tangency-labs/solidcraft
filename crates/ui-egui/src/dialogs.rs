@@ -466,6 +466,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 t: Option<String>,
                 /// Point Along Path's Tangent chain (#26900); `None` for the other methods.
                 chain: Option<bool>,
+                /// Point At Edge And Plane's Other side (#33741), shown while the edge crosses the
+                /// plane at two points; `None` for the other methods.
+                other_side: Option<bool>,
             },
             /// Plane, Axis or Point (`construct.plane|axis|point`) while no method takes its picks;
             /// once one does, the dialog is that method's own (`dialogs_auto`).
@@ -1032,6 +1035,8 @@ pub struct Dialog {
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
     path_chain: std::cell::RefCell<Option<PathChain>>,
+    /// Whether the picks of Point At Edge And Plane cross at two points, read once per pick.
+    two_crossings: Option<TwoCrossings>,
     pick_listing: std::cell::RefCell<Option<std::sync::Arc<pick_list::Listing>>>,
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
@@ -1098,6 +1103,44 @@ struct PathChain {
     revision: u64,
     pick: Sel,
     edges: std::sync::Arc<[Sel]>,
+}
+
+/// [`Dialog::two_crossings`] for the picks of one model.
+#[derive(Clone, Debug)]
+struct TwoCrossings {
+    revision: u64,
+    picks: Value,
+    found: bool,
+}
+
+/// Whether Point At Edge And Plane shows Other side: its edge crosses its plane at two points
+/// (#33741). New picks with one crossing or none untick it; a reopened point keeps its saved
+/// choice while its saved picks stay.
+pub(crate) fn shows_other_side(app: &SolveApp, d: &mut Dialog) -> bool {
+    if !matches!(d.kind, Kind::Construct { other_side: Some(_), .. }) {
+        return false;
+    }
+    let Some((_, mut picks)) = feature_commands(app, d).ok().and_then(|commands| commands.into_iter().next()) else { return false };
+    if let Some(picks) = picks.as_object_mut() {
+        picks.remove("other_side");
+    }
+    let revision = app.session.revision;
+    let found = match &d.two_crossings {
+        Some(kept) if kept.revision == revision && kept.picks == picks => kept.found,
+        _ => {
+            let found = solidcraft_engine::cmd::point_has_other_side(&app.session, &picks);
+            d.two_crossings = Some(TwoCrossings { revision, picks, found });
+            found
+        }
+    };
+    let saved = ["edge", "plane"].iter().all(|key| d.extra.contains_key(*key));
+    if !found
+        && !saved
+        && let Kind::Construct { other_side, .. } = &mut d.kind
+    {
+        *other_side = Some(false);
+    }
+    found
 }
 
 /// Pin the pre-edit model so Cancel never depends on the shared cache retaining it.
@@ -1457,6 +1500,7 @@ impl Dialog {
             marked: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
+            two_crossings: None,
             pick_listing: Default::default(),
             press_pull: false,
             op_auto: Default::default(),
@@ -1706,7 +1750,8 @@ impl Dialog {
                 let along = command == "construct.point.along_path";
                 let t = along.then(|| "0.5".to_string());
                 let chain = along.then_some(false);
-                Dialog::new(Kind::Construct { command, title, keys, t, chain }, inputs)
+                let other_side = (command == "construct.point.edge_plane").then_some(false);
+                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side }, inputs)
             }
             "construct.plane.along_path" => Dialog::new(
                 Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
@@ -11005,7 +11050,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let b = plane_arg(app, sels(d, 1).first())?;
             ("construct.plane.midplane", json!({"a": a, "b": b}))
         }
-        Kind::Construct { command, keys, t, chain, .. } => {
+        Kind::Construct { command, keys, t, chain, other_side, .. } => {
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
@@ -11047,6 +11092,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if *chain == Some(true) {
                 p.insert("chain".into(), json!(true));
+            }
+            if *other_side == Some(true) {
+                p.insert("other_side".into(), json!(true));
             }
             (*command, Value::Object(p))
         }
@@ -14942,6 +14990,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let FeatureKind::ConstructionPoint { def } = &world else { return None };
             let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
             let mut d = start(command)?;
+            if let (Kind::Construct { other_side, .. }, solidcraft_engine::doc::construct::PointDef::EdgeAndPlane { other_side: saved, .. }) =
+                (&mut d.kind, def)
+            {
+                *other_side = Some(*saved);
+            }
             for input in &mut d.inputs {
                 input.items.clear();
             }

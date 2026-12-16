@@ -108,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_edge_plane")
         .contract(&POINT_EDGE_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("edge: edge or line ref; plane: plane or planar face ref; name?"),
+        .params("edge: edge or line ref; plane: plane or planar face ref; other_side?: bool (the other of two crossings, as of a round edge); name?"),
     CommandSpec::new("construct.point.along_path", "Point Along Path", crate::checked!("construct.point.along_path", point_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_along_path")
@@ -425,10 +425,15 @@ fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
 
 /// `chain` of an along-path command: whether an edge path takes its tangent chain (#26900).
 fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
-    match p.get("chain") {
+    flag_param(p, "chain", cmd)
+}
+
+/// The yes or no parameter `key`, off when it is left out.
+fn flag_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {
+    match p.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(cmd, "`chain` must be true or false")),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     }
 }
 
@@ -557,11 +562,21 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
-        "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
+        "construct.point.edge_plane" => {
+            PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side: flag_param(p, "other_side", cmd)? }
+        }
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
     }))
+}
+
+/// Whether the picks of `construct.point.edge_plane` in `p`, given in the world, cross at two
+/// points, so that `other_side` chooses between them (#33741).
+pub fn point_has_other_side(s: &Session, p: &Value) -> bool {
+    let Ok(world) = s.world_state() else { return false };
+    let def = picked_point_in(s, "construct.point.edge_plane", p, &world);
+    def.ok().flatten().is_some_and(|def| solidcraft_doc::construct::has_other_side(&s.placed_document(), &world, &def))
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the
@@ -574,7 +589,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
         PointDef::TwoEdges { a, b } => ("construct.point.two_edges", vec![("a", a), ("b", b)]),
         PointDef::ThreePlanes { a, b, c } => ("construct.point.three_planes", vec![("a", a), ("b", b), ("c", c)]),
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
-        PointDef::EdgeAndPlane { edge, plane } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
+        PointDef::EdgeAndPlane { edge, plane, .. } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
         PointDef::Average { points } => ("construct.point.average", points.iter().map(|p| ("points", p)).collect()),
         PointDef::AlongPath { .. } => return None,
     })
