@@ -878,10 +878,7 @@ pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
         // Omit untouched defaults: their presence on reload would claim a user choice.
         let defaults = crate::prefs::Prefs::default();
         for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
-            if chosen.contains(lock.pref)
-                || app.policy.own.contains_key(lock.pref)
-                || !app.policy.recommended.settings.contains_key(lock.pref)
-            {
+            if chosen.contains(lock.pref) || app.policy.own.contains_key(lock.pref) || !app.policy.recommended.settings.contains_key(lock.pref) {
                 continue;
             }
             let baseline = untouched.get(lock.pref).cloned().or_else(|| get(&defaults, lock.pref));
