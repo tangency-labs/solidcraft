@@ -5268,7 +5268,7 @@ fn fabrication_rules_fit_a_1600_by_1000_window() {
     h.call("ui.resize", json!({"width": 1600, "height": 2000}));
     h.frames(3);
     let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
-    let column = tr("ui.joint_rules.value");
+    let column = tr!("ui.joint_rules.value");
     for [label, value, clause, edition, confidence] in &rows {
         let row = format!("dialog:table:fabrication_rules_limits:{edition} · {confidence}:{label}");
         let cell = rect_of(&format!("{row}:cell:{column}")).unwrap_or_else(|| panic!("{label} isn't listed"));
