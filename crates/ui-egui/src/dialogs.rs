@@ -11357,6 +11357,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if let Some(input) = transform_face::pivot_input(d) {
                 return Err(pick_first(input));
             }
+            if is_mesh_body(s, body) {
+                return Err(tr!("ui.transform_face.mesh_body", body = body));
+            }
             let at = transform_face::pick_point(s, pick).ok_or_else(|| tr!("ui.transform_face.pick_interior").to_owned())?;
             let pivot = explicit_pivot.then_some(origin);
             let mut p = transform_face::motion(s, translate, *axis, custom_axis, angle, pivot)?;
