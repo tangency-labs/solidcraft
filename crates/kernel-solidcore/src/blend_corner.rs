@@ -60,6 +60,8 @@ impl Later {
 /// mitre seam `s` generated between two rounds of `inner` ([`between_rounds`]). Over `inner`'s
 /// operand, that seam origin expands to the origins of the two rounds meeting along `s`.
 fn compose_rounds(outer: &History, inner: &History) -> Option<History> {
+    #[cfg(test)]
+    COMPOSED.with(|c| c.set(c.get() + 1));
     if let Ok(h) = outer.clone().substituted(0, inner) {
         return Some(h);
     }
@@ -164,6 +166,33 @@ fn down(body: &Body, levels: usize) -> Option<History> {
     composed
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`compose_rounds`] on this thread.
+    static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rounds on record, latest first: each one's record and the history of `body` over the body
+/// before it. A level's history is the one above it composed with that round's own step, the
+/// fold [`down`] makes from the top, so each level costs one composition.
+fn round_levels(body: &Body) -> Vec<(Rounds, History)> {
+    let mut levels: Vec<(Rounds, History)> = Vec::new();
+    let mut at = body.clone();
+    while let Some(rounds) = at.rounds.clone() {
+        let Some(step) = at.history().filter(|h| h.operands == 1) else { break };
+        let composed = match levels.last() {
+            None => step.clone(),
+            Some((_, above)) => match compose_rounds(above, step) {
+                Some(h) => h,
+                None => break,
+            },
+        };
+        levels.push(((*rounds).clone(), composed));
+        at = rounds.before.clone();
+    }
+    levels
+}
+
 /// The operand edge `edge` of a result comes from, through `h`, when it is (a piece of) one.
 fn edge_origin(h: &History, edge: usize) -> Option<usize> {
     match h.edges.get(edge).map(|e| e.origins.as_slice()) {
@@ -202,16 +231,7 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// the same radius meets it: it has no round of its own.
 pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<(Later, Vec<(usize, f64)>)>> {
     // The rounds on record, latest first: each one's body before it and the body over that.
-    let mut levels: Vec<(Rounds, History)> = Vec::new();
-    while let Some(h) = down(body, levels.len() + 1) {
-        let Some(r) = (match levels.last() {
-            None => body.rounds.as_deref().cloned(),
-            Some((r, _)) => r.before.rounds.as_deref().cloned(),
-        }) else {
-            break;
-        };
-        levels.push((r, h));
-    }
+    let levels = round_levels(body);
     let Some((_, deepest)) = levels.last() else { return Ok(None) };
     let rounds = rounds_of(deepest);
     let topology = body.topology();
@@ -454,8 +474,9 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
+    use cad_geom::det::DetMath;
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.
@@ -480,7 +501,7 @@ mod tests {
             let dx = (i as f64 + 0.5) * hh;
             for j in 0..n {
                 let dy = (j as f64 + 0.5) * hh;
-                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).powi(2) + (rc - dy).powi(2) > rc * rc;
+                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).det_powi(2) + (rc - dy).det_powi(2) > rc * rc;
                 let (a, b) = (len(dx, ra).min(l), len(dy, rb).min(l));
                 union += if tc { l } else { a.max(b) };
                 sum += a + b + if tc { l } else { 0.0 };
@@ -500,12 +521,12 @@ mod tests {
             if rec.plane_normal(f).is_some() || rec.plane_normal(g).is_some() {
                 continue;
             }
-            let c = CurveEval::new(e.parameters()).unwrap();
+            let c = ExactCurve::read(e.parameters()).unwrap();
             let [t0, t1] = e.interval;
             for k in 1..10 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 10.0).unwrap();
                 let (a, bb) = (rec.normal_at(f, p, 1e-3).unwrap(), rec.normal_at(g, p, 1e-3).unwrap());
-                worst = worst.max(a.dot(bb).abs().min(1.0).acos().to_degrees());
+                worst = worst.max(a.dot(bb).abs().min(1.0).det_acos().to_degrees());
             }
         }
         worst
@@ -695,7 +716,7 @@ mod tests {
             let want = 8000.0
                 - 20.0 * big_r * big_r * spandrel
                 - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
-                - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * pi));
+                - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
             assert!((vol(&r) - want).abs() < 1e-11 * want, "{} vs {want}", vol(&r));
         }
         // Three distinct radii `(2, 3, 4)`: SMLib's setback corner (SmBlendSetback.h), 6 planes,
@@ -736,7 +757,7 @@ mod tests {
         // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
         // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
         // along 20.
-        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).asin());
+        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
         let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
@@ -767,7 +788,7 @@ mod tests {
             assert!(!mesh.contains(Vec3::new(50.0, 3.9, 29.99)));
             // The small blend removes only a strip at the rim, and never escapes
             // the slab. Topology checks alone do not catch crossed faces.
-            assert!(vol(&basin) - vol(&result) < 2.0_f64.powi(2) * (60.0 + 46.0) * 2.0);
+            assert!(vol(&basin) - vol(&result) < 2.0_f64.det_powi(2) * (60.0 + 46.0) * 2.0);
             for p in vertices(&result) {
                 assert!(p.x >= 0.0 && p.x <= 100.0 && p.y >= 0.0 && p.y <= 60.0 && p.z >= 0.0 && p.z <= 30.0 + 1e-8);
             }
@@ -874,16 +895,16 @@ mod tests {
         let r = 2.0_f64;
         let a = 1.0 - FRAC_PI_4;
         let m = 5.0 / 6.0 - FRAC_PI_4;
-        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.powi(3) * m;
-        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.powi(3) * m;
-        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.powi(3);
-        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.powi(3);
+        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.det_powi(3) * m;
+        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.det_powi(3) * m;
+        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
+        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
 
         // Corner B at (15, 15), material bisector (-1/sqrt(2), -1/sqrt(2)), radial distance s = 1:
         let u = FRAC_1_SQRT_2;
         let (bx, by) = (15.0 - u, 15.0 - u);
         let top_swept_pt = Vec3::new(bx, by, 8.0 + 3.0_f64.sqrt());
-        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).powi(2)).sqrt());
+        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).det_powi(2)).sqrt());
         let bot_swept_pt = Vec3::new(bx, by, 2.0 - 3.0_f64.sqrt());
         let has_face_at = |b: &Body, p: Vec3| b.face_at_point(p).unwrap().is_some();
 
@@ -960,5 +981,95 @@ mod tests {
         let bx_oracle = crate::blend_smlib::fillet_each(&bx, &bx_all, &[2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 2.0, 2.0], crate::FilletTurn::Mitre).unwrap();
         assert_eq!(s4.face_count(), bx_oracle.face_count());
         assert!((vol(&s4) - vol(&bx_oracle)).abs() < 1e-6, "{} vs {}", vol(&s4), vol(&bx_oracle));
+    }
+
+    /// [`round_levels`] composes once per round on record, where the old walk composed from the
+    /// top at every depth ([`down`]), and gives the same levels.
+    mod round_levels_walk {
+        use super::*;
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+        /// The old walk, kept as the reference: `down(body, k + 1)` at every depth `k`.
+        fn by_down(body: &Body) -> Vec<(Rounds, History)> {
+            let mut levels: Vec<(Rounds, History)> = Vec::new();
+            while let Some(h) = down(body, levels.len() + 1) {
+                let Some(r) = (match levels.last() {
+                    None => body.rounds.as_deref().cloned(),
+                    Some((r, _)) => r.before.rounds.as_deref().cloned(),
+                }) else {
+                    break;
+                };
+                levels.push((r, h));
+            }
+            levels
+        }
+
+        /// Both walks match to the bit: (levels, compositions of the old walk, of the new one).
+        fn both(body: &Body) -> (usize, usize, usize) {
+            let counted = |walk: &dyn Fn(&Body) -> Vec<(Rounds, History)>| {
+                COMPOSED.with(|c| c.set(0));
+                let levels = walk(body);
+                (levels, COMPOSED.with(std::cell::Cell::get))
+            };
+            let ((old, old_n), (new, new_n)) = (counted(&by_down), counted(&round_levels));
+            assert_eq!(old.len(), new.len());
+            let bits = |r: &Rounds| r.edges.iter().map(|(e, x)| (*e, x.to_bits())).collect::<Vec<_>>();
+            for ((ra, ha), (rb, hb)) in old.iter().zip(&new) {
+                assert_eq!(ha, hb);
+                assert_eq!((bits(ra), ra.turn), (bits(rb), rb.turn));
+                assert_eq!(ra.before.history(), rb.before.history());
+                assert_eq!((ra.before.face_count(), ra.before.edge_count()), (rb.before.face_count(), rb.before.edge_count()));
+            }
+            (new.len(), old_n, new_n)
+        }
+
+        #[test]
+        fn stacked_rounds_compose_once_per_level() {
+            // A prism over a regular 12-gon, its upright edges rounded one fillet at a time in a
+            // shuffled order with radii from 0.5 to 1.5 mm (fixed seed).
+            let n = 12;
+            let at = |k: usize| std::f64::consts::TAU * k as f64 / n as f64;
+            use cad_geom::det::DetMath;
+            let outline: Vec<Vec2> = (0..n).map(|k| Vec2::new(30.0 * at(k).det_cos(), 30.0 * at(k).det_sin())).collect();
+            let prism = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+            let mut seed = 28646_u64;
+            let mut next = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                usize::try_from(seed >> 33).unwrap()
+            };
+            let mut order: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                order.swap(i, next() % (i + 1));
+            }
+            let mut cur = prism;
+            assert_eq!(both(&cur), (0, 0, 0));
+            for (step, &k) in order.iter().enumerate() {
+                let radius = 0.5 + (next() % 1001) as f64 / 1000.0;
+                cur = fillet(&cur, &[Vec3::new(30.0 * at(k).det_cos(), 30.0 * at(k).det_sin(), 5.0)], radius).unwrap();
+                // L levels: the old walk composed L (L - 1) / 2 + L - 1 times, the new one L - 1.
+                let l = step + 1;
+                assert_eq!(both(&cur), (l, l * (l - 1) / 2 + l - 1, l - 1), "step {step}");
+            }
+            // 12 levels: 77 compositions down to 11.
+            assert_eq!(both(&cur), (12, 77, 11));
+        }
+
+        #[test]
+        fn walks_stop_and_reblend_alike() {
+            // A chamfer keeps no rounds: the walk stops at it, two rounds above it.
+            let (bx, a, b, c) = setup();
+            let top = fillet(&bx, &[a], 1.0).unwrap();
+            let cut = crate::chamfer(&top, &[Vec3::new(0.0, 10.0, 20.0)], 1.0).unwrap();
+            let one = fillet(&cut, &[Vec3::new(10.0, 0.0, 0.0)], 1.0).unwrap();
+            let two = fillet(&one, &[Vec3::new(10.0, 20.0, 0.0)], 1.5).unwrap();
+            assert_eq!(both(&two), (2, 2, 1));
+            // Two rounds meeting in a mitre, then the third edge at that corner, blended with
+            // them again: its history over theirs goes through the seam (compose_rounds' case).
+            let ab = fillet(&bx, &[a, b], 2.0).unwrap();
+            for r in [fillet(&ab, &crate::tangent_chain(&ab, &[c]).unwrap(), 2.0).unwrap(), fillet(&ab, &[c], 3.0).unwrap()] {
+                let (levels, old, new) = both(&r);
+                assert!((1..=2).contains(&levels) && new <= old, "{levels} {old} {new}");
+            }
+        }
     }
 }

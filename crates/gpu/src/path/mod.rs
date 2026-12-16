@@ -29,7 +29,7 @@ mod photons;
 mod scene;
 #[cfg(test)]
 mod tests;
-mod textures;
+pub(crate) mod textures;
 // Opaque producers specialize away dielectric traversal and use a single
 // unused medium slot. Optical producers share the sixteen-medium shader.
 macro_rules! path_shader {

@@ -3,7 +3,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::{drawing_view::NamedView, prelude::*};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
@@ -43,8 +43,10 @@ fn fixture() -> (Session, String, usize, usize) {
         settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -217,6 +219,104 @@ fn the_sheet_draws_each_frame_and_datum_with_its_leader() {
         assert!(group.items.iter().any(|i| matches!(i, solidcraft_geom::paper::Item::Fill { .. })), "{kind:?} has its filled terminator");
         assert!(built.objects.iter().any(|o| o.kind == kind), "{kind:?} can be picked on the sheet");
     }
+}
+
+/// #31806: a datum feature on a size dimension was a bare box. Its triangle sits on the dimension
+/// line, and a datum whose dimension is not drawn keeps its box alone.
+#[test]
+fn the_sheet_draws_a_datum_on_a_dimension_with_its_triangle_on_the_dimension_line() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let (mut s, view, _, hole) = fixture();
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}}}, "text_to_mm": [30, 30]}),
+    )["dimension"]
+        .clone();
+    // Boxes on every side of the view, each far enough from the dimension for a leader.
+    let places = [[0, 40], [0, -40], [45, 25], [45, -25], [-45, 25], [-45, -25]];
+    for at in places {
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"dimension": dimension}, "at": at}));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    let strokes: Vec<(Vec2, Vec2)> = built
+        .scene
+        .groups
+        .iter()
+        .filter(|g| g.kind == ObjectKind::Dimension)
+        .flat_map(|g| &g.items)
+        .filter_map(|i| match i {
+            Item::Stroke { path, .. } => Some(path.iter().map(|seg| (seg.start(), seg.end()))),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let away = |foot: Vec2, (a, b): (Vec2, Vec2)| {
+        let run = b - a;
+        (a + run * ((foot - a).dot(run) / run.dot(run)).clamp(0.0, 1.0)).dist(foot)
+    };
+    let datums: Vec<_> = built.scene.groups.iter().filter(|g| g.kind == ObjectKind::DatumFeature).collect();
+    assert_eq!(datums.len(), places.len());
+    let mut on_a_stroke = 0;
+    for datum in datums {
+        let corners: Vec<Vec2> = datum
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fill { region } => Some(region.outer.segs.iter().map(|seg| seg.start()).collect()),
+                _ => None,
+            })
+            .expect("a datum on a dimension has its filled triangle");
+        assert_eq!(corners.len(), 3);
+        // The middle of the triangle's base is on the dimension line: on one of the dimension's own
+        // strokes, or where its arrowhead stopped the stroke (3 mm at most).
+        let foot = (corners[0] + corners[2]) * 0.5;
+        let least = strokes.iter().map(|stroke| away(foot, *stroke)).fold(f64::INFINITY, f64::min);
+        assert!(least < 3.0 + 1e-6, "the triangle's base at {foot:?} is {least} mm from the dimension line");
+        on_a_stroke += usize::from(least < 1e-6);
+        assert!(
+            datum.items.iter().any(|i| matches!(i, Item::Stroke { closed: false, path, .. } if path.len() == 1)),
+            "the leader joins the triangle to its box"
+        );
+    }
+    assert!(on_a_stroke >= 2, "a box beside the dimension line has its triangle on the line's own stroke: {on_a_stroke}");
+}
+
+/// #31808: a datum whose box is close to the edge it names (3 mm here, where the triangle is 2.5 mm
+/// high) is still drawn with its filled triangle, as one further away is.
+#[test]
+fn the_sheet_draws_a_datum_close_to_its_edge_with_its_triangle() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    for (height, what) in [(18, "3 mm from its edge"), (16, "1 mm from its edge"), (30, "15 mm from its edge")] {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, height]}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::DatumFeature).expect("the datum is drawn");
+        assert!(group.items.iter().any(|i| matches!(i, Item::Fill { .. })), "a datum {what} has its filled triangle");
+    }
+}
+
+/// A frame on the sheet writes its tolerance in the drawing's units, as the dimensions beside it
+/// do: 0.127 mm on a drawing in inches draws as 0.005, the same strokes as a 0.005 mm frame on a
+/// drawing in millimetres, not as 0.127.
+#[test]
+fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let drawn = |tolerance_mm: f64, units: &str| -> Vec<Item> {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+        let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": tolerance_mm, "datums": [{"letters": "A"}]});
+        run(&mut s, FRAME_ADD, frame);
+        run(&mut s, "drawing.set", json!({"units": units}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
+        group.items.clone()
+    };
+    assert_eq!(drawn(0.127, "in"), drawn(0.005, "mm"), "0.127 mm reads 0.005 in inches");
+    assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
@@ -612,6 +712,75 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
 }
 
+/// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
+/// (on faces and an edge) and the frames come back on the imported faces and edges, with their
+/// letters, characteristics, zones, modifiers and datums, every reference found; the second
+/// export writes the same datums and tolerances. Dimensions are listed as not brought in yet.
+#[test]
+fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[40.0, 20.0, 0.0], [0.0, 20.0, 15.0], [40.0, 40.0, 25.0]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 30]}}, "at": [20, 40]}));
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [60, 40], "characteristic": "cylindricity", "tolerance_mm": 0.02}),
+    );
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [80, 20, 15]}, "at": [90, 0], "characteristic": "perpendicularity", "tolerance_mm": 0.1,
+               "datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}),
+    );
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 0]}}, "at": [20, -20], "characteristic": "straightness", "tolerance_mm": 0.01}),
+    );
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let wrote = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{wrote}");
+
+    let mut t = Session::default();
+    let plain = run(&mut t, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert!(plain.get("pmi").is_none(), "no PMI without `pmi`: {plain}");
+    assert!(t.doc.annotations.planes.is_empty());
+    let mut t = Session::default();
+    let reply = run(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let pmi = &reply["pmi"];
+    assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(4), Some(3)), "{reply}");
+    let not_read: Vec<&str> = pmi["not_read"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(not_read.len(), 1, "{not_read:?}");
+    assert!(not_read[0].contains("dimensions are not brought in yet"), "{not_read:?}");
+    let list = run(&mut t, "annotation.list", json!({}));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7, "{list}");
+    assert!(items.iter().all(|i| i["status"] == "ok"), "every reference is found: {list}");
+    let mut letters: Vec<&str> = items.iter().filter(|i| i["kind"] == "datum").filter_map(|i| i["text"].as_str()).collect();
+    letters.sort_unstable();
+    assert_eq!(letters, ["A", "B", "C", "D"], "{list}");
+    let mut texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "frame").filter_map(|i| i["text"].as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["⌭ | 0.02", "⏤ | 0.01", "⟂ | 0.1 | A | BⓁ"], "{list}");
+    // Exported again, the same datums and tolerances are written.
+    let again = dir.join("Again.step");
+    let rewrote = run(&mut t, "file.export_step", json!({"path": again.to_string_lossy(), "pmi": true, "bodies": reply["bodies"]}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((rewrote["pmi"]["datums"].as_u64(), rewrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{rewrote}");
+    assert!(rewrote["pmi"].get("not_written").is_none(), "{rewrote}");
+    assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
+}
+
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
 /// feature and the straightness frame's toleranced feature each have one usage, of an
 /// `EDGE_CURVE`, the frame's a different one from the datum's.
@@ -899,6 +1068,115 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
 }
 
+/// A distance from the hole's centre (its projected circle's centre point) to the left side edge
+/// ends on the hole's axis, a centre of symmetry derived from its cylinder face.
+#[test]
+fn step_export_with_pmi_writes_a_distance_from_a_hole_s_centre_on_its_axis() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let circle =
+        s.doc.annotations.planes[0].sketch.curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [format!("{circle}.center"), {"edge": [0, 0, 15], "body": "Box"}], "text_at": [20, -15]}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-centre-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let centres = named("CENTRE_OF_SYMMETRY");
+    let [(centre, _)] = centres.as_slice() else { panic!("one centre\n{text}") };
+    let locations = named("DIMENSIONAL_LOCATION");
+    let [(_, location)] = locations.as_slice() else { panic!("one distance\n{text}") };
+    let ends = [location.params()[2].as_ref_id(), location.params()[3].as_ref_id()];
+    assert!(ends.contains(&Some(*centre)), "{text}");
+    // Its axis: x 40, z 15, along y.
+    let usage = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(*centre)).unwrap().1;
+    let axis = ex.get(usage.params()[4].as_ref_id().unwrap()).unwrap();
+    assert_eq!(axis.name(), "AXIS1_PLACEMENT");
+    let numbers = |id: u64| -> Vec<f64> { ex.get(id).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+    let point = numbers(axis.params()[1].as_ref_id().unwrap());
+    let direction = numbers(axis.params()[2].as_ref_id().unwrap());
+    assert!((point[0] - 40.0).abs() < 1e-9 && (point[2] - 15.0).abs() < 1e-9, "{point:?}");
+    assert!((direction[1].abs() - 1.0).abs() < 1e-12, "{direction:?}");
+}
+
+/// A Ø with a count (`2×`) is written on a pattern of the body's like holes, which the kernel finds;
+/// a count that does not match them is listed, not written.
+#[test]
+fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
+    let mut s = model_fixture();
+    for x in [15, 65] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 4, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": format!("Hole{x}")}),
+        );
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [19, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [15, 30]}),
+    );
+    let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let export = |s: &mut Session| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-pmi-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Box.step");
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (reply, text)
+    };
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "count": 2}));
+    let (reply, text) = export(&mut s);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let groups = named("COMPOSITE_GROUP_SHAPE_ASPECT");
+    let [(group, g)] = groups.as_slice() else { panic!("one pattern\n{text}") };
+    assert_eq!(g.params()[1].as_str(), Some("pattern of features"));
+    let sizes = named("DIMENSIONAL_SIZE");
+    assert_eq!(sizes.iter().map(|(_, d)| d.params()[0].as_ref_id()).collect::<Vec<_>>(), [Some(*group)], "{text}");
+    // Two members, each the faces of one Ø8 hole: cylinders of radius 4.
+    let members: Vec<u64> = named("SHAPE_ASPECT_RELATIONSHIP")
+        .iter()
+        .filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group))
+        .map(|(_, r)| r.params()[3].as_ref_id().unwrap())
+        .collect();
+    assert_eq!(members.len(), 2, "{text}");
+    for m in members {
+        let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(m))
+            .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+            .collect();
+        assert!(!faces.is_empty(), "{text}");
+        for f in faces {
+            let surface = ex.get(ex.get(f).unwrap().params()[2].as_ref_id().unwrap()).unwrap();
+            assert_eq!(surface.name(), "CYLINDRICAL_SURFACE", "{text}");
+            assert!(surface.params()[2].as_f64().is_some_and(|r| (r - 4.0).abs() < 1e-9), "{text}");
+        }
+    }
+    // Three would be one too many: listed with the number found.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "count": 3}));
+    let (reply, _) = export(&mut s);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(0), "{reply}");
+    assert!(reply["pmi"]["not_written"][0].as_str().unwrap().contains("has 2 like features"), "{reply}");
+}
+
 #[test]
 fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
     // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never
@@ -944,5 +1222,36 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(s.folder_hidden("c0/annotations/welds"));
     for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
+    }
+}
+
+/// A view's feature control frames and datum features turn with it, as its notes and balloons do:
+/// their places, and a face's leader end, are paper offsets from its centre, so a turn of 90 degrees
+/// takes one at (10, 40) to (-40, 10), and turning back takes it home. Left unturned, a frame stood
+/// where it was on the sheet while the edge it points at turned away.
+#[test]
+fn a_turned_views_frames_and_datums_turn_with_it() {
+    let (mut s, view, top, _) = fixture();
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let datum = id(run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]})), "datum");
+    let on_edge = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = id(run(&mut s, FRAME_ADD, on_edge), "frame");
+    let on_face = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    let face = id(run(&mut s, FRAME_ADD, on_face), "frame");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let end = match &d.feature_frame(face).unwrap().controls {
+            solidcraft_doc::drawing::gdt::Controls::Face { end, .. } => *end,
+            other => panic!("not a face: {other:?}"),
+        };
+        [d.datum_feature(datum).unwrap().at, d.feature_frame(frame).unwrap().at, d.feature_frame(face).unwrap().at, end]
+    };
+    for (rotation, want) in [
+        (90, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (450, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (0, [[0.0, 30.0], [10.0, 40.0], [20.0, -40.0], [6.0, 0.0]]),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
     }
 }

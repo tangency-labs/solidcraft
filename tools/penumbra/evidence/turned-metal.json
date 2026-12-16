@@ -1,0 +1,34 @@
+{
+  "radv": {
+    "float_master_sha": "f71f11b6d704c6acfb330d099748ac8e0e118251f236059d227460c6d9e630fe",
+    "bit_exact_reopen": true,
+    "translation_relative_error": 0.0,
+    "alpha_unchanged_vs_controls": true,
+    "quadrature": {
+      "turned": {
+        "independent_gxx_area_light_correlation": 0.9984367351135002,
+        "relative_l1_radiance": 0.04303357367018986
+      },
+      "linear": {
+        "independent_gxx_area_light_correlation": 0.9985252984419337,
+        "relative_l1_radiance": 0.04043131848738152
+      }
+    }
+  },
+  "software": {
+    "float_master_sha": "8ec854756419f553336447e219fb430b5660a53d369bc8ab406628f16458afb8",
+    "bit_exact_reopen": true,
+    "translation_relative_error": 0.0,
+    "alpha_unchanged_vs_controls": true,
+    "quadrature": {
+      "turned": {
+        "independent_gxx_area_light_correlation": 0.9828193813302729,
+        "relative_l1_radiance": 0.14003539047493946
+      },
+      "linear": {
+        "independent_gxx_area_light_correlation": 0.9811505075516734,
+        "relative_l1_radiance": 0.1424147664986209
+      }
+    }
+  }
+}

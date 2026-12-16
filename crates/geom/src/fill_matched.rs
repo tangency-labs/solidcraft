@@ -51,6 +51,7 @@ use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_
 use crate::fill_general::Station;
 use crate::fill_solve::Band;
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 /// Most spans of the height field across the box's longer side.
@@ -398,7 +399,7 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
         let up = (1.0 + hu * hu + hv * hv).sqrt();
         let normal = (f.n - f.x * hu - f.y * hv) * (1.0 / up);
         if let Some((_, nn)) = row.gradient {
-            let a = normal.dot(nn).clamp(-1.0, 1.0).acos();
+            let a = normal.dot(nn).clamp(-1.0, 1.0).det_acos();
             ang_all = ang_all.max(a);
             if row.to_clash >= reach {
                 ang = ang.max(a);

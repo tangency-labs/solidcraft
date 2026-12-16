@@ -1639,6 +1639,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     angle_found_rad: None,
                     clipped: false,
                     boundary_hit: false,
+                    terminal_contact: false,
                 });
             }
             return Err(SolidError::invalid_input(
@@ -1652,6 +1653,58 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         *self.base.base.point_mut(prev)? = tsect;
         *self.base.base.point_mut(next)? = next_tsp;
         out
+    }
+
+    /// Not upstream (#30537): how far apart the blend's two contacts are at `point`: the
+    /// points of the base surfaces (the offsets set to zero) at the point's parameters.
+    ///
+    /// # Errors
+    ///
+    /// Those of the solver's offsets and of the evaluations.
+    fn contact_gap<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        point: &TsectPnt,
+    ) -> Result<f64> {
+        let si = &self.base.base;
+        solver.set_surfaces_to_zero_offset()?;
+        let contact0 = si.surface(SrfIndex::First).evaluate_point(
+            k,
+            si.uv_domains[0].clamp_point(point.uv_pos(SrfIndex::First)),
+        );
+        let contact1 = si.surface(SrfIndex::Second).evaluate_point(
+            k,
+            si.uv_domains[1].clamp_point(point.uv_pos(SrfIndex::Second)),
+        );
+        solver.reload_surface_offsets()?;
+        Ok(contact0?.distance(contact1?))
+    }
+
+    /// Not upstream (#30537): whether the blend has closed up at `point`, the trace's last
+    /// point: its two contacts lie within the trace's tolerance of each other there (the
+    /// distance under which the surface generator's section is a point,
+    /// `cross_section_at`) and did not at the trace's point before it. A blend narrower
+    /// than the tolerance all along (a size under the tolerance) has not closed up, and
+    /// neither has a trace of one point.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::contact_gap`].
+    fn closed_up<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        point: &TsectPnt,
+    ) -> Result<bool> {
+        let si = &self.base.base;
+        let Some(&before) = si.curve_points().iter().rev().nth(1) else {
+            return Ok(false);
+        };
+        if self.contact_gap(solver, k, point)? >= si.this_approx_tol_3d {
+            return Ok(false);
+        }
+        Ok(self.contact_gap(solver, k, si.point(before)?)? >= si.this_approx_tol_3d)
     }
 
     /// The fork's 6eecf04 in `ComputeNextPoint`: where the step from `tsect` to `next_tsp`
@@ -1762,10 +1815,26 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             angle_found_rad: None,
             clipped: false,
             boundary_hit: false,
+            terminal_contact: false,
         };
 
         // Bottom line, SM_IP_CROSSING is the only case that can have a next point.
         if tsect.point_type != IntersectionPointType::Crossing {
+            return Ok(out);
+        }
+
+        // Not upstream (#30537): on its extension the trace ends where the blend closes up
+        // (`tsect` is the trace's last point).
+        // Past the points it was given the trace follows the faces' continuations, only to
+        // carry the blend to the faces that end it. Where the continued faces come tangent
+        // to each other (two faces of a ruled loft, at the line their rulings converge to
+        // past the narrow section) the blend's two contacts become one point: there is no
+        // blend past it, and the offsets' intersection branches there. Marched through, the
+        // trace took the other branch and gave the surface a point section between its
+        // ends, off one rail by more than the model tolerance, which no skin can pass
+        // through: the round on an edge between two twisted loft faces failed at every
+        // radius.
+        if si.on_extension() && self.closed_up(solver, k, tsect)? {
             return Ok(out);
         }
 

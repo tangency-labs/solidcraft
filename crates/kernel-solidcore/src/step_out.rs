@@ -1,8 +1,8 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
-//! record and paint.
+//! colours, layers and physical materials, written by solidcore-step
+//! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
-use solidcore_step::write::product::{self, Colour, ExportError};
+use solidcore_step::write::product::{self, Colour, ExportError, Material};
 
 use solidcore_record::brep::Brep;
 
@@ -73,8 +73,8 @@ fn product_header(h: &StepHeader) -> product::Header {
 }
 
 /// The body as solidcore-step writes it: its record, its colour with the paint's opacity and
-/// name, and its faces' own colours. A colour's name is cleaned as an imported one is
-/// ([`colour_name`]).
+/// name, its faces' own colours, and its material ([`Body::material`]). A colour's name is
+/// cleaned as an imported one is ([`colour_name`]).
 fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
     let paint = b.body.paint();
     let colour = |rgb: [f32; 3], opacity: f32, name: Option<&str>| Colour { rgb, opacity, name: name.and_then(colour_name).unwrap_or_default() };
@@ -84,6 +84,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
         color: b.color.map(|c| colour(c, paint.map_or(1.0, |p| p.opacity), paint.and_then(|p| p.name.as_deref()))),
         faces: paint.map(|p| p.faces.iter().map(|f| (f.face, colour(f.color, f.opacity, f.name.as_deref()))).collect()).unwrap_or_default(),
         layer: paint.and_then(|p| p.layer.clone()).unwrap_or_default(),
+        material: b.body.material().map(|m| Material { name: m.name.clone(), density: m.density }),
     }
 }
 
@@ -96,6 +97,7 @@ fn kernel_error(e: ExportError) -> KernelError {
         | ExportError::NotRigid
         | ExportError::Colour { .. }
         | ExportError::Face { .. }
+        | ExportError::Material { .. }
         | ExportError::NotFinite { .. } => KernelError::Invalid(e.to_string()),
     }
 }
@@ -162,6 +164,7 @@ pub fn step_export_bodies_with_pmi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_step::p21;
     use solidcraft_geom::prelude::*;
@@ -348,7 +351,7 @@ mod tests {
 
         let r = 5.0_f64;
         let side = 40.0_f64;
-        let expected = side.powi(3) - 2.0 * PI * r * r * side + 16.0 * r.powi(3) / 3.0;
+        let expected = side.det_powi(3) - 2.0 * PI * r * r * side + 16.0 * r.det_powi(3) / 3.0;
 
         // Case 1: primitive cylinders along Z and X through the block centre.
         let block = crate::box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
@@ -1055,6 +1058,110 @@ mod tests {
         for (what, edit) in refused {
             assert!(matches!(dimension_export(edit).2, Err(KernelError::Invalid(_))), "{what}");
         }
+    }
+
+    /// One size of like features is a `DIMENSIONAL_SIZE` on a `COMPOSITE_GROUP_SHAPE_ASPECT`
+    /// described as `pattern of features`, related to one shape aspect per feature, each with its
+    /// face's usage (CAx-IF PMI recommended practice 4.1, §6.4 and §6.4.1).
+    #[test]
+    fn a_size_of_like_features_is_written_on_a_pattern_of_features() {
+        let side = |p: &StepPmi| match &p.dimensions[0].measured {
+            PmiMeasured::Size { items, .. } => items.clone(),
+            _ => panic!("the first dimension is a size"),
+        };
+        let pattern = move |p: &mut StepPmi| {
+            let pin = side(p);
+            let face = vec![PmiItem::Face(PmiFace { body: 0, face: 0 })];
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin, face] };
+        };
+        let text = dimension_export(pattern).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let groups = named("COMPOSITE_GROUP_SHAPE_ASPECT");
+        let [(group, g)] = groups.as_slice() else { panic!("one pattern\n{text}") };
+        assert_eq!(g.params()[1].as_str(), Some("pattern of features"));
+        let members: Vec<u64> = named("SHAPE_ASPECT_RELATIONSHIP")
+            .iter()
+            .filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group))
+            .map(|(_, r)| r.params()[3].as_ref_id().unwrap())
+            .collect();
+        assert_eq!(members.len(), 2, "{text}");
+        for m in &members {
+            assert_eq!(ex.get(*m).unwrap().name(), "SHAPE_ASPECT");
+            let usages = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(*m)).count();
+            assert_eq!(usages, 1, "{text}");
+        }
+        let sizes: Vec<_> = named("DIMENSIONAL_SIZE").into_iter().map(|(_, d)| d.params()[0].as_ref_id()).collect();
+        assert!(sizes.contains(&Some(*group)), "{text}");
+        // One feature is no pattern, and a pattern does not establish a datum here.
+        let one = move |p: &mut StepPmi| {
+            let pin = side(p);
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin] };
+        };
+        assert!(matches!(dimension_export(one).2, Err(KernelError::Invalid(_))));
+        let datum = move |p: &mut StepPmi| {
+            pattern(p);
+            p.dimensions[0].datum = Some("A".into());
+        };
+        assert!(matches!(dimension_export(datum).2, Err(KernelError::Invalid(_))));
+    }
+
+    /// A distance from a hole's or boss's centre ends on a `CENTRE_OF_SYMMETRY` derived from a shape
+    /// aspect of its cylinder face and identified with the cylinder's axis as supplemental
+    /// geometry (CAx-IF PMI recommended practice 4.1, §5.1.4).
+    #[test]
+    fn a_distance_from_a_centre_ends_on_the_axis_derived_from_its_cylinder() {
+        let from_centre = |p: &mut StepPmi| {
+            let pin = match &p.dimensions[0].measured {
+                PmiMeasured::Size { items, .. } => items[0],
+                _ => panic!("the first dimension is a size"),
+            };
+            let PmiItem::Face(pin) = pin else { panic!("the pin's face") };
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(pin)];
+            }
+        };
+        let text = dimension_export(from_centre).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let centres = named("CENTRE_OF_SYMMETRY");
+        let [(centre, _)] = centres.as_slice() else { panic!("one centre\n{text}") };
+        let locations = named("DIMENSIONAL_LOCATION");
+        assert_eq!(locations[0].1.params()[2].as_ref_id(), Some(*centre), "{text}");
+        // Derived from a shape aspect of the pin's cylinder face.
+        let deriving = named("SHAPE_ASPECT_DERIVING_RELATIONSHIP");
+        let [(_, d)] = deriving.as_slice() else { panic!("one derivation\n{text}") };
+        assert_eq!(d.params()[2].as_ref_id(), Some(*centre));
+        let source = d.params()[3].as_ref_id().unwrap();
+        let usage =
+            |aspect: u64| named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(aspect)).unwrap().1;
+        let face = ex.get(usage(source).params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(ex.get(face.params()[2].as_ref_id().unwrap()).unwrap().name(), "CYLINDRICAL_SURFACE");
+        // Identified with the pin's axis, x 60 y 15 along z, in supplemental geometry.
+        let centre_usage = usage(*centre);
+        assert_eq!(ex.get(centre_usage.params()[3].as_ref_id().unwrap()).unwrap().name(), "CONSTRUCTIVE_GEOMETRY_REPRESENTATION");
+        let axis = ex.get(centre_usage.params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(axis.name(), "AXIS1_PLACEMENT");
+        let numbers = |id: u64| -> Vec<f64> { ex.get(id).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let point = numbers(axis.params()[1].as_ref_id().unwrap());
+        let direction = numbers(axis.params()[2].as_ref_id().unwrap());
+        assert!((point[0] - 60.0).abs() < 1e-9 && (point[1] - 15.0).abs() < 1e-9, "{point:?}");
+        assert!(direction[0].abs() < 1e-12 && direction[1].abs() < 1e-12 && (direction[2].abs() - 1.0).abs() < 1e-12, "{direction:?}");
+        assert_eq!(named("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP").len(), 1, "{text}");
+        // A plane has no axis, and a centre is an end on its own.
+        let on_plane = |p: &mut StepPmi| {
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(PmiFace { body: 0, face: 0 })];
+            }
+        };
+        assert!(matches!(dimension_export(on_plane).2, Err(KernelError::Invalid(_))));
+        let with_more = move |p: &mut StepPmi| {
+            from_centre(p);
+            if let PmiMeasured::Distance { from, to } = &mut p.dimensions[1].measured {
+                from.push(to[0]);
+            }
+        };
+        assert!(matches!(dimension_export(with_more).2, Err(KernelError::Invalid(_))));
     }
 
     fn collect_refs(p: &[p21::Param], out: &mut Vec<u64>) {
