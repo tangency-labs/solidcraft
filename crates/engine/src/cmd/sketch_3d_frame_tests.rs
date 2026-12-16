@@ -2092,13 +2092,20 @@ fn move_drawn_line_along_itself_by_its_length() {
 }
 
 #[test]
-fn move_drawn_curve_with_a_fixed_point_is_refused() {
+fn move_drawn_curve_with_a_fixed_point_moves_only_its_free_end() {
     let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[10,30,40],[10,30,50]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
     let before = s.doc.to_json();
-    let e = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,0]})).unwrap_err().to_string();
-    assert!(e.contains("fixed"), "{e}");
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,0]}));
+    let world = s.world_state().unwrap();
+    let wire = world.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == line).unwrap();
+    // The active frame maps local +X to world +Y. Only the free end can
+    // reach its target; fixing the start does not constrain the end.
+    near(wire.fit[0], Vec3::new(10.0, 30.0, 40.0));
+    near(wire.fit[1], Vec3::new(10.0, 33.0, 50.0));
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
 }
 
