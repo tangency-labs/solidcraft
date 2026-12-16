@@ -132,7 +132,7 @@ pub fn refuse_coincident_screw_wall(
 ///
 /// Those of the evaluations; a point that drops onto no point of `partner` is off it.
 fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Result<bool> {
-    let domain = wall.natural_uv_domain();
+    let domain = wall.natural_uv_domain_with_nurb(k)?;
     let band = 100.0 * tolerance;
     for fu in [0.25, 0.5, 0.75] {
         for fv in [0.25, 0.5, 0.75] {
