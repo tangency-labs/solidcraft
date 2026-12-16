@@ -801,10 +801,10 @@ fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
     let cone_cap =
         |d: f64| frustum(r0, r1, hc, tc + d) - frustum(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d);
     // The corpus's exact volumes at d = 2e-5.
-    assert!((tray(3.00002, 3.0) - 75.0 * PI - 19179.2363228153996663335).abs() < 1e-8);
-    assert!((cup(20.0, 30.0, 3.00002) - cup(17.0, 27.0, 2e-5) - 12950.6843444391235072344).abs() < 1e-8);
-    assert!((cone_cap(2e-5) - 14855.0910738931071301923).abs() < 1e-8);
-    assert!((crown(3.00002, 3.0) - 18355.0434304767910914756).abs() < 1e-8);
+    assert!((tray(3.00002, 3.0) - 75.0 * PI - 19_179.236_322_815_4).abs() < 1e-8);
+    assert!((cup(20.0, 30.0, 3.00002) - cup(17.0, 27.0, 2e-5) - 12_950.684_344_439_123).abs() < 1e-8);
+    assert!((cone_cap(2e-5) - 14_855.091_073_893_107).abs() < 1e-8);
+    assert!((crown(3.00002, 3.0) - 18_355.043_430_476_79).abs() < 1e-8);
 
     let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
     let uprights = [Vec3::new(0.0, 0.0, 12.5), Vec3::new(60.0, 0.0, 12.5), Vec3::new(0.0, 40.0, 12.5), Vec3::new(60.0, 40.0, 12.5)];
