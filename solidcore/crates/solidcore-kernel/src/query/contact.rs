@@ -867,7 +867,14 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     let _exact = NetScope::exact(k);
     let pa = Prepared::new(k, &a, origin)?;
     let pb = Prepared::new(k, &b, origin)?;
-    let normals = planar_face_normals(Some(k), &a, &b)?;
+    let mut normals = planar_face_normals(Some(k), &a, &b)?;
+    // A placed plane can be stored as an ordinary spline. The coordinate
+    // directions still supply certified slabs from its Bézier pieces.
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        if !normals.iter().any(|n| n.dot(axis).abs() > 1.0 - 1e-6) {
+            normals.push(axis);
+        }
+    }
     let mut ceiling = f64::INFINITY;
     // Both bodies enclose each penetrating point. Along a common normal,
     // the thinner overlap of their supporting slabs limits either directed depth.
