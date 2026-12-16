@@ -107,7 +107,7 @@ use crate::topology::brep::p3 as bp3;
 use crate::topology::brep::p4::{shrink_geometry, stitch_faces_with_context};
 use crate::topology::brep::p7::{make_face_with_curves_with_kernel_context, FaceCurvesInput};
 use crate::topology::brep::p9::CurveIdentity;
-use crate::topology::brep::validation::lost_manifold;
+use crate::topology::brep::validation::{lost_manifold, standing};
 use crate::topology::proto_topology::p1::CopyBrepMap;
 
 /// Not upstream (#26520): the UV trim curves the face `f` holds on the edge uses `keep`
@@ -647,8 +647,9 @@ fn face_regularity(
 /// planar face shares an edge with each and has its interior strictly between their planes:
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
 /// a recess and a cut below it has no such cap, and its shell builds). The
-/// cavity is [`crate::offset::wall_room::shell_wall_room`]'s certified witness. Each test
-/// is a witness: a pair or a cavity none shows leaves the inset to the offset.
+/// cavity is a certified witness from `wall_room`, using the body resolution for a sealed
+/// shell and the regular offset margin for Solid Offset. Without a witness for both a pair
+/// and a cavity, the offset handles the inset.
 ///
 /// This finds every such pair and the cavity before any offset face is built;
 /// [`MeetingInsets::refuse`] decides once the extinct branches are known (#22783). Its
@@ -661,10 +662,11 @@ fn meeting_planar_insets(
     original: &mut Brep,
     open: &[FaceId],
     wall: f64,
+    shell: bool,
     operation: &'static str,
 ) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
-    use crate::offset::wall_room::{shell_wall_room, WallRoom};
+    use crate::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
         pairs: Vec::new(),
@@ -714,10 +716,12 @@ fn meeting_planar_insets(
     if pairs.is_empty() || !crate::topology::brep::is_outward_solid(kernel, original)? {
         return Ok(none);
     }
-    let cavity = matches!(
-        shell_wall_room(kernel, original, open, wall)?,
-        WallRoom::Room { .. }
-    );
+    let room = if shell {
+        shell_wall_room_of_proved(kernel, original, open, wall)?
+    } else {
+        shell_wall_room(kernel, original, open, wall)?
+    };
+    let cavity = matches!(room, WallRoom::Room { .. });
     Ok(MeetingInsets { pairs, cavity })
 }
 
@@ -2304,7 +2308,14 @@ impl OffsetExecutive {
             let wall = self.offset_distance();
             let open = self.shell_faces().to_vec();
             Some((
-                meeting_planar_insets(kernel, original, &open, wall, OP_EXTENDED)?,
+                meeting_planar_insets(
+                    kernel,
+                    original,
+                    &open,
+                    wall,
+                    self.create_offset_solid(),
+                    OP_EXTENDED,
+                )?,
                 wall,
             ))
         } else {
@@ -2621,6 +2632,7 @@ impl OffsetExecutive {
             // it out. A collapsed face that could not be bridged leaves the offset open:
             // refuse it rather than build a body with holes.
             if !self.collapsed_faces.is_empty() {
+                let strip_ends = self.strip_ends_to_merge(kernel, original, &mapped)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let Some(radial) = eu::radial(original, edgeuse)? else {
@@ -2632,7 +2644,9 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if self.is_collapsed_rail(kernel, original, radial)? {
+                    if strip_ends.contains(&edgeuse)
+                        || self.is_collapsed_rail(kernel, original, radial)?
+                    {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -3657,6 +3671,7 @@ impl OffsetExecutive {
                 self.offset_distance(),
                 self.tangency_tol_degrees(),
                 &unmoved,
+                self.merge_results(),
             )? {
                 self.collapsed_faces.push(id);
                 if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {
@@ -4802,10 +4817,12 @@ pub struct SimpleShell {
 /// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
 /// Where that still fails, ring-torus bands can also turn their meridians clear of a
-/// notched rim (#25115). Each retry must turn a new seam. The first shell that builds
-/// is kept, and if none builds the first refusal stands, unless a retry was cancelled; the
-/// last retry's own refusal follows its message, so a reader sees how far the retry got
-/// (#22792).
+/// notched rim (#25115), and after that a sphere whose rims do not run round its axis is
+/// placed about the axis they do (#31454), that shell kept only where it passes the full
+/// check. Each retry must turn a new seam. The first shell
+/// that builds is kept, and if none builds the first refusal stands, unless a retry was
+/// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
+/// retry got (#22792).
 ///
 /// # Errors
 ///
@@ -4834,10 +4851,13 @@ pub fn shell_brep_simple_reporting(
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
-/// its parameterisation. Apply the toroidal clearance to the same working copy only
-/// after that attempt. `Ok(Err(_))` means no further shell was built: it holds the last
-/// retry's refusal, `None` where neither clearance turned a seam to try or no try was
-/// refused for a reason of its own (an unported step, work given up).
+/// its parameterisation. Apply the toroidal clearance to the same working copy only after
+/// that attempt, and place the spheres' poles on a fresh copy last: the rim clearance can run
+/// a half ball's seam across its face, pole to pole, and then neither part of the face has the
+/// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
+/// answer only where the one with the sphere placed is refused. `Ok(Err(_))` means no further
+/// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
+/// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
     original: &Brep,
@@ -4845,34 +4865,53 @@ fn shell_with_rim_clearance(
     faces: &[FaceId],
 ) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
     use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+    let tori = Clearance::TorusRims(options.offset.distance);
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    let mut tried = cleared.features;
     let mut refusal = None;
-    if cleared.features > 0 {
+    let mut pole_on_rim = None;
+    for clearance in [Clearance::Features, tori, Clearance::SpherePoles] {
+        if clearance == Clearance::SpherePoles {
+            (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
+                Err(e) if !e.is_cancelled() => break,
+                r => r?,
+            };
+            tried = cleared.features;
+        }
+        if clearance == tori || (clearance == Clearance::SpherePoles && tried > 0) {
+            let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
+                Err(e) if !e.is_cancelled() => break,
+                r => r?,
+            };
+            if clearance == tori {
+                tried = more.features;
+            }
+            cleared.turned.extend(more.turned);
+            cleared.not_cleared.extend(more.not_cleared);
+        }
+        if tried == 0 {
+            continue;
+        }
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
-            Err(e) if !e.is_unported_or_cancelled() => refusal = Some(e),
-            r => return r.map(Ok),
+            // A ball whose rim another face breaks (at a block's corner) can close about its new
+            // axis with a vertex off its faces: the first refusal says more than that body's.
+            Ok(made) if clearance == Clearance::SpherePoles => {
+                let mut copy = made.shell.clone_standing_for_self()?;
+                let checked = crate::error::ignored(standing(kernel, &mut copy))?;
+                if checked.is_some_and(|s| s.check.failures().next().is_none()) {
+                    return Ok(Ok(made));
+                }
+            }
+            Ok(made) if cleared.pole_on_rim => {
+                pole_on_rim.get_or_insert(made);
+            }
+            Ok(made) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) if e.is_unported_or_cancelled() => break,
+            Err(e) => refusal = Some(e),
         }
     }
-    let tori = match seams_clear_of_loops(
-        kernel,
-        &mut source,
-        faces,
-        Clearance::TorusRims(options.offset.distance),
-    ) {
-        Err(e) if !e.is_cancelled() => return Ok(Err(refusal)),
-        r => r?,
-    };
-    if tori.features == 0 {
-        return Ok(Err(refusal));
-    }
-    cleared.turned.extend(tori.turned);
-    cleared.not_cleared.extend(tori.not_cleared);
-    match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
-        Ok(shell) => Ok(Ok(shell)),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(e) if e.is_unported_or_cancelled() => Ok(Err(refusal)),
-        Err(e) => Ok(Err(Some(e))),
-    }
+    Ok(pole_on_rim.ok_or(refusal))
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -6029,13 +6068,37 @@ mod tests {
         settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
         let (settled, settled_trims) = (faces(&part), trims(&part));
         assert_ne!(settled, fresh, "settling built no trim cache");
-        let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
+        let meeting =
+            meeting_planar_insets(&mut k, &mut part, &[], 1.0, true, OP_EXTENDED).unwrap();
         assert!(!meeting.pairs.is_empty() && meeting.cavity);
         assert!(faces(&part) == settled, "the check changed a settled face");
         assert!(
             trims(&part) == settled_trims,
             "the check changed an edge use's UV trim curve"
         );
+    }
+
+    #[test]
+    fn meeting_walls_find_the_thin_cavity_beside_them() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // The pad's two side insets meet. The block keeps a cavity 0.00002 thick.
+        let height = 2.00002;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, height).unwrap();
+        let pad = create_box(&mut k, Point3::new(20.0, 9.0, 0.0), 2.0, 2.0, height).unwrap();
+        let mut body = boolean_union(&mut k, block, pad).unwrap();
+        settle_planar_trims(&mut k, &mut body, OP_EXTENDED).unwrap();
+        let shell = meeting_planar_insets(&mut k, &mut body, &[], 1.0, true, OP_EXTENDED).unwrap();
+        let offset =
+            meeting_planar_insets(&mut k, &mut body, &[], 1.0, false, OP_EXTENDED).unwrap();
+        assert_eq!(shell.pairs.len(), 1);
+        assert_eq!(shell.pairs[0].2, 2.0);
+        assert_eq!(shell.pairs, offset.pairs);
+        assert!(shell.cavity);
+        assert!(!offset.cavity);
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its

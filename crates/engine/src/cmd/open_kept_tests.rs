@@ -123,3 +123,56 @@ fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
     assert_eq!(opened.doc.features.len(), features, "no saved body is brought back over it");
     crate::wait_for_kept_designs();
 }
+
+/// A design saved before Hole To Object ended level with a To point 2 mm above a face (it ended
+/// on the face, so the hole was 20 mm) holds that 20 mm hole in its saved model. This build makes
+/// it 18 mm. Opening it keeps the saved body and says what came out differently, and Undo shows
+/// the 18 mm hole.
+#[test]
+fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let hole = |to: Value| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("solid.hole", &json!({"position": [20, 15, 20], "diameter": 4, "to": to})).unwrap();
+        s
+    };
+    let this_build = hole(json!([20, 15, 2]));
+    // The older build ended that hole on the floor: through the block.
+    let older = hole(json!([20, 15, 0]));
+    let block = 40.0 * 30.0 * 20.0;
+    let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
+    assert!((block - kept - std::f64::consts::PI * 4.0 * 20.0).abs() < 1e-6, "the saved hole is 20 mm: {kept}");
+    assert!((block - made - std::f64::consts::PI * 4.0 * 18.0).abs() < 1e-6, "this build's hole is 18 mm: {made}");
+
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    // A build that makes other bodies of the same features numbers its results otherwise.
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let path = with_stale_model(dir.path(), "hole-to-point.sc", &this_build.doc, &saved);
+
+    // A script's open rebuilds with this build and compares with the file's model.
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.model.recomputed > 0, "the design is rebuilt here");
+    let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names.last().copied(), Some("Block Saved Model"), "the saved body is kept: {names:?}");
+    assert!((volumes(&opened)[0].1 - kept).abs() < 1e-6, "open shows the saved 20 mm hole");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    assert!((volumes(&opened)[0].1 - made).abs() < 1e-6, "Undo shows the 18 mm hole");
+
+    // A window shows the saved model at once and says what came out differently when the rebuild ends.
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "shown as saved");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Block") && said.contains("Block Saved Model"), "{said}");
+    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
+    crate::wait_for_kept_designs();
+}
