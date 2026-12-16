@@ -241,6 +241,21 @@ fn centre_circle_records_round_trip_and_follow_sheet_lifecycle() {
     assert!(d.centre_circles.is_empty());
 }
 
+/// A pitch circle's holes follow a rename of their body, as every other centre annotation's
+/// references do, so the circle still finds them (#32487).
+#[test]
+fn a_pitch_circles_holes_follow_a_body_rename() {
+    use crate::drawing::centre_circle::CentreCircle;
+    let (mut d, _) = marked();
+    let mut ids = IdSource::seeded(12346);
+    let id = d.allocate_id(&mut ids).unwrap();
+    let hole = |body: &str, name: &str| ModelEdge { body: body.into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let holes = vec![hole("Part", "rim-a"), hole("Part", "rim-b"), hole("Other", "rim-c")];
+    d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes, overshoot_mm: 2.0 })]);
+    d.rename_body("Part", "Plate");
+    let bodies: Vec<&str> = d.centre_circle(id).unwrap().holes.iter().map(|h| h.body.as_str()).collect();
+    assert_eq!(bodies, ["Plate", "Plate", "Other"], "only the renamed body's holes");
+}
 /// A newer build's field on one centre mark, centre line or pitch circle sets that record aside: the
 /// drawing still opens, says what it couldn't read, and saves the record back as it was.
 #[test]
@@ -268,6 +283,38 @@ fn a_newer_centre_annotation_is_set_aside_and_kept() {
     }
 }
 
+/// A newer build's field inside the drawing's centre style or automatic centre marks rule sets that
+/// setting aside whole: the drawing still opens, says what it couldn't read, saves the setting back
+/// as it was, and refuses an edit that would replace it (#32487).
+#[test]
+fn a_newer_centre_setting_is_kept_whole_and_not_replaced() {
+    use crate::drawing::auto_marks::AutoCentres;
+    use crate::format::DRAWING;
+    use serde_json::{Value, json};
+
+    let (mut d, _) = marked();
+    d.set_centre_style(CentreStyle { extension_mm: 3.0, ..CentreStyle::DEFAULT });
+    d.auto_centres = Some(AutoCentres { new_views: true, ..AutoCentres::DEFAULT });
+    let original: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    for (key, what) in [("centre_style", "centre style"), ("auto_centres", "automatic centre marks rule")] {
+        let mut future = original.clone();
+        future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+        future[key]["future_field"] = json!(1.5);
+        let mut opened = Drawing::from_value(future.clone()).unwrap_or_else(|why| panic!("{key}: {why}"));
+        let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(notice.iter().any(|entry| entry == what), "{key}: {notice:?}");
+        let saved: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+        assert_eq!(saved[key], future[key], "{key}: the setting goes back as it was");
+        // An edit that sets the unread one would replace it.
+        if key == "centre_style" {
+            opened.set_centre_style(CentreStyle { extension_mm: 4.0, ..CentreStyle::DEFAULT });
+        } else {
+            opened.auto_centres = Some(AutoCentres::DEFAULT);
+        }
+        let error = opened.to_json().unwrap_err().to_string();
+        assert!(error.contains(what) && error.contains("newer SolidCraft"), "{key}: {error}");
+    }
+}
 /// A centre mark's arms and a centre line's ends can each run their own length past the hole, as a
 /// drag on the sheet sets them. Uneven ends save and read back as they were. Ends that are even
 /// again save no `end_overshoot_mm`, so the file is as before and the last release reads it. Ends
