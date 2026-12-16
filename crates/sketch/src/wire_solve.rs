@@ -1755,8 +1755,18 @@ impl Sketch {
             *self = candidate;
             return Ok(moved);
         }
-        let report = candidate.solve_wires_with(None, false);
-        if !report.ok {
+        let held_before = self.wire_constraints_holding();
+        let mut report = candidate.solve_wires_with(None, false);
+        // An unresolved or conflicting constraint may predate this edit. Only failures
+        // of constraints that held before the move invalidate this candidate.
+        report.failing.retain(|id| held_before.contains(id));
+        let held_after = candidate.wire_constraints_holding();
+        for c in &self.wire_constraints {
+            if held_before.contains(&c.id) && !held_after.contains(&c.id) && !report.failing.contains(&c.id) {
+                report.failing.push(c.id.clone());
+            }
+        }
+        if report.oversized.is_some() || report.out_of_time || !report.failing.is_empty() {
             return Err(SketchError::Invalid(report.failure(|ids| format!("the 3D constraints cannot hold the requested move: {ids}"))));
         }
         let requested = moves
@@ -1767,7 +1777,9 @@ impl Sketch {
                 let point = WirePoint { wire: wire.clone(), index: *index };
                 Some((dual::of(self.wire_point_at(&point)?), dual::of(candidate.wire_point_at(&point)?), dual::of(*target)))
             }),
-            ACCEPT,
+            // Constraint acceptance is not a minimum move distance. Any movement
+            // that reduces target error counts, including an exact small move.
+            0.0,
         );
         if requested && !progress {
             return Err(SketchError::Invalid(
