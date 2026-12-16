@@ -968,21 +968,31 @@ pub fn full_round_followers(
         }
         let mut moved = Axis2Placement::IDENTITY;
         moved.translate(e1 * x + e2 * y);
-        // every face of the round, each from its own surface
+        // every face of the round, each from its own surface, offset along its net's normal:
+        // the net's proved sense (its normal against the direction away from the axis) says
+        // whether that grows the radius or shrinks it
         let mut grown_faces = Vec::new();
         for &(f, own, .., tol) in round {
-            let Some(mut grown) = own.create_offset_surface(k, grown_radius - radius, tol)? else {
+            let SurfaceKind::Cone(c) = own.kind() else {
                 break;
             };
-            // an offset along normals that face the axis shrinks it instead: the other way
-            if let Some(AnalyticSupport::Cylinder { radius: got, .. }) = AnalyticSupport::of(&grown)
-            {
-                if (got - grown_radius).abs() > tol {
-                    match own.create_offset_surface(k, radius - grown_radius, tol)? {
-                        Some(s) => grown = s,
-                        None => break,
-                    }
-                }
+            let at = &c.rev.position;
+            let Some(sense) = net_sense(c.rev.base(), at.origin(), at.x_axis(), at.y_axis())?
+            else {
+                break;
+            };
+            let Some(mut grown) =
+                own.create_offset_surface(k, sense * (grown_radius - radius), tol)?
+            else {
+                break;
+            };
+            // the round follows on the cylinder it was solved for or not at all
+            let on_it = matches!(
+                AnalyticSupport::of(&grown),
+                Some(AnalyticSupport::Cylinder { radius: got, .. }) if (got - grown_radius).abs() <= tol
+            );
+            if !on_it {
+                break;
             }
             grown.transform(k, &moved, None)?;
             grown_faces.push((f, grown));
@@ -1509,6 +1519,57 @@ mod tests {
             }
         }
         assert_eq!(checked, 32);
+    }
+
+    /// A full round's follower offsets each face by its net's proved sense times the change of
+    /// radius: the offset runs along the net's normal, so that sense is what turns it into a
+    /// radius. Cylinders of radius 5 with their parameters swapped or not and inside out or
+    /// not, about a tilted frame off the origin, each grown and shrunk by 1.5.
+    #[test]
+    fn a_full_round_grows_by_its_nets_sense_whichever_way_its_normal_faces() {
+        use crate::surface::implicit::AnalyticSupport;
+        let k = Kernel::default();
+        let tilted = Axis2Placement::new(
+            Point3::new(3.0, -2.0, 7.0),
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(-0.48, 0.36, 0.8),
+        );
+        let mut checked = 0;
+        for frame in [Axis2Placement::IDENTITY, tilted] {
+            for swap in [false, true] {
+                for inside in [false, true] {
+                    let cone =
+                        Cone::create_canonical(&k, &frame, 5.0, 5.0, 10.0, swap, inside).unwrap();
+                    let at = cone.rev.position;
+                    let sense = net_sense(cone.rev.base(), at.origin(), at.x_axis(), at.y_axis())
+                        .unwrap()
+                        .unwrap();
+                    let surf = Surface::from(cone);
+                    for change in [1.5, -1.5] {
+                        let grown = surf
+                            .create_offset_surface(&k, sense * change, 1e-9)
+                            .unwrap()
+                            .unwrap();
+                        // a canonical cone of equal radii is not flagged a cylinder, so its
+                        // support reads as a cone of semi-angle 0
+                        let Some(AnalyticSupport::Cone {
+                            base_radius: radius,
+                            semi_angle_deg: 0.0,
+                            ..
+                        }) = AnalyticSupport::of(&grown)
+                        else {
+                            panic!("not a cylinder: swap {swap} inside {inside}");
+                        };
+                        assert!(
+                            (radius - (5.0 + change)).abs() < 1e-12,
+                            "{radius} for {change}: swap {swap} inside {inside}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 16);
     }
 
     /// An interval holding 0 proves no sign; one clear of it does.
