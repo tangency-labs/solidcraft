@@ -1711,6 +1711,65 @@ mod tests {
         }
     }
 
+    /// The bound of a trimmed piece holds for factors `l >= 0` alone (module docs, 2). Of a flat
+    /// piece 10 mm wide the face has the half up to x = 5. Seen from the right the factor that
+    /// cancels the slope is 10 and the gap ends at the trim. Seen from the left it is -10: the
+    /// face would seem to end at x = 5 there too, 5 mm farther off than its near side is.
+    #[test]
+    fn a_trimmed_pieces_gap_is_never_more_than_to_the_faces_own_part() {
+        let mut k = Kernel::default();
+        let b = &mut create_box(&mut k, Vec3::ZERO, 100.0, 100.0, 100.0).unwrap();
+        let mut target = Target::new(&k, b, Vec3::ZERO).unwrap().unwrap();
+        let found = target.nodes.iter().find_map(|n| match &n.kind {
+            Kind::Piece(piece) => Some((piece.face, piece.uv)),
+            _ => None,
+        });
+        let (face, [u0, u1, v0, v1]) = found.unwrap();
+        let trim = target.parts.len();
+        target.parts.push(Part {
+            controls: vec![[u1, v0, 1.0], [u1, v1, 1.0]],
+            error: 0.0,
+            halves: None,
+        });
+        let controls = vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+        ];
+        // (the rectangle goes on past the face as far as the face is wide)
+        let uv = [u0, u1 + (u1 - u0), v0, v1];
+        let made = target
+            .piece(&k, b, face, ([1, 1], controls, 0.0), uv, (&[trim], false))
+            .unwrap()
+            .unwrap();
+        let Kind::Piece(piece) = made.kind else {
+            panic!("a piece with a trim across it");
+        };
+        let clip = piece.clip.as_ref().unwrap();
+        let on_face = [(0.0, 0.0), (0.0, 10.0), (5.0, 0.0), (5.0, 10.0)];
+        for (x, u, tight) in [
+            (7.0, (1.0, 0.0, 0.0), true),
+            (7.0, (0.8, 0.0, 0.6), true),
+            (-1.0, (-1.0, 0.0, 0.0), false),
+            (-1.0, (-0.8, 0.0, 0.6), false),
+        ] {
+            let u = Vec3::new(u.0, u.1, u.2);
+            let cell = [2.0, 8.0].map(|y| Vec3::new(x, y, 1.0));
+            let low = cell
+                .map(|p| p.dot(u))
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            let high = on_face
+                .map(|(x, y)| Vec3::new(x, y, 0.0).dot(u))
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let gap = clipped_gap(&cell, &piece, clip, u);
+            assert!(gap <= low - high + 1e-6, "{u:?}: {gap} of {}", low - high);
+            assert!(!tight || gap >= low - high - 1e-6, "{u:?}: {gap}");
+        }
+    }
+
     /// What a form may be off its definition (`slack`) is in a piece's widening: a cell exactly
     /// as far off as asked is then no longer clear of it.
     #[test]
