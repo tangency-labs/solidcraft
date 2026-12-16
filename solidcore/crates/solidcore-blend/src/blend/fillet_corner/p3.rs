@@ -3001,6 +3001,133 @@ pub fn face_closes_to_a_point(
     }
 }
 
+/// Not upstream (T-5710): where [`face_closes_to_a_point`] finds a face closing to a cusp at
+/// the vertex between two edges leaving it along one tangent, whether the faces across those
+/// two edges (the walls on either side of the closing face) themselves meet along another edge
+/// through the vertex: two walls touching along a line (a rib's end face tangent to a boss's
+/// cylinder along a ruling), which pinch the face between them to nothing there. With them, the
+/// widest the closing face is beside the blend: from the far end of the shorter of the two
+/// edges (the nearer of their far ends to the other edge) to the other edge.
+/// meet along an edge through the vertex (a face that narrows to a point between two edges
+/// whose walls part).
+///
+/// # Errors
+///
+/// As [`face_closes_to_a_point`]; those of the closest-point solves.
+pub fn walls_touch_beside_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    solver_eus: &[EdgeuseId],
+    tangency_tol_radians: f64,
+) -> Result<Option<f64>> {
+    let Some(&start_eu) = solver_eus.first() else {
+        return Ok(None);
+    };
+    let tan_tol_deg = rad_to_deg(tangency_tol_radians);
+    let is_concave_edge = crate::blend::fillet_solver::p5::is_concave_edge;
+    let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
+        eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
+    };
+    let face_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> { eu1::face(b, eu) };
+    let blended = solver_eus
+        .iter()
+        .map(|&eu| edge_of(b, eu))
+        .collect::<Result<Vec<_>>>()?;
+    let tangent = |b: &Brep, eu: EdgeuseId, at: f64| -> Result<Option<Vec3>> {
+        face_closing_tangent(crate::topology::edgeuse::p3::normalized_evaluate_read_only(
+            k, b, eu, at, false, true,
+        ))
+    };
+    // the vertex: the start of the first blended edge use, which leaves it
+    let Some(vertex) = (match eu1::vertexuse(b, start_eu)? {
+        Some(vu) => b.vertexuse(vu)?.vertex,
+        None => None,
+    }) else {
+        return Ok(None);
+    };
+    let mut eu = start_eu;
+    let mut steps = 0usize;
+    let max_steps = b.edgeuses().len();
+    loop {
+        steps += 1;
+        if steps > max_steps.saturating_add(1) {
+            return Err(invalid(OP_CREATE, "walk around the vertex does not close"));
+        }
+        let leaving = eu;
+        let arriving = eu1::cw_edgeuse(b, leaving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without clockwise neighbour"))?;
+        let (e0, e1) = (edge_of(b, leaving)?, edge_of(b, arriving)?);
+        let (blended0, blended1) = (blended.contains(&e0), blended.contains(&e1));
+        if e0 != e1 && (blended0 || blended1) {
+            let cusp = match (tangent(b, leaving, 0.0)?, tangent(b, arriving, 1.0)?) {
+                (Some(d0), Some(d1)) => {
+                    ignored(d0.angle_between(-d1))?.is_some_and(|a| a < tangency_tol_radians)
+                }
+                _ => false,
+            };
+            let closes = if !cusp {
+                false
+            } else if blended0 && blended1 {
+                is_concave_edge(k, b, e0)? == is_concave_edge(k, b, e1)?
+            } else {
+                let other = if blended0 { arriving } else { leaving };
+                !eu2::is_tangent_sector(k, b, other, tan_tol_deg, false, false)?
+                    && is_concave_edge(k, b, e0)? != is_concave_edge(k, b, e1)?
+            };
+            if closes {
+                // the walls: the faces across the two edges from the closing face
+                let across = |b: &Brep, eu: EdgeuseId| -> Result<Option<FaceId>> {
+                    match eu1::radial(b, eu)? {
+                        Some(r) => face_of(b, r),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(wall0), Some(wall1)) = (across(b, leaving)?, across(b, arriving)?) else {
+                    return Ok(None);
+                };
+                if wall0 == wall1 {
+                    return Ok(None);
+                }
+                let mut touch = false;
+                for x in vertex_of::edges(b, vertex, None)? {
+                    if x == e0 || x == e1 {
+                        continue;
+                    }
+                    let on = edge::faces(b, x, None)?;
+                    if on.contains(&wall0) && on.contains(&wall1) {
+                        touch = true;
+                        break;
+                    }
+                }
+                if !touch {
+                    return Ok(None);
+                }
+                // the closing face's width beside the blend: at the far end of the shorter of the
+                // two edges, the nearer of their far ends to the other edge (the far end of the
+                // longer one lies beyond the face's width there)
+                let mut widest = f64::INFINITY;
+                for (near, far_from) in [(e0, e1), (e1, e0)] {
+                    let Some(end) = edge::other_vertex(b, near, Some(vertex))? else {
+                        continue;
+                    };
+                    let p = vertex_of::point(b, end)?;
+                    if let Some(c) = crate::query::edge::closest_point(k, b, far_from, p)? {
+                        if c.distance.is_finite() {
+                            widest = widest.min(c.distance);
+                        }
+                    }
+                }
+                return Ok((widest > 0.0 && widest.is_finite()).then_some(widest));
+            }
+        }
+        eu = eu1::radial(b, arriving)?
+            .ok_or_else(|| invalid(OP_CREATE, "edge use without radial partner"))?;
+        if eu == start_eu {
+            return Ok(None);
+        }
+    }
+}
+
 /// `sm_TestG1Continuity` (unit `blend.fillet_corner_p1`).
 fn test_g1_continuity(
     k: &Kernel,
