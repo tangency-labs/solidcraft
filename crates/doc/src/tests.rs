@@ -9,6 +9,12 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// solidcraft-feature-weld checks saved welds against its own copies of these two limits.
+    #[test]
+    fn weld_limits_match_the_documents() {
+        assert_eq!(crate::weld::MAX_FEATURE_ID, crate::MAX_FEATURE_ID);
+        assert_eq!(crate::weld::MAX_NAME_LEN, crate::persistent_name::MAX_NAME_LEN);
+    }
     fn record() -> crate::weld::WeldRecord {
         crate::weld::WeldRecord {
             id: 42,
@@ -4043,6 +4049,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     let built = PlaneRef::from_one_line(
         construct::GeoRef::SketchPlane { sketch: 7 },
@@ -4062,6 +4069,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
     assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
@@ -4342,6 +4350,31 @@ fn empty_boolean_targets_name_overlapping_component() {
         assert_eq!(model.state().bodies.len(), 1);
         assert!(rel(measure(&model.state().bodies[0].body).unwrap().volume, 24000.0) < 1e-9);
     }
+}
+
+/// #32655: a cut with the body to cut named in `body_names` (the names of the bodies a feature
+/// makes), from a component the body isn't in, found nothing to cut and said only that there was
+/// no body. It says which field names the body to work on, and names the body. The plate stays whole.
+#[test]
+fn empty_boolean_targets_say_a_body_named_in_body_names_goes_in_targets() {
+    let (mut doc, sketch) = plate_doc();
+    let imported = doc.add_component(Some("Imported STEP"), 0).unwrap();
+    let part = doc.add_component(Some("Part1"), 0).unwrap();
+    doc.features.last_mut().unwrap().component = imported;
+    doc.feature_mut(sketch).unwrap().component = imported;
+    let mut kind = doc.features.last().unwrap().kind.clone();
+    if let FeatureKind::Extrude { operation, .. } = &mut kind {
+        *operation = Operation::Cut;
+    }
+    let cut = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(cut).unwrap().component = part;
+    doc.feature_mut(cut).unwrap().requested_body_names = vec!["Body1".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = model.result(cut).unwrap().error.as_deref().unwrap();
+    assert!(error.contains("'Body1' is a body already; to cut or intersect it, name it in `targets`"), "{error}");
+    assert_eq!(model.state().bodies.len(), 1);
+    assert!(rel(measure(&model.state().bodies[0].body).unwrap().volume, 24000.0) < 1e-9);
 }
 
 #[test]

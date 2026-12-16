@@ -1967,6 +1967,83 @@ fn edit_joint_shows_both_sides_and_a_repick_sends_only_that_side() {
     assert_ne!(after.b, before.b);
 }
 
+/// A joint whose side can't be found any more says so in Edit Joint: that the joint is in error,
+/// why, and which side to pick again (#32614). The line goes once that side is picked again, and
+/// a joint that holds shows none.
+#[test]
+fn edit_joint_names_the_side_of_a_joint_in_error_until_it_is_picked_again() {
+    for lost in ["A", "B"] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = two_boxes();
+        h.app.home.open = false;
+        // Each part gets a pad of its own, and the hinge stands on the pads.
+        for (part, corner) in [("A", [2, 2, 9]), ("B", [32, 2, -2])] {
+            h.app.run("component.activate", json!({"component": part})).unwrap();
+            let pad = json!({"length": 6, "width": 6, "height": 3, "corner": corner, "operation": "join", "name": format!("Pad {part}")});
+            h.app.run("solid.box", pad).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+        let hinge = json!({"type": "revolute", "name": "Hinge",
+            "a": {"occurrence": a, "face": [5, 5, 12]}, "b": {"occurrence": b, "face": [35, 5, -2]}});
+        h.app.run("joint.create", hinge).unwrap();
+        let id = h.app.session.doc.assembly.joints[0].id;
+        let errors = |h: &crate::scenario::Harness| -> Vec<String> {
+            harness_text(h).into_iter().filter(|t| t.starts_with("Hinge is in error") || t.starts_with("Hinge doesn't hold")).collect()
+        };
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "the joint holds");
+
+        h.app.dialog = None;
+        h.app.run("timeline.suppress", json!({"feature": format!("Pad {lost}")})).unwrap();
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        let shown = errors(&h);
+        let (side, other) = if lost == "A" { ("Component 1", "Component 2") } else { ("Component 2", "Component 1") };
+        let [line] = shown.as_slice() else { panic!("one line for the lost side on {lost}: {shown:?}") };
+        assert!(line.contains(&format!("Pick {side} again")) && !line.contains(other), "{line}");
+        assert!(line.contains("no longer exists"), "it says why: {line}");
+
+        // The face that is there now, picked where the dialog shows the side.
+        let z = if lost == "A" { 10.0 } else { 14.0 };
+        let face = face_sel(&h.app.session, Vec3::new(5.0, 5.0, z)).unwrap();
+        let Sel::Face { body, .. } = &face else { panic!("{face:?}") };
+        assert_eq!(occurrence_of_body(&h.app.session, body), Some(occ(&h.app, lost)), "{face:?}");
+        let mut d = h.app.dialog.take().unwrap();
+        d.active = usize::from(lost == "B");
+        d.pick(&h.app.session, face);
+        h.app.dialog = Some(d);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "{side} is picked again");
+        for (id, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&id, p).unwrap();
+        }
+        assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
+    }
+}
+
+/// A joint in error over something other than a side (here an offset whose parameter is gone)
+/// gives the solver's reason and asks for no pick (#32614).
+#[test]
+fn edit_joint_says_why_a_joint_is_in_error_when_both_sides_are_found() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    let glue = json!({"type": "rigid", "name": "Glue", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}});
+    h.app.run("joint.create", glue).unwrap();
+    h.app.session.doc_mut().assembly.joints[0].exprs.offset = Some("gone * 2".into());
+    h.app.session.refresh();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    let why = h.app.session.joint_issues().errors.get(&id).cloned().expect("the solve leaves the joint out");
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    let text = harness_text(&h);
+    assert!(text.contains(&format!("Glue doesn't hold: {why}")), "{text:?}");
+    assert!(!text.iter().any(|t| t.starts_with("Glue is in error")), "{text:?}");
+}
+
 /// Point and frame origins have no face pick, but Edit Joint must still identify their
 /// components (#7749). Showing those components must not replace either stored origin.
 #[test]
@@ -6549,6 +6626,39 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         }
     }
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
+}
+
+/// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+#[test]
+fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
+    let cases = [
+        ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (name, x) in [("Sheet", 0), ("Next", 30)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            if name == "Sheet" {
+                h.app.run("sketch.circle.center", json!({"center": [10, 5], "diameter": 4})).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": name, "profiles": [0], "body_name": name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+        let before = saved(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(saved(&h.app), before, "{command}");
+    }
 }
 
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an

@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod annotation;
 pub mod arc_fit;
 pub mod bezier;
 pub mod blend_groups;
@@ -24,6 +25,7 @@ pub mod circle_points;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;
+pub mod dimension;
 pub mod drawing_break;
 pub mod eigen;
 pub mod ellipse_distance;
@@ -34,6 +36,7 @@ pub mod frame;
 pub mod hash;
 pub mod interval;
 pub mod lean_geom;
+pub mod loop_corner;
 pub mod loop_flatten;
 pub mod mass;
 pub mod mesh_qualification;
@@ -43,6 +46,7 @@ pub mod placed_copy;
 pub mod placement3;
 pub mod planar;
 pub mod plane_geom;
+pub mod plate_layout;
 pub mod plate_samples;
 pub mod profile;
 pub mod ray_frame;
@@ -55,11 +59,14 @@ pub mod simplify;
 pub mod sketch;
 pub mod surf;
 pub mod symmetry;
+pub mod torus_view;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 
+#[cfg(test)]
+mod plate_layout_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 
