@@ -1462,7 +1462,7 @@ impl Net {
     /// The sides (`BoxSide::ALL` order) whose boundary row lies on `plane` within
     /// `tolerance` ([`Net::rows_through`]); none for an offset ([`Net::offset`]), whose rows
     /// are not the net's control rows.
-    pub(super) fn rows_on(&self, plane: super::Tangent, tolerance: f64) -> Vec<usize> {
+    fn rows_on(&self, plane: super::Tangent, tolerance: f64) -> Vec<usize> {
         // an offset's rows are not the net's control rows
         if self.offset.is_some() {
             return Vec::new();
@@ -2672,90 +2672,51 @@ impl Net {
         (!points.is_empty()).then_some((degree, knots, points))
     }
 
-    /// The sides `[self's, other's]` (`BoxSide::ALL` order) whose boundary rows are one
-    /// curve within `tolerance`: the same degree and count, the same knots on the row's
-    /// parameter (either way round), the same weight ratios, and every control point
-    /// within `tolerance` of its mate's. A B-spline curve, and a rational one on positive
-    /// weights, stays within the hull of its control points, and two with the same basis
-    /// differ at a parameter by at most the largest distance of a pair of mates, so the
-    /// rows lie within `tolerance` of each other everywhere. Two tangent faces' new surfaces
-    /// meet along such a row: the wall of one drafted extrusion ends on the wall of the next
-    /// in the same ruling. `None` for an offset ([`Net::offset`]), whose rows are not the
-    /// net's control rows, and where no pair is so.
-    pub(super) fn shared_row(&self, other: &Self, tolerance: f64) -> Option<[usize; 2]> {
+    /// The sides (`BoxSide::ALL` order) of this net whose boundary row is one curve with a
+    /// boundary row of `other` within `tolerance`: the same degree and count, the same knots
+    /// on the row's parameter (either way round), the same weight ratios, and every control
+    /// point within `tolerance` of its mate's. A B-spline curve, and a rational one on
+    /// positive weights, stays within the hull of its control points, and two with the same
+    /// basis differ at a parameter by at most the largest distance of a pair of mates, so
+    /// the rows lie within `tolerance` of each other everywhere. Two tangent faces' new
+    /// surfaces meet along such a row: the wall of one drafted extrusion ends on the wall of
+    /// the next in the same ruling. Two walls closing an outline between them share two.
+    /// None for an offset ([`Net::offset`]), whose rows are not the net's control rows.
+    pub(super) fn shared_rows(&self, other: &Self, tolerance: f64) -> Vec<usize> {
         if self.offset.is_some()
             || other.offset.is_some()
             || !(tolerance.is_finite() && tolerance > 0.0)
         {
-            return None;
+            return Vec::new();
         }
-        for a in 0..4 {
-            let Some((da, ka, pa)) = self.row_polygon(a) else {
-                continue;
-            };
-            for b in 0..4 {
-                let Some((db, kb, pb)) = other.row_polygon(b) else {
-                    continue;
+        (0..4)
+            .filter(|&a| {
+                let Some((da, ka, pa)) = self.row_polygon(a) else {
+                    return false;
                 };
-                if da != db || ka.len() != kb.len() || pa.len() != pb.len() {
-                    continue;
-                }
-                if [false, true].into_iter().any(|reversed| {
-                    same_row(
-                        (ka, pa.as_slice()),
-                        (kb, pb.as_slice()),
-                        reversed,
-                        tolerance,
-                    )
-                }) {
-                    return Some([a, b]);
-                }
-            }
-        }
-        None
-    }
-
-    /// Where the boundary row of a side lying on the quadric `q` (to the net's tolerance,
-    /// [`crate::offset::construction::sheets::boundary_lies_on_quadric`]) crosses the plane
-    /// `(origin, normal)`: an upper bound on the distance from `p` of the crossing
-    /// ([`Net::row_meets`]). Where a net runs tangent to a quadric along a row of its own,
-    /// the row is where they meet, and the crossing is the corner. `None` for an offset, or
-    /// where no row lies on `q`.
-    ///
-    /// # Errors
-    ///
-    /// Those of the boundary certificate; a cancel.
-    pub(super) fn row_on_quadric_meets(
-        &self,
-        q: &Implicit,
-        origin: Vec3,
-        normal: Vec3,
-        p: Vec3,
-    ) -> Result<Option<f64>> {
-        if self.offset.is_some() {
-            return Ok(None);
-        }
-        let mut best: Option<f64> = None;
-        for (side, which) in BoxSide::ALL.into_iter().enumerate() {
-            if !crate::offset::construction::sheets::boundary_lies_on_quadric(
-                &self.nurb,
-                which,
-                0.0,
-                q,
-                self.tolerance,
-            )? {
-                continue;
-            }
-            if let Some(reach) = self.row_meets(side, origin, normal, p)? {
-                best = Some(best.map_or(reach, |b| b.min(reach)));
-            }
-        }
-        Ok(best)
+                (0..4).any(|b| {
+                    let Some((db, kb, pb)) = other.row_polygon(b) else {
+                        return false;
+                    };
+                    da == db
+                        && ka.len() == kb.len()
+                        && pa.len() == pb.len()
+                        && [false, true].into_iter().any(|reversed| {
+                            same_row(
+                                (ka, pa.as_slice()),
+                                (kb, pb.as_slice()),
+                                reversed,
+                                tolerance,
+                            )
+                        })
+                })
+            })
+            .collect()
     }
 }
 
 /// Whether the rows `(knots, homogeneous points)` are one curve within `tolerance`, the
-/// second taken `reversed` or not ([`Net::shared_row`]).
+/// second taken `reversed` or not ([`Net::shared_rows`]).
 fn same_row(
     (ka, pa): (&[f64], &[[f64; 4]]),
     (kb, pb): (&[f64], &[[f64; 4]]),
@@ -2818,9 +2779,8 @@ fn same_row(
 /// its middle as point enclosures, `h` the range of `t − t_m`). Certified upper and lower
 /// bounds on the distance from `p(t)` of the row's crossing of the section, proved in
 /// every section of the piece, or `None`. The row is where a net meets a face that stays
-/// tangent to it along the row (a plane or a quadric it lies on, or another net it shares
-/// the row with, [`Net::shared_row`]), where the two-parameter system of a transverse
-/// meeting is singular.
+/// tangent to it along the row (another net it shares the row with, [`Net::shared_rows`]),
+/// where the two-parameter system of a transverse meeting is singular.
 ///
 /// The crossing solves `g(s; t) = (R(s) − p(t)) · τ(t) = 0` along the row `R`; as in
 /// [`section_quadric_meets`] the root's first-order motion along the edge `s = −g′⁻¹ ∂g/∂t` is
@@ -2830,7 +2790,7 @@ fn same_row(
 /// # Errors
 ///
 /// A cancel.
-pub(super) fn section_row_meets(
+fn section_row_meets(
     net: &Net,
     side: usize,
     over: &Moving,
@@ -2942,13 +2902,44 @@ pub(super) fn section_row_meets(
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
+/// The nearer of two certified `(upper, lower)` meetings.
+fn nearer(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Where the nets `a` and `b` meet in the normal sections of a piece of an edge
 /// ([`section_quadric_meets`]'s set-up): certified upper and lower bounds on the distance
-/// from the edge point of a meeting proved in every section of the piece, or `None`.
+/// from the edge point of the nearest meeting proved in every section of the piece, or
+/// `None`.
 ///
-/// Where the two share a boundary row ([`Net::shared_row`]), the row is their meeting
-/// ([`section_row_meets`]): the new surfaces of two tangent faces touch along it, and the
-/// transverse system's Jacobian is singular there. Otherwise they cross, and the meeting
+/// Two meetings are looked for. Where the nets cross, [`section_nets_cross`]. Where they
+/// share a boundary row ([`Net::shared_rows`]), the row ([`section_row_meets`]): the new
+/// surfaces of two tangent faces touch along it, and the transverse system's Jacobian is
+/// singular there. Walls sharing a row at one join may cross at another, so the nearest
+/// proved is taken.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn section_nets_meet(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 2]>>,
+) -> Result<Option<(f64, f64)>> {
+    let mut best = section_nets_cross(a, b, over, mid, h, guess)?;
+    for side in a.shared_rows(b, a.tolerance.max(b.tolerance)) {
+        best = nearer(best, section_row_meets(a, side, over, mid, h)?);
+    }
+    Ok(best)
+}
+
+/// Where the nets `a` and `b` cross in the normal sections of a piece of an edge. The meeting
 /// solves `F(y; t) = (A(u_a, v_a) − B(u_b, v_b), τ · (A − p)) = 0` in the four parameters,
 /// proved for every section of the piece by Krawczyk's operator with the root's first-order
 /// motion along the edge taken out, as for a quadric: `ỹ` Newton's root at `t_m`, `C` the
@@ -2960,7 +2951,7 @@ pub(super) fn section_row_meets(
 ///
 /// A cancel.
 #[allow(clippy::too_many_lines)] // the moving root's set-up, its proof and its distance
-pub(super) fn section_nets_meet(
+fn section_nets_cross(
     a: &Net,
     b: &Net,
     over: &Moving,
@@ -2968,9 +2959,6 @@ pub(super) fn section_nets_meet(
     h: Ivl,
     guess: &Cell<Option<[f64; 2]>>,
 ) -> Result<Option<(f64, f64)>> {
-    if let Some([side, _]) = a.shared_row(b, a.tolerance.max(b.tolerance)) {
-        return section_row_meets(a, side, over, mid, h);
-    }
     let (mp, mt) = (middle(mid.p), middle(mid.t));
     let at = |y: [f64; 4]| -> Result<Linearised<4>> {
         let [ua, va, ub, vb] = y;

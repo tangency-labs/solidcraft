@@ -2857,43 +2857,6 @@ fn moving_of((p, t): (Dv, Dv)) -> net::Moving {
     }
 }
 
-/// The certified bound over a piece where a net meets a face tangent to it along one of its
-/// own boundary rows `sides` (a plane the row lies on): the row is where they meet, so its
-/// crossing of each normal section of the piece is the meeting ([`net::section_row_meets`]).
-/// The nearest of the rows proved is taken. Where the new surfaces of two drafted walls
-/// touch along the ruling they share, and the transverse system is singular, this is the
-/// bound.
-///
-/// # Errors
-///
-/// A cancel.
-fn net_row_piece(
-    over: (Dv, Dv),
-    mid: (Dv, Dv),
-    dt: Ivl,
-    net: &net::Net,
-    sides: &[usize],
-) -> Result<PieceBound> {
-    let (over, mid) = (moving_of(over), moving_of(mid));
-    let mut best: Option<(f64, f64)> = None;
-    for &side in sides {
-        if let Some((upper, lower)) = net::section_row_meets(net, side, &over, &mid, dt)? {
-            best = Some(match best {
-                Some((u, l)) if u <= upper => (u, l),
-                _ => (upper, lower),
-            });
-        }
-    }
-    Ok(match best {
-        Some((upper, lower)) => PieceBound::Value {
-            upper,
-            lower,
-            crosses: false,
-        },
-        None => PieceBound::Unknown,
-    })
-}
-
 /// The certified bound over a piece where two nets meet in the edge's normal sections: along
 /// the boundary row they share where they are tangent, or where they cross
 /// ([`net::section_nets_meet`]).
@@ -4724,25 +4687,7 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
-                        // a net tangent to the plane along a row of its own (a drafted wall
-                        // beside the plane of the next, which runs on from it): the row,
-                        // lying on the plane, is where they meet
-                        Err(err) if reach_uncertified(&err) => {
-                            let rows = n.rows_on(plane, tolerance);
-                            if rows.is_empty() {
-                                return Err(err);
-                            }
-                            let row_piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                                net_row_piece(over, mid, dt, n, &rows)
-                            };
-                            match pieces(&row_piece, bounds, pair, surfaces.as_deref()) {
-                                Ok(found) => found,
-                                Err(_) => return Err(err),
-                            }
-                        }
-                        found => found?,
-                    }
+                    pieces(&piece, bounds, pair, surfaces.as_deref())?
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5592,26 +5537,24 @@ fn corner(
                     };
                     Some(match rail {
                         Some(reach) => reach,
-                        None => {
-                            let meeting = net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?;
-                            // a net tangent to the quadric along a row of its own: the row
-                            // crosses the plane at the corner
-                            let meeting = match meeting {
-                                Some(reach) => Some(reach),
-                                None => n.row_on_quadric_meets(q, x.point, x.raw, p)?,
-                            };
-                            meeting.ok_or_else(refuse)?
-                        }
+                        None => net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
+                            .ok_or_else(refuse)?,
                     })
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
                     // two nets tangent along the row they share: the row crosses the plane
                     // at the corner
-                    let meeting = match (meeting, m.shared_row(n, at.tolerance)) {
-                        (Some(reach), _) => Some(reach),
-                        (None, Some([side, _])) => m.row_meets(side, x.point, x.raw, p)?,
-                        (None, None) => None,
+                    let meeting = if let Some(reach) = meeting {
+                        Some(reach)
+                    } else {
+                        let mut nearest: Option<f64> = None;
+                        for side in m.shared_rows(n, at.tolerance) {
+                            if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
+                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+                            }
+                        }
+                        nearest
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }

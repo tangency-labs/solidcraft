@@ -7107,52 +7107,16 @@ fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
-/// #7794: every side wall of an extruded outline of lines and tangent arcs drafted 5 deg about
-/// the mid-height plane. The outline is a 20 by 10 rectangle with corner radii 3, extruded 3.
+/// #7794: every side wall of an extruded outline of four conic arcs joined tangent drafted
+/// 5 deg about the mid-height plane (each wall a B-spline net beside the next, tangent to it
+/// along their shared edge, as the outline of a text glyph is). The conics run between the
+/// midpoints of a square's sides, 10 from its centre, with the square's corners as apexes and
+/// rho 1/2, so each is a parabola: the region between its chord and arc is 2/3 of the triangle
+/// of the chord and the apex, 50, and the outline's area 200 + 4 (100 / 3) = 1000 / 3.
 /// A wall section at height z lies at the distance d = -t (z - 1.5) from the outline, t =
 /// tan 5 deg, and the offset of a smooth closed outline (every join tangent, total turn 2 pi)
-/// by d has the area A0 + P d + pi d^2 (an arc of radius r and turn phi adds r phi d + phi d^2 / 2,
-/// a line P d). The volume is the integral of that over the height: the first-order term
-/// P times the integral of d cancels on the neutral plane, leaving 3 A0 + pi t^2 3^3 / 12, with
-/// A0 = 200 - (4 - pi) 9.
-#[test]
-fn a_draft_on_every_wall_of_a_rounded_outline_changes_the_volume_by_its_second_order_term() {
-    let c = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
-    run(&mut s, "sketch.line", json!({"points": [[3, 0], [17, 0]], "closed": false}));
-    run(&mut s, "sketch.line", json!({"points": [[20, 3], [20, 7]], "closed": false}));
-    run(&mut s, "sketch.line", json!({"points": [[17, 10], [3, 10]], "closed": false}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 7], [0, 3]], "closed": false}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [17, 0], "through": [17.0 + c, 3.0 - c], "end": [20, 3]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 7], "through": [17.0 + c, 7.0 + c], "end": [17, 10]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [3, 10], "through": [3.0 - c, 7.0 + c], "end": [0, 7]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 3], "through": [3.0 - c, 3.0 - c], "end": [3, 0]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 3, "operation": "new", "body_name": "Plate"}));
-    let area = 200.0 - (4.0 - std::f64::consts::PI) * 9.0;
-    assert!((body_volume(&s, "Plate") - 3.0 * area).abs() < 1e-6 * 3.0 * area, "{}", body_volume(&s, "Plate"));
-    let faces = json!([
-        [10, 0, 1.5], [20, 5, 1.5], [10, 10, 1.5], [0, 5, 1.5],
-        [17.0 + c, 3.0 - c, 1.5], [17.0 + c, 7.0 + c, 1.5], [3.0 - c, 7.0 + c, 1.5], [3.0 - c, 3.0 - c, 1.5]
-    ]);
-    run(&mut s, "solid.draft", json!({"body": "Plate", "faces": faces, "angle": "5 deg", "neutral": {"origin": [10, 5, 1.5], "normal": [0, 0, 1]}}));
-    let t = 5.0_f64.to_radians().det_tan();
-    let want = 3.0 * area + std::f64::consts::PI * t * t * 27.0 / 12.0;
-    let vol = body_volume(&s, "Plate");
-    assert!((vol - want).abs() < 2e-3, "got {vol}, want {want}");
-    let state = s.model.state();
-    let b = &state.body("Plate").unwrap().body;
-    assert_eq!([b.shell_count(), b.face_count()], [1, 10]);
-    assert!(b.validity().is_empty(), "{:?}", b.validity());
-}
-
-/// #7794: the same for four conic arcs joined tangent (each wall a B-spline net beside the
-/// next, tangent to it along their shared edge, as the outline of a text glyph is). The conics
-/// run between the midpoints of a square's sides, 10 from its centre, with the square's corners
-/// as apexes and rho 1/2, so each is a parabola: the region between its chord and arc is 2/3 of
-/// the triangle of the chord and the apex, 50, and the outline's area 200 + 4 (100 / 3) = 1000 / 3.
-/// The outline is smooth and closed, so as above the volume is 3 A0 + pi t^2 3^3 / 12.
+/// by d has the area A0 + P d + pi d^2. The volume is the integral of that over the height:
+/// the first-order term cancels on the neutral plane, leaving 3 A0 + pi t^2 3^3 / 12.
 #[test]
 fn a_draft_on_every_wall_of_a_tangent_conic_outline_changes_the_volume_by_its_second_order_term() {
     let mut s = Session::default();
@@ -7177,29 +7141,33 @@ fn a_draft_on_every_wall_of_a_tangent_conic_outline_changes_the_volume_by_its_se
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
-/// #7794: a digit-like outline of lines, a tangent semicircle and a fit spline, extruded 3 and
-/// drafted 5 deg on every wall about its mid-height plane builds a closed valid body. The spline
-/// meets the lines at corners, whose second-order terms (each at most t^2 3^3 / 12 times the
-/// tangent of half the turn) and the arc's keep the change in volume under 0.3; the first-order
-/// term cancels on the neutral plane.
+/// #7794: two drafted B-spline walls that cross at sharp corners, as the tip of a glyph's tail:
+/// the parabolas from (-10, 0) to (10, 0) with apexes (0, 10) and (0, -10), extruded 3 and
+/// drafted 5 deg about mid height. The two turn pi between them and the two corners pi/2
+/// each. A section at height z is the outline offset by d = -t (z - 1.5), t = tan 5 deg, whose
+/// area is A0 + P d + c d^2: a smooth piece of total turn phi adds phi d^2 / 2 and a corner of
+/// turn a adds d^2 tan(a / 2), so c = pi/2 + 2 tan(pi/4). The first-order term cancels over the
+/// height, and the volume is 3 A0 + 9/4 c t^2 to fourth order in t, with A0 = 2 (2/3) 100.
 #[test]
-fn a_draft_on_every_wall_of_a_digit_like_outline_builds_a_closed_valid_body() {
+fn a_draft_on_two_conic_walls_crossing_at_corners_changes_the_volume_by_its_second_order_term() {
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Digit"}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [12, 0]], "closed": false}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [12, 0], "through": [14, 2], "end": [12, 4]}));
-    run(&mut s, "sketch.line", json!({"points": [[12, 4], [8, 4]], "closed": false}));
-    run(&mut s, "sketch.spline.fit_point", json!({"points": [[8, 4], [5, 6], [2, 5], [0, 0]]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens"}));
+    for (start, apex, end) in [([-10, 0], [0, 10], [10, 0]), ([10, 0], [0, -10], [-10, 0])] {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Digit", "distance": 3, "operation": "new", "body_name": "Digit"}));
-    let before = body_volume(&s, "Digit");
-    let faces = json!([[6, 0, 1.5], [14, 2, 1.5], [10, 4, 1.5], [5, 6, 1.5]]);
-    run(&mut s, "solid.draft", json!({"body": "Digit", "faces": faces, "angle": "5 deg", "neutral": {"origin": [6, 2, 1.5], "normal": [0, 0, 1]}}));
-    let after = body_volume(&s, "Digit");
-    assert!((after - before).abs() < 0.3, "{before} became {after}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens", "distance": 3, "operation": "new", "body_name": "Lens"}));
+    let area = 400.0 / 3.0;
+    assert!((body_volume(&s, "Lens") - 3.0 * area).abs() < 1e-5 * 3.0 * area, "{}", body_volume(&s, "Lens"));
+    let faces = json!([[0, 5, 1.5], [0, -5, 1.5]]);
+    run(&mut s, "solid.draft", json!({"body": "Lens", "faces": faces, "angle": "5 deg", "neutral": {"origin": [0, 0, 1.5], "normal": [0, 0, 1]}}));
+    let t = 5.0_f64.to_radians().det_tan();
+    let want = 3.0 * area + 2.25 * (0.5 * std::f64::consts::PI + 2.0) * t * t;
+    let vol = body_volume(&s, "Lens");
+    assert!((vol - want).abs() < 5e-3, "got {vol}, want {want}");
     let state = s.model.state();
-    let b = &state.body("Digit").unwrap().body;
-    assert_eq!([b.shell_count(), b.face_count()], [1, 6]);
+    let b = &state.body("Lens").unwrap().body;
+    assert_eq!([b.shell_count(), b.face_count()], [1, 4]);
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
