@@ -48,6 +48,15 @@ impl Options {
     }
 }
 
+/// A download from its start to its end.
+struct Download {
+    /// Where it is saved: WKWebView (macOS) reports the end without the path.
+    path: PathBuf,
+    /// The page it was clicked on, and that page's title, for naming the part.
+    page: Option<String>,
+    title: Option<String>,
+}
+
 /// What the page is, for naming what it downloads, and what the window has to do next.
 #[derive(Default)]
 struct State {
@@ -57,7 +66,7 @@ struct State {
     previous: Option<String>,
     title: Option<String>,
     /// A download's file name and page, by its address, from its start to its end.
-    downloads: HashMap<String, (String, Option<String>, Option<String>)>,
+    downloads: HashMap<String, Download>,
     /// A mcmaster.com page that asked for a new window: shown in this one instead.
     load_here: Option<String>,
 }
@@ -137,13 +146,15 @@ fn builder<'a>(context: &'a mut WebContext, options: &Options, state: Rc<RefCell
             let mut s = started.borrow_mut();
             let page = if s.page.as_deref() == Some(url.as_str()) { s.previous.clone() } else { s.page.clone() };
             let title = s.title.clone();
-            s.downloads.insert(url, (name, page, title));
+            s.downloads.insert(url, Download { path: path.clone(), page, title });
             true
         })
         .with_download_completed_handler(move |url, path, ok| {
             let known = finished.borrow_mut().downloads.remove(&url);
-            let Some(path) = path.filter(|_| ok) else {
-                let file = known.map(|k| k.0).unwrap_or(url);
+            // WebView2 and WebKitGTK say where the file went; WKWebView does not, so it is where
+            // the start of the download put it.
+            let Some(path) = path.or_else(|| known.as_ref().map(|k| k.path.clone())).filter(|_| ok) else {
+                let file = known.and_then(|k| k.path.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(url);
                 emit(&Event::Failed { file });
                 return;
             };
@@ -153,7 +164,7 @@ fn builder<'a>(context: &'a mut WebContext, options: &Options, state: Rc<RefCell
                 emit(&Event::Downloaded { path: path.to_string_lossy().into_owned() });
                 return;
             }
-            let (page, title) = known.map(|(_, page, title)| (page, title)).unwrap_or_default();
+            let (page, title) = known.map(|k| (k.page, k.title)).unwrap_or_default();
             let urls: Vec<&str> = page.as_deref().into_iter().chain([url.as_str()]).collect();
             let info = partinfo::resolve(&file, &urls, title.as_deref());
             emit(&Event::Saved {
