@@ -401,6 +401,9 @@ pub struct CentreState {
     pub object: u64,
     pub kind: ObjectKind,
     pub ends: Vec<CentreEnd>,
+    /// A pitch circle's radial lines, each one's unit way out from the circle's centre, in its
+    /// holes' order: what names the hole of a radial piece once gaps are cut. Empty for the others.
+    pub rays: Vec<Vec2>,
 }
 
 /// One revision tag on a sheet: whether it is in the scene, with why not, or why its text is left out.
@@ -836,7 +839,10 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     });
     // A pitch circle's other strokes are its radial lines, one hole's after another's.
     let rays = match object {
-        CentreObject::Circle(_) => circle_centre.map(|centre| radial_rays(&group.items, centre, round)).unwrap_or_default(),
+        CentreObject::Circle(circle) => {
+            let ways = answer.centres.iter().find(|state| state.object == circle).map_or(&[][..], |state| state.rays.as_slice());
+            circle_centre.map(|centre| radial_rays(&group.items, centre, round, ways)).unwrap_or_default()
+        }
         _ => Vec::new(),
     };
     let ray = rays.get(at).copied().flatten();
@@ -946,11 +952,10 @@ fn automatic_centre_at(s: &mut Session, view: u64, point_mm: Vec2, band_mm: f64)
 }
 
 /// For each of a pitch circle's items, the number of the hole whose radial line it draws, or none
-/// for its round strokes: the circle draws one radial line per hole in its holes' order, each
-/// perhaps broken into pieces where a dimension crosses it, all on the ray from `centre` through
-/// the hole. A new ray is the next hole.
-fn radial_rays(items: &[Item], centre: Vec2, round: impl Fn(&Item) -> bool) -> Vec<Option<usize>> {
-    let mut last: Option<(Vec2, usize)> = None;
+/// for its round strokes. Each radial piece lies on the ray from `centre` through its hole, whose
+/// way `ways` holds in the holes' order as drawn before gaps were cut, so a piece keeps its hole
+/// even when a gap takes all of another hole's line.
+fn radial_rays(items: &[Item], centre: Vec2, round: impl Fn(&Item) -> bool, ways: &[Vec2]) -> Vec<Option<usize>> {
     items
         .iter()
         .map(|item| {
@@ -959,13 +964,7 @@ fn radial_rays(items: &[Item], centre: Vec2, round: impl Fn(&Item) -> bool) -> V
                 return None;
             }
             let way = path.first().and_then(|seg| circle_points::way_to(centre, seg.point_at(0.5)))?;
-            let hole = match last {
-                Some((before, hole)) if circle_points::same_ray(before, way, RAY_SINE) => hole,
-                Some((_, hole)) => hole + 1,
-                None => 0,
-            };
-            last = Some((way, hole));
-            Some(hole)
+            ways.iter().position(|ray| circle_points::same_ray(*ray, way, RAY_SINE))
         })
         .collect()
 }
@@ -3109,7 +3108,7 @@ struct Assembly {
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
-    /// Each manual centre mark and centre line that joined, with its ends.
+    /// Each manual centre mark, centre line and pitch circle that joined, with its ends or rays.
     centres: Vec<CentreState>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
     /// For each centre annotation a dimension measures, by id, the places of that dimension's lines

@@ -544,12 +544,30 @@ fn group_ends(
 }
 
 /// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
-/// before gaps are cut, in its record's order: for the grips that drag them on the sheet. None for an
-/// automatic mark, a pitch circle or a GD&T frame, and for one not drawn whole (a detail window cut).
+/// before gaps are cut, in its record's order: for the grips that drag them on the sheet. For a
+/// pitch circle, the ways of its radial lines instead, in its holes' order. None for an automatic
+/// mark or a GD&T frame, and for one not drawn whole (a detail window cut).
 pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
     use solidcraft_kernel::api::record::Seg2;
     if mark.object == mark.view {
         return None;
+    }
+    // A pitch circle: its two round halves first, then one radial line per hole ([`circle_group`]).
+    let arc_centre = |item: &Item| match item {
+        Item::Stroke { path, .. } => match path.as_slice() {
+            [Seg2::Arc { center, .. }] => Some(*center),
+            _ => None,
+        },
+        _ => None,
+    };
+    let items = &mark.group.as_ref()?.items;
+    if let Some(centre) = items.first().and_then(arc_centre) {
+        let way = |item: &Item| match item {
+            Item::Stroke { path, .. } => path.first().and_then(|seg| cad_geom::circle_points::way_to(centre, seg.point_at(0.5))),
+            _ => None,
+        };
+        let rays = items.iter().filter(|item| arc_centre(item).is_none()).map(way).collect::<Option<_>>()?;
+        return Some(CentreState { object: mark.object, kind: mark.kind, ends: Vec::new(), rays });
     }
     let lines: Vec<(Vec2, Vec2)> = mark
         .group
@@ -583,7 +601,7 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
         }
         _ => return None,
     };
-    Some(CentreState { object: mark.object, kind: mark.kind, ends })
+    Some(CentreState { object: mark.object, kind: mark.kind, ends, rays: Vec::new() })
 }
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
