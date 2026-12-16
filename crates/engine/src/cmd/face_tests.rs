@@ -1214,8 +1214,12 @@ fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
 /// A cone r 25 to 10 over 50 with two Ø2.4 x 2.4 bosses at (8, ±y); the top moved up 1.2 is
 /// the frustum to 51.2 (r 9.64 there) plus the two bosses now 1.2 tall:
 /// pi 51.2 / 3 (25² + 25 x 9.64 + 9.64²) + 2 x 1.2 x pi 1.2², whether the bosses stand a little
-/// over the modelling tolerance apart, at it, closer, touch, or overlap by it (the overlap is
-/// under 1e-7 mm³).
+/// over the modelling tolerance apart, at it, closer, touch, or overlap by it (the overlap's
+/// lens, 5.5e-8 mm³, is under the 1e-9 relative allowance).
+/// #29695's own rows on a cylinder: r 20 and 60 high with two Ø4.8 x 4.8 bosses at (8, ±y), 0.00001
+/// apart or overlapping by 0.00001, the top moved up 2.4 (the bosses now 2.4 tall): pi 400 x 62.4
+/// + 2 pi 2.4² x 2.4 = 78501.01138728768 mm³, less the overlap's lens (2.4 x 6.53e-8 = 1.57e-7
+/// mm³) where they overlap.
 #[test]
 fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
     let r = 1.2_f64;
@@ -1241,6 +1245,26 @@ fn offset_face_moves_a_cone_top_with_two_bosses_a_tolerance_apart() {
         assert_eq!(state.bodies.len(), 1, "{y}");
         let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
         assert!((v - want).abs() < want * 1e-9, "{y}: {v} vs {want}");
+    }
+    let lens = |r: f64, d: f64| 2.0 * r * r * (d / (2.0 * r)).det_acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt();
+    for (y, overlap) in [(2.400005, false), (2.399995, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+        for side in [-y, y] {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 2.4, "height": 4.8, "base": [8, side, 60], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+            );
+        }
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 60]], "distance": 2.4}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "cylinder {y}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "cylinder {y}");
+        let want = PI * 400.0 * 62.4 + 2.0 * PI * 2.4 * 2.4 * 2.4 - if overlap { 2.4 * lens(2.4, 2.0 * y) } else { 0.0 };
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "cylinder {y}: {v} vs {want}");
     }
 }
 

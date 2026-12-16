@@ -8408,6 +8408,49 @@ mod tests {
         assert!(!apart(&skewed));
     }
 
+    /// Two cylinders of radius 2 on Z about (∓1, 0, 0), the second's axis a rounding off Z
+    /// (radical plane x = 0, skewed: [`quadric::Radical::is_skewed`]), and a plane x + z = z0
+    /// at 45° to it: they meet on x = 0, z = z0, y = ±√3, the corner's own point. Near the
+    /// cylinders' origins (z0 = 0) the allowance is of the size of the rounding and the meeting
+    /// is kept. 1e7 along the axes the same corner's allowance spreads the plane by about 0.01,
+    /// past the reach (twice the bare bound and the tolerance), and the meeting is declined, as
+    /// [`corner_with_cylinders`] keeps a bound only within it. An allowance of zero would keep
+    /// both.
+    #[test]
+    fn a_skewed_radical_plane_is_kept_near_and_declined_where_its_allowance_passes_the_reach() {
+        let cylinder = |x: f64, axis: Vec3| Implicit::Cone {
+            origin: Vec3::new(x, 0.0, 0.0),
+            axis,
+            radius: 2.0,
+            tan_angle: 0.0,
+        };
+        let left = cylinder(-1.0, Vec3::Z);
+        let right = cylinder(1.0, Vec3::new(0.0, 4.4e-16, 1.0));
+        let radical = quadric::Radical::of(&left, &right).unwrap();
+        assert!(radical.is_skewed());
+        let tolerance = 1e-6;
+        let corner = |z0: f64| {
+            let raw = Vec3::new(1.0, 0.0, 1.0);
+            let plane = Tangent {
+                point: Vec3::new(0.0, 0.0, z0),
+                normal: raw.unitize().unwrap(),
+                raw,
+            };
+            let p = Vec3::new(0.0, sqrt(3.0), z0);
+            let half = radical.allowance(Dv::constant(p), tolerance).unwrap();
+            (corner_with_cylinders(p, plane, &radical, &left, tolerance), half)
+        };
+        let (near, half) = corner(0.0);
+        assert!(half < 1e-12, "near: allowance {half}");
+        match near {
+            CornerMeeting::Within(r) => assert!(r < tolerance, "near: {r}"),
+            other => panic!("near: {other:?}"),
+        }
+        let (far, half) = corner(1e7);
+        assert!(half > 1e-3, "far: allowance {half}");
+        assert_eq!(far, CornerMeeting::Uncertified, "far");
+    }
+
     /// A round tangent to a bore, both moved out along their normals (a shell's outside
     /// wall, #17158), stays tangent to it along a line, where the three-equation
     /// certificate proves nothing (the two gradients are parallel). Their radical plane
@@ -8486,7 +8529,7 @@ mod tests {
             let tilted = cylinder(15.5, Vec3::new(tilt, 0.0, 1.0), 3.5);
             assert!(quadric::Radical::of(&bore, &tilted).is_none(), "{tilt}");
         }
-        // (solidcraft#29695, #29697) the round's axis a rounding off the bore's, as an
+        // (solidcraft#29695) the round's axis a rounding off the bore's, as an
         // offset's stored axis is (an ulp along, or a few in the 16th digit across): one
         // direction, the plane built on the bore's with the difference allowed for, and the
         // same meetings as on one axis exactly, within the rounding of a double root
