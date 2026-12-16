@@ -6965,7 +6965,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
                 if wire_nodes
-                    || (Some(sid) == app.session.active_sketch && active_tool.is_some_and(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
+                    || (Some(sid) == app.session.active_sketch && active_tool.is_none_or(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
                     || (move_points && wire.fit.len() == 1)
                 {
                     for (index, at) in wire.fit.iter().enumerate() {
