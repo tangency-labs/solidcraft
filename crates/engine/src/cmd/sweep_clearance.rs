@@ -390,6 +390,18 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    // For a slide, verify joints do not hold the occurrence in place before computing boxes or
+    // measuring position 0 (#32749). Keep the posed copy so that position is not posed again.
+    let mut slide_kept: Option<(usize, Session)> = None;
+    if matches!(motion, Motion::Slide { .. })
+        && let Some((idx, &x)) = positions.iter().enumerate().find(|(_, x)| **x != 0.0)
+    {
+        if cancelled() {
+            return Err(bad(CMD, "cancelled"));
+        }
+        slide_kept = Some((idx, pose(s, &motion, x, &cache)?));
+    }
+
     // Each body's box over the whole travel: bodies whose boxes stay apart are never tested.
     let relevant: HashSet<&str> = moving.iter().chain(&candidates).map(String::as_str).collect();
     let mut swept: HashMap<String, Aabb3> = HashMap::new();
@@ -468,7 +480,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let mut measurements = 0usize;
     // One copy per position, from the first: the kept copy of position `i` is taken at step `i`.
     let mut kept = kept.into_iter();
-    for &x in &positions {
+    for (step, &x) in positions.iter().enumerate() {
         if cancelled() {
             return Err(bad(CMD, "cancelled"));
         }
@@ -478,7 +490,10 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut t = match kept.next() {
             Some(t) => t,
-            None => pose(s, &motion, x, &cache)?,
+            None => match slide_kept.take_if(|(i, _)| *i == step) {
+                Some((_, t)) => t,
+                None => pose(s, &motion, x, &cache)?,
+            },
         };
         let seen = measure(&mut t, &live)?;
         measurements += live.len();
@@ -492,6 +507,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The copies of positions not measured (every pair stopped early) are let go before refining.
     drop(kept);
+    drop(slide_kept);
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.
