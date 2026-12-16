@@ -15058,3 +15058,50 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// #33520: a union with a body that has two solid regions (a 20 x 20 x 20 box with a 5 x 5 x 5
+/// box merged inside it via `boolean_merge`, volume 8000, solid_count 2) and a cylinder of
+/// radius 5 from z = -1 to z = 21 at (14, 14) must keep all material: the box plus the two
+/// 1 mm cylinder ends protruding past z = 0 and z = 20, total volume 20^3 + 2 * 25 * pi =
+/// 8157.07963268 mm^3, with the interior of the inner region ([7.5, 7.5, 7.5]) classified Inside.
+#[test]
+fn issue_33520_union_with_multi_region_body_keeps_all_material() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+
+    all_fixes();
+    let make_regions = || {
+        common::built(|k| {
+            let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+            let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+            boolean_merge(k, outer, inner)
+        })
+    };
+    let want = 8000.0 + 2.0 * 25.0 * PI;
+
+    for (label, first_is_regions) in [("regions_first", true), ("regions_second", false)] {
+        let regions = make_regions();
+        assert!(near(volume(&regions), 8000.0), "{label}: regions volume");
+        assert_eq!(regions.solid_count().unwrap(), 2, "{label}: solid_count");
+        let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+        let r = if first_is_regions {
+            boolean(regions, tool, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            boolean(tool, regions, BooleanOp::Union).unwrap().unwrap()
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid: {}", report.text);
+        let got = volume(&r);
+        assert!(
+            near(got, want),
+            "{label}: volume {got:.6} != expected {want:.6} (lost {:.3} mm^3)",
+            want - got
+        );
+        assert_eq!(
+            r.classify_point([7.5, 7.5, 7.5]).unwrap(),
+            PointClass::Inside,
+            "{label}: inner region center should be Inside"
+        );
+    }
+}
