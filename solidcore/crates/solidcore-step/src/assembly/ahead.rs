@@ -170,29 +170,19 @@ impl Assembly<'_> {
         self.loops_joined += d;
     }
 
-    /// Every face's pcurves made ahead, together, on the caller's
-    /// [`Beside`](crate::topology::Beside) ([`Ahead`]). Nothing where there is no `beside`.
-    ///
-    /// A face is made once every earlier face it shares an edge with is, on a copy of the record
-    /// that has taken what every face made by then wrote: its edges are then as the faces before
-    /// it in order leave them.
-    pub(super) fn faces_ahead(&mut self) {
-        let Some(beside) = self.beside else { return };
+    /// How many earlier faces each face waits on, and the later faces that wait on each. A face
+    /// waits on the last earlier face at each of its edges, which waited on the one before it
+    /// there: so on every earlier face it shares an edge with, in lists that grow with the edges'
+    /// uses (every earlier face listed would grow with the square of the faces at one edge).
+    fn waits(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
         let n = self.faces.len();
-        // Each face's earlier faces that share an edge with it, and the later ones that wait on it.
-        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut last: HashMap<u32, usize> = HashMap::new();
         let (mut waits, mut after) = (vec![0usize; n], vec![Vec::new(); n]);
         for (fi, face) in self.faces.iter().enumerate() {
             let mut before: Vec<usize> = Vec::new();
             for l in &face.loops {
                 let Bound::Edges(es) = l else { continue };
-                for &(e, _) in es {
-                    let u = users.entry(e).or_default();
-                    before.extend(u.iter().copied().filter(|&h| h != fi));
-                    if u.last() != Some(&fi) {
-                        u.push(fi);
-                    }
-                }
+                before.extend(es.iter().filter_map(|&(e, _)| last.insert(e, fi)).filter(|&h| h != fi));
             }
             before.sort_unstable();
             before.dedup();
@@ -205,6 +195,19 @@ impl Assembly<'_> {
                 }
             }
         }
+        (waits, after)
+    }
+
+    /// Every face's pcurves made ahead, together, on the caller's
+    /// [`Beside`](crate::topology::Beside) ([`Ahead`]). Nothing where there is no `beside`.
+    ///
+    /// A face is made once every earlier face it shares an edge with is ([`Self::waits`]), on a
+    /// copy of the record that has taken what every face made by then wrote: its edges are then as
+    /// the faces before it in order leave them.
+    pub(super) fn faces_ahead(&mut self) {
+        let Some(beside) = self.beside else { return };
+        let n = self.faces.len();
+        let (waits, after) = self.waits();
         let ready: std::collections::BTreeSet<usize> = (0..n).filter(|&fi| waits.get(fi) == Some(&0)).collect();
         let board = Mutex::new(Board { waits, ready, wrote: Vec::new(), done: (0..n).map(|_| None).collect(), finished: 0 });
         let moved = std::sync::Condvar::new();

@@ -134,6 +134,27 @@ fn a_face_whose_numbers_moved_after_it_was_made_ahead_is_made_again_in_order() {
     assert_eq!(numbers(&ahead), numbers(&alone));
 }
 
+/// Many faces at the same edges wait on each other in a chain, each on the one before it alone,
+/// and are still the faces made face by face.
+#[test]
+fn faces_at_one_edge_wait_in_a_chain() {
+    let (mut ahead, _) = box_parts(Some(&Threads as &dyn Beside)).unwrap();
+    let again = ahead.faces[0].clone();
+    ahead.faces.extend(std::iter::repeat_n(again, 200));
+    let n = ahead.faces.len();
+    let (waits, after) = ahead.waits();
+    assert_eq!(waits[6], 4, "the first copy waits on the box's four faces beside face 0");
+    for fi in 7..n {
+        assert_eq!((waits[fi], &after[fi - 1]), (1, &vec![fi]), "face {fi}");
+    }
+    let mut alone = ahead.clone();
+    ahead.faces_ahead();
+    assert_eq!(ahead.ahead.done.len(), n);
+    for fi in 0..n {
+        assert_eq!(format!("{:?}", ahead.face_in_order(fi)), format!("{:?}", alone.face_pcurves(fi)), "face {fi}");
+    }
+}
+
 /// Where nothing runs the faces ahead, nothing is made ahead.
 #[test]
 fn without_a_beside_no_face_is_made_ahead() {
