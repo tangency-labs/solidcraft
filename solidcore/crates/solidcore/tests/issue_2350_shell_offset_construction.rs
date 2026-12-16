@@ -5601,7 +5601,7 @@ fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
 /// twist is not, near the origin or far from it. Flatness is judged in the net's own frame and
 /// the wall records the bound it proved (the distance plus its rounding, `64 ε` times the net's
 /// extent), so a net so long that the rounding alone passes `tol` gets no plane: a wall 1e9
-/// long warped by 1e-5 out of its plane (10 `tol`) stays ruled (CodeRabbit on #32958; the
+/// long warped by 1e-5 out of its plane (10 `tol`) stays ruled (review of #32958; the
 /// exact branch accepted it to `64 ε` times the length, 1.4e-5, and the wall recorded 0).
 #[test]
 fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {

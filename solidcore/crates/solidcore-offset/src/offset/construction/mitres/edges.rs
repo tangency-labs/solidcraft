@@ -1880,7 +1880,7 @@ fn reanchor_closed_curve(
 /// Two distinct points (further apart) get the arc between them however near they are, even
 /// on a closed curve whose seam joins within `10 tol`: a lamina corner's free segment between
 /// two crossings 2 to 10 `tol` apart on a closed mitre is that short arc, not the loop
-/// (CodeRabbit on tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
+/// (tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
 /// are within `tol` of each other in model units, as for a line; the parameter bound alone
 /// would scale with the parametrisation (on a closed circle's NURB 10 in radius it refused a
 /// span 3 `tol` long at `tol` 1e-5).
