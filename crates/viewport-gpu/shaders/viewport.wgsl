@@ -668,6 +668,8 @@ const STRIP_PASS_HALF_WIDTH: f32 = 8.0;
 const STRIP_WIDE_GROWTH: f32 = 0.75;
 /// How strongly a texture's lines are drawn at most.
 const STRIP_INK: f32 = 0.62;
+/// How many times as deep as it is a texture's relief is shaded.
+const STRIP_BUMP: f32 = 3.0;
 
 /// Rough grain at `p`, in cells of its middle size: that, one half as large and one twice.
 fn strip_grain(p: vec2<f32>) -> f32 {
@@ -880,7 +882,7 @@ fn textured(i: TOut, front: bool) -> TOut {
     let e = max(0.35 * px, 0.004 * look.half_width);
     let here = strip_relief(look, p, px);
     let slope = vec2<f32>(strip_relief(look, p + vec2<f32>(e, 0.0), px).x, strip_relief(look, p + vec2<f32>(0.0, e), px).x) - here.x;
-    var tilt = (along * slope.x + across * slope.y) / e;
+    var tilt = STRIP_BUMP * (along * slope.x + across * slope.y) / e;
     tilt = tilt / max(length(tilt), 1.0);
     o.n = normalize(n - tilt);
     // dark lines, light ones on a colour too dark to show them
