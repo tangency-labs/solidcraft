@@ -4872,10 +4872,10 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
     sync_feature_edit(app);
 }
 
-/// Whether the dialog is an extrude opened by Press Pull (the Q shortcut), which says
-/// PRESS PULL, not EXTRUDE (#11705).
+/// Whether the dialog is an extrude or a flat face's offset opened by Press Pull (the Q shortcut),
+/// which says PRESS PULL, not EXTRUDE or OFFSET FACE (#11705, #20226).
 fn press_pull_extrude(d: &Dialog) -> bool {
-    d.press_pull && matches!(d.kind, Kind::Extrude { .. })
+    d.press_pull && matches!(d.kind, Kind::Extrude { .. } | Kind::OffsetFaces { .. })
 }
 
 /// The dialog's title: an extrude opened by Press Pull (the Q shortcut) says PRESS PULL, not
@@ -7350,6 +7350,7 @@ pub(crate) fn takes_full_height(kind: &Kind) -> bool {
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::press_pull::sync(app);
     // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =

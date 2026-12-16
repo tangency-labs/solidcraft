@@ -66,6 +66,7 @@ fn box_with_top_extrude(face: bool) -> Harness {
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
     if face {
+        h.app.preferences.press_pull_extrudes_faces = true;
         h.step(&json!({"start":"solid.press_pull"})).unwrap();
         h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
     } else {
@@ -218,24 +219,32 @@ fn press_pull_drags_a_hole_wall() {
     assert!((v - (24000.0 - std::f64::consts::PI * 9.0 * 20.0)).abs() / v < 5e-4, "{v}");
 }
 
-/// Pressing on a top face and pulling it up extrudes it by the distance dragged, without any
-/// tool being started; letting go leaves the window open until OK.
+/// Pressing on a top face and pulling it up extrudes or moves it, as Press Pull's Flat face row
+/// says, by the distance dragged, without any tool being started; letting go leaves the window open
+/// until OK.
 #[test]
 fn pulling_a_face_up_extrudes_it() {
-    let mut h = Harness::new();
-    h.app.preferences.direct_interaction = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(4);
-    assert!(h.app.dialog.is_some(), "the window stays open after the release");
-    assert_eq!(state(&h), (0, JOIN, true), "pulled out: Join");
-    h.step(&json!({"key":"Enter"})).unwrap();
-    assert!(h.app.dialog.is_none(), "OK applied the extrude");
-    let (lo, hi) = bounds_z(&h);
-    assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+    for extrudes in [true, false] {
+        let mut h = Harness::new();
+        h.app.preferences.direct_interaction = true;
+        h.app.preferences.press_pull_extrudes_faces = extrudes;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_some(), "the window stays open after the release");
+        if extrudes {
+            assert_eq!(state(&h), (0, JOIN, true), "pulled out: Join");
+        } else {
+            assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::OffsetFaces { .. }), "the face moves");
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK applied the extrude");
+        let (lo, hi) = bounds_z(&h);
+        assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+    }
 }
 
 /// A pull that goes on over a floating panel (the Bill of Materials) keeps following the pointer
@@ -306,8 +315,8 @@ fn a_move_that_arrives_with_the_release_still_moves_the_pull() {
         }
         h.frames(3);
         match h.app.dialog.as_ref().map(|d| &d.kind) {
-            Some(Kind::Extrude { distance, .. }) => distance.clone(),
-            other => panic!("one frame {one_frame}: no extrude window ({})", other.is_some()),
+            Some(Kind::OffsetFaces { distance }) => distance.clone(),
+            other => panic!("one frame {one_frame}: no Press Pull window ({})", other.is_some()),
         }
     };
     assert_eq!(pull(false), "7.00 mm", "the release alone");
@@ -375,6 +384,7 @@ fn a_sideways_box_drag_released_with_an_upward_move_does_not_extrude() {
 fn pulling_a_face_down_into_the_body_cuts() {
     let mut h = Harness::new();
     h.app.preferences.direct_interaction = true;
+    h.app.preferences.press_pull_extrudes_faces = true;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
     h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();

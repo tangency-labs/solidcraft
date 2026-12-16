@@ -922,6 +922,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
         crate::command_sketch::offer_row(app, d, host);
+        crate::press_pull::row(app, d, host);
     }
     host.advance_focus(d);
     d.sync_material(&app.session);
