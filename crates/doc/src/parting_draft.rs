@@ -853,7 +853,7 @@ fn half(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>>
 /// The kernel's refusal to draft `which`, in the user's words where we know the cause: with
 /// Shrink, a wall that closes to nothing is an angle too steep for the body; a result that fails
 /// its check is that or the kernel's draft about the parting plane failing, so both are named.
-fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str) -> DocError {
+fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str, angle: f64) -> DocError {
     use kernel::OffsetCause as Cause;
     // The kernel's cause, where it names one; any other refusal is passed on as it is.
     let Some(cause) = (match &e {
@@ -886,11 +886,14 @@ fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &st
         PartingMethod::Enlarge if closes || matches!(cause, Cause::LoopGap | Cause::NotManifold) => DocError::Invalid(format!(
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
         )),
-        // Enlarge grows every wall to the outline at the taller side's far end, so a short
-        // feature's walls grow by the whole body's height × tan(angle): beside a taller wall, the
-        // two can run into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
+        // The kernel says only that a moved face's loops cross. With Enlarge that is most often
+        // a short feature's walls, grown by the whole body's height × tan(angle), meeting a taller
+        // wall beside it (a gearbox cover: a 5 mm boss 0.7 mm from the housing); it is also a
+        // round meeting a gusset at a steeper angle. "Would run into each other" fits both, and a
+        // smaller angle is offered as it builds the gusset.
         PartingMethod::Enlarge if cause == Cause::LoopsCross => DocError::Invalid(format!(
-            "can't draft {which} with Enlarge: grown walls run into each other. Enlarge grows every wall by the taller side's height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
+            "can't draft {which} at {} with Enlarge: enlarged walls would run into each other. Use Shrink, lower the angle, or add clearance between the features",
+            degrees(angle)
         )),
         _ => DocError::Kernel(e),
     }
@@ -991,7 +994,7 @@ pub(crate) fn evaluate(
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept))?;
+        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept, a))?;
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();
