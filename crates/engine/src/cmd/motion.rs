@@ -1011,7 +1011,9 @@ fn drive_with_contact_within(
     // open loops from newly opened ones.
     let mut open_at_start: Option<BTreeSet<u64>> =
         if s.doc.assembly.contact_enabled { Some(set(s, 0.0).conflicts.iter().map(|c| c.0).collect()) } else { None };
+    let tp = std::time::Instant::now();
     let cache = if s.doc.assembly.contact_enabled { Some(contact_sweep::ContactGeometry::new(s)?) } else { None };
+    eprintln!("TIMING geometry::new {:.0} ms", tp.elapsed().as_secs_f64() * 1e3);
     let mut sol;
     let mut stopped = None;
     let mut ran: Option<&'static str> = None;
@@ -1029,6 +1031,7 @@ fn drive_with_contact_within(
             (n, n)
         };
         let samples = samples.max(1);
+        eprintln!("TIMING samples {samples} at {:.0} ms", tp.elapsed().as_secs_f64() * 1e3);
         let mut spent = contact_sweep::Spent::default();
         // `s` still stands at t = 0, where it was placed before the geometry was made.
         let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
@@ -1041,7 +1044,10 @@ fn drive_with_contact_within(
         };
         // Keep the existing recovery behaviour: an initially overlapping assembly may move
         // out of its invalid placement. Sweeps constrain motions that start collision-free.
-        if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
+        let t0 = std::time::Instant::now();
+        let clear0 = overlaps(s, &mut spent, false, &mut ran)?;
+        eprintln!("TIMING t=0 overlaps {:.0} ms, intersections {}", t0.elapsed().as_secs_f64() * 1e3, spent.intersections);
+        if clear0.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
             for sample in 1..=samples {
@@ -1051,7 +1057,9 @@ fn drive_with_contact_within(
                     break;
                 }
                 set(s, hi);
+                let ts = std::time::Instant::now();
                 let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
+                eprintln!("TIMING sample {sample} overlaps {:.0} ms, intersections so far {}", ts.elapsed().as_secs_f64() * 1e3, spent.intersections);
                 if !hits.is_empty() {
                     bracket = Some((lo, hi, hits));
                     break;

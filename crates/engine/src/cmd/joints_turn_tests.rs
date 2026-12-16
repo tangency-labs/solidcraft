@@ -86,24 +86,20 @@ fn probe_33792_drive_with_threads() {
     use std::sync::Arc;
     let n: usize = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     // (label, face joints, reopened from a file, chain (a foot joint under each arm), contact sets, capture)
-    let variants: [(&str, bool, bool, bool, bool, bool); 8] = [
-        ("points", false, false, false, false, false),
-        ("faces", true, false, false, false, false),
-        ("faces reopened", true, true, false, false, false),
-        ("points reopened", false, true, false, false, false),
-        ("points chain", false, false, true, false, false),
-        ("faces chain reopened", true, true, true, false, false),
+    let variants: [(&str, bool, bool, bool, bool, bool); 2] = [
         ("points contact", false, false, false, true, false),
         ("faces chain contact CAP reopened", true, true, true, true, true),
     ];
-    for (label, faces, reopen, chain, contact, cap) in variants {
+
+    for (label, faces, reopen, chain, contact, cap, cosmetic) in variants.into_iter().flat_map(|v| [(v.0, v.1, v.2, v.3, v.4, v.5, false), (v.0, v.1, v.2, v.3, v.4, v.5, true)]) {
+        eprintln!("PROBE === {label} cosmetic={cosmetic}");
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
         run(&mut s, "solid.box", json!({"length": 40.0 * n as f64, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "BaseBlock"}));
         run(&mut s, "component.activate", json!({"component": "root"}));
         let thread = |s: &mut Session, tag: &str, x: f64, y: f64, z: f64| {
             run(s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [x, y, z], "body_name": format!("P{tag}")}));
-            let r = s.execute("solid.thread", &json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, z + 5.0]}], "designation": "M8", "modeled": true}));
+            let r = s.execute("solid.thread", &json!({"faces": [{"body": format!("P{tag}"), "point": [x + 4.0, y, z + 5.0]}], "designation": "M8", "modeled": !cosmetic}));
             if let Err(e) = r {
                 eprintln!("PROBE thread failed {e}");
             }
