@@ -4469,13 +4469,16 @@ mod tests {
 
     #[test]
     fn uncoloured_compare_runs_ahead_in_a_batch_while_coloured_compare_stays_on_window() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        h.app.run("solid.box", json!({"body_name": "Before", "length": 20, "width": 10, "height": 5})).unwrap();
-        h.app
-            .run("solid.box", json!({"body_name": "After", "corner": [0, 0, 1], "length": 20, "width": 10, "height": 5, "operation": "new_body"}))
-            .unwrap();
-        let base = h.app.session.doc.clone();
+        let two_boxes = || {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"body_name": "Before", "length": 20, "width": 10, "height": 5})).unwrap();
+            h.app
+                .run("solid.box", json!({"body_name": "After", "corner": [0, 0, 1], "length": 20, "width": 10, "height": 5, "operation": "new_body"}))
+                .unwrap();
+            h
+        };
+        let mut h = two_boxes();
 
         // A coloured compare adds face appearances (an undo step), so steady/reads_ahead stop before it.
         let classify = json!({"command": "inspect.classify_points", "params": {"body": "Before", "points": [[1, 1, 1]]}});
@@ -4502,7 +4505,12 @@ mod tests {
         assert_eq!(beside["result"]["completed"], 1, "{beside}");
         let undo_len = h.app.session.undo.len();
 
-        let (twin, here) = again_at_once(0, &base, &uncoloured_batch);
+        // The same two boxes, with the batch run at once on the window thread.
+        let mut twin = two_boxes();
+        twin.app.apply_off_thread = None;
+        let (req, here) = offload(&mut twin, &uncoloured_batch);
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let here = here.try_recv().expect("answered at once");
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
