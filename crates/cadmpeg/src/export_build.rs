@@ -29,7 +29,8 @@
 //! `BrepArray` prim, which OpenUSD's validation refuses (no family name, and a parent that is not
 //! imageable). A writer that takes no mesh beside the exact shape (STEP) has the face's look
 //! bound to its B-rep face instead. A body with no look but a colour (an imported one) carries
-//! that colour.
+//! that colour. A body with neither has no material, so a viewer shows it as it likes, unless the
+//! export gives such bodies a colour ([`crate::ExportOptions::default_colour`]).
 //!
 //! What the view hides is written hidden: a placement hidden itself as a hidden occurrence, and
 //! a body as a hidden body when it is hidden in every shown placement of its component. A body
@@ -84,6 +85,12 @@ const MAX_NAME: usize = 128;
 
 /// The design's axes in a Y-up stage, row by row: X stays, Y is the design's Z, and Z its -Y.
 const Z_UP_TO_Y_UP: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0]];
+
+/// The name of the appearance a body with no look and no colour is given.
+const DEFAULT_LOOK: &str = "Default";
+/// Its metallic and roughness: those the GLB export gives a look without physical parameters.
+const PLAIN_METALLIC: f64 = 0.0;
+const PLAIN_ROUGHNESS: f64 = 0.5;
 
 /// What the model is built with for one of cadmpeg's writers.
 #[derive(Clone, Copy)]
@@ -264,6 +271,8 @@ struct Builder<'a> {
     meshes_only: bool,
     /// The stage has Y up ([`crate::ExportOptions::y_up`]).
     y_up: bool,
+    /// The colour of a body with none ([`crate::ExportOptions::default_colour`]).
+    default_colour: Option<[u8; 3]>,
     /// The appearances with optics made, by plain appearance (`None`: a body's colour) and
     /// optics.
     optical: HashMap<(Option<AppearanceId>, String), AppearanceId>,
@@ -306,6 +315,7 @@ impl<'a> Builder<'a> {
             optics: &[],
             meshes_only: options.meshes_only,
             y_up: options.y_up,
+            default_colour: options.default_colour,
             optical: HashMap::new(),
             texture_assets: crate::export_textures::Assets::default(),
             textured: HashMap::new(),
@@ -907,29 +917,42 @@ impl<'a> Builder<'a> {
 
     /// The appearance of `look`, made the first time it is asked for.
     fn appearance(&mut self, look: &Look) -> Result<AppearanceId, String> {
-        let key = look_key(look);
+        let pbr = look.pbr.map(|p| [("metallic", p.metallic()), ("roughness", p.roughness()), ("ior", p.dielectric_ior())]);
+        self.appearance_with(look_key(look), pbr.as_ref().map_or(&[], |p| p.as_slice()))
+    }
+
+    /// The appearance of a body with no look and no colour: `rgb`, not a metal and half rough, as
+    /// the GLB export writes such a body.
+    fn default_appearance(&mut self, rgb: [u8; 3], opacity: f64) -> Result<AppearanceId, String> {
+        // No index of refraction is written; a look's is never 0, so its key is never this one.
+        let key = (DEFAULT_LOOK.to_string(), rgb, opacity.to_bits(), Some([PLAIN_METALLIC, PLAIN_ROUGHNESS, 0.0].map(f64::to_bits)));
+        self.appearance_with(key, &[("metallic", PLAIN_METALLIC), ("roughness", PLAIN_ROUGHNESS)])
+    }
+
+    /// The appearance `key` tells apart, with the PBR parameters `pbr`, made the first time it is
+    /// asked for.
+    fn appearance_with(&mut self, key: LookKey, pbr: &[(&str, f64)]) -> Result<AppearanceId, String> {
         if let Some(id) = self.looks.get(&key) {
             return Ok(id.clone());
         }
         let id: AppearanceId = id("appearance", self.looks.len())?;
         let mut properties = BTreeMap::new();
-        if let Some(p) = look.pbr {
-            for (k, v) in [("metallic", p.metallic()), ("roughness", p.roughness()), ("ior", p.dielectric_ior())] {
-                if let (Some(k), Some(v)) = (NonBlankString::new(k), FiniteReal::new(v)) {
-                    properties.insert(k, v);
-                }
+        for (k, v) in pbr {
+            if let (Some(k), Some(v)) = (NonBlankString::new(*k), FiniteReal::new(*v)) {
+                properties.insert(k, v);
             }
         }
+        let (name, rgb, opacity, _) = &key;
         self.ir.model.appearances.push(Appearance {
             id: id.clone(),
-            name: clean(&look.name),
+            name: clean(name),
             asset_guid: None,
             library_id: None,
             visual_guid: None,
             physical_token: None,
             schema: None,
             category: None,
-            base_color: colour(look.color, look.opacity),
+            base_color: colour(*rgb, f64::from_bits(*opacity)),
             properties,
             textures: Vec::new(),
         });
@@ -1053,6 +1076,10 @@ impl<'a> Builder<'a> {
                                 .or_else(|| self.ir.geometry.bodies.iter().find(|x| x.id == *id))
                                 .and_then(|x| x.color);
                             let a = self.with_optics(None, colour, o)?;
+                            own = Some(a.clone());
+                            self.bind(AppearanceTarget::Body(id.clone()), a)?;
+                        } else if let (Some(rgb), None) = (self.default_colour, b.colour) {
+                            let a = self.default_appearance(rgb, b.opacity)?;
                             own = Some(a.clone());
                             self.bind(AppearanceTarget::Body(id.clone()), a)?;
                         }

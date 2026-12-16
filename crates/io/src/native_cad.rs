@@ -609,6 +609,9 @@ pub struct CadmpegOptions {
     /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
     /// engines have it; Z up, as the design has it, when physics is written.
     pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour, so a
+    /// viewer does not show it in a look of its own; `None` writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
 }
 
 pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};

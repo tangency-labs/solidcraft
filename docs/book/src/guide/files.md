@@ -51,9 +51,10 @@ opacity (a transparent look stays transparent), metallic, roughness and index of
 look of its own gets that material. The stage is in metres with Z up and says so in its metadata.
 With `purpose: distribution`, the file is for a viewer or a game engine rather than a CAD program: each
 body is its mesh alone, the pictures shown on the model go into a `.usdz` package, and the stage has Y up,
-the whole design turned to stand in it under one prim. Use it for a `.usdz` to send to an iPhone or iPad,
-whose AR Quick Look shows the part at true size. On the command line it is `solidcraft-cli run --in part.sc
---out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export with
+the whole design turned to stand in it under one prim. A body with no colour gets a grey material, the
+app's own default body colour, as a viewer may show a body without one in a look of its own. Use it for a
+`.usdz` to send to an iPhone or iPad, whose AR Quick Look shows the part at true size. On the command line
+it is `solidcraft-cli run --in part.sc --out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export with
 `physics` keeps Z up whatever its purpose.
 With `physics: true`, an export of the whole design also writes OpenUSD physics for a simulator: its
 rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slider joints keep their limits;

@@ -609,9 +609,9 @@ pub struct ExportParams {
     pub physics: Option<bool>,
     /// OpenUSD only: what the file is for. `interchange` (for another CAD program: each body's
     /// exact shape beside its mesh, Z up) or `distribution` (for a viewer, such as AR Quick Look on
-    /// an iPhone, or a game engine: meshes only, with the pictures shown on the model, Y up unless
-    /// `physics` is written). `exact_brep` and `images` override what it holds. Default:
-    /// interchange.
+    /// an iPhone, or a game engine: meshes only, with the pictures shown on the model, a grey
+    /// material on each body with no colour, Y up unless `physics` is written). `exact_brep` and
+    /// `images` override what it holds. Default: interchange.
     #[serde(default)]
     pub purpose: Option<UsdPurpose>,
     /// OpenUSD only: write each body's exact shape (B-rep) beside its mesh. Default: from

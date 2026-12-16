@@ -969,12 +969,71 @@ fn a_distribution_package_is_true_size_with_y_up() {
     assert!(head.contains("metersPerUnit = 1\n") && head.contains("upAxis = \"Y\"") && head.contains("defaultPrim = \""), "{text}");
     assert_eq!((text.matches("def Mesh").count(), text.matches("normal3f[] normals").count()), (2, 2), "{text}");
     assert!(!text.contains("BrepArray"), "{text}");
-    assert_eq!(text.matches("rel material:binding = ").count(), 1, "the red plate's:\n{text}");
+    assert_eq!(text.matches("rel material:binding = ").count(), 2, "the red plate's and the cube's default:\n{text}");
     for (name, want) in [("Cube", [[0.0, 0.0, -0.1], [0.1, 0.1, 0.0]]), ("Plate", [[0.2, 0.01, -0.06], [0.3, 0.04, 0.0]])] {
         let got = stage_box(&text, name);
         for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
             assert!((g - w).abs() < 1e-7, "{name}: {got:?} is not {want:?}");
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The inputs of the preview surface bound to the mesh of body `name` of the text layer `text`: its
+/// diffuse colour, metallic and roughness (`None` when the file does not state one). `None` when the
+/// mesh has no material bound. The mesh is named after the body, or is in a prim that is, beside
+/// the body's exact shape.
+fn bound_surface(text: &str, name: &str) -> Option<[Option<Vec<f64>>; 3]> {
+    let own = text.find(&format!("def Mesh \"{name}\""));
+    let beside = || text.find(&format!("def Xform \"{name}\"")).and_then(|at| Some(at + text[at..].find("def Mesh ")?));
+    let at = own.or_else(beside).unwrap_or_else(|| panic!("no {name} mesh:\n{text}"));
+    let mesh = &text[at..];
+    let mesh = &mesh[..mesh[1..].find("def ").map_or(mesh.len(), |end| end + 1)];
+    let path = mesh.split("rel material:binding = <").nth(1)?.split('>').next().unwrap();
+    let material = format!("def Material \"{}\"", path.rsplit('/').next().unwrap());
+    let body = text.split(&material).nth(1).unwrap_or_else(|| panic!("no {material}:\n{text}"));
+    let body = body.split("def Material").next().unwrap();
+    assert!(body.contains("info:id = \"UsdPreviewSurface\""), "{body}");
+    Some(
+        ["color3f inputs:diffuseColor = ", "float inputs:metallic = ", "float inputs:roughness = "]
+            .map(|line| body.contains(line).then(|| value_after(body, 0, line))),
+    )
+}
+
+/// A distribution export gives a body with no colour a material of the app's default body colour
+/// (sRGB 176, 186, 198), not a metal and half rough, so a phone's viewer does not show it in a look
+/// of its own (#33370). A body with a colour keeps it, and an interchange export adds no material.
+/// The file's values are linear: ((c / 255 + 0.055) / 1.055)^2.4 is 0.43415, 0.49102 and 0.56471.
+#[test]
+fn a_distribution_export_gives_an_uncoloured_body_the_default_grey() {
+    let dir = temp_dir("viewer-grey");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "Red"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Red"], "color": "#ff0000"}));
+    let mut export = |name: &str, purpose: Value| {
+        let path = dir.join(name);
+        let mut p = purpose;
+        p["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export", p);
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let viewer = export("viewer.usda", json!({"purpose": "distribution"}));
+    let [colour, metallic, roughness] = bound_surface(&viewer, "Plain").unwrap_or_else(|| panic!("no material on the plain box:\n{viewer}"));
+    let colour = colour.unwrap();
+    assert_eq!(colour.len(), 3, "{colour:?}");
+    for (got, want) in colour.iter().zip([0.434_15, 0.491_02, 0.564_71]) {
+        assert!((got - want).abs() < 1e-4, "{colour:?}");
+    }
+    assert_eq!((metallic, roughness), (Some(vec![0.0]), Some(vec![0.5])), "{viewer}");
+    let red = bound_surface(&viewer, "Red").unwrap_or_else(|| panic!("no material on the red box:\n{viewer}"));
+    assert_eq!(red[0], Some(vec![1.0, 0.0, 0.0]), "{viewer}");
+
+    for (name, purpose) in [("plain.usda", json!({})), ("interchange.usda", json!({"purpose": "interchange"}))] {
+        let cad = export(name, purpose);
+        assert_eq!(bound_surface(&cad, "Plain"), None, "{name}:\n{cad}");
+        assert_eq!(bound_surface(&cad, "Red").unwrap()[0], Some(vec![1.0, 0.0, 0.0]), "{name}:\n{cad}");
+        assert_eq!(cad.matches("def Material").count(), 1, "{name}: the red one only:\n{cad}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

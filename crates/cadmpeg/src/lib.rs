@@ -435,6 +435,9 @@ pub struct ExportOptions {
     /// OpenUSD: the stage says Y is up, and one prim under its root turns the design, which has Z
     /// up, to stand in it. Not with physics written: its world frames and gravity are Z-up.
     pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour; `None`
+    /// writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
 }
 
 /// Which bodies of a model [`export`] reads the mesh of.
