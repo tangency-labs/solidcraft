@@ -242,6 +242,12 @@ fn bodies() -> Vec<(&'static str, Body)> {
     let ball = ok(crate::sphere(Vec3::new(0.0, 0.0, 30.0), 2.0));
     out.push(("block_with_sphere_void", cut(&block, &ball)));
 
+    // a_ball_cut_where_its_seam_touches_a_face_is_planned_whole (tangency-labs/solidcraft#31117):
+    // the ball touches the box's +X face on its seam.
+    let block = ok(crate::box_solid(Vec3::ZERO, Vec3::new(52.5, 55.0, 32.5)));
+    let ball = ok(crate::sphere(Vec3::new(50.0, 10.0, 17.5), 2.5));
+    out.push(("box_with_sphere_void_on_its_seam", cut(&block, &ball)));
+
     // a_ring_touching_itself_at_a_vertex_meshes_strictly
     let prism = |c: Vec2, r: f64, z0: f64, z1: f64| {
         ok(crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(c, r), holes: vec![] }], z0, z1)).pop().unwrap()

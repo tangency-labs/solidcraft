@@ -134,6 +134,33 @@ pub struct OpCheck {
     inputs: Option<(u64, f64)>,
     /// Inputs are waiting to stand still before their check starts.
     waiting: bool,
+    /// Test only: a latch the next check started waits on before it evaluates (that start
+    /// takes it), so a test knows the check is still running.
+    #[cfg(test)]
+    held: Option<std::sync::Arc<Latch>>,
+}
+
+/// Test only: closed until [`Latch::open`]; a check started with it held waits there first.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Latch {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl Latch {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*open {
+            open = self.opened.wait(open).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn open(&self) {
+        *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.opened.notify_all();
+    }
 }
 
 impl OpCheck {
@@ -249,7 +276,13 @@ impl OpCheck {
         let job = cmds.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        #[cfg(test)]
+        let held = self.held.take();
         let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
+            #[cfg(test)]
+            if let Some(latch) = &held {
+                latch.wait();
+            }
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 solidcraft_engine::doc::progress::watch(watching, || run(ahead, &job, check))
             }))
@@ -284,7 +317,7 @@ fn run(ahead: solidcraft_engine::Ahead, cmds: &[(String, Value)], check: Check) 
 
 /// The window's commands as the check runs them (New Body, Join or a Cut this window chose all
 /// run as a Join), with what tells them from other inputs.
-fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>) -> (Vec<(String, Value)>, u64) {
+fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>, inside: Option<String>) -> (Vec<(String, Value)>, u64) {
     let mut out = cmds.to_vec();
     for (command, p) in &mut out {
         let mut was_new = false;
@@ -303,8 +336,14 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
         // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To
         // body apart included: a change between the two keeps the check (and the Join OK takes).
         if was_new && command == "solid.extrude" && !map.contains_key("targets") && !map.contains_key("participants") {
-            map.insert("participants".into(), Value::Array(Vec::new()));
-            map.insert("all_bodies_touched".into(), Value::Bool(true));
+            // All leaves out a body in a component inside the active one: a sketch on such a
+            // body joins it by name, as the window's Join then does (#32041).
+            if let Some(body) = &inside {
+                map.insert("targets".into(), Value::from(vec![body.clone()]));
+            } else {
+                map.insert("participants".into(), Value::Array(Vec::new()));
+                map.insert("all_bodies_touched".into(), Value::Bool(true));
+            }
             if map.contains_key("to") || map.contains_key("to2") {
                 map.insert("to_body_apart".into(), Value::Bool(true));
             }
@@ -378,7 +417,8 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog) {
         d.op_auto.set = Some(op);
         return;
     };
-    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session));
+    let inside = crate::dialogs::targets::inside_body(&app.session, d);
+    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session), inside);
     let session = &app.session;
     let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, Check::Choose { inside: rule.cut });
     let chosen = match found {

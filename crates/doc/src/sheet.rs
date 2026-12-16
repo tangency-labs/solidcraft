@@ -134,6 +134,12 @@ pub struct SheetRule {
     /// is `deduction` or `allowance`. Saved only when it isn't empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unfold_value: String,
+    /// The unit a bare number beside a parameter or `Thickness` is read in (#9015): the design's
+    /// unit when the rule's expressions were typed, so switching the design's units or pasting
+    /// into another design keeps what the rule makes. Saved only when it isn't mm. A rule saved
+    /// before has none and reads such a number in mm, as it was built.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub units: String,
 }
 
 impl SheetRule {
@@ -233,11 +239,15 @@ fn is_k_factor_unfold(s: &str) -> bool {
     UnfoldMethod::parse(s) == Some(UnfoldMethod::KFactor)
 }
 
+/// The built-in steel rule's name. A feature may name it (`sheet.flange`'s `rule`) in a design
+/// that does not hold it.
+pub const STEEL_RULE_NAME: &str = "Steel (mm)";
+
 impl SheetRule {
     /// Default: Steel (mm), 2.5 mm, K 0.44, bend radius = Thickness.
     pub fn steel() -> SheetRule {
         SheetRule {
-            name: "Steel (mm)".into(),
+            name: STEEL_RULE_NAME.into(),
             thickness: "2.5 mm".into(),
             k_factor: "0.44".into(),
             bend_radius: "Thickness".into(),
@@ -252,6 +262,7 @@ impl SheetRule {
             material: String::new(),
             unfold_method: rule_unfold_method(),
             unfold_value: String::new(),
+            units: String::new(),
         }
     }
 
@@ -485,13 +496,36 @@ const MAX_SHEET_THICKNESS: f64 = 1e4;
 pub(crate) const MIN_CORNER_GAP: f64 = 0.01;
 
 impl Document {
-    /// A rule by name, the active one, or the default steel rule.
+    /// A rule by name, the active one, or the default steel rule. The built-in steel rule's name
+    /// is that rule even where the design has rules of its own, unless one of them has its name.
     pub fn sheet_rule(&self, name: Option<&str>) -> SheetRule {
         let want = name.or(self.sheet.active.as_deref());
-        want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n))
-            .or_else(|| self.sheet.rules.first())
-            .cloned()
-            .unwrap_or_else(SheetRule::steel)
+        if let Some(rule) = want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n)) {
+            return rule.clone();
+        }
+        if want == Some(STEEL_RULE_NAME) {
+            return SheetRule::steel();
+        }
+        self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
+    }
+
+    /// The names of the sheet metal features whose rule `sheet_rule` finds is `name`: those that
+    /// name it, and those that name none while it is the rule they fall back to.
+    pub fn sheet_rule_users(&self, name: &str) -> Vec<String> {
+        self.features
+            .iter()
+            .filter_map(|f| {
+                let rule = match &f.kind {
+                    crate::FeatureKind::SheetBase { rule, .. }
+                    | crate::FeatureKind::SheetContour { rule, .. }
+                    | crate::FeatureKind::SheetConvert { rule, .. }
+                    | crate::FeatureKind::SheetSurfaceConvert { rule, .. }
+                    | crate::FeatureKind::SheetRecognize { rule, .. } => rule,
+                    _ => return None,
+                };
+                (self.sheet_rule(rule.as_deref()).name == name).then(|| f.name.clone())
+            })
+            .collect()
     }
 
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the
@@ -506,14 +540,14 @@ impl Document {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
         let t = match thickness {
             Some(t) => t,
-            None => expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?,
+            None => Document::rule_expr(&r.units, &r.thickness, &look, Kind::Length)?,
         };
         if !(t > 0.0 && t < MAX_SHEET_THICKNESS) {
             return Err(DocError::Invalid("the sheet thickness must be more than 0 and less than 10000 mm".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            expr::eval_with(e, &f)?.to_kind(k)
+            Document::rule_expr(&r.units, e, &f, k)
         };
         let method = UnfoldMethod::parse(&r.unfold_method)
             .ok_or_else(|| DocError::Invalid(format!("unknown unfold method `{}` (k_factor, deduction or allowance)", r.unfold_method)))?;
@@ -747,6 +781,8 @@ pub struct BendInfo {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    pub k_factor: Option<f64>,
     pub length: f64,
     /// Center line in flat coordinates, from `start` to `end`. A bend row runs along the bend with
     /// the material of the panel the bend was made on (the joint's `a` panel) on the left of its
@@ -1327,6 +1363,7 @@ mod tests {
                 radius: 2.5,
                 up: true,
                 allowance: 0.0,
+                k_factor: None,
                 length: 100.0,
                 start: Vec2::ZERO,
                 end: Vec2::new(100.0, 0.0),

@@ -133,6 +133,7 @@ impl ImportCache {
     /// The model kept for a design as `key` ([`Self::design_key`], [`Self::write`]), and whether
     /// this build computed it (else another build did: [`CacheStanding::Stale`]). Any absent,
     /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
+    /// Its document is read once, as an open reads a design's own model and document.
     pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
         let path = self.path(key)?;
         self.join_pending(Some(&path));
@@ -149,7 +150,10 @@ impl ImportCache {
         if binding.get("key").and_then(Value::as_str) != Some(key) {
             return None;
         }
-        let (model, standing) = reader.geometry_any_build()?;
+        // `read_document` reads, migrates and validates the document next, under the design file
+        // limit the entry was written under: the model leaves that to it, so the document is
+        // neither parsed twice nor refused past the 16 MiB a standalone preview allows.
+        let (model, standing) = reader.cache_before_document()?;
         let doc = reader.read_document().ok()?;
         // No partial acceptance: feature fingerprints and every saved state must match too.
         solidcraft_doc::Model::adopt(&doc, &model).ok()?;
