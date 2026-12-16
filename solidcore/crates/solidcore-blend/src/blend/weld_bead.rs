@@ -88,7 +88,7 @@ use crate::nurbs::knots::Side;
 use crate::primitive::api_curves::create_line_segment;
 use crate::surface::plane::Plane;
 pub use crate::surface::procedural_blend::bead::BeadSpan;
-use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadFace};
+use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadFace, BeadFaceExt};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::surface::p2::SurfaceKind;

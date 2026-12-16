@@ -182,6 +182,16 @@ pub(crate) fn is_model_axis(v: &Value) -> bool {
     v.get("edge").is_some() || v.get("face").is_some() || matches!(v.get("type").and_then(Value::as_str), Some("edge" | "face"))
 }
 
+/// The id or key that finds again a construction axis or a component origin axis given as a
+/// design stores it (`{type: axis, feature}`, `{type: datum, …}`); `None` for any other form.
+pub(crate) fn stored_axis_key(v: &Value) -> Option<String> {
+    match serde_json::from_value::<GeoRef>(v.clone()).ok()? {
+        GeoRef::Axis { feature } => Some(feature.0.to_string()),
+        GeoRef::Datum { datum } if matches!(datum.item, DatumItem::X | DatumItem::Y | DatumItem::Z) => Some(datum.key()),
+        _ => None,
+    }
+}
+
 /// Whether `v` names a sketch curve as a line to place a plane on (#17274): `{sketch, …}` or as
 /// saved (`{type: sketch_curve, …}`), and not an edge or face of the model.
 pub(crate) fn is_sketch_curve_ref(v: &Value) -> bool {
@@ -301,6 +311,14 @@ pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormErr
 /// A reference from its JSON form.
 pub(super) fn geo(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
     geo_in(s, v, cmd, what, &s.model.state())
+}
+
+/// [`geo`], its picked faces, edges and vertices named on the model body `body` alone: a body of
+/// another placement with a face at the same point in its own frame is not named instead.
+pub(super) fn geo_on_body(s: &Session, v: Option<&Value>, cmd: &str, what: &str, body: &str) -> Result<GeoRef> {
+    let mut st = (*s.model.state()).clone();
+    st.bodies.retain(|b| b.name == body);
+    geo_in(s, v, cmd, what, &st)
 }
 
 /// [`geo`], with its picked faces and edges named in `st`: the state the reference is found in.

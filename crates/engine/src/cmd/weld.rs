@@ -1,5 +1,5 @@
-//! Welds: saved and undoable, with no timeline feature. Each weld that builds adds its beads to
-//! the model after every feature (`solidcraft_doc::weld_beads`).
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads built
+//! after every feature, display only (`solidcraft_doc::weld_beads`): they are not bodies.
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
