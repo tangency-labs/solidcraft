@@ -604,16 +604,21 @@ fn managed_failure_after_install_keeps_completed_change() {
     ]);
     let mut worker = h.app.session.scratch();
     let mut changed = std::collections::BTreeSet::new();
-    let result = crate::managed_plugins::reconcile_changes(&mut worker, &section, &|url, _, _| {
-        if url.ends_with("first.zip") {
-            Ok(first.clone())
-        } else {
-            // The second target appears after preflight but cannot be read as a package.
-            std::fs::create_dir_all(dir.join("wheels")).unwrap();
-            std::fs::write(dir.join("wheels").join(crate::managed_plugins::ORIGIN), b"invalid").unwrap();
-            Ok(second.clone())
-        }
-    }, &mut changed);
+    let result = crate::managed_plugins::reconcile_changes(
+        &mut worker,
+        &section,
+        &|url, _, _| {
+            if url.ends_with("first.zip") {
+                Ok(first.clone())
+            } else {
+                // The second target appears after preflight but cannot be read as a package.
+                std::fs::create_dir_all(dir.join("wheels")).unwrap();
+                std::fs::write(dir.join("wheels").join(crate::managed_plugins::ORIGIN), b"invalid").unwrap();
+                Ok(second.clone())
+            }
+        },
+        &mut changed,
+    );
     assert!(result.is_err());
     assert_eq!(changed, ["gears".to_owned()].into_iter().collect());
     h.app.plugin_menu.loaded = true;

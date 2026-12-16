@@ -240,11 +240,6 @@ pub(crate) fn reconcile_changes(session: &mut Session, section: &Value, fetch: &
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn reconcile_changes(
-    _session: &mut Session,
-    _section: &Value,
-    _fetch: &Fetch<'_>,
-    _changed: &mut Changes,
-) -> Result<(), String> {
+pub(crate) fn reconcile_changes(_session: &mut Session, _section: &Value, _fetch: &Fetch<'_>, _changed: &mut Changes) -> Result<(), String> {
     Err("managed plugins require the desktop app".into())
 }
