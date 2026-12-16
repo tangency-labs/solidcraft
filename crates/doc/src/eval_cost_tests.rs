@@ -19081,3 +19081,56 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     assert!(work.thread_cuts >= 1, "a body in the thread's box cuts it again: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&crowded)));
 }
+
+/// A thread whose neighbour changes on every drive (the turned arm sweeps through the box the
+/// thread's face naming looks at) is built again as often as it must be, and always as a fresh
+/// evaluation builds it.
+#[test]
+fn a_thread_beside_a_part_the_joint_moves_matches_a_fresh_evaluation_on_every_drive() {
+    let (mut doc, fixed, _turned) = grounded_and_turned_parts("screw beside the arm");
+    let screw = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(150.0, -100.0, 46.0)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Screw"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(screw).unwrap();
+        f.component = fixed;
+        f.body_names = vec!["Screw".into()];
+    }
+    let mut thread = marking(Vec3::new(153.0, -100.0, 50.0));
+    if let FeatureKind::Thread { modeled, designation, target_bodies, continuous_flanks, .. } = &mut thread {
+        *modeled = true;
+        *designation = Some("M6".into());
+        *target_bodies = vec!["Screw".into()];
+        *continuous_flanks = true;
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let names = face_point_names(&doc, &seed.state(), &thread, fixed).unwrap();
+    assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+    let thread = doc.add_feature(thread, Some("ScrewThread")).unwrap();
+    {
+        let f = doc.feature_mut(thread).unwrap();
+        f.component = fixed;
+        f.face_names = names;
+    }
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    let first = counted(|| assert!(model.evaluate_shared(&doc)));
+    assert!(first.thread_cuts >= 1, "{first:?}");
+    for deg in [20.0, 45.0, 10.0, 0.0] {
+        assert!(turn_joint(&mut doc, &mut model, deg));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
+        assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
+    }
+}
