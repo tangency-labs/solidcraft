@@ -495,6 +495,9 @@ struct SessionObjects<'target> {
     /// Not upstream (T-5606): the corners step asked the blend corner for a swept Turn where
     /// the choice was Auto ([`FilletSession::auto_turn_asked`]).
     auto_turn_asked: bool,
+    /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
+    /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
+    met_a_turn: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2201,6 +2204,7 @@ impl<'target> FilletSession<'target> {
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 auto_turn_asked: false,
+                met_a_turn: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -2789,6 +2793,7 @@ impl<'target> FilletSession<'target> {
             roll_over_ends,
             narrowing_vertex,
             auto_turn_asked,
+            met_a_turn,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -2829,7 +2834,7 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
-                let made = FilletCorner::create_noting_roll_overs(
+                let mut made = FilletCorner::create_noting_roll_overs(
                     k,
                     target,
                     vertex,
@@ -2890,13 +2895,28 @@ impl<'target> FilletSession<'target> {
                 // other reason is given as it (the boss's base circle touching the rim of the
                 // face it stands on, whose corner builds and then fails to make its topology; a
                 // chamfer's tangent chain from a hole's rim on to the bottom edge the hole
-                // touches, #1390, whose corner is unsupported). Nothing is refused here, so a
-                // blend that builds is never refused. A round that runs out at the vertex (the
-                // degenerate corner) has no width there and builds, so it is not read.
-                if narrowing_vertex.is_none()
-                    && !made
-                        .as_ref()
-                        .is_some_and(|c| c.kind == FilletCornerKind::Degenerate)
+                // touches, #1390, whose corner is unsupported). Nothing is refused for the note,
+                // so a blend that builds is not refused for it. A round that runs out at the
+                // vertex (the degenerate corner) has no width there and builds, so it is not
+                // read.
+                // Where every edge of the vertex is blended, the corner is the NxN patch
+                // between the blends' crossings on its faces (#32171: a pocket's rim touching
+                // the plate's side edge, both rounded). On a face that closes to a point the
+                // two blends overlap from the vertex to their crossing, so the patch, where the
+                // crossing is found, folds back over both: there is no corner.
+                let every_edge_blended = made.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.kind,
+                        FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN
+                    )
+                });
+                // why that vertex has no corner, for the callers that read the refusal's cause
+                let mut closed = None;
+                if every_edge_blended
+                    || (narrowing_vertex.is_none()
+                        && !made
+                            .as_ref()
+                            .is_some_and(|c| c.kind == FilletCornerKind::Degenerate))
                 {
                     // the tightest tangency tolerance of the vertex's solvers, as the corner
                     // takes it
@@ -2928,6 +2948,12 @@ impl<'target> FilletSession<'target> {
                         };
                     if closes {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
+                        if every_edge_blended {
+                            made = None;
+                            let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
+                            let failure = crate::error::blend::BlendFailure::CornerUnbuildable(step);
+                            closed = Some(SolidError::blend(OP, failure));
+                        }
                     }
                 }
                 let Some(mut corner) = made else {
@@ -2936,7 +2962,7 @@ impl<'target> FilletSession<'target> {
                     let location = crate::topology::vertex::point(target, vertex).ok();
                     return Ok(CornerCreation::Unsupported {
                         location,
-                        cause: None,
+                        cause: closed,
                     });
                 };
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
@@ -3206,6 +3232,13 @@ impl<'target> FilletSession<'target> {
                 // stays Mitred where it does not. With per-edge turn overrides
                 // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
                 // edge at the vertex carries the highest order.
+                // (the turn choice is read here only, and only at a Turn: a session that
+                // comes to none makes every corner as it would with any other choice)
+                if corner.blend.as_ref().is_some_and(|blend| {
+                    blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
+                }) {
+                    *met_a_turn = true;
+                }
                 let corner_turn =
                     resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
@@ -3706,6 +3739,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn auto_turn_asked(&self) -> bool {
         self.objects.auto_turn_asked
+    }
+
+    /// Not upstream: whether the corners step came to a blend corner whose event is a Turn.
+    /// The turn choices ([`Self::set_turns`], [`Self::set_edge_turns`]) are read at such a
+    /// corner only, so where it came to none (made every corner, or stopped first) the
+    /// session with any other choices is this one, up to where this one stopped.
+    #[must_use]
+    pub fn met_a_turn(&self) -> bool {
+        self.objects.met_a_turn
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
@@ -4471,6 +4513,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
                     Some(&refusal.comment),
                 );
+                // the refusal's typed reason, for an application to answer (not the fork's)
+                if refusal.reason.is_some() {
+                    executive.error.no_room = refusal.reason;
+                }
                 executive.note_fit_radius(
                     refusal.fit,
                     refusal
@@ -5724,6 +5770,39 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         )
     }
 
+    fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
+        // the band is for constant-radius rounds, every solver of the blend of circular
+        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
+        // (a linear section, or one with a chamfer's definition) in this band has faces that
+        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
+        // apart by about the level-2 check's own limit, more or less as the size moves, so
+        // whether its body checks is not something to build on
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        let round = |solver: &SolverObject| {
+            let base = solver.base();
+            matches!(solver, SolverObject::ConstantRadius(_))
+                && base.chamfer.is_none()
+                && base.fsg.as_ref().is_some_and(|fsg| {
+                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+                })
+        };
+        if !self.solvers.iter().flatten().all(round) {
+            return Ok(false);
+        }
+        let tol = self.target.tolerance();
+        let mut coarser = false;
+        // every solver of the blend: a rail's ends are its neighbours' ends too, and a
+        // neighbour fitted coarser would merge them
+        for solver in self.solvers.iter_mut().flatten() {
+            let ops = ball_regular::ops_of(solver);
+            if ops.solver().approx_tol_3d > tol {
+                ops.solver_mut().approx_tol_3d = tol;
+                coarser = true;
+            }
+        }
+        Ok(coarser)
+    }
+
     fn creation_circle_tops(
         &mut self,
         k: &mut Kernel,
@@ -6638,6 +6717,14 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             extended_surfaces,
             ..
         } = self;
+        // Not the fork's (#32020): an End that ends on the blend facing it has no patch
+        if corners
+            .get(id.0 as usize)
+            .and_then(|corner| corner.blend)
+            .is_some_and(crate::blend::blend_corner::BlendCorner::is_met_end)
+        {
+            crate::blend::blend_corner::end::blends_meet(corners, id)?;
+        }
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner patch is not live"))?;
@@ -7185,7 +7272,10 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
         use crate::blend::blend_corner::BlendCornerEvent;
         let corner = session_corner_of_vertex(self.executive, vertex)?;
         match self.corners.get(corner.0 as usize)?.blend?.event {
-            BlendCornerEvent::CliffJoin { rim, cliff } if rim.contains(&edge) => Some(cliff),
+            BlendCornerEvent::CliffJoin { rim, cliff } => rim
+                .iter()
+                .position(|r| *r == edge)
+                .and_then(|i| cliff.get(i).copied()),
             _ => None,
         }
     }

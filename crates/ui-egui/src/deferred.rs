@@ -104,6 +104,9 @@ pub(crate) struct ChatJobs {
     pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
     pub(crate) job: Option<crate::control_job::ControlJob>,
     pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// On a tab in the background, the first held request waits for the SMLib checks its design
+    /// left running ([`crate::control_job::background_checks_hold`]).
+    pub(crate) checks_waiting: bool,
 }
 
 impl ChatJobs {
@@ -247,7 +250,7 @@ impl Drop for Deferred {
 pub(crate) enum AfterCheck {
     /// The timeline's Delete of these features (a `timeline.dependents` report for each), and
     /// of the timeline folders that go with them.
-    Timeline { features: Vec<u64>, groups: Vec<u64> },
+    Timeline { features: Vec<u64>, groups: Vec<solidcraft_engine::doc::ids::ObjectId> },
     /// Delete with these `selection.delete` parameters (the report of its dry run).
     Selection(Value),
 }
@@ -258,7 +261,7 @@ impl AfterCheck {
         match self {
             AfterCheck::Timeline { features, groups } => {
                 let ids: Vec<u64> = features.into_iter().filter(|id| app.session.doc.feature(*id).is_some()).collect();
-                let groups: Vec<u64> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
+                let groups: Vec<_> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
                 if !groups.is_empty() {
                     crate::timeline::delete_folders(app, groups, ids);
                 } else if !ids.is_empty() {

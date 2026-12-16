@@ -5,20 +5,22 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Welds are saved separately from timeline features. A weld whose picks place it
-builds its bead as a body of the design, after every feature: `W1 bead` (or the
-weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
-`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
-own, and they count in mass properties and go into exports like any
-other body. No feature is built on a bead. A weld that does not build (its part or
-face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
-weld is built again only when its settings or the parts its picks name change.
+Welds are saved separately from timeline features and bodies. A weld whose picks
+place it builds its bead after every feature, display only, for the Welds folder:
+`W1 bead` (or the weld's label followed by `bead`; a weld built as several bodies
+adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
+under Bodies, does not count in mass properties and is not exported. Most welds
+need no real body. Beads become bodies only through "Convert welds to bodies",
+which is not built yet. A weld that does not build (its part or face is gone, or the
+size does not fit) has no bead; `weld.status` says why. A weld is built again only
+when its settings or the parts its picks name change.
 
 `weld.suppress {"ids": [...], "suppressed": true}` turns welds off: each keeps its record, number,
 label and symbol, but builds no bead and adds nothing to the model, and `weld.status` reports it
 `suppressed` ("W1 is suppressed"). `"suppressed": false` turns them back on, and they build
 again. The welds named change together or not at all, in one undo step; welds already so add
 none. A suppressed weld saves `"suppressed": true` on its record.
+
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
