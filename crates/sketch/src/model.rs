@@ -1467,13 +1467,13 @@ impl Sketch {
     /// both, is not named. This reads the finished geometry only, whatever held the line's ends.
     pub fn lines_turned_round(&self, after: &Sketch) -> Vec<String> {
         let direction = |sketch: &Sketch, id: &str| match sketch.curves.iter().find(|c| c.id == id)?.kind {
-            CurveKind::Line { a, b } => Some((sketch.point(b)? - sketch.point(a)?).normalized()?),
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(sketch.point(a)?, sketch.point(b)?),
             _ => None,
         };
         self.curves
             .iter()
             .filter(|c| matches!(c.kind, CurveKind::Line { .. }))
-            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| was.dot(now) < 0.0))
+            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| cad_geom::sketch::turned_past_square(was, now)))
             .map(|c| c.id.clone())
             .collect()
     }
@@ -1484,10 +1484,7 @@ impl Sketch {
     pub fn line_held_through_zero(&self, after: &Sketch, line: &str) -> bool {
         let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
         let Some(CurveKind::Line { a, b }) = self.curves.get(l).map(|c| &c.kind) else { return false };
-        let along = |sketch: &Sketch, x: bool| -> Option<f64> {
-            let d = sketch.point(*b)? - sketch.point(*a)?;
-            Some(if x { d.x } else { d.y })
-        };
+        let ends = |sketch: &Sketch| sketch.point(*a).zip(sketch.point(*b));
         self.constraints.iter().filter(|c| !c.driven).any(|c| {
             let x = match c.kind {
                 ConstraintKind::Horizontal { l: k } if k == l => true,
@@ -1496,7 +1493,7 @@ impl Sketch {
                 ConstraintKind::VerticalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => false,
                 _ => return false,
             };
-            along(self, x).zip(along(after, x)).is_some_and(|(was, now)| was * now < 0.0)
+            ends(self).zip(ends(after)).is_some_and(|(was, now)| cad_geom::sketch::reversed_along_axis(was, now, x))
         })
     }
 

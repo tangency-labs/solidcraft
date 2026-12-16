@@ -4528,7 +4528,7 @@ fn carried(signs: &[Option<f64>], turned: &[bool]) -> Vec<Option<f64>> {
 }
 
 fn turned_lines(from: &[Option<Vec2>], to: &[Option<Vec2>]) -> Vec<bool> {
-    from.iter().zip(to).map(|(a, b)| a.zip(*b).is_some_and(|(a, b)| a.dot(b) < 0.0)).collect()
+    from.iter().zip(to).map(|(a, b)| a.zip(*b).is_some_and(|(a, b)| cad_geom::sketch::turned_past_square(a, b))).collect()
 }
 
 /// One component's driving values changed by an edit, and the orientations of the stored
@@ -4628,7 +4628,7 @@ impl ValueEdit {
             .map(|(o, ..)| {
                 base_line(*o).and_then(|l| {
                     let (a, b) = now.line(l);
-                    (b - a).normalized()
+                    cad_geom::sketch::line_direction(a, b)
                 })
             })
             .collect()
@@ -4649,20 +4649,9 @@ impl ValueEdit {
     /// How near each line passes to zero length between two states: the least length of the
     /// vector from its start to its end on the straight way from one to the other.
     fn misses(&self, from: &State, to: &State) -> Vec<f64> {
-        let along = |now: &State, l: usize| {
-            let (a, b) = now.line(l);
-            b - a
-        };
         self.orients
             .iter()
-            .map(|(o, ..)| {
-                base_line(*o).map_or(0.0, |l| {
-                    let (u, w) = (along(from, l), along(to, l));
-                    let d = w - u;
-                    let t = if d.len2() > 0.0 { (-u.dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
-                    (u + d * t).dist(Vec2::ZERO)
-                })
-            })
+            .map(|(o, ..)| base_line(*o).map_or(0.0, |l| cad_geom::sketch::least_length_on_the_way(from.line(l), to.line(l))))
             .collect()
     }
 
@@ -5168,25 +5157,8 @@ fn reach_ok(
     if residual >= ACCEPT || !edit.keeps_signs(signs, &State { sk, lay, x: &mid }) {
         return false;
     }
-    let vector = |x: &[f64], l: usize| {
-        let (a, b) = State { sk, lay, x }.line(l);
-        b - a
-    };
-    // The shortest length of the vector on the straight way from `u` to `w`.
-    let nearest = |u: Vec2, w: Vec2| {
-        let d = w - u;
-        let t = if d.len2() > 0.0 { (-u.dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
-        (u + d * t).dist(Vec2::ZERO)
-    };
-    lines.iter().all(|&l| {
-        let (u, m, w) = (vector(from.0, l), vector(&mid, l), vector(to.0, l));
-        if u.len2().min(m.len2()).min(w.len2()) < TOO_SHORT * TOO_SHORT {
-            return true;
-        }
-        let d = w - u;
-        let t = if d.len2() > 0.0 { ((m - u).dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
-        (m - (u + d * t)).dist(Vec2::ZERO) <= 0.25 * nearest(u, m).min(nearest(m, w))
-    })
+    let ends = |x: &[f64], l: usize| State { sk, lay, x }.line(l);
+    lines.iter().all(|&l| cad_geom::sketch::reached_by_straight_way(ends(from.0, l), ends(&mid, l), ends(to.0, l), TOO_SHORT, 0.25))
 }
 
 fn root_of(root: &[usize], mut i: usize) -> usize {
@@ -5281,7 +5253,7 @@ impl Recorded {
         let direction = |c: &Cond| match *c {
             Cond::Line(l, _) => {
                 let (u, v) = s.line(l);
-                (v - u).normalized()
+                cad_geom::sketch::line_direction(u, v)
             }
             Cond::Axis(level) => Some(if level { Vec2::X } else { Vec2::Y }),
             Cond::Round(_) => None,
@@ -5290,7 +5262,8 @@ impl Recorded {
             let Some(d) = direction(straight) else { return false };
             let offset = matches!(straight, Cond::Line(_, true));
             let along = matches!(*straight, Cond::Line(l, _) if self.along.contains(&(c, r, l)));
-            let axis = (d.y.abs() < ORIENTED && self.level.contains(&(c, r))) || (d.x.abs() < ORIENTED && self.plumb.contains(&(c, r)));
+            let axis = (cad_geom::sketch::runs_level(d, ORIENTED) && self.level.contains(&(c, r)))
+                || (cad_geom::sketch::runs_plumb(d, ORIENTED) && self.plumb.contains(&(c, r)));
             let side = matches!(*straight, Cond::Line(l, true) if self.of_line.contains(&(r, l)));
             (along || axis) && (!offset || side)
         };
@@ -5301,7 +5274,7 @@ impl Recorded {
                 x != y && self.turns.contains(&t)
             }
             (Cond::Round(c), straight) | (straight, Cond::Round(c)) => with_round(*c, straight),
-            _ => direction(a).zip(direction(b)).is_some_and(|(u, v)| u.cross(v).abs() > ORIENTED),
+            _ => direction(a).zip(direction(b)).is_some_and(|(u, v)| cad_geom::sketch::directions_cross(u, v, ORIENTED)),
         }
     }
 }

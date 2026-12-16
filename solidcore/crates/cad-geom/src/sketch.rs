@@ -525,6 +525,79 @@ pub fn apart_along(a: Vec2, b: Vec2, dir: Option<Vec2>) -> (f64, Vec2) {
     }
 }
 
+/// Whether a line whose unit direction was `was` and is `now` has turned past a right angle: the
+/// new direction has a negative part along the old.
+pub fn turned_past_square(was: Vec2, now: Vec2) -> bool {
+    crate::vec_geom::Vec2Geom::dot(was, now) < 0.0
+}
+
+/// Whether the directions `u` and `v` cross: their cross product is larger in size than `least`
+/// (for unit directions, the sine of the angle between them).
+pub fn directions_cross(u: Vec2, v: Vec2, least: f64) -> bool {
+    crate::vec_geom::Vec2Geom::cross(u, v).abs() > least
+}
+
+/// How far `p` lies from the straight way from `from` to `to`: its distance to the nearest point
+/// between the two (to `from` where they are one). With `p` at zero it is the least length a
+/// vector has on the straight way from `from` to `to`.
+pub fn off_straight_way(p: Vec2, from: Vec2, to: Vec2) -> f64 {
+    let d = to - from;
+    let len2 = crate::vec_geom::Vec2Geom::len2(d);
+    let t = if len2 > 0.0 {
+        (crate::vec_geom::Vec2Geom::dot(p - from, d) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    crate::vec_geom::Vec2Geom::dist(p, from + d * t)
+}
+
+/// Whether the direction `d` is level: its part along y is smaller in size than `within`.
+pub fn runs_level(d: Vec2, within: f64) -> bool {
+    d.y.abs() < within
+}
+
+/// Whether the direction `d` is plumb: its part along x is smaller in size than `within`.
+pub fn runs_plumb(d: Vec2, within: f64) -> bool {
+    d.x.abs() < within
+}
+
+/// Whether the line `now` (its two ends) runs the other way along the x axis (`x`) or the y axis
+/// than the line `was` did. A line with no extent along the axis runs neither way.
+pub fn reversed_along_axis(was: (Vec2, Vec2), now: (Vec2, Vec2), x: bool) -> bool {
+    let part = |(a, b): (Vec2, Vec2)| {
+        let d = b - a;
+        if x { d.x } else { d.y }
+    };
+    part(was) * part(now) < 0.0
+}
+
+/// How near a line passes to no length while its ends go straight from where `from` has them to
+/// where `to` has them: the least length of the vector from its start to its end on that way.
+pub fn least_length_on_the_way(from: (Vec2, Vec2), to: (Vec2, Vec2)) -> f64 {
+    off_straight_way(Vec2::ZERO, from.1 - from.0, to.1 - to.0)
+}
+
+/// Whether a line gets from `from` to `to` through `mid` (each its two ends) by the straight way:
+/// the vector from its start to its end at `mid` lies off the straight way between those at
+/// `from` and `to` by at most `share` of the shortest length on the way from `from` to `mid` and
+/// from `mid` to `to`. A line shorter than `too_short` at one of the three has no way to test,
+/// and passes.
+pub fn reached_by_straight_way(
+    from: (Vec2, Vec2),
+    mid: (Vec2, Vec2),
+    to: (Vec2, Vec2),
+    too_short: f64,
+    share: f64,
+) -> bool {
+    let (u, m, w) = (from.1 - from.0, mid.1 - mid.0, to.1 - to.0);
+    let len2 = crate::vec_geom::Vec2Geom::len2;
+    if len2(u).min(len2(m)).min(len2(w)) < too_short * too_short {
+        return true;
+    }
+    let near = least_length_on_the_way(from, mid).min(least_length_on_the_way(mid, to));
+    off_straight_way(m, u, w) <= share * near
+}
+
 /// The first of `points` that lies farthest back along the unit direction `dir`, and the first
 /// that lies farthest forward: the two ends of their reach along it. `None` for no points.
 pub fn extent_along(points: &[Vec2], dir: Vec2) -> Option<(Vec2, Vec2)> {
@@ -1432,5 +1505,91 @@ mod tests {
             v(4.0, 0.0),
             1e-7
         ));
+    }
+
+    #[test]
+    fn a_line_turns_past_square_only_with_a_negative_part_along_its_old_way() {
+        let v = Vec2::new;
+        assert!(turned_past_square(v(1.0, 0.0), v(-0.6, 0.8)));
+        assert!(!turned_past_square(v(1.0, 0.0), v(0.0, 1.0)));
+        assert!(!turned_past_square(v(1.0, 0.0), v(0.6, -0.8)));
+    }
+
+    #[test]
+    fn directions_cross_past_the_given_size_either_way_round() {
+        let v = Vec2::new;
+        assert!(directions_cross(v(1.0, 0.0), v(0.6, 0.8), 0.5));
+        assert!(directions_cross(v(0.6, 0.8), v(1.0, 0.0), 0.5));
+        assert!(!directions_cross(v(1.0, 0.0), v(-1.0, 0.0), 0.0));
+        assert!(!directions_cross(v(1.0, 0.0), v(0.6, 0.8), 0.8));
+    }
+
+    #[test]
+    fn off_the_straight_way_is_measured_to_the_nearest_point_between_its_ends() {
+        let v = Vec2::new;
+        assert_eq!(off_straight_way(v(2.0, 3.0), v(0.0, 0.0), v(4.0, 0.0)), 3.0);
+        assert_eq!(off_straight_way(v(7.0, 4.0), v(0.0, 0.0), v(4.0, 0.0)), 5.0);
+        assert_eq!(
+            off_straight_way(v(-3.0, 4.0), v(0.0, 0.0), v(4.0, 0.0)),
+            5.0
+        );
+        assert_eq!(off_straight_way(v(3.0, 4.0), v(0.0, 0.0), v(0.0, 0.0)), 5.0);
+        assert_eq!(off_straight_way(Vec2::ZERO, v(-1.0, 2.0), v(1.0, 2.0)), 2.0);
+    }
+
+    #[test]
+    fn level_and_plumb_directions_are_told_by_the_other_axis() {
+        let v = Vec2::new;
+        assert!(runs_level(v(-1.0, 0.0), 1e-6));
+        assert!(!runs_level(v(0.6, 0.8), 1e-6));
+        assert!(runs_plumb(v(0.0, -1.0), 1e-6));
+        assert!(!runs_plumb(v(0.6, 0.8), 1e-6));
+    }
+
+    #[test]
+    fn a_line_is_reversed_along_an_axis_when_its_ends_change_order_on_it() {
+        let v = Vec2::new;
+        let was = (v(1.0, 2.0), v(5.0, 4.0));
+        assert!(reversed_along_axis(was, (v(5.0, 2.0), v(1.0, 4.0)), true));
+        assert!(!reversed_along_axis(was, (v(5.0, 2.0), v(1.0, 4.0)), false));
+        assert!(reversed_along_axis(was, (v(1.0, 4.0), v(5.0, 2.0)), false));
+        assert!(!reversed_along_axis(was, (v(3.0, 2.0), v(3.0, 4.0)), true));
+    }
+
+    #[test]
+    fn the_least_length_on_the_way_is_none_where_the_ends_pass_each_other() {
+        let v = Vec2::new;
+        let flat = (v(1.0, 1.0), v(5.0, 1.0));
+        assert_eq!(
+            least_length_on_the_way(flat, (v(5.0, 1.0), v(1.0, 1.0))),
+            0.0
+        );
+        assert_eq!(
+            least_length_on_the_way(flat, (v(0.0, 3.0), v(4.0, 3.0))),
+            4.0
+        );
+    }
+
+    #[test]
+    fn a_middle_far_off_the_straight_way_does_not_reach() {
+        let v = Vec2::new;
+        let o = Vec2::ZERO;
+        let (from, to) = ((o, v(4.0, 0.0)), (o, v(4.0, 4.0)));
+        assert!(reached_by_straight_way(
+            from,
+            (o, v(4.0, 2.0)),
+            to,
+            0.1,
+            0.25
+        ));
+        assert!(!reached_by_straight_way(
+            from,
+            (o, v(-4.0, 2.0)),
+            to,
+            0.1,
+            0.25
+        ));
+        // A line of no length has no way to test.
+        assert!(reached_by_straight_way(from, (o, o), to, 0.1, 0.25));
     }
 }
