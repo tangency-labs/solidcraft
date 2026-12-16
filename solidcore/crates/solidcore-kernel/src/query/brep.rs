@@ -1087,7 +1087,8 @@ pub fn face_hits_kept(
     let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
     let faces = bp1::faces(b, None)?;
-    let mut points = Vec::new();
+    // each point a solve found, with the face it was solved on
+    let mut points: Vec<(FaceId, Point3)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
@@ -1122,7 +1123,7 @@ pub fn face_hits_kept(
                     }
                 }
             }
-            points.extend(found.points);
+            points.extend(found.points.into_iter().map(|p| (f, p)));
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
@@ -1131,7 +1132,7 @@ pub fn face_hits_kept(
             let second =
                 intersect_curve_face_keeping(k, &segment, b, f, CURVE_TOLERANCE, &mut caches);
             if let Some(found) = solved(second)? {
-                points.extend(found.points);
+                points.extend(found.points.into_iter().map(|p| (f, p)));
             }
         }
     }
@@ -1184,9 +1185,14 @@ pub fn face_hits_kept(
             add_hit(&mut hits, &faces, f, end, at, tolerance);
         }
     }
-    for point in points {
+    for (solved_on, point) in points {
         let distance = hit_distance(along_ray(point))?;
-        let faces_there = match query.entity_at(k, b, point, tolerance)? {
+        let entity = if inside_face(k, b, solved_on, point, tolerance)? {
+            Some(EntityRef::Face(solved_on))
+        } else {
+            query.entity_at(k, b, point, tolerance)?
+        };
+        let faces_there = match entity {
             Some(EntityRef::Vertex(v)) => vertex::faces(b, v)?,
             Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?,
             Some(EntityRef::Face(f)) => vec![f],
@@ -1200,6 +1206,45 @@ pub fn face_hits_kept(
     }
     hits.sort_by(|(r, p), (s, q)| p.distance.total_cmp(&q.distance).then(r.cmp(s)));
     Ok(hits.into_iter().map(|(_, h)| h).collect())
+}
+
+/// Whether `point`, which a solve found on face `f`, lies inside `f` away from its boundary by
+/// the face's own classifier (`SmFace::PointClassify` at `tolerance`, on the parameters of the
+/// surface point nearest it, which must lie within `tolerance`). Such a point is the face's,
+/// as the B-rep's boundary solve ([`BrepQuery::entity_at`]) would place it, at a fraction of
+/// its cost: one face's loops, not the whole B-rep's trees. `false` (the boundary solve
+/// decides) for a point on or near the face's edges or vertices, off the face, or one the
+/// classifier cannot place.
+///
+/// # Errors
+///
+/// A cancellation; the classifier's other failures answer `false`.
+fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, point: Point3, tolerance: f64) -> Result<bool> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(false);
+    };
+    let Ok(nearest) = surface_closest_point(k, surface, point) else {
+        return Ok(false);
+    };
+    let Some(&uv) = nearest.uvs.first() else {
+        return Ok(false);
+    };
+    let on_surface = qf1::probe(surface.evaluate_point(k, uv))?;
+    if !on_surface.is_some_and(|p| p.distance(point) <= tolerance) {
+        return Ok(false);
+    }
+    let Some(source) = qf1::probe(b.face(f).map(|face| face.tolerance))? else {
+        return Ok(false);
+    };
+    let mut pc = PointClassification::new(tolerance);
+    let options = crate::query::face::p2::PointClassifyOptions {
+        src_zone_tol_3d: source,
+        ..Default::default()
+    };
+    let classified = qf1::probe(crate::query::face::p2::point_classify(
+        k, b, f, uv, &mut pc, options,
+    ))?;
+    Ok(classified.is_some() && pc.point_class() == PointClassType::Face)
 }
 
 /// Whether `ray` passes clear of a box that holds face `f`, grown by
@@ -2718,6 +2763,69 @@ mod tests {
         let r = 3.0_f64.sqrt();
         for (hit, want) in hits.iter().zip([5.0, 15.0, 25.0 - r, 25.0 + r]) {
             assert!((hit.0 - want).abs() < 1e-9, "{hits:?}");
+        }
+    }
+
+    /// A hit placed inside its face by the face's own classifier ([`inside_face`]) is one the
+    /// B-rep's boundary solve places there too: for every hit of 676 rays each over a cylinder
+    /// and over a box with a sphere on top (along and across the axes, through edges, seams
+    /// and poles), [`BrepQuery::entity_at`] at the hit's point is its face, or an edge or a
+    /// vertex of that face.
+    #[test]
+    fn every_hit_is_where_the_brep_boundary_solve_places_it() {
+        let mut k = Kernel::default();
+        let cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let block = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let ball = crate::primitive::api_primitives::create_sphere(
+            &mut k,
+            Point3::new(0.0, 0.0, 20.0),
+            2.0,
+        )
+        .unwrap();
+        let two = crate::boolean::api_brep::boolean_union(&mut k, block, ball).unwrap();
+        for mut b in [cylinder, two] {
+            let tolerance = brep_zone_tol_3d(&k, &mut b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
+            let mut checked = 0;
+            for i in -6..=6 {
+                for j in -6..=6 {
+                    let (a, c) = (f64::from(i), f64::from(j));
+                    for (o, d) in [
+                        (Point3::new(-30.0, a, 10.0 + c), Vec3::new(1.0, 0.0, 0.0)),
+                        (Point3::new(a, c, -30.0), Vec3::new(0.0, 0.0, 1.0)),
+                        (
+                            Point3::new(a, -30.0, 20.0 + 0.5 * c),
+                            Vec3::new(0.0, 1.0, 0.0),
+                        ),
+                        (Point3::new(a, c, 10.0), Vec3::new(1.0, 1.0, 0.5)),
+                    ] {
+                        for hit in face_hits(&k, &mut b, Ray::new(o, d).unwrap()).unwrap() {
+                            let faces =
+                                match query.entity_at(&k, &mut b, hit.point, tolerance).unwrap() {
+                                    Some(EntityRef::Face(f)) => vec![f],
+                                    Some(EntityRef::Edge(e)) => edge::faces(&b, e, None).unwrap(),
+                                    Some(EntityRef::Vertex(v)) => vertex::faces(&b, v).unwrap(),
+                                    other => panic!("{hit:?} from {o:?} along {d:?}: {other:?}"),
+                                };
+                            assert!(
+                                faces.contains(&hit.face),
+                                "{hit:?} from {o:?} along {d:?}: {faces:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 300, "{checked}");
         }
     }
 
