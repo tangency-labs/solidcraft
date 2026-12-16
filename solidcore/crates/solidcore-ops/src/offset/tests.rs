@@ -11019,6 +11019,78 @@ mod drafts {
         assert_eq!(joined, 1);
     }
 
+    /// Two flat patches that share an edge are never a seam, whatever their parameter
+    /// scales: a 4 x 2 x 2 block whose top is split at x = 2, the east half's plane the
+    /// west half's with its u scale doubled (same origin and axes, unit v). The edge
+    /// between them maps to different parameters on the two, but a plane never wraps.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the fixture's plane, not ops geometry
+    fn two_flat_patches_of_different_scales_are_not_a_seam() {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::math::{Point2, Vec2};
+        use solidcore::surface::implicit::AnalyticSupport;
+        use solidcore::surface::plane::Plane;
+        use solidcore::surface::surface::Surface;
+        use solidcore::topology::face::{p1 as fp1, p2 as face2};
+        use solidcore::EntityRef;
+        all_fixes();
+        let b = make_box([0.0; 3], [4.0, 2.0, 2.0]).unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > 1.5);
+        let cut = crate::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [2.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-1.0, 3.0], [-1.0, 3.0]],
+        };
+        let (b, _) = crate::split::split_faces(&b, &o, &[top], &[cut])
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let west = face(&b, &o, |bx| bx.min().z > 1.5 && bx.max().x < 2.5);
+        let east = face(&b, &o, |bx| bx.min().z > 1.5 && bx.min().x > 1.5);
+        let (west, east) = (o.faces[west], o.faces[east]);
+        let k = solidcore::Kernel::default();
+        let mut brep = b.lock();
+        let surface = face2::surface(&brep, west).unwrap().unwrap();
+        let AnalyticSupport::Plane {
+            placement, domain, ..
+        } = AnalyticSupport::of(surface).unwrap()
+        else {
+            panic!("the top is flat");
+        };
+        let (du, dv) = (domain.u_interval(), domain.v_interval());
+        // the east half of the same plane, its u scale doubled: the same points at half the u
+        let scaled = Plane::new(
+            placement.origin(),
+            placement.x_axis(),
+            placement.y_axis(),
+            Vec2::new(2.0, 1.0),
+            &Extent2d::from_points(
+                Point2::new(0.5 * du.min(), dv.min()),
+                Point2::new(0.5 * du.max(), dv.max()),
+            ),
+        );
+        let owner = brep.owner_identity(EntityRef::Face(east));
+        fp1::set_surface(&k, &mut brep, east, owner, Surface::from(scaled), true).unwrap();
+        let shared: Vec<_> = solidcore::topology::face::p4::edges(&brep, west, None, false, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                solidcore::topology::edge::faces(&brep, e, None)
+                    .unwrap()
+                    .contains(&east)
+            })
+            .collect();
+        assert_eq!(shared.len(), 1);
+        assert!(!solidcore::topology::edge::joins_faces_across_a_seam(
+            &k, &mut brep, shared[0], west, east
+        )
+        .unwrap());
+    }
+
     /// A 60 x 60 x 5 plate with two through holes of radius 3, their axes 3 apart (x = 15 and
     /// x = 18, y = 30). The second hole's wall is the arc the first leaves, with the second's
     /// seam inside it: the kernel holds it as two faces, one each side of the seam.

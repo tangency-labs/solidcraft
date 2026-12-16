@@ -2002,9 +2002,10 @@ pub fn is_seam_of_surface(
     Ok(false)
 }
 
-/// Whether `e` joins the face `f` to the face `g` across a seam of one surface: the
-/// first edge use on each lies on it with UV trim midpoints that differ (the test of
-/// [`is_seam_of_surface`], with its closed-surface gate, but over the two named faces).
+/// Whether `e` joins the face `f` to the face `g` across a seam of one closed analytic
+/// surface: both faces hold the same surface (placement and all), a wrapping parameter
+/// (u, and v of a torus), and the first edge use on each lies on opposite boundaries of
+/// the surface's natural domain in it. Exact: no tolerance, no sampled gap.
 ///
 /// # Errors
 ///
@@ -2024,24 +2025,23 @@ pub fn joins_faces_across_a_seam(
     if sf.is_none() || sf != sg {
         return Ok(false);
     }
-    // the surface must be closed (a plane never is): two flat patches that differ only
-    // in their parameter scales are not a seam
+    // which parameters wrap: u on every closed analytic surface, v on a torus; a plane
+    // wraps in neither, so flat patches of any parameter scales are never a seam
+    let (wraps_u, wraps_v) = match sf {
+        Some(
+            AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. }
+            | AnalyticSupport::Sphere { .. },
+        ) => (true, false),
+        Some(AnalyticSupport::Torus { .. }) => (true, true),
+        _ => return Ok(false),
+    };
     let surface = b
         .face(f)?
         .surface
         .as_ref()
         .ok_or_else(|| null("joins_faces_across_a_seam: face without surface"))?;
-    let edge_tol = tolerance(b, e)?;
     let dom = surface.natural_uv_domain_with_nurb(k)?;
-    if !(surface
-        .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
-        .0
-        || surface
-            .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
-            .0)
-    {
-        return Ok(false);
-    }
     let mut uses = Vec::new();
     for face in [f, g] {
         for eu in edgeuses(b, e, None, None)? {
@@ -2056,7 +2056,11 @@ pub fn joins_faces_across_a_seam(
     };
     let uv1 = normalized_evaluate_uv(k, b, *a, 0.5)?;
     let uv2 = normalized_evaluate_uv(k, b, *c, 0.5)?;
-    Ok(uv1.distance(uv2) > EFF_ZERO_SQ)
+    // a seam: the edge lies on one boundary of a wrapping parameter on one face and on
+    // the opposite boundary on the other (exact: the trim's own stored values)
+    let opposite = |p: f64, q: f64, lo: f64, hi: f64| (p == lo && q == hi) || (p == hi && q == lo);
+    Ok((wraps_u && opposite(uv1.x, uv2.x, dom.min.x, dom.max.x))
+        || (wraps_v && opposite(uv1.y, uv2.y, dom.min.y, dom.max.y)))
 }
 
 /// The result of [`is_topological`].
