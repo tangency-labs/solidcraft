@@ -2768,7 +2768,6 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
-<<<<<<< HEAD
 
 /// Can be copied alone to main: the old permission schema rejects this declaration.
 #[test]
@@ -2784,8 +2783,6 @@ fn installed_program_permission_is_explicit_and_bounded() {
     assert!(p.validate().is_err());
     assert!(serde_json::from_value::<crate::Permissions>(serde_json::json!({"net":true})).unwrap().validate().is_err());
 }
-||||||| e9e725a194
-=======
 
 #[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
@@ -2823,4 +2820,3 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
->>>>>>> origin/main

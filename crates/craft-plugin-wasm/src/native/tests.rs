@@ -3531,7 +3531,6 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
 }
-<<<<<<< HEAD
 
 #[test]
 fn installed_program_import_requires_declaration_and_keeps_old_plugins_loading() {
@@ -3620,6 +3619,7 @@ fn installed_program_files_use_the_existing_read_grant_checks() {
         forms: false,
         limits: store_limits(&limits, 1000000),
         execution_limits: limits.clone(),
+        fuel_remaining: 0,
         failed: None,
         calls: 0,
         max_calls: 256,
@@ -3636,8 +3636,6 @@ fn installed_program_files_use_the_existing_read_grant_checks() {
     drop(state);
     let _ = std::fs::remove_dir_all(root);
 }
-||||||| e9e725a194
-=======
 
 // Extend the existing text fixture; wat::parse_str builds it in the test, with no
 // committed Wasm or separate guest toolchain (as for with_capability_query).
@@ -3711,4 +3709,3 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
 }
->>>>>>> origin/main
