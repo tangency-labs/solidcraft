@@ -26763,74 +26763,82 @@ fn a_round_beside_two_walls_touching_along_a_line_names_the_touch_and_the_gap() 
     use solidcore_ops::BooleanOp;
 
     all_fixes();
-    let part = || {
+    // the boss's seam at +x, or turned to the touch (x = 0, y = 30) as the app's is, where the
+    // touch is left as the seam and a coincident edge of the rib's end, not one shared edge
+    let made = |seam_at_touch: bool| {
         let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
         let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        if seam_at_touch {
+            boss.transform(&turn_about(2, 90.0)).unwrap();
+        }
         let rib = make_box([-3.0, 30.0, 0.0], [6.0, 74.0, 46.0]).unwrap();
         let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
         boolean(b, rib, BooleanOp::Union).unwrap().unwrap()
     };
-    // the plate top's edges along the boss and the rib
-    let picks = |b: &Body| -> Vec<usize> {
-        let order = b.own_order();
-        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
-        (0..samples.len())
-            .filter(|&i| {
-                let s = &samples[i];
-                s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
-                    && s[1][0].abs() < 35.0
-                    && s[1][1] > -35.0
-                    && s[1][1] < 105.0
-            })
-            .collect()
-    };
-    let gap = (909f64).sqrt() - 30.0;
-    let b = part();
-    let before = volume(&b);
-    let edges = picks(&b);
-    let sizes = vec![2.0; edges.len()];
-    let e = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
-    let Error::FaceClosesToPoint {
-        at: Some(at),
-        walls_gap: Some(g),
-    } = e
-    else {
-        panic!("not the walls' touch: {e:?}");
-    };
-    assert!(
-        (at[0]).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6 && (at[2] - 16.0).abs() < 1e-6,
-        "{at:?}"
-    );
-    assert!((g - gap).abs() < 1e-6, "{g} vs {gap}");
-    let text = e.to_string();
-    assert!(
-        text.contains("touch only along a line through (0.000, 30.000, 16.000)"),
-        "{text}"
-    );
-    assert!(text.contains("at most 0.149627 wide"), "{text}");
-    assert!(
-        text.contains("make the walls overlap there, or move them apart"),
-        "{text}"
-    );
-    assert_eq!(volume(&b), before, "refused, yet changed");
-    // the crevice's own edges (the plate top along the rib's end, either side of the touch)
-    let crevice: Vec<usize> = {
-        let order = b.own_order();
-        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
-        edges
-            .iter()
-            .copied()
-            .filter(|&i| samples[i].iter().all(|p| (p[1] - 30.0).abs() < 1e-6))
-            .collect()
-    };
-    assert_eq!(crevice.len(), 2, "{crevice:?}");
-    for r in [2.0, 0.05] {
-        for &e in &crevice {
-            let b = part();
-            assert!(
-                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).is_err(),
-                "the crevice edge {e} at {r} built"
-            );
+    for seam_at_touch in [true, false] {
+        let part = || made(seam_at_touch);
+        // the plate top's edges along the boss and the rib
+        let picks = |b: &Body| -> Vec<usize> {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            (0..samples.len())
+                .filter(|&i| {
+                    let s = &samples[i];
+                    s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                        && s[1][0].abs() < 35.0
+                        && s[1][1] > -35.0
+                        && s[1][1] < 105.0
+                })
+                .collect()
+        };
+        let gap = (909f64).sqrt() - 30.0;
+        let b = part();
+        let before = volume(&b);
+        let edges = picks(&b);
+        let sizes = vec![2.0; edges.len()];
+        let e = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
+        let Error::FaceClosesToPoint {
+            at: Some(at),
+            walls_gap: Some(g),
+        } = e
+        else {
+            panic!("not the walls' touch: {e:?}");
+        };
+        assert!(
+            (at[0]).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6 && (at[2] - 16.0).abs() < 1e-6,
+            "{at:?}"
+        );
+        assert!((g - gap).abs() < 1e-6, "{g} vs {gap}");
+        let text = e.to_string();
+        assert!(
+            text.contains("touch only along a line through (0.000, 30.000, 16.000)"),
+            "{text}"
+        );
+        assert!(text.contains("at most 0.149627 wide"), "{text}");
+        assert!(
+            text.contains("make the walls overlap there, or move them apart"),
+            "{text}"
+        );
+        assert_eq!(volume(&b), before, "refused, yet changed");
+        // the crevice's own edges (the plate top along the rib's end, either side of the touch)
+        let crevice: Vec<usize> = {
+            let order = b.own_order();
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            edges
+                .iter()
+                .copied()
+                .filter(|&i| samples[i].iter().all(|p| (p[1] - 30.0).abs() < 1e-6))
+                .collect()
+        };
+        assert_eq!(crevice.len(), 2, "{crevice:?}");
+        for r in [2.0, 0.05] {
+            for &e in &crevice {
+                let b = part();
+                assert!(
+                    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).is_err(),
+                    "the crevice edge {e} at {r} built"
+                );
+            }
         }
     }
 }

@@ -2961,6 +2961,7 @@ impl<'target> FilletSession<'target> {
                             match crate::blend::fillet_corner::p3::walls_touch_beside_closing_face(
                                 k,
                                 target,
+                                vertex,
                                 &edgeuses,
                                 tangency_tol_radians,
                             ) {

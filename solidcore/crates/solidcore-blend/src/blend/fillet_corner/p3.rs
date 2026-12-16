@@ -3002,7 +3002,7 @@ pub fn face_closes_to_a_point(
 }
 
 /// Not upstream (T-5710): where [`face_closes_to_a_point`] finds a face closing to a cusp at
-/// the vertex between two edges leaving it along one tangent, whether the faces across those
+/// `vertex` between two edges leaving it along one tangent, whether the faces across those
 /// two edges (the walls on either side of the closing face) themselves meet along another edge
 /// through the vertex: two walls touching along a line (a rib's end face tangent to a boss's
 /// cylinder along a ruling), which pinch the face between them to nothing there. With them, the
@@ -3017,6 +3017,7 @@ pub fn face_closes_to_a_point(
 pub fn walls_touch_beside_closing_face(
     k: &Kernel,
     b: &mut Brep,
+    vertex: VertexId,
     solver_eus: &[EdgeuseId],
     tangency_tol_radians: f64,
 ) -> Result<Option<f64>> {
@@ -3037,13 +3038,6 @@ pub fn walls_touch_beside_closing_face(
         face_closing_tangent(crate::topology::edgeuse::p3::normalized_evaluate_read_only(
             k, b, eu, at, false, true,
         ))
-    };
-    // the vertex: the start of the first blended edge use, which leaves it
-    let Some(vertex) = (match eu1::vertexuse(b, start_eu)? {
-        Some(vu) => b.vertexuse(vu)?.vertex,
-        None => None,
-    }) else {
-        return Ok(None);
     };
     let mut eu = start_eu;
     let mut steps = 0usize;
@@ -3088,15 +3082,26 @@ pub fn walls_touch_beside_closing_face(
                 if wall0 == wall1 {
                     return Ok(None);
                 }
+                // the walls touch along another edge through the vertex: one they share, or an
+                // edge of one whose middle lies on the other (a boolean may leave the touch as two
+                // coincident edges, the boss's seam and the line splitting the rib's end)
                 let mut touch = false;
                 for x in vertex_of::edges(b, vertex, None)? {
                     if x == e0 || x == e1 {
                         continue;
                     }
                     let on = edge::faces(b, x, None)?;
-                    if on.contains(&wall0) && on.contains(&wall1) {
+                    let (on0, on1) = (on.contains(&wall0), on.contains(&wall1));
+                    if on0 && on1 {
                         touch = true;
                         break;
+                    }
+                    if on0 || on1 {
+                        let other = if on0 { wall1 } else { wall0 };
+                        if edge_middle_on_face(k, b, x, other)? {
+                            touch = true;
+                            break;
+                        }
                     }
                 }
                 if !touch {
@@ -3110,6 +3115,11 @@ pub fn walls_touch_beside_closing_face(
                     let Some(end) = edge::other_vertex(b, near, Some(vertex))? else {
                         continue;
                     };
+                    // a closed edge (a circle whose seam is the vertex) ends where it starts: its far
+                    // end is no width
+                    if end == vertex {
+                        continue;
+                    }
                     let p = vertex_of::point(b, end)?;
                     if let Some(c) = crate::query::edge::closest_point(k, b, far_from, p)? {
                         if c.distance.is_finite() {
@@ -3126,6 +3136,37 @@ pub fn walls_touch_beside_closing_face(
             return Ok(None);
         }
     }
+}
+
+/// Whether the middle of edge `e` lies on face `f` (on it, its edges or vertices, within the
+/// face's zone tolerance): for [`walls_touch_beside_closing_face`].
+///
+/// # Errors
+///
+/// Those of the evaluation and the point classification.
+fn edge_middle_on_face(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let zone = crate::geom::tol::zone_tol3d(k, b.face(f)?.tolerance);
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        b,
+        f,
+        middle,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(matches!(
+        class.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    ))
 }
 
 /// `sm_TestG1Continuity` (unit `blend.fillet_corner_p1`).
