@@ -699,6 +699,57 @@ mod tests {
         assert_eq!(error.to_string(), "face 7: a surface its analytic form does not match");
     }
 
+    /// A short span between the whole-range sampling stations can leave the circle.
+    /// The other spans are exact rational arcs, elevated in homogeneous coordinates.
+    #[test]
+    fn an_extrusion_off_circle_between_agreement_stations_stays_a_spline() {
+        let ends = [0.0_f64, 0.1, 0.102, 1.0];
+        let mut row = Vec::new();
+        let mut knots = vec![0.0; 4];
+        for (i, span) in ends.windows(2).enumerate() {
+            let (a, b) = (span[0] * FRAC_PI_2, span[1] * FRAC_PI_2);
+            let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+            let w = half.det_cos();
+            let p = [
+                [7.0 * a.det_cos(), 7.0 * a.det_sin(), 0.0, 1.0],
+                [7.0 * mid.det_cos(), 7.0 * mid.det_sin(), 0.0, w],
+                [7.0 * b.det_cos(), 7.0 * b.det_sin(), 0.0, 1.0],
+            ];
+            let mut cubic = [
+                p[0],
+                std::array::from_fn(|k| (p[0][k] + 2.0 * p[1][k]) / 3.0),
+                std::array::from_fn(|k| (2.0 * p[1][k] + p[2][k]) / 3.0),
+                p[2],
+            ];
+            if i == 1 {
+                // At the span's midpoint the Bernstein inner coefficients sum to
+                // 3/4. Add a radial displacement of at least 7.5e-6 mm there.
+                for h in &mut cubic[1..3] {
+                    h[0] += 1e-5 * mid.det_cos() * h[3];
+                    h[1] += 1e-5 * mid.det_sin() * h[3];
+                }
+            }
+            row.extend(cubic.into_iter().skip(usize::from(i != 0)));
+            knots.extend(std::iter::repeat_n(span[1], if i == 2 { 4 } else { 3 }));
+        }
+        let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: knots.clone(), homogeneous: row.clone() }).unwrap();
+        // Neither the 65 circle-fit stations nor agree's five u stations enter
+        // (0.1, 0.102). The circle fit therefore succeeds despite the bulge.
+        let fit = circle(&arc, [0.102, 1.0], [0.0, 1.0]).unwrap();
+        assert!((fit.1 - 7.0).abs() < 1e-10);
+        let bump = arc.point(0.101).unwrap();
+        assert!(bump.len() - 7.0 > 7e-6);
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + 3.0 * w, w]]).collect();
+        let record = b::Surface::RationalSpline { u_knots: knots.clone(), v_knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: net.clone() };
+        let cylinder = b::Surface::Cylinder {
+            frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+            radius: 7.0,
+        };
+        assert!(agree(0, (&record, [[0.0, 1.0]; 2]), (&cylinder, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-8).is_ok());
+        // Without the new per-span membership checks this returns a cylinder.
+        assert!(extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-8).is_none());
+    }
+
     #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
         let a = 0.0005_f64;
