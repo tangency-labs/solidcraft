@@ -847,8 +847,10 @@ sharp edge. This changes the inside shape. The outer round keeps its original ra
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
 tangent supports must move. For a turn a through the section, the contact on either
-wall lies (r − t) tan(a / 2) from the sharp edge. Limiting the turn to a right angle
-within the body's tolerance keeps that distance within one residual radius. The faces
+wall lies (r − t) tan(a / 2) from the sharp edge. Enclose the cosine of the turn from
+the cylinder's angular domain or the circular generator's quadratic Bézier weights.
+The bound 2r cos(a) ≥ −tol limits the extension to the residual radius plus the
+body's tolerance. The faces
 around the selected rounds must admit exact extension (`grows_exactly`). Before the
 offset, `delete_fillet_faces` removes adjoining sections together on a private copy
 for the cavity. Every selected opening must survive. The ordinary offset collapse

@@ -2109,6 +2109,7 @@ fn small_inside_round(
     open: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
+    use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 
     let Some(s) = crate::topology::face::p2::surface(b, f)? else {
@@ -2125,7 +2126,12 @@ fn small_inside_round(
         _ => return Ok(false),
     };
     let tol = b.tolerance();
-    if radius <= wall || is_radius_supported(radius - wall, tol) {
+    let residual = Ivl::from(radius) - Ivl::from(wall);
+    if !(tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_positive())
+        || !residual.is_finite()
+        || is_radius_supported(residual.hi, tol)
+        || !inside_round_turn_fits(s, radius, tol)?
+    {
         return Ok(false);
     }
     let id = identify_fillet(
@@ -2151,14 +2157,14 @@ fn small_inside_round(
         return Ok(false);
     };
     let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
-    if (bulge > 0.0) != with_surface || round.solver != FilletSolverType::ConstRadius {
+    if !bulge.is_finite()
+        || bulge == 0.0
+        || (bulge > 0.0) != with_surface
+        || round.solver != FilletSolverType::ConstRadius
+    {
         return Ok(false);
     }
-    // For a turn a, |bulge| = chord² / r = 2 r (1 - cos a). Limit the turn
-    // to a right angle (within the body's tolerance): the sharp corner is
-    // then at most one residual radius along either wall from its contact.
-    // In a narrow wedge that distance, (r - wall) tan(a / 2), can be large.
-    if bulge.abs() > 2.0 * radius + tol || (round.size - radius).abs() > tol {
+    if !round.size.is_finite() || (round.size - radius).abs() > tol {
         return Ok(false);
     }
     for &rail in round.rails.iter().flatten().chain(&round.rail_pieces) {
@@ -2170,6 +2176,95 @@ fn small_inside_round(
         }
     }
     Ok(true)
+}
+
+/// Bound the section's turn from its analytic chart. For a turn a the
+/// continuation on each inset wall is (r - wall) tan(a/2). Requiring
+/// 2r cos(a) >= -tol bounds that continuation by the residual radius plus
+/// tol: tan(a/2) <= sqrt((2r+tol)/(2r-tol)) <= 1 + tol/(2r-tol).
+fn inside_round_turn_fits(s: &Surface, radius: f64, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
+
+    let cosine = match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => {
+            let rev = c.rev();
+            let degrees = Ivl::from(rev.end_angle_deg()) - Ivl::from(rev.start_angle_deg());
+            if !(degrees.is_positive() && degrees.hi < 180.0) {
+                return Ok(false);
+            }
+            let radians =
+                degrees * Ivl::checked(crate::math::PI, crate::math::PI) / Ivl::from(180.0);
+            sin_cos_certified(radians).1
+        }
+        SurfaceKind::SurfOfRevolution(rev) => {
+            let Some(cosine) = round_generator_cosine(rev)? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        SurfaceKind::Torus(torus) => {
+            let Some(cosine) = round_generator_cosine(torus.base())? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        _ => return Ok(false),
+    };
+    let bound = cosine * Ivl::from(radius).mul_f64(2.0);
+    Ok(bound.is_finite() && bound.lo >= -tol)
+}
+
+/// The exact circle class uses a rational quadratic arc as its meridian.
+/// For each Bézier span, its middle weight divided by the geometric mean of
+/// its end weights is the cosine of half its turn. Compose these rotations
+/// to bound the complete arc using the weights alone.
+fn round_generator_cosine(
+    rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
+) -> Result<Option<crate::blend::fillet_section::interval::Ivl>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::math::NOW;
+
+    let Some(CurveKind::BSpline(arc)) = rev.gen_curve().map(|curve| curve.kind()) else {
+        return Ok(None);
+    };
+    let (_, multiplicities) = arc.knots(None)?;
+    let [3, inner @ .., 3] = multiplicities.as_slice() else {
+        return Ok(None);
+    };
+    if arc.degree()? != 2 || !inner.iter().all(|&count| count == 2) {
+        return Ok(None);
+    }
+    let points = arc.control_points()?;
+    if points.len() != 2 * inner.len() + 3 {
+        return Ok(None);
+    }
+    let mut cosine = Ivl::from(1.0);
+    let mut sine = Ivl::from(0.0);
+    let weight = |w: f64| Ivl::from(if w == NOW { 1.0 } else { w });
+    for span in points.windows(3).step_by(2) {
+        let [first, middle, last] = span else {
+            return Ok(None);
+        };
+        let [w0, w1, w2] = [first.w, middle.w, last.w].map(weight);
+        if ![w0, w1, w2]
+            .into_iter()
+            .all(|w| w.is_finite() && w.is_positive())
+        {
+            return Ok(None);
+        }
+        let c = w1 / (w0 * w2).sqrt();
+        if !(c.is_positive() && c.hi < 1.0) {
+            return Ok(None);
+        }
+        let s = (Ivl::from(1.0) - c.square()).sqrt();
+        (cosine, sine) = (cosine * c - sine * s, sine * c + cosine * s);
+        // The accumulated half-angle must stay below 90 degrees. Each new
+        // half-angle is below 90 degrees, so no sum can wrap around.
+        if !cosine.is_positive() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cosine.square() - sine.square()))
 }
 
 /// The faces marked [`MARK_MOVED`].
