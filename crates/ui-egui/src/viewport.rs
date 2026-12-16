@@ -11322,6 +11322,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
+                // Lit from where its palette entry draws it: from the world the drag is drawn from
+                // when the entry names the body's motion, else where the body stands (copies of a
+                // part share their face entries, which name none).
+                let lit_from = match own {
+                    Some(slots) if feedback.palette.motion(slots.face(*index)) != crate::gpu::UNMOVED_SLOT => gpu_body(b),
+                    _ => b,
+                };
                 let draw_fill = !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
@@ -11329,11 +11336,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && b.body.is_mesh()
                     && carry(b).is_none()
                     && gpu_lit(b)
-                    && own.is_some_and(|slots| hover_face_instances.add(app, gpu_body(b), slots.face(*index)));
+                    && own.is_some_and(|slots| hover_face_instances.add(app, lit_from, slots.face(*index)));
                 if draw_fill && !reused {
-                    // `own` hands `hover_face_tri` the body's palette slot, which already applies
-                    // its drag motion on the GPU: pair it with the source-placement mesh (`gpu_body`).
-                    let lit = if own.is_some() { shown(gpu_body(b)) } else { shown(b) };
+                    let lit = shown(lit_from);
                     // Otherwise it is lit in the colour the model draws it in: its own look, else the
                     // component's colour when colouring by component, else the body's.
                     let preview_doc = crate::dialogs_motion::preview_doc(app);
