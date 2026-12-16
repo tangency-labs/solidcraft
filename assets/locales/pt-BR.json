@@ -4173,7 +4173,7 @@
   "parts_library.more": "Mais",
   "parts_library.no_folder": "Escolha uma pasta neste computador ou em um compartilhamento de rede: seus projetos e peças aparecem aqui, prontos para arrastar para a visão.",
   "parts_library.no_match": "Nada aqui corresponde à pesquisa.",
-  "parts_library.no_picker": "Esta compilação não tem seletor de pasta; defina a pasta com ui.library {pasta}",
+  "parts_library.no_picker": "Esta compilação não tem seletor de pasta; defina a pasta com ui.library {folder}",
   "parts_library.not_a_part": "{path} is not a design or a part file",
   "parts_library.open": "Abrir",
   "parts_library.refresh": "Ler a pasta novamente",
