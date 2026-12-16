@@ -15174,3 +15174,70 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #33723: a union of a lower eighth-ball (`ball ∩ wedge`, volume `(1/8)·(4/3)π·8³ = 256π/3`)
+/// and the upper hemisphere of the same R=8 sphere turned π about z (`top`, volume
+/// `(1/2)·(4/3)π·8³ = 1024π/3`), both centred at `(40, 8, 10)`, must produce one valid outward
+/// solid of closed-form volume `(5/8)·(4/3)π·8³ = 1280π/3 ≈ 1340.412865531645` in both operand
+/// orders (not an inside-out body of volume `-768π/3 ≈ -804.247719319` when `quarter` is first).
+#[test]
+#[allow(clippy::disallowed_methods)] // test operands and closed form
+fn issue_33723_quarter_ball_and_hemisphere_union_is_valid_both_orders() {
+    use solidcore_ops::affine::{rotation, translation};
+    all_fixes();
+
+    let make_operands = || {
+        let ball = make_sphere([0.0, 0.0, 0.0], 8.0).unwrap();
+        ball.transform(&translation([40.0, 8.0, 10.0]).unwrap())
+            .unwrap();
+
+        let wedge = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        wedge
+            .transform(&rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -PI / 4.0).unwrap())
+            .unwrap();
+        wedge
+            .transform(&translation([40.0, 8.0, 0.0]).unwrap())
+            .unwrap();
+        let quarter = boolean(ball, wedge, BooleanOp::Intersect).unwrap().unwrap();
+
+        let ball2 = make_sphere([0.0, 0.0, 0.0], 8.0).unwrap();
+        ball2
+            .transform(&rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], PI).unwrap())
+            .unwrap();
+        ball2
+            .transform(&translation([40.0, 8.0, 10.0]).unwrap())
+            .unwrap();
+        let top_box = make_box([20.0, -12.0, 10.0], [40.0, 40.0, 10.0]).unwrap();
+        let top = boolean(ball2, top_box, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        (quarter, top)
+    };
+
+    let want = (5.0 / 8.0) * (4.0 / 3.0) * PI * 8.0 * 8.0 * 8.0;
+    for order in ["quarter_first", "top_first"] {
+        let (quarter, top) = make_operands();
+        let (a, b) = if order == "quarter_first" {
+            (quarter, top)
+        } else {
+            (top, quarter)
+        };
+        let res = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{order}: union failed: {e:?}"))
+            .unwrap_or_else(|| panic!("{order}: union returned empty"));
+        let report = res.check(CheckLevel::All).unwrap();
+        let vol = volume(&res);
+        assert!(
+            report.is_valid(),
+            "{order}: invalid body (vol={vol}, counts={:?}): {}",
+            res.counts().unwrap(),
+            report.text
+        );
+        assert_eq!(res.solid_count().unwrap(), 1, "{order}: solid_count");
+        assert!(
+            (vol - want).abs() <= 1e-8 * want,
+            "{order}: volume {vol} != closed form {want} (counts={:?})",
+            res.counts().unwrap()
+        );
+    }
+}
