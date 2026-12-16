@@ -3,6 +3,13 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, scaled, sub};
 
+/// A point of the generator in the unit radial direction `way`, and the normal of the plane
+/// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
+#[must_use]
+pub fn generator(origin: [f64; 3], axis: [f64; 3], radius: f64, way: [f64; 3]) -> [[f64; 3]; 2] {
+    [add(origin, scaled(way, radius)), cross(axis, way)]
+}
+
 /// The point on the wall of the cylinder of `radius` round the unit `axis` through `axis_point`,
 /// between `start` and `end` along the axis, square across from `p`, kept off the rims: where `p`
 /// lies within 1% of the wall's length (at most 1e-3) of a rim or beyond it, the point is a tenth of
