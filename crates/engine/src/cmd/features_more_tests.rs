@@ -2922,8 +2922,14 @@ fn align_by_frames_follows_its_target() {
 /// sweeps 2π times the section's first moment about the axis for each turn, whatever the pitch.
 /// Inside the cylinder is the half of the circle nearer the axis: area π 1.5² / 2 = 3.534292, its
 /// centroid 4 × 1.5 / (3π) = 0.636620 inside the wall, so 2π × 3.534292 × (8 − 0.636620) =
-/// 163.5158 mm³ a turn, and 120 whole turns end on flat sections: 19621.90 mm³. The build takes
-/// 19611.37, 0.054 % less (its swept faces are fitted, not exact); 0.2 % is allowed.
+/// 163.5157 mm³ a turn, 19621.8855 for 120 turns.
+///
+/// The coil starts at y = 0, where the cylinder ends, and runs into it at 5 mm a turn, so the
+/// half of the section on the far side of its centre is outside the cylinder until the turn has
+/// carried it in: a point a above the centre for the first 2π a / 5 of the turn. That is
+/// (2π / 5) × the moment of r × a over that quarter circle, (2π / 5) × (8 × 1.5³ / 3 − 1.5⁴ / 8) =
+/// 10.5145 mm³ not cut. The other end is 200 mm inside the cylinder. Expected: 19611.3710 mm³;
+/// the build takes 19611.3705.
 #[test]
 fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
     let mut s = Session::default();
@@ -2936,7 +2942,7 @@ fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
             "revolutions": "120", "section_size": "3 mm", "targets": ["Body1"]}),
     );
     let cut = whole - volume(&mut s);
-    assert!(rel(cut, 120.0 * 163.5158) < 2e-3, "{cut}");
+    assert!(rel(cut, 19611.3710) < 1e-5, "{cut}");
 }
 
 #[test]
