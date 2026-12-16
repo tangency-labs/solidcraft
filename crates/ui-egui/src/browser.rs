@@ -152,15 +152,11 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 /// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     let doc = app.session.doc.clone();
-    let joint = doc.assembly.joints.iter().find(|j| j.id == id);
-    let path = joint.map(|j| j.owner_path(&doc)).unwrap_or_default();
+    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
         if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
-            && let Some(at) = joint.and_then(|j| {
-                let (a, b) = j.side_paths(&doc);
-                a.first().or(b.first()).copied()
-            })
+            && let Some(at) = at_a.or(at_b)
         {
             set_open(app, &occurrence_key(&[at]), true, true);
             set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);

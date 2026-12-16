@@ -475,12 +475,7 @@ pub(crate) fn tree_row_with_badges(
     }
     // The secondary text may take what the whole name leaves free, so a short name beside a
     // longer detail ("Mount   Base:1 – Arm:1") shows both; it never takes less than its share.
-    let name_width = if row.secondary.is_empty() {
-        0.0
-    } else {
-        let font = if row.selected { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
-        ui.painter().layout_no_wrap(row_text(row.label, row.name), font, t.text).size().x
-    };
+    let name_width = if row.secondary.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label_display.clone(), font.clone(), col).size().x };
     for (i, text) in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }].into_iter().enumerate() {
         if text.is_empty() {
             continue;

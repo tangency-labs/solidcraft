@@ -5487,9 +5487,8 @@ pub(crate) fn edited_assembly(s: &Session) -> Option<(Vec<u64>, u64)> {
     }
     let path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
     (1..=path.len()).rev().find_map(|depth| {
-        let at = &path[..depth];
-        let component = doc.occurrences.iter().find(|o| Some(&o.id) == at.last())?.component;
-        doc.occurrences.iter().any(|o| o.parent == component).then(|| (at.to_vec(), component))
+        let component = doc.occurrences.iter().find(|o| o.id == path[depth - 1])?.component;
+        doc.occurrences.iter().any(|o| o.parent == component).then(|| (path[..depth].to_vec(), component))
     })
 }
 
@@ -5562,7 +5561,11 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     let mut index = JointIndex::default();
     let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
     for (order, j) in doc.assembly.joints.iter().enumerate() {
-        let owned_at = j.owner_path(doc);
+        // A joint attaches, on each side, the placement one level below the assembly that owns
+        // it: a part or subassembly placed in that assembly. A part deeper down lists only the
+        // joints of the assembly it is placed in, never those of an assembly further up. A side
+        // on the owner's own bodies attaches nothing, and is named after the owner's placement.
+        let (owned_at, at_a, at_b) = j.attaches(doc);
         let owner = owned_at.last().copied().unwrap_or(0);
         if owner != 0 && !index.owner_names.contains_key(&owner) {
             let name = component_of.get(&owner).and_then(|c| component_names.get(c)).map(|n| (*n).to_string()).unwrap_or_default();
@@ -5577,12 +5580,6 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
             other: other.to_string(),
             owner,
         };
-        // A joint attaches, on each side, the placement one level below the assembly that owns
-        // it: a part or subassembly placed in that assembly. A part deeper down lists only the
-        // joints of the assembly it is placed in, never those of an assembly further up. A side
-        // on the owner's own bodies attaches nothing, and is named after the owner's placement.
-        let (way_a, way_b) = j.side_paths(doc);
-        let (at_a, at_b) = (way_a.get(owned_at.len()).copied(), way_b.get(owned_at.len()).copied());
         let (name_a, name_b) = (name_of(at_a.unwrap_or(j.a.occurrence)), name_of(at_b.unwrap_or(j.b.occurrence)));
         // The assembly's own rows name both placements the joint joins, as a placement's folder
         // names the one it joins that placement to.
