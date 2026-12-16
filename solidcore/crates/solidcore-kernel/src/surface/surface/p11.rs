@@ -2049,7 +2049,7 @@ impl Surface {
     ///
     /// # Errors
     ///
-    /// As [`Self::lift_curve`].
+    /// As [`Self::lift_curve`]; `InvalidInput` when a break is not finite.
     #[allow(clippy::too_many_arguments)]
     pub fn lift_curve_matching_parameterization_breaking_at(
         &self,
@@ -2061,6 +2061,12 @@ impl Surface {
         skip_continuity_checks: bool,
         breaks: &[f64],
     ) -> Result<LiftedCurve> {
+        if breaks.iter().any(|b| !b.is_finite()) {
+            return Err(SolidError::invalid_input(
+                OP_LIFT,
+                "a break parameter is not finite",
+            ));
+        }
         self.lift_curve_inner(
             k,
             uv_domain,
@@ -2413,6 +2419,44 @@ mod tests {
                     || mid.distance(Point3::new(2.0, 1.0, 0.0)) <= 1e-12,
                 "{mid:?}"
             );
+        }
+    }
+
+    /// #33282: a break that is not a number is refused, before the iso-line shortcut that
+    /// would never look at it; finite breaks and none lift the line as before.
+    #[test]
+    fn a_lift_broken_at_a_non_finite_parameter_is_refused() {
+        let k = &Kernel::default();
+        let s = bspline_surface(
+            1,
+            1,
+            &[
+                &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
+                &[Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 0.0)],
+            ],
+        );
+        let uv_line = Curve::from(crate::curve::line::Line::from_points(
+            Point3::new(0.25, 0.0, 0.0),
+            Point3::new(0.25, 1.0, 0.0),
+            2,
+        ));
+        let dom = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let lift = |breaks: &[f64]| {
+            s.lift_curve_matching_parameterization_breaking_at(
+                k, &dom, &uv_line, &ivl, 1e-6, false, breaks,
+            )
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(lift(&[0.5, bad]), Err(SolidError::InvalidInput { .. })),
+                "{bad}"
+            );
+        }
+        for good in [&[][..], &[0.5][..]] {
+            let mid = lift(good).unwrap().curve.evaluate_point(k, 0.5).unwrap();
+            let want = s.evaluate_point(k, Point2::new(0.25, 0.5)).unwrap();
+            assert!(mid.distance(want) <= 1e-12, "{mid:?} vs {want:?}");
         }
     }
 
