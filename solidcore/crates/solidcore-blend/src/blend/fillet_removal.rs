@@ -101,6 +101,7 @@
 //!   upstream's.
 //! - No recursion.
 
+use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::curve::curve::p6::DroppedPoint;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, RemovalInput, RemovalRefusal as R, RemovalStop};
@@ -846,6 +847,40 @@ impl FilletRemoval {
         let uv_tan0 = c0.uv_tan_surf_old;
         let uv_tan1 = c1.uv_tan_surf_old;
 
+        // Not upstream: an end plane with both tangent faces ruled square to it (planes square
+        // to it, cylinders about its normal) meets them in lines and circles, and the corner
+        // is where those cross: a closed form, decided from the surfaces before any solve.
+        if let Some(section) = EndSection::of(k, &end_surf, [&tan0, &tan1], self.tol_3d)? {
+            let near = end_surf.evaluate_point(k, uv_end)?;
+            let Some(point) = section.corner(near) else {
+                return Err(refused(R::TangentSurfacesDoNotMeet));
+            };
+            let drop = |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Point2> {
+                use crate::surface::surface::p4::NoObject;
+                use crate::surface::surface::p5::DropPointOptions;
+                let opts = DropPointOptions {
+                    guess_uv: Some(guess),
+                    ..DropPointOptions::default()
+                };
+                let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
+                if dropped.success {
+                    Ok(dropped.result_uv)
+                } else {
+                    Err(stopped(RemovalStop::CornerNotSolved))
+                }
+            };
+            let at = [
+                drop(&end_surf, &end_dom, uv_end)?,
+                drop(&tan0, &tan_dom0, uv_tan0)?,
+                drop(&tan1, &tan_dom1, uv_tan1)?,
+            ];
+            return self.set_new_corner(
+                k,
+                which_end,
+                [(&end_surf, at[0]), (&tan0, at[1]), (&tan1, at[2])],
+            );
+        }
+
         let sol = match end_surf.local_surface_surface_intersect(
             k, &end_dom, &tan0, &tan_dom0, &tan1, &tan_dom1, uv_end, uv_tan0, uv_tan1,
         ) {
@@ -1075,16 +1110,28 @@ impl FilletRemoval {
             }
         }
 
-        // Not upstream (WR-606, exact only): a side edge too short to reach the new
-        // corner runs on along its own line (its end span continued: the same line); a
-        // curved one would need a fitted intersection.
-        if self.exact_only && !(stat_ok && success && crv_dist <= tol) {
+        // Not upstream (WR-606 in exact-only mode, now in every mode): a side edge too short
+        // to reach the new corner runs on along its own geometry where it is a line or a
+        // circle (its end span continued: the same line, or for a rational arc the same
+        // circle), instead of a fitted intersection joined onto it; in exact-only mode any
+        // other curve would need a fitted intersection and is refused.
+        let reached = stat_ok && success && crv_dist <= tol;
+        let runs_on = match side_edge {
+            Some(side) if !reached => {
+                let c = edge_curve(b, side)?;
+                bspline_part(c).is_some()
+                    && (matches!(c.kind(), CurveKind::Ellipse(e) if e.is_circle())
+                        || c.is_linear(k, tol, false)?.linear)
+            }
+            _ => false,
+        };
+        if (self.exact_only || runs_on) && !reached {
             // a corner of more than three edges keeps its end edge, on a fitted intersection
             let Some(side) = side_edge else {
                 return Err(refused(R::CornerNeedsFittedIntersection));
             };
             let side_curve = edge_curve(b, side)?.clone();
-            if bspline_part(&side_curve).is_none() || !side_curve.is_linear(k, tol, false)?.linear {
+            if !runs_on {
                 let decided = stat_ok && success;
                 // (an undecided drop proves no inexactness)
                 self.not_exact = decided;
@@ -1169,10 +1216,10 @@ impl FilletRemoval {
                 }
             }
 
-            // Not upstream (WR-606, exact only): nothing changes before DoRemoval(), which
-            // makes this side edge's UV trims anew from its curve once its interval
-            // reaches the corner.
-            if self.exact_only {
+            // Not upstream (WR-606, exact only, and any side edge run on along its own
+            // geometry): nothing changes before DoRemoval(), which makes this side edge's UV
+            // trims anew from its curve once its interval reaches the corner.
+            if self.exact_only || self.corner(which_end, which_side)?.new_side_curve.is_some() {
                 self.corner_mut(which_end, which_side)?.rebuild_side_uvs = true;
                 return Ok(());
             }
@@ -2089,6 +2136,145 @@ fn out_of_bounds_copy(b: &Brep, f: FaceId) -> Result<Surface> {
 fn continue_plane(s: &mut Surface, domain: &Extent2d) {
     if let SurfaceKind::Plane(p) = s.kind_mut() {
         p.update_analytical_domain(domain);
+    }
+}
+
+/// Not upstream: the section of two tangent faces by an end plane, where both are ruled square
+/// to it: a plane square to the end plane is a line in it, a cylinder about the end plane's
+/// normal a circle. Points are kept in the end plane's own coordinates (`origin`, `x`, `y`).
+struct EndSection {
+    origin: Point3,
+    x: Vec3,
+    y: Vec3,
+    curves: [SectionCurve; 2],
+}
+
+/// A line (a point and a unit direction) or a circle (a centre and a radius) in the end plane.
+#[derive(Clone, Copy)]
+enum SectionCurve {
+    Line { at: Point2, dir: Vec2 },
+    Circle { centre: Point2, radius: f64 },
+}
+
+impl EndSection {
+    /// The section of `tangent` by `end`, or `None` where `end` is no plane or a tangent face
+    /// is not ruled square to it (then the corner needs the general solve).
+    fn of(k: &Kernel, end: &Surface, tangent: [&Surface; 2], tol: f64) -> Result<Option<Self>> {
+        let quadric = |s: &Surface| -> Result<Option<BlendQuadric>> {
+            Ok(BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol).ok())
+        };
+        let Some(e) = quadric(end)?.filter(|q| q.kind == QuadricKind::Plane) else {
+            return Ok(None);
+        };
+        let Ok(n) = e.dir.unitize() else {
+            return Ok(None);
+        };
+        let seed = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let (Ok(x), origin) = (n.cross(seed).unitize(), e.point) else {
+            return Ok(None);
+        };
+        let y = n.cross(x);
+        let flat = |p: Point3| Point2::new((p - origin).dot(x), (p - origin).dot(y));
+        let mut curves = [SectionCurve::Circle {
+            centre: Point2::new(0.0, 0.0),
+            radius: 0.0,
+        }; 2];
+        for (slot, s) in curves.iter_mut().zip(tangent) {
+            let Some(q) = quadric(s)? else {
+                return Ok(None);
+            };
+            *slot = match q.kind {
+                QuadricKind::Plane if q.dir.dot(n).abs() <= EFF_ZERO_SQRT => {
+                    let along = n.cross(q.dir);
+                    let Ok(dir) = Vec2::new(along.dot(x), along.dot(y)).unitize() else {
+                        return Ok(None);
+                    };
+                    SectionCurve::Line {
+                        at: flat(q.point),
+                        dir,
+                    }
+                }
+                QuadricKind::Cylinder if q.dir.cross(n).length() <= EFF_ZERO_SQRT => {
+                    SectionCurve::Circle {
+                        centre: flat(q.point),
+                        radius: q.radius,
+                    }
+                }
+                _ => return Ok(None),
+            };
+        }
+        Ok(Some(Self {
+            origin,
+            x,
+            y,
+            curves,
+        }))
+    }
+
+    /// Where the two section curves cross nearest `near` (a point of the end plane), in 3D;
+    /// `None` where they do not cross.
+    fn corner(&self, near: Point3) -> Option<Point3> {
+        let g = Point2::new(
+            (near - self.origin).dot(self.x),
+            (near - self.origin).dot(self.y),
+        );
+        let crossings = section_crossings(self.curves[0], self.curves[1]);
+        let best = crossings
+            .into_iter()
+            .min_by(|a, b| a.distance(g).total_cmp(&b.distance(g)))?;
+        Some(self.origin + self.x * best.x + self.y * best.y)
+    }
+}
+
+/// The 2D cross product of `a` and `b`.
+fn cross2(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Where two section curves cross: none, one or two points.
+fn section_crossings(a: SectionCurve, b: SectionCurve) -> Vec<Point2> {
+    use SectionCurve::{Circle, Line};
+    match (a, b) {
+        (Line { at: p, dir: d }, Line { at: q, dir: e }) => {
+            let den = cross2(d, e);
+            if den.abs() <= EFF_ZERO_SQRT {
+                return Vec::new();
+            }
+            vec![p + d * (cross2(q - p, e) / den)]
+        }
+        (Line { at, dir }, Circle { centre, radius })
+        | (Circle { centre, radius }, Line { at, dir }) => {
+            // the foot of the centre on the line, then half the chord either way
+            let foot = at + dir * (centre - at).dot(dir);
+            let h2 = radius * radius - (centre - foot).dot(centre - foot);
+            if h2 < 0.0 {
+                return Vec::new();
+            }
+            let h = h2.sqrt();
+            vec![foot + dir * h, foot - dir * h]
+        }
+        (
+            Circle {
+                centre: c0,
+                radius: r0,
+            },
+            Circle {
+                centre: c1,
+                radius: r1,
+            },
+        ) => {
+            let d = c1 - c0;
+            let dist = d.length();
+            if dist <= EFF_ZERO_SQRT || dist > r0 + r1 || dist < (r0 - r1).abs() {
+                return Vec::new();
+            }
+            let a = (r0 * r0 - r1 * r1 + dist * dist) / (2.0 * dist);
+            let h = (r0 * r0 - a * a).max(0.0).sqrt();
+            let u = d * (1.0 / dist);
+            let mid = c0 + u * a;
+            let perp = Vec2::new(-u.y, u.x);
+            vec![mid + perp * h, mid - perp * h]
+        }
     }
 }
 
