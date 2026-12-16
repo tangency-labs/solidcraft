@@ -1254,27 +1254,60 @@ impl AgentChat {
         self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
-    /// Answer the agent's own permission question at `index` (`None`: cancelled).
-    pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
-        if answer.is_some() {
+    /// Exclude an approval/permission wait from the latest open tool call's start time, or mark it
+    /// declined so it records no run duration. (Approximate if multiple calls overlap.)
+    fn adjust_tool_for_approval(&mut self, since: f64, allow: bool) {
+        let Some(idx) = self
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::Tool { status, .. } if !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))))
+        else {
+            return;
+        };
+        if self.times.len() != self.items.len() {
             return;
         }
-        let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
-        let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
-        *answer = Some(label);
-        let key = *key;
+        let Some(stamp) = self.times.get_mut(idx) else { return };
+        if !allow {
+            stamp.declined = true;
+            stamp.elapsed = None;
+        } else {
+            stamp.allowed = true;
+            if stamp.known() && since.is_finite() && since > 0.0 {
+                let now = crate::now_ms();
+                let wait = (now - since).max(0.0);
+                stamp.at = (stamp.at + wait).min(now);
+            }
+        }
+    }
+
+    /// Answer the agent's own permission question at `index` (`None`: cancelled).
+    pub fn answer(&mut self, index: usize, option: Option<&str>) {
+        let (key, chosen_kind, is_plan) = {
+            let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
+            if answer.is_some() {
+                return;
+            }
+            let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
+            let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+            *answer = Some(label);
+            (*key, chosen.map(|o| o.kind.clone()), plan.is_some())
+        };
+        if !is_plan && let Some(since) = self.times.get(index).filter(|s| s.known()).map(|s| s.at) {
+            let allow = chosen_kind.as_deref().is_some_and(|k| k.starts_with("allow"));
+            self.adjust_tool_for_approval(since, allow);
+        }
         // A plan approved with its "allow once" answer, the one that promises the user approves
         // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
         // (auto-accept, auto mode) leaves it to the permission setting again.
         // Only the plan of the message in progress: a card left from an earlier message can't
         // approve the next plan.
-        if plan.is_some()
+        if is_plan
             && self.turn.is_some()
-            && let Some(chosen) = chosen
-            && chosen.kind.starts_with("allow")
+            && let Some(kind) = chosen_kind.as_deref()
+            && kind.starts_with("allow")
         {
-            self.manual_edits = (chosen.kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
+            self.manual_edits = (kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
             self.plan_approved = true;
         }
         if let Some(b) = self.backend.as_mut() {
@@ -1407,10 +1440,13 @@ impl AgentChat {
                         if status == Some(ToolStatus::InProgress) && prev_status != Some(ToolStatus::InProgress) {
                             stamp.at = crate::now_ms();
                             stamp.elapsed = None;
+                            stamp.declined = false;
+                            stamp.allowed = false;
                         } else if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                             && !matches!(prev_status, Some(ToolStatus::Completed | ToolStatus::Failed))
                             // A call declined while it waited never ran: its wait is no run time.
-                            && (status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending))
+                            && ((status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending)) || stamp.allowed)
+                            && !stamp.declined
                             && stamp.known()
                         {
                             stamp.elapsed = Some((crate::now_ms() - stamp.at).max(0.0));
@@ -1588,17 +1624,21 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
+                if self.waiting() > 0 {
+                    self.adjust_tool_for_approval(0.0, false);
+                }
                 let now = crate::now_ms();
                 let aligned = self.times.len() == self.items.len();
                 for (idx, item) in self.items.iter_mut().enumerate() {
                     if let Item::Tool { status, .. } = item
                         && !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                     {
-                        let waiting = *status == Some(ToolStatus::Pending);
+                        let prev = *status;
                         *status = Some(ToolStatus::Failed);
                         if aligned
-                            && !waiting
                             && let Some(stamp) = self.times.get_mut(idx)
+                            && (prev == Some(ToolStatus::InProgress) || (prev == Some(ToolStatus::Pending) && stamp.allowed))
+                            && !stamp.declined
                             && stamp.known()
                             && stamp.elapsed.is_none()
                         {
@@ -3686,6 +3726,9 @@ fn decline_all(app: &mut SolveApp, why: &str) {
 }
 
 fn decline_all_on(chat: &mut AgentChat, why: &str) {
+    if chat.waiting() > 0 {
+        chat.adjust_tool_for_approval(0.0, false);
+    }
     let held = std::mem::take(&mut chat.held);
     for h in held {
         for item in &mut chat.items {
@@ -3954,6 +3997,7 @@ fn approve_with_on(chat: &mut AgentChat, out_held: &mut std::collections::VecDeq
             *answer = Some(allow);
         }
     }
+    chat.adjust_tool_for_approval(h.since, allow);
     if allow {
         out_held.push_back(h.req);
     } else {

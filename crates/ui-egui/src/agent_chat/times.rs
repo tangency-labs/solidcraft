@@ -17,11 +17,16 @@ pub(crate) struct Stamp {
     /// On the last item of an answer: how long the answer took (ms), and whether it ended by
     /// itself (not stopped, not failed).
     pub took: Option<(f64, bool)>,
+    /// True once an approval or permission gate refused this call before it ran: no duration is kept.
+    pub declined: bool,
+    /// True once an approval or permission gate allowed this call while it was pending, so a
+    /// subsequent `Failed` or `Exited` before `InProgress` still records its elapsed time.
+    pub allowed: bool,
 }
 
 impl Stamp {
     pub fn now() -> Self {
-        Self { at: crate::now_ms(), elapsed: None, took: None }
+        Self { at: crate::now_ms(), elapsed: None, took: None, declined: false, allowed: false }
     }
 
     pub fn known(&self) -> bool {

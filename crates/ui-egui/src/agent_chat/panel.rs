@@ -2680,11 +2680,15 @@ fn time_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, now: f64) {
     crate::scenario::publish_rect(&format!("agent_chat:time:{n}"), r.rect);
 }
 
-/// How long a finished tool call ran, small and dim ("3 s", "4 min"); its exact start time on hover.
+/// How long a finished tool call ran beside its relative age ("3 s · 2 min ago"); its exact time on hover.
 #[cfg(not(target_arch = "wasm32"))]
-fn duration_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, duration: String) {
+fn duration_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, duration: String, now: f64) {
     let t = Tokens::get();
-    let mut r = ui.add(egui::Label::new(RichText::new(duration).size(t.font_small).color(t.text_dim)).selectable(false));
+    let label = match times::ago(stamp, now) {
+        Some(ago) => format!("{duration} · {ago}"),
+        None => duration,
+    };
+    let mut r = ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(t.text_dim)).selectable(false));
     if let Some(exact) = times::exact(stamp) {
         r = r.backing_on_hover_text(exact);
     }
@@ -3193,7 +3197,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         crate::scenario::publish_rect("agent_chat:thinking", line.rect);
     }
     // "3 min ago" moves on: by the second for the first minute, then by the minute.
-    if !busy && let Some(last) = chat.times.iter().rev().find(|s| s.known() && s.elapsed.is_none()) {
+    if !busy && let Some(last) = chat.times.iter().rev().find(|s| s.known()) {
         let young = now - last.at < 60_000.0;
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(if young { 1 } else { 30 }));
     }
@@ -3963,7 +3967,7 @@ fn tool_card(ui: &mut egui::Ui, n: usize, call: &ToolCall) {
                 }
                 if running.is_none() {
                     if let Some(duration) = times::duration(&call.stamp) {
-                        duration_label(ui, n, &call.stamp, duration);
+                        duration_label(ui, n, &call.stamp, duration, call.now);
                     } else {
                         time_label(ui, n, &call.stamp, call.now);
                     }
