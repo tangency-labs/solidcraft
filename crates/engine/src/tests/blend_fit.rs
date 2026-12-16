@@ -1120,3 +1120,27 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
 }
+
+/// The slanted pocket mouth has smooth joins between walls with different wedges.
+/// The angle is measured at the picked straight edge; the propagated rails must meet.
+#[test]
+fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
+    for (distance, flip) in [(0.4, false), (0.005, false), (0.4, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20,
+            "corner": [-20, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {
+            "origin": [0, 17.025885, -4.019285], "x_dir": [1, 0, 0],
+            "y_dir": [0, 0.803857, -0.594823]}}));
+        run(&mut s, "sketch.rectangle.rounded", json!({
+            "p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "cut", "targets": ["Block"]}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [[7.5, 20, 0]],
+            "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}));
+        assert_eq!(chamfer_error(&s), None, "distance {distance}, flip {flip}");
+        let after = volume(&mut s);
+        assert!(after > 0.0 && after < before, "{before} -> {after}");
+    }
+}

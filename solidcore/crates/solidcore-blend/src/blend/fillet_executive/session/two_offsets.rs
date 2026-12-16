@@ -829,7 +829,9 @@ impl FilletSession<'_> {
     /// put its middle, #25530), on an open one at their middles; moved up to where no station
     /// folds ([`unfolded_wedge`]), so their rails meet where they run on into each
     /// other. If the planar wedges require different offsets, a symmetric chamfer on
-    /// the intervening curved faces keeps its setback at every station. The linear
+    /// the intervening curved faces keeps its setback at every station. A distance-and-angle
+    /// chain uses its first planar member as the reference section for all its offsets.
+    /// The linear
     /// section joins its rails and the solver keeps the sizes: the
     /// chamfer's surface is its definition, the
     /// chord of order 0, and keeps them too. A distance is along the edge's blend edge
@@ -1087,6 +1089,22 @@ impl FilletSession<'_> {
                     // A differently sized chamfer or a knife edge still has a fixed
                     // offset at a Join. Keep the existing compatibility check there.
                     uniform = false;
+                }
+            }
+            // A distance and angle define one reference section, not a new angle on
+            // every planar member. Changing the reference wedge changes both normal
+            // offsets, so the rails cannot meet at a smooth Join, at any scale.
+            // Use the first planar member in selection order for the entire chain.
+            if uniform && matches!(size, ChamferSize::DistanceAngle { .. }) {
+                if let Some(&reference) = on_chain
+                    .iter()
+                    .find(|&&i| between_planes.get(i).copied().unwrap_or(false))
+                {
+                    wedge = wedges
+                        .get(reference)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                    conflicting_planes = false;
                 }
             }
             let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);

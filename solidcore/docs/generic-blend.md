@@ -80,6 +80,9 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
+  A distance-and-angle chain uses its first planar member as the reference section. Its
+  offsets stay constant across the chain, including planar members with different wedges:
+  remeasuring the angle at each member would give incompatible rails at smooth joins.
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
