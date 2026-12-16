@@ -4625,12 +4625,13 @@ pub(crate) fn composed_trim_gap_bound_with(
     let Some((chains, knots)) = composed_inputs(cn, wn, net, range, refine.is_some()) else {
         return Ok(None);
     };
-    // (each chain's segments, enclosed: a Bézier chain's are its own points, exactly)
-    let (Some(curve_segments), Some(trim_segments)) = (bezier_segments(cn), bezier_segments(wn))
-    else {
-        return Ok(None);
-    };
-    let segments = [curve_segments, trim_segments];
+    // (whether each is a Bézier chain, whose segments are its own points, exactly; else
+    // [`composed_inputs`] took it clamped, and each span's segment is worked out when the span
+    // comes, [`bezier_segment`])
+    let curves = [
+        (cn, bezier_chain(&cn.u, cn.p, cn.n)),
+        (wn, bezier_chain(&wn.u, wn.p, wn.n)),
+    ];
     let [curve, trim] = &chains;
     let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
     let [lo, hi] = range;
@@ -4652,7 +4653,7 @@ pub(crate) fn composed_trim_gap_bound_with(
             continue;
         }
         k.check_cancelled(OP)?;
-        let Some(bound) = composed_segment_bound(net, &knots, &chains, &segments, [a, b], refine)
+        let Some(bound) = composed_segment_bound(net, &knots, &chains, curves, [a, b], refine)
         else {
             return Ok(None);
         };
@@ -4668,7 +4669,7 @@ type BreakpointPair = [Vec<f64>; 2];
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
 /// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
 /// where it does not apply. With `any_spline` (#17740) a curve or a trim that is not a chain
-/// of Bézier segments is taken too (clamped, [`bezier_segments`] cuts it into its segments),
+/// of Bézier segments is taken too ([`clamped`], [`bezier_segment`] works out its segments),
 /// and one that runs past the range on either side.
 fn composed_inputs(
     cn: &NurbsCurve,
@@ -4725,98 +4726,103 @@ fn composed_inputs(
 }
 
 /// Not upstream (#17740): whether the knots `u` of a curve of degree `p` with `n` points are
-/// clamped: its first `p + 1` knots equal, and its last `p + 1`.
+/// clamped, finite and non-decreasing, with every interior knot of multiplicity at most `p`:
+/// the curve is continuous, and each span with `u_k < u_(k+1)` is one Bézier segment set by
+/// the points `k - p ..= k` ([`bezier_segment`]).
 fn clamped(u: &[f64], p: usize, n: usize) -> bool {
-    let Some(m) = n.checked_add(p) else {
+    if p == 0 || n <= p || n.checked_add(p).and_then(|m| m.checked_add(1)) != Some(u.len()) {
+        return false;
+    }
+    let mut runs: Vec<(f64, usize)> = Vec::new();
+    for &x in u {
+        if !x.is_finite() {
+            return false;
+        }
+        match runs.last_mut() {
+            Some((y, m)) if *y == x => *m += 1,
+            Some((y, _)) if *y > x => return false,
+            _ => runs.push((x, 1)),
+        }
+    }
+    let Some((&(_, first), rest)) = runs.split_first() else {
         return false;
     };
-    if p == 0 || u.len() != m + 1 || n <= p {
+    let Some((&(_, last), interior)) = rest.split_last() else {
         return false;
-    }
-    match (u.first(), u.last(), u.get(..=p), u.get(n..)) {
-        (Some(&a), Some(&b), Some(head), Some(tail)) => {
-            a < b && head.iter().all(|&x| x == a) && tail.iter().all(|&x| x == b)
-        }
-        _ => false,
-    }
+    };
+    first == p + 1 && last == p + 1 && interior.iter().all(|&(_, m)| m <= p)
 }
 
-/// Not upstream (#17740): the Bézier segments of a clamped curve over its distinct knots, as
-/// enclosures of their homogeneous points. A Bézier chain's segments are its own points,
-/// exactly. Otherwise each segment, over the knot span `[a, b]`, is worked out on its own from
-/// the span's `p + 1` points: its `m`-th point is the curve's blossom at `p - m` copies of `a`
-/// and `m` of `b` (Piegl and Tiller, The NURBS Book, 5.2: the points knot insertion gives),
-/// by de Boor's recursion with the `r`-th argument at its `r`-th level. Each step is
-/// `α d_i + (1 - α) d_(i-1)` with `α = (t - u_i) / (u_(i+p+1-r) - u_i)` in `[0, 1]` (`t` in
-/// the span), enclosed, cut to `[0, 1]` and the result cut to the hull of its two points, so
-/// each point is a convex combination of enclosures and is enclosed, and a coordinate the
-/// points share (a weight of 1) stays exact. Taken span by span, no rounding carries from one
-/// segment to the next: knot insertion along the curve (A5.6) hands each segment's points on to
-/// the next, and on a trim of a thousand segments their enclosures grow past what
-/// [`fit_in_span`] keeps clear of a knot. `None` for knots that are not clamped or data not of
-/// that shape.
-fn bezier_segments(c: &NurbsCurve) -> Option<Vec<Vec<[Ivl; 4]>>> {
-    let (p, n) = (c.p, c.n);
-    if !clamped(&c.u, p, n) || c.pw.len() != 4 * n {
-        return None;
-    }
-    let u = &c.u;
+/// Not upstream (#17740): the Bézier segment of a curve over its knot span that starts at the
+/// distinct knot `a`, as enclosures of its homogeneous points. The curve is a Bézier chain
+/// (`chain`), whose segment is its own points, exactly, or else [`clamped`] (the caller
+/// checks it once). The span `[a, b]` is `[u_k, u_(k+1)]` with `k` the last knot at `a`, and
+/// its segment's `m`-th point is the curve's blossom at `p - m` copies of `a` and `m` of `b`
+/// (Piegl and Tiller, The NURBS Book, 5.2: the points knot insertion gives), worked out from
+/// the span's `p + 1` points by de Boor's recursion with the `r`-th argument at its `r`-th
+/// level. Each step is `α d_i + (1 - α) d_(i-1)` with `α = (t - u_i) / (u_(i+p+1-r) - u_i)`
+/// in `[0, 1]` (`t` in the span), enclosed, cut to `[0, 1]` and the result cut to the hull of
+/// its two points, so each point is a convex combination of enclosures and is enclosed, and a
+/// coordinate the points share (a weight of 1) stays exact. Taken span by span, no rounding
+/// carries from one segment to the next: knot insertion along the curve (A5.6) hands each
+/// segment's points on to the next, and on a trim of a thousand segments their enclosures grow
+/// past what [`fit_in_span`] keeps clear of a knot; and only the spans the bound visits are
+/// worked out, after its cancel check. `None` for data not of that shape, or an enclosure not
+/// finite.
+fn bezier_segment(c: &NurbsCurve, chain: bool, a: f64) -> Option<Vec<[Ivl; 4]>> {
+    let (p, n, u) = (c.p, c.n, &c.u);
     let point = |i: usize| -> Option<[Ivl; 4]> {
         let s = c.pw.get(4 * i..4 * i + 4)?;
         Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?].map(Ivl::from))
     };
     let knot = |i: usize| u.get(i).copied();
-    let mut segments: Vec<Vec<[Ivl; 4]>> = Vec::new();
-    if bezier_chain(u, p, n) {
-        for j in 0..(n - 1) / p {
-            segments.push((0..=p).map(|i| point(j * p + i)).collect::<Option<_>>()?);
-        }
-        return Some(segments);
+    let k = u.partition_point(|&x| x <= a).checked_sub(1)?;
+    let b = knot(k + 1)?;
+    if !(p <= k && k < n && knot(k)? == a && a < b) {
+        return None;
+    }
+    let first = k - p;
+    if chain {
+        return (first..=k).map(point).collect();
     }
     // (`α x + (1 - α) y`, each coordinate cut to the hull of the two)
     let blend = |x: [Ivl; 4], y: [Ivl; 4], t: Ivl| -> [Ivl; 4] {
         let rest = Ivl::from(1.0) - t;
-        core::array::from_fn(|i| {
-            let z = t * x[i] + rest * y[i];
-            Ivl {
-                lo: z.lo.max(x[i].lo.min(y[i].lo)),
-                hi: z.hi.min(x[i].hi.max(y[i].hi)),
-            }
-        })
+        let mut out = x;
+        for ((z, x), y) in out.iter_mut().zip(x).zip(y) {
+            let s = t * x + rest * y;
+            *z = Ivl {
+                lo: s.lo.max(x.lo.min(y.lo)),
+                hi: s.hi.min(x.hi.max(y.hi)),
+            };
+        }
+        out
     };
-    for k in p..n {
-        let (a, b) = (knot(k)?, knot(k + 1)?);
-        if !(a < b) {
-            continue;
-        }
-        let mut segment = Vec::with_capacity(p + 1);
-        for m in 0..=p {
-            let mut d: Vec<[Ivl; 4]> = (0..=p).map(|i| point(k - p + i)).collect::<Option<_>>()?;
-            for r in 1..=p {
-                let t = Ivl::from(if r <= p - m { a } else { b });
-                for i in (r..=p).rev() {
-                    let (lo, hi) = (knot(k - p + i)?, knot(k + 1 + i - r)?);
-                    let den = Ivl::from(hi) - Ivl::from(lo);
-                    if !den.is_positive() {
-                        return None;
-                    }
-                    let al = (t - Ivl::from(lo)) / den;
-                    let al = Ivl::new(al.lo.max(0.0), al.hi.min(1.0));
-                    *d.get_mut(i)? = blend(*d.get(i)?, *d.get(i - 1)?, al);
+    let mut segment = Vec::new();
+    for m in 0..=p {
+        let mut d: Vec<[Ivl; 4]> = (first..=k).map(point).collect::<Option<_>>()?;
+        for r in 1..=p {
+            let t = Ivl::from(if r <= p - m { a } else { b });
+            for i in (r..=p).rev() {
+                let (lo, hi) = (knot(first + i)?, knot(k + 1 + i - r)?);
+                let den = Ivl::from(hi) - Ivl::from(lo);
+                if !den.is_positive() {
+                    return None;
                 }
+                let al = (t - Ivl::from(lo)) / den;
+                let al = Ivl::new(al.lo.max(0.0), al.hi.min(1.0));
+                *d.get_mut(i)? = blend(*d.get(i)?, *d.get(i - 1)?, al);
             }
-            segment.push(*d.get(p)?);
         }
-        segments.push(segment);
+        segment.push(*d.get(p)?);
     }
-    segments
+    segment
         .iter()
-        .flatten()
         .all(|x| {
             x.iter()
                 .all(|c| c.lo.is_finite() && c.hi.is_finite() && c.lo <= c.hi)
         })
-        .then_some(segments)
+        .then_some(segment)
 }
 
 /// The distinct values of the (non-decreasing) knots `k`.
@@ -4832,7 +4838,8 @@ fn distinct_knots(k: &[f64]) -> Vec<f64> {
 
 /// [`composed_trim_gap_bound`] on the span `[a, b]` of the union of the curve's and the trim's
 /// breakpoints `chains`, `knots` the net's distinct knots in `u` and `v`: the parts of the
-/// curve's segment and of the trim's over it ([`bezier_part`]).
+/// curve's segment and of the trim's over it ([`bezier_part`]), each segment worked out from
+/// its curve and whether that is a Bézier chain ([`bezier_segment`]).
 ///
 /// A trim part that crosses a knot line of the net (a trim running round a cylinder
 /// crosses its quarter lines) is first cut where it crosses, and the curve's part at the
@@ -4846,30 +4853,29 @@ fn composed_segment_bound(
     net: &Nurbs,
     knots: &[Vec<f64>; 2],
     [curve, trim]: &[Vec<f64>; 2],
-    [curve_segments, trim_segments]: &[Vec<Vec<[Ivl; 4]>>; 2],
+    [(cn, c_chain), (wn, w_chain)]: [(&NurbsCurve, bool); 2],
     [a, b]: [f64; 2],
     refine: Option<Refine>,
 ) -> Option<f64> {
     // (the segment of a chain on the breakpoints `breaks` that holds the span: the last one
     // that starts at or below `a`, the union holding every breakpoint of both)
-    let segment = |breaks: &[f64]| -> Option<(usize, [f64; 2])> {
+    let segment = |breaks: &[f64]| -> Option<[f64; 2]> {
         let j = breaks.partition_point(|&x| x <= a).checked_sub(1)?;
-        Some((j, [*breaks.get(j)?, *breaks.get(j + 1)?]))
+        Some([*breaks.get(j)?, *breaks.get(j + 1)?])
     };
-    let ((jc, c_span), (jw, w_span)) = (segment(curve)?, segment(trim)?);
+    let (c_span, w_span) = (segment(curve)?, segment(trim)?);
     // (the curve's segment, homogeneous, and the trim's, `(U, V, Ω)`)
-    let cw: &Vec<[Ivl; 4]> = curve_segments.get(jc)?;
-    let tw: Vec<[Ivl; 3]> = trim_segments
-        .get(jw)?
+    let cw = bezier_segment(cn, c_chain, c_span[0])?;
+    let tw: Vec<[Ivl; 3]> = bezier_segment(wn, w_chain, w_span[0])?
         .iter()
         .map(|&[x, y, _, w]| [x, y, w])
         .collect();
-    // (the reference point: the curve segment's first point, for every piece of it; the
-    // middle of its enclosure, which is the point itself for a chain's own point: any point
-    // will do, the move changes no difference)
-    let [rx, ry, rz, rw] = cw.first()?.map(|c| c.mid());
+    // (the reference point: the curve segment's first point, for every piece of it: a chain's
+    // own point, else a point of its enclosure; any point will do, the move changes no
+    // difference)
+    let [rx, ry, rz, rw] = cw.first()?.map(|c| c.lo);
     let reference = [rx / rw, ry / rw, rz / rw].map(Ivl::from);
-    let cw = bezier_part(cw, c_span, [a, b])?;
+    let cw = bezier_part(&cw, c_span, [a, b])?;
     let tw = bezier_part(&tw, w_span, [a, b])?;
     let mut cuts = COMPOSED_MAX_CUTS;
     composed_piece_bound(&cw, tw, net, knots, reference, &mut cuts, refine)
@@ -5115,13 +5121,14 @@ fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -> Option<f6
         if worst <= refine.target || close || parts.len() >= refine.pieces {
             break;
         }
-        let (c, _) = parts.swap_remove(at);
-        let (left, right) = split_bezier(&c, 0.5);
-        for part in [left, right] {
-            let (b, l) = measure(&part)?;
-            lower = lower.max(l);
-            parts.push((part, b));
-        }
+        // (the worst part's left half takes its place, its right half goes last)
+        let slot = parts.get_mut(at)?;
+        let (left, right) = split_bezier(&slot.0, 0.5);
+        let (left_bound, left_lower) = measure(&left)?;
+        let (right_bound, right_lower) = measure(&right)?;
+        lower = lower.max(left_lower).max(right_lower);
+        *slot = (left, left_bound);
+        parts.push((right, right_bound));
     }
     let worst = parts.iter().map(|(_, b)| *b).fold(0.0_f64, f64::max);
     worst.is_finite().then_some(worst)
@@ -7901,8 +7908,10 @@ const NEAR_RATIO_PIECES: usize = 64;
 /// cylinder, cone or plane are), each piece's ratio refined ([`refined_ratio_bound`]) down to
 /// `enough` or to within `floor` of the largest gap its parts' ends show, the curve's slack
 /// and the net's distance to the surface added as [`structured_pair_bound`] adds them. Where
-/// that bound is at most `over` it is the answer; elsewhere (no such structure, or a bound past
-/// `over`) the answer is [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
+/// that bound is at most `enough` it is the answer, as [`trim_same_parameter_gap_bound_within`]
+/// takes any bound at most `enough`; elsewhere (no such structure, or a bound past `enough`,
+/// which need not be within `floor` of the gap) the answer is
+/// [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
 /// The composed bound costs a few polynomial products per piece, where the bisection
 /// evaluates the pair's derivatives on hundreds of pieces for a gap near `enough`.
 ///
@@ -7944,7 +7953,7 @@ pub fn trim_same_parameter_gap_bound_near(
                     if let Some(bound) =
                         composed.and_then(|g| net_bound_on_surface(g, pair.c_slack, off))
                     {
-                        if bound <= over {
+                        if bound <= enough {
                             return Ok(Some(bound));
                         }
                     }
@@ -12920,8 +12929,12 @@ mod tests {
     /// and as a cubic with simple knots along it. [`composed_inputs`] turns the pair down, the
     /// curve and the trim not ending together, so [`trim_same_parameter_gap_bound_within`]
     /// bisects it near `enough`; [`trim_same_parameter_gap_bound_near`] bounds it through the
-    /// composed case at once (the cubic cut into its Bézier segments, [`bezier_segments`]),
-    /// at most the structured cap and at least the gap sampled at equal parameters.
+    /// composed case at once (the cubic cut into its Bézier segments, [`bezier_segment`]),
+    /// at most the structured cap and at least the gap sampled at equal parameters. A cubic
+    /// trim that runs past the range on both sides and leaves the iso line (its points `δ`
+    /// below it, the first and last `3 δ`: a gap at the range's ends, inside its first and
+    /// last spans, larger past them) is bounded the same way at most 5 % over that gap: only
+    /// the spans cut to the range give it.
     #[test]
     fn an_edge_on_part_of_its_arc_is_bounded_without_bisecting_it() {
         let (k, s, net, _) = side_row();
@@ -12987,11 +13000,44 @@ mod tests {
             assert!(within >= sampled && within <= 1e-5, "{within:e}");
             assert!(k.work_counters.same_parameter_bisections() > before);
         }
+        // (the cubic off the iso line, its knots past the range: the trim's `u` is still `t`,
+        // so the gap is the net's height times the trim's distance below `v1` at `t`)
+        let (v0, l) = (net.v[0], 0.1 * (b - a));
+        let delta = 1e-4 * (v1 - v0);
+        let mut knots = vec![a - l; 4];
+        knots.extend((1..8).map(|i| a - l + (b - a + 2.0 * l) * f64::from(i) / 8.0));
+        knots.extend([b + l; 4]);
+        let n = knots.len() - 4;
+        let off: Vec<CPoint> = (0..n)
+            .map(|i| {
+                let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                let below = if i == 0 || i == n - 1 { 3.0 } else { 1.0 };
+                CPoint::new(g, v1 - below * delta, 0.0, 1.0)
+            })
+            .collect();
+        let off = NurbCurve::new(off, 3, knots).unwrap();
+        let trim = Curve::from(BSplineCurve::from_nurb(off, 2, false));
+        let sampled = sampled_same_parameter_gap(&k, &s, &row, &trim, range);
+        assert!(sampled > 0.0);
+        let enough = 1.05 * sampled;
+        let before = k.work_counters.same_parameter_bisections();
+        let g =
+            trim_same_parameter_gap_bound_near(&k, &s, &row, &trim, range, 1e-12, [enough, 0.5])
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            k.work_counters.same_parameter_bisections(),
+            before,
+            "bisected: {g:e} for {sampled:e}"
+        );
+        assert!(sampled <= g && g <= enough, "{g:e} for {sampled:e}");
     }
 
-    /// #17740: [`bezier_segments`] of a clamped cubic with simple and double knots: each
+    /// #17740: [`bezier_segment`] of a clamped cubic with simple and double knots: each
     /// segment's ends and middle (de Casteljau on the enclosures' middles) are the curve's
     /// points there, within rounding, and a Bézier chain's segments are its own points.
+    /// Knots that are not clamped, or that leave a gap in the curve (an interior knot of
+    /// multiplicity `p + 1`), are refused.
     #[test]
     fn bezier_segments_are_the_curves_pieces() {
         let u = vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.45, 0.45, 0.7, 1.0, 1.0, 1.0, 1.0];
@@ -13016,9 +13062,15 @@ mod tests {
             u: u.clone(),
             pw: pw.clone(),
         };
-        let segments = bezier_segments(&c).unwrap();
         let breaks = distinct_knots(&u);
-        assert_eq!(segments.len(), breaks.len() - 1);
+        assert!(clamped(&c.u, c.p, c.n) && !bezier_chain(&c.u, c.p, c.n));
+        let segments: Vec<Vec<[Ivl; 4]>> = breaks[..breaks.len() - 1]
+            .iter()
+            .map(|&a| bezier_segment(&c, false, a).unwrap())
+            .collect();
+        // (no segment past the last knot, nor from a value that is no knot)
+        assert!(bezier_segment(&c, false, 1.0).is_none());
+        assert!(bezier_segment(&c, false, 0.3).is_none());
         // (the kernel's control points are weighted, as `pw`)
         let cps = pw
             .chunks(4)
@@ -13032,7 +13084,7 @@ mod tests {
         let k = Kernel::default();
         for (j, seg) in segments.iter().enumerate() {
             for f in [0.0, 0.5, 1.0] {
-                let mut h: Vec<[f64; 4]> = seg.iter().map(|x| x.map(|c| c.mid())).collect();
+                let mut h: Vec<[f64; 4]> = seg.iter().map(|x| x.map(Ivl::mid)).collect();
                 for level in 1..h.len() {
                     for i in 0..h.len() - level {
                         h[i] = core::array::from_fn(|d| (1.0 - f) * h[i][d] + f * h[i + 1][d]);
@@ -13053,11 +13105,12 @@ mod tests {
             u: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
             pw: pw[..28].to_vec(),
         };
-        let own: Vec<f64> = bezier_segments(&chain)
-            .unwrap()
+        assert!(bezier_chain(&chain.u, 3, 7));
+        let own: Vec<f64> = [0.0, 0.5]
             .iter()
+            .map(|&a| bezier_segment(&chain, true, a).unwrap())
             .enumerate()
-            .flat_map(|(j, seg)| seg.iter().skip(usize::from(j > 0)).copied())
+            .flat_map(|(j, seg)| seg.into_iter().skip(usize::from(j > 0)))
             .flat_map(|x| {
                 x.map(|c| {
                     assert_eq!(c.lo.to_bits(), c.hi.to_bits());
@@ -13071,7 +13124,19 @@ mod tests {
             u: vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1],
             ..c
         };
-        assert!(bezier_segments(&open).is_none());
+        assert!(!clamped(&open.u, open.p, open.n));
+        // a gap: the interior knot 0.45 four times (three is a corner, taken), and a knot not
+        // finite
+        let mut gap = c.u.clone();
+        gap[4] = 0.45;
+        gap[7] = 0.45;
+        let mut corner = c.u.clone();
+        corner[7] = 0.45;
+        assert!(clamped(&corner, 3, 8));
+        assert!(clamped(&c.u, 3, 8) && !clamped(&gap, 3, 8));
+        let mut nan = c.u.clone();
+        nan[5] = f64::NAN;
+        assert!(!clamped(&nan, 3, 8));
         // a non-rational cubic of a thousand segments far along its parameter (a long helix's
         // trim): each segment is worked out on its own, so every weight stays exactly 1 and no
         // enclosure grows along the curve (knot insertion along it handed each segment's
@@ -13088,9 +13153,12 @@ mod tests {
             })
             .collect();
         let long = NurbsCurve { p: 3, n, u, pw };
-        let segments = bezier_segments(&long).unwrap();
-        assert_eq!(segments.len(), 1000);
-        for x in segments.iter().flatten() {
+        let breaks = distinct_knots(&long.u);
+        assert_eq!(breaks.len(), 1001);
+        for x in breaks[..1000]
+            .iter()
+            .flat_map(|&a| bezier_segment(&long, false, a).unwrap())
+        {
             assert_eq!((x[3].lo, x[3].hi), (1.0, 1.0));
             // (a few roundings of 516: 1.1e-13 each)
             assert!(x[0].hi - x[0].lo <= 1e-11, "{x:?}");
@@ -13144,6 +13212,30 @@ mod tests {
         )
         .unwrap();
         assert!((0.5..=0.52).contains(&stopped), "{stopped}");
+        // `G = 3 σ (1 - σ)^2` (coefficients `0, 1, 0, 0`), largest `4/9` at `σ = 1/3`, off the
+        // first cut: down to a target of `0.45` it takes several cuts; with two parts at most,
+        // the cut at `1/2` leaves the left part's coefficients, `0, 1/2, 1/2, 3/8`
+        let zero = vec![Ivl::from(0.0); 4];
+        let g = vec![
+            vec![
+                Ivl::from(0.0),
+                Ivl::from(1.0),
+                Ivl::from(0.0),
+                Ivl::from(0.0),
+            ],
+            zero.clone(),
+            zero,
+        ];
+        let d = vec![Ivl::from(1.0); 4];
+        let refine = |pieces| Refine {
+            target: 0.45,
+            floor: 0.0,
+            pieces,
+        };
+        let cut = refined_ratio_bound(&g, &d, refine(64)).unwrap();
+        assert!((4.0 / 9.0..=0.45).contains(&cut), "{cut}");
+        let two = refined_ratio_bound(&g, &d, refine(2)).unwrap();
+        assert!((0.5..=0.5 + 1e-12).contains(&two), "{two}");
     }
 
     /// The trim of degree 1 from `(u0, v)` to `(u1, v)` over `[0, 1]`.
