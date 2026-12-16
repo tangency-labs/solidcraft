@@ -753,7 +753,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
 /// mm): SMLib certifies the corner's fill convex only from that setback on ([`fillet_setback`]).
-pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
+pub use solidcraft_kernel_api::op_values::SETBACK_AT_LEAST;
 
 /// [`fillet`] with corner setbacks: each `(at, distance)` sets back the corner at the vertex
 /// nearest `at`, a vertex where every edge is rounded, so its patch starts `distance` along
@@ -1752,6 +1752,14 @@ pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
 /// How far from a face's surface a point may lie for its normal there.
 fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
+}
+
+/// For each edge of `body`, how its faces meet, decided exactly ([`edges_within`] at
+/// [`TANGENT`]): `Some(true)` tangentially all along it (smooth), `Some(false)` not (a crease a
+/// round can go on), `None` where the exact test leaves it undecided. A cancel stops the work.
+pub(crate) fn joins(body: &Body) -> Result<Vec<Option<bool>>> {
+    let all: Vec<usize> = (0..body.record().edges.len()).collect();
+    edges_within(body, &all, TANGENT)
 }
 
 /// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
