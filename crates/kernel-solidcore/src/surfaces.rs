@@ -3548,7 +3548,7 @@ mod tests {
         }
         let spans = 40;
         let count = spans + 3;
-        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, (i as f64 * 0.7).sin() * 5.0, (i % 3) as f64]).collect();
+        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, ((i * 7) % 5) as f64 - 2.0, (i % 3) as f64]).collect();
         let mut knots = vec![0.0; 4];
         knots.extend((1..spans).map(|i| i as f64 / spans as f64));
         knots.extend([1.0; 4]);
