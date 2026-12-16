@@ -1990,6 +1990,11 @@ pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
                 "hex_nut_inch" => INCH_HEX_NUT.iter().flat_map(|r| unified_sizes(&unified, r.0).map(|t| t.0.clone())).collect(),
                 "washer_sae" => WASHER_SAE.iter().map(|r| r.0.to_string()).collect(),
                 "washer_uss" => WASHER_USS.iter().map(|r| r.0.to_string()).collect(),
+                "washer_narrow" => NARROW_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "spring_washer" => SPRING_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw_cone" => SET_SCREW_CONE.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw_dog" => SET_SCREW_DOG.iter().map(|r| r.0.to_string()).collect(),
+                "shoulder_screw" => SHOULDER.iter().map(|r| format!("{}", r.shoulder)).collect(),
                 _ => Vec::new(),
             };
             let aliases = match id {
@@ -1998,26 +2003,15 @@ pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
                 "countersunk_socket_screw" => "csk fhcs flat head countersunk screw fastener",
                 "hex_bolt" | "hex_bolt_gost" | "hex_cap_screw_inch" => "bolt hex screw fastener",
                 "hex_nut" | "hex_nut_gost" | "hex_nut_thin_gost" | "hex_nut_inch" => "nut hex fastener",
-                "washer" | "washer_gost" | "washer_large_gost" | "washer_sae" | "washer_uss" => "washer plain flat fastener",
-                "set_screw" | "set_screw_gost" => "grub set screw fastener",
+                "washer" | "washer_narrow" | "spring_washer" | "washer_gost" | "washer_large_gost" | "washer_sae" | "washer_uss" => {
+                    "washer plain flat fastener"
+                }
+                "set_screw" | "set_screw_cone" | "set_screw_dog" | "set_screw_gost" => "grub set screw fastener",
                 "dowel_pin" | "dowel_pin_gost" => "dowel pin parallel fastener",
                 "bearing" => "bearing ball deep groove roller",
                 _ => "fastener part",
             };
-            let has_length = matches!(
-                id,
-                "socket_head_cap_screw"
-                    | "button_head_cap_screw"
-                    | "countersunk_socket_screw"
-                    | "hex_bolt"
-                    | "set_screw"
-                    | "dowel_pin"
-                    | "hex_bolt_gost"
-                    | "socket_head_cap_screw_gost"
-                    | "set_screw_gost"
-                    | "dowel_pin_gost"
-                    | "hex_cap_screw_inch"
-            );
+            let has_length = family_lengths(id).is_some();
             PartFamilySummary { id, name, standard, system: if is_inch(id) { "inch" } else { "metric" }, aliases, sizes, has_length }
         })
         .collect()

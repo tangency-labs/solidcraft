@@ -45,7 +45,7 @@ fn is_combining_diacritic(ch: char) -> bool {
 impl FoldedText {
     pub fn new(raw: &str) -> Self {
         let mut chars = Vec::new();
-        let mut byte_ranges = Vec::new();
+        let mut byte_ranges: Vec<(usize, usize)> = Vec::new();
         let mut raw_is_upper = Vec::new();
 
         for (byte_idx, ch) in raw.char_indices() {
@@ -307,7 +307,7 @@ struct TokenHit {
 }
 
 /// Match a single folded token against one folded candidate string.
-fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_typo: bool, allow_short_subseq: bool) -> Option<TokenHit> {
+fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_typo: bool, palette: bool) -> Option<TokenHit> {
     if tok.is_empty() || cand.is_empty() {
         return None;
     }
@@ -343,9 +343,9 @@ fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_t
     }
 
     let has_digit = token_has_digit(tok);
-    // Tokens under 3 chars (outside the command palette's two-letter abbreviations) or containing
-    // digits match contiguous substrings only.
-    if (tok.len() < 3 && !allow_short_subseq) || has_digit {
+    // Tokens under 3 chars or containing digits match contiguous substrings only, unless the caller
+    // opted into command-palette style abbreviations (`palette`).
+    if !palette && (tok.len() < 3 || has_digit) {
         return None;
     }
 
@@ -473,6 +473,20 @@ pub fn score_text(query: &str, candidate: &str) -> u32 {
         total = total.saturating_add(hit.score);
     }
     (total / tokens.len() as u32).saturating_sub(40).max(1)
+}
+
+/// Match a title using command-palette style abbreviations (including 1-2 character and
+/// digit-bearing abbreviations such as `bx` -> `Box1`).
+pub fn match_abbreviation(query: &str, title: &str) -> Option<FieldMatch> {
+    let score = score_text(query, title);
+    (score > 0).then(|| FieldMatch {
+        confidence: MatchConfidence::Possible,
+        match_kind: MatchKind::Subsequence,
+        score,
+        near_match: false,
+        exact_identifier: false,
+        highlights: Vec::new(),
+    })
 }
 
 /// Evaluate a query against an item's searchable fields, respecting `viewer` read permissions.

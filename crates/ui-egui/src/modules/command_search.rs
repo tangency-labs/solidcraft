@@ -304,15 +304,11 @@ impl CommandSearch {
             .filter_map(|row| {
                 let key = design_key(app.session.uid, &row);
                 let panel = match &row.target {
-                    DesignTarget::Feature { .. } => "feature-edit",
+                    DesignTarget::Feature { .. } | DesignTarget::Construction(_) => "feature-edit",
                     DesignTarget::Sketch { .. } => "sketch",
                     DesignTarget::Parameter(_) => "parameters",
                     DesignTarget::NamedView(_) => "viewport",
-                    DesignTarget::Construction(_)
-                    | DesignTarget::Body(_)
-                    | DesignTarget::Component { .. }
-                    | DesignTarget::Occurrence { .. }
-                    | DesignTarget::Joint(_) => "browser",
+                    DesignTarget::Body(_) | DesignTarget::Component { .. } | DesignTarget::Occurrence { .. } | DesignTarget::Joint(_) => "browser",
                 };
                 let kind = shortcut_box::design_badge_key(&row.target);
                 let action = Action {

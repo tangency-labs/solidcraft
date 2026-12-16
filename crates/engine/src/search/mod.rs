@@ -434,6 +434,7 @@ pub struct SearchQuery {
     pub kinds: Vec<String>,
     pub limit: usize,
     pub include_disabled: bool,
+    pub abbreviations: bool,
 }
 
 impl SearchQuery {
@@ -445,6 +446,7 @@ impl SearchQuery {
             kinds: Vec::new(),
             limit: DEFAULT_LIMIT,
             include_disabled: true,
+            abbreviations: false,
         }
     }
 
@@ -470,6 +472,12 @@ impl SearchQuery {
 
     pub fn with_include_disabled(mut self, include_disabled: bool) -> Self {
         self.include_disabled = include_disabled;
+        self
+    }
+
+    /// Also match titles by one- or two-letter and digit-bearing abbreviations, as the palette does.
+    pub fn with_abbreviations(mut self) -> Self {
+        self.abbreviations = true;
         self
     }
 }
@@ -569,6 +577,7 @@ impl SearchRegistry {
             kinds: query.kinds.clone(),
             limit: bounded_limit,
             include_disabled: query.include_disabled,
+            abbreviations: query.abbreviations,
         };
         let ctx = SearchContext { session, query: &bounded_query, viewer };
 
@@ -603,9 +612,9 @@ impl SearchRegistry {
                     if !bounded_query.kinds.is_empty() && !bounded_query.kinds.iter().any(|k| k.eq_ignore_ascii_case(&item.kind)) {
                         continue;
                     }
-                    let Some(matched) = matcher::match_query_against_fields(&normalized_query, &item.fields, viewer) else {
-                        continue;
-                    };
+                    let matched = matcher::match_query_against_fields(&normalized_query, &item.fields, viewer)
+                        .or_else(|| bounded_query.abbreviations.then(|| matcher::match_abbreviation(&normalized_query, &item.title)).flatten());
+                    let Some(matched) = matched else { continue };
                     let group = if !normalized_query.is_empty() && matched.exact_identifier && !matched.near_match {
                         SearchGroup::BestMatch
                     } else {

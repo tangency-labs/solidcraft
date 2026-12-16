@@ -285,7 +285,11 @@ pub(crate) fn design_rows(app: &SolveApp, query: &str) -> Vec<DesignRow> {
 
     use solidcraft_engine::search::{SearchQuery, SearchSurface, SearchViewer, global_search};
 
-    let result = global_search(&app.session, &SearchQuery::new(q).with_surface(SearchSurface::Design).with_limit(64), &SearchViewer::local_user());
+    let result = global_search(
+        &app.session,
+        &SearchQuery::new(q).with_surface(SearchSurface::Design).with_limit(64).with_abbreviations(),
+        &SearchViewer::local_user(),
+    );
 
     // Prefer specialized `sketch` and `construction` rows over generic `feature` rows for the
     // same feature id so the user never sees duplicate rows for one sketch or construction plane.
@@ -1367,7 +1371,7 @@ mod tests {
         h.app.run("view.save", json!({"name": "MountIso", "camera": {"target": [0, 0, 0], "yaw": 0.6, "pitch": 0.35, "distance": 110}})).unwrap();
 
         // 1. All document entity kinds appear and sketches/construction are deduplicated from generic features.
-        let rows = design_rows(&mut h.app, "Mount");
+        let rows = design_rows(&h.app, "Mount");
         assert!(rows.iter().any(|r| matches!(&r.target, DesignTarget::Body(n) if n == "MountBody")), "{rows:?}");
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Component { id, .. } if id == comp_id)), "{rows:?}");
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Occurrence { component, .. } if component == comp_id)), "{rows:?}");
@@ -1401,13 +1405,10 @@ mod tests {
         );
         assert!(h.app.tree.reveal_occurrence.is_some());
 
-        // 4. Activating a construction plane selects it and reveals it in the Browser.
+        // 4. Activating a construction plane opens its editor.
         activate_design_target(&mut h.app, DesignTarget::Construction(datum_id));
-        assert!(
-            h.app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::Plane { name, .. } if name == "MountDatum")),
-            "{:?}",
-            h.app.session.selection
-        );
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(feature, _)| feature == datum_id)));
+        crate::dialogs::cancel(&mut h.app);
 
         // 5. Activating a named view applies its saved camera.
         h.app.session.camera = None;
@@ -1697,8 +1698,15 @@ mod tests {
     fn palette_keeps_two_letter_abbreviations_and_opens_construction_plane_editor() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        // Two-letter subsequence abbreviation (`bx` -> `Box`) remains available in Ctrl+K.
+        // Two-letter and digit-bearing abbreviations (`bx` -> `Box` / `Box1`, `3pa` -> `3-Point Arc`) remain available in Ctrl+K.
         assert!(search(&h.app, "bx").iter().any(|r| r.0 == "solid.box"), "bx must still find Box");
+        assert!(search(&h.app, "3pa").iter().any(|r| r.0 == "sketch.arc.three_point"), "3pa must still find 3-Point Arc");
+
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
+        assert!(
+            design_rows(&h.app, "bx").iter().any(|r| matches!(&r.target, DesignTarget::Feature { .. }) && r.label.contains("Box")),
+            "bx must find Box in design rows"
+        );
 
         let reply = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12.0, "name": "DatumOffset"})).unwrap();
         let plane_id = reply["feature"].as_u64().expect("construction plane feature id");

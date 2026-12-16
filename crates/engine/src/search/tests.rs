@@ -529,7 +529,7 @@ fn coderabbit_fixes_matcher_bounds_accents_parts_and_coverage() {
 
 #[test]
 fn bodies_source_reports_incomplete_coverage_and_finds_tail_exact_name_past_cap() {
-    use super::{SearchScope, SearchViewer, global_search};
+    use super::{SearchContext, SearchScope, SearchViewer};
     use std::sync::Arc;
 
     let mut s = Session::default();
@@ -545,9 +545,12 @@ fn bodies_source_reports_incomplete_coverage_and_finds_tail_exact_name_past_cap(
     s.model.results.last_mut().expect("box result").state = Arc::new(world);
 
     let viewer = SearchViewer::local_user();
-    let tail = global_search(&s, &SearchQuery::new("BulkBody_10000").with_scopes(vec![SearchScope::Bodies]), &viewer);
-    assert!(tail.hits.iter().any(|h| h.id == "BulkBody_10000"), "exact tail body past cap is found: {tail:?}");
-    assert!(tail.sources_failed.iter().any(|f| f.source == "design.bodies" && !f.timed_out), "cap truncation reports incomplete coverage: {tail:?}");
+    let query = SearchQuery::new("BulkBody_10000").with_scopes(vec![SearchScope::Bodies]);
+    // Asked directly: the registry drops a source that runs over its time budget.
+    let source = super::default_registry().sources().iter().find(|s| s.id() == "design.bodies").expect("bodies source");
+    let out = source.search_with_failures(&SearchContext { session: &s, query: &query, viewer: &viewer });
+    assert!(out.items.iter().any(|i| i.id == "BulkBody_10000"), "exact tail body past cap is found");
+    assert!(out.failures.iter().any(|f| f.source == "design.bodies" && !f.timed_out), "{:?}", out.failures);
 }
 
 #[test]

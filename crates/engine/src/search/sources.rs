@@ -19,6 +19,19 @@ const MAX_SOURCE_ITEMS: usize = 10_000;
 /// Maximum ancestor depth walked when building component/occurrence paths.
 const MAX_PATH_DEPTH: usize = 64;
 
+fn cap_source_output(id: &str, items: Vec<SearchItem>, truncated: bool) -> SourceOutput {
+    let failures = if truncated {
+        vec![SourceFailure {
+            source: id.to_string(),
+            reason: format!("source `{id}` reached the {MAX_SOURCE_ITEMS}-item cap; coverage is incomplete"),
+            timed_out: false,
+        }]
+    } else {
+        Vec::new()
+    };
+    SourceOutput { items, failures }
+}
+
 /// Register every built-in search source in deterministic order.
 pub fn register_builtins(registry: &mut SearchRegistry) {
     registry
@@ -146,10 +159,20 @@ impl SearchSource for FeaturesSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl FeaturesSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let doc = &ctx.session.doc;
         let marker = doc.marker.unwrap_or(doc.features.len());
         let param_rows = doc.param_rows();
         let params: BTreeMap<&str, &solidcraft_doc::ParamRow> = param_rows.iter().take(MAX_SOURCE_ITEMS).map(|p| (p.name.as_str(), p)).collect();
+        let truncated = doc.features.len() > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
         for (idx, feature) in doc.features.iter().take(MAX_SOURCE_ITEMS).enumerate() {
             let type_name = feature.kind.type_name();
@@ -219,7 +242,7 @@ impl SearchSource for FeaturesSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -262,7 +285,7 @@ impl BodiesSource {
             }
         }
         let mut items = Vec::new();
-        for body in &state.bodies {
+        for (body, component) in state.bodies.iter().zip(doc.model_body_components(&state)) {
             if s.body_removed_later(&body.name) {
                 continue;
             }
@@ -273,7 +296,6 @@ impl BodiesSource {
                     break;
                 }
             }
-            let component = doc.model_body_component(body);
             let placements: &[Vec<u64>] = if component == 0 { &[] } else { comp_placements.get(&component).map(Vec::as_slice).unwrap_or(&[]) };
             if at_cap {
                 let direct_exact = placements.is_empty() && super::matcher::fold_str(&body.name, super::matcher::MAX_QUERY_CHARS) == folded_query;
@@ -410,16 +432,7 @@ impl BodiesSource {
                 }
             }
         }
-        let failures = if truncated {
-            vec![SourceFailure {
-                source: self.id().to_string(),
-                reason: format!("source `{}` reached the {MAX_SOURCE_ITEMS}-item cap; coverage is incomplete", self.id()),
-                timed_out: false,
-            }]
-        } else {
-            Vec::new()
-        };
-        SourceOutput { items, failures }
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -439,8 +452,18 @@ impl SearchSource for SketchesSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl SketchesSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let doc = &ctx.session.doc;
-        let before_marker = doc.marker.unwrap_or(doc.features.len());
+        let before_marker = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
+        let truncated = before_marker > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
         for feature in doc.features.iter().take(before_marker).take(MAX_SOURCE_ITEMS) {
             if !matches!(feature.kind, FeatureKind::Sketch { .. }) {
@@ -488,7 +511,7 @@ impl SearchSource for SketchesSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -508,9 +531,19 @@ impl SearchSource for ConstructionSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl ConstructionSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let s = ctx.session;
         let doc = &s.doc;
-        let before_marker = doc.marker.unwrap_or(doc.features.len());
+        let before_marker = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
+        let truncated = before_marker > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
         for feature in doc.features.iter().take(before_marker).take(MAX_SOURCE_ITEMS) {
             if !feature.kind.is_construction() {
@@ -564,7 +597,7 @@ impl SearchSource for ConstructionSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -584,8 +617,18 @@ impl SearchSource for ComponentsSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl ComponentsSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let doc = &ctx.session.doc;
         let comp_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+        let truncated = doc.components.len() > MAX_SOURCE_ITEMS || doc.occurrences.len() > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
         for comp in doc.components.iter().take(MAX_SOURCE_ITEMS) {
             let comp_path = component_path_label(doc, comp.id);
@@ -726,7 +769,7 @@ impl SearchSource for ComponentsSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -746,8 +789,19 @@ impl SearchSource for ParametersSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl ParametersSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        let param_rows = ctx.session.doc.param_rows();
+        let truncated = param_rows.len() > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
-        for p in ctx.session.doc.param_rows().into_iter().take(MAX_SOURCE_ITEMS) {
+        for p in param_rows.into_iter().take(MAX_SOURCE_ITEMS) {
             let value_expr = format_param_detail(&p);
             let mut fields = vec![
                 SearchField::title(&p.name),
@@ -803,7 +857,7 @@ impl SearchSource for ParametersSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -823,9 +877,19 @@ impl SearchSource for JointsSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl JointsSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let s = ctx.session;
         let doc = &s.doc;
         let occ_names: HashMap<u64, &str> = doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
+        let truncated = doc.assembly.joints.len() > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
         for joint in doc.assembly.joints.iter().take(MAX_SOURCE_ITEMS) {
             let kind_name = joint_kind_label(joint.kind);
@@ -872,7 +936,7 @@ impl SearchSource for JointsSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
@@ -910,8 +974,19 @@ impl SearchSource for NamedViewsSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl NamedViewsSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        let views = &ctx.session.doc.named_views;
+        let truncated = views.len() > MAX_SOURCE_ITEMS;
         let mut items = Vec::new();
-        for view in ctx.session.doc.named_views.iter().take(MAX_SOURCE_ITEMS) {
+        for view in views.iter().take(MAX_SOURCE_ITEMS) {
             let fields = vec![SearchField::title(&view.name), SearchField::identifier(&view.name), SearchField::secondary("named view camera")];
             items.push(SearchItem {
                 id: view.name.clone(),
@@ -933,7 +1008,7 @@ impl SearchSource for NamedViewsSource {
                 fields,
             });
         }
-        Ok(items)
+        cap_source_output(self.id(), items, truncated)
     }
 }
 
