@@ -2244,6 +2244,19 @@ fn strip_region(
     })
 }
 
+/// Whether `s` is a plane, a cone or cylinder, a sphere or a torus: a surface whose distance from
+/// another such is smooth and of low order ([`on_boundary_pair_deleted`]).
+fn analytic_surface(s: &crate::surface::surface::Surface) -> bool {
+    use crate::surface::surface::p2::SurfaceKind;
+    matches!(
+        s.kind(),
+        SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    )
+}
+
 /// Not upstream: whether face `f` of `source`, which [`classify_remaining`] could not place
 /// in a region of `opposite` (every edge point it tried lies on `opposite`'s boundary), lies
 /// on a face of `opposite` over its whole extent, the two a coincident pair that `operation`
@@ -2266,6 +2279,12 @@ fn strip_region(
 /// its answer, a sample in a region, on an edge or a vertex, a normal not parallel, or a pair
 /// the operation keeps (keeping one of the two needs the coincidence repair) leaves the face
 /// unclassified, as before.
+///
+/// Only analytic surfaces are read so, the face's and every partner's (a plane, a cone or
+/// cylinder, a sphere or a torus): the distance from one to the other is then a smooth
+/// function of low order over the face, which no fold or ripple between the samples can
+/// take past the tolerance unseen, as a free-form surface's can. A free-form face, or a
+/// sample on a free-form face of `opposite`, leaves the face unclassified, as before.
 ///
 /// # Errors
 ///
@@ -2307,6 +2326,9 @@ fn on_boundary_pair_deleted(
     let Some(surface) = source.face(f)?.surface.as_ref() else {
         return Ok(false);
     };
+    if !analytic_surface(surface) {
+        return Ok(false);
+    }
     let uv_domain = source.face(f)?.uv_domain;
     let edges = traverser::face_edges(source, f)?;
     // the face's extent, from points along its edges
@@ -2430,6 +2452,9 @@ fn on_boundary_pair_deleted(
         let Some(other_surface) = opposite.face(g)?.surface.as_ref() else {
             return Ok(false);
         };
+        if !analytic_surface(other_surface) {
+            return Ok(false);
+        }
         let domain = other_surface.natural_uv_domain_with_nurb(opposite_k)?;
         let Some(drop) = ignored(other_surface.drop_point::<NoObject>(
             opposite_k,
