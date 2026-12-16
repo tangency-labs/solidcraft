@@ -2314,7 +2314,10 @@ impl FilletCorner {
             if let Some(se) = square_end {
                 let blended = edge_of(target, filleted)?;
                 let into = tangent_leaving_vertex(k, target, blended, vertex)?;
-                if let Ok(outward) = (-into).unitize() {
+                {
+                    let outward = (-into)
+                        .unitize()
+                        .map_err(|_| run_into(CornerStep::EndFaceRunIntoNoDirection))?;
                     // edge1 runs v2 -> v0 (rail 0's side), edge2 v1 -> v2 (rail 1's)
                     let (on_end_face, on_wall, wall_end) = if square_rail == 0 {
                         (edge1, edge2, v1)

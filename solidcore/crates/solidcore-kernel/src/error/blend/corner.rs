@@ -359,6 +359,9 @@ pub enum CornerStep {
     /// A chamfer that runs on along its edge into the face it ends against never meets that
     /// face ahead of its end: the face's plane lies behind the run. Unsupported.
     EndFaceRunIntoNeverMeets,
+    /// The blended edge has no direction at the vertex (a zero tangent), so the chamfer's
+    /// run on into the face it ends against has no direction. Degenerate.
+    EndFaceRunIntoNoDirection,
     /// The face a chamfer runs on into, along its edge, is not a plane: the cap across the
     /// chamfer's end is built only against a planar face. Unsupported.
     EndFaceRunIntoNotPlane,
@@ -519,6 +522,7 @@ impl CornerStep {
             Self::EndFaceMitreSideEdgeOtherConvexity => ErrorKind::Unsupported,
             Self::EndFaceRunIntoMeetsOffEdge => ErrorKind::Unsupported,
             Self::EndFaceRunIntoNeverMeets => ErrorKind::Unsupported,
+            Self::EndFaceRunIntoNoDirection => ErrorKind::Degenerate,
             Self::EndFaceRunIntoNotPlane => ErrorKind::Unsupported,
             Self::EndFaceRunIntoParallel => ErrorKind::Unsupported,
             Self::EndPointOffBaseSurface => ErrorKind::NotFound,
@@ -591,6 +595,7 @@ impl CornerStep {
             Self::EndFaceMitreSideEdgeOtherConvexity => "two rounds sharing a face at a vertex of four edges where a side edge is not of the rounds' convexity (it is of the other, or smooth): the mitre that ends on the face between the side edges is built only where the four edges are of one convexity (at any size)",
             Self::EndFaceRunIntoMeetsOffEdge => "a chamfer running on into the face it ends against meets that face off the face's edge on the wall, so there is no corner there to end it in",
             Self::EndFaceRunIntoNeverMeets => "a chamfer running on into the face it ends against never meets that face ahead of its end",
+            Self::EndFaceRunIntoNoDirection => "a chamfer running on into the face it ends against has no direction to run in: its edge has no tangent at the vertex",
             Self::EndFaceRunIntoNotPlane => "a chamfer running on into the face it ends against ends square only against a planar face, and that face is curved",
             Self::EndFaceRunIntoParallel => "a chamfer running on into the face it ends against runs parallel to that face and never meets it",
             Self::EndPointOffBaseSurface => "the side edge's far end does not drop onto the fillet's base surface on the side face",
