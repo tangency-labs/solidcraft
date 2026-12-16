@@ -13,10 +13,16 @@ autotests = false
 workspace = true
 
 [features]
-default = ["usage-stats", "solidcore"]
+default = ["usage-stats", "solidcore", "mesh-convert", "cadir"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore", "solidcraft-engine-app/solidcore"]
+# The engine's Convert Mesh Standard method and exact FreeCAD/Rhino/OpenUSD/IGES bodies, both
+# still on solidcore: defaults, so the UI's own build and tests have them (the workspace dependency
+# leaves them off, the app roots turn them on), and the kernel stub build's `--no-default-features
+# --tests` pass leaves them out with solidcore.
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+cadir = ["solidcraft-engine/cadir"]
 bench-allocs = ["bench-support"]
 bench-support = []
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
@@ -55,8 +61,6 @@ solidcraft-control-egui = { workspace = true }
 solidcraft-ui-kit = { workspace = true }
 # Toolkit-free UI descriptions, intents and the module runtime (docs/design/ui-architecture.md).
 solidcraft-ui-intent = { workspace = true }
-# App-neutral panel placement core.
-solidcraft-panel-layout = { workspace = true }
 # SolidCraft's look, installed into the kit: its icon set, glyphs, interface faces and built-in themes.
 solidcraft-look = { workspace = true }
 # The widget registry (handles, rects, counts) the UI kit publishes into.
@@ -118,7 +122,7 @@ egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
 # test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "cadir", "mesh-convert", "profile", "test-support"] }
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through

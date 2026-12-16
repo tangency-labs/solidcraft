@@ -297,3 +297,95 @@ fn points_round_an_axis_lie_at_its_radius_and_level() {
     let s = spread_about_axis(o, z, &pts, &[]).unwrap();
     assert!((s.gap - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{s:?}");
 }
+
+/// Two faces' lines that end a few millionths apart at the vertex they share (each found it from
+/// an edge held near their circle) end at one point, where the two lines meet; an arc's end
+/// stands and a line end near it moves onto it; ends further apart than the gap, and a gap that
+/// is not a positive number, move nothing.
+#[test]
+fn section_piece_ends_near_each_other_become_one_point() {
+    use solidcore::geom::axial_section::weld_piece_ends;
+    let gap = 16.0 * TOL;
+    // The wall x = -5 from z = 9 down to its corner (-5, 0, 3), and a slope through that corner
+    // along (2, 0, -1), its end found 2e-6 down the slope.
+    let slipped = v(
+        -5.0 + 2.0 * 2e-6 / 5f64.sqrt(),
+        0.0,
+        3.0 - 2e-6 / 5f64.sqrt(),
+    );
+    let mut pieces = vec![
+        AxialPiece::Line {
+            start: v(-5.0, 0.0, 9.0),
+            end: v(-5.0, 0.0, 3.0),
+        },
+        AxialPiece::Line {
+            start: v(1.0, 0.0, 0.0),
+            end: slipped,
+        },
+        AxialPiece::Line {
+            start: v(-5.0, 0.0, -9.0),
+            end: v(-5.0, 0.0, -3.0),
+        },
+    ];
+    weld_piece_ends(&mut pieces, gap);
+    let AxialPiece::Line { end: wall, .. } = pieces[0] else {
+        panic!("{pieces:?}")
+    };
+    let AxialPiece::Line {
+        start: far,
+        end: slope,
+        ..
+    } = pieces[1]
+    else {
+        panic!("{pieces:?}")
+    };
+    assert_eq!(wall, slope, "{pieces:?}");
+    assert!(wall.distance(v(-5.0, 0.0, 3.0)) < 1e-12, "{pieces:?}");
+    assert_eq!(far, v(1.0, 0.0, 0.0));
+    assert_eq!(
+        pieces[2],
+        AxialPiece::Line {
+            start: v(-5.0, 0.0, -9.0),
+            end: v(-5.0, 0.0, -3.0)
+        }
+    );
+    // An arc's end stands; the line end near it moves onto it.
+    let rim = v(4.0, 0.0, 0.0);
+    let mut pieces = vec![
+        AxialPiece::Line {
+            start: v(4.0 + 1e-6, 0.0, 0.0),
+            end: v(4.0, 0.0, 5.0),
+        },
+        AxialPiece::Arc {
+            centre: v(0.0, 0.0, 0.0),
+            start: rim,
+            end: v(0.0, 0.0, 4.0),
+        },
+    ];
+    let arc = pieces[1];
+    weld_piece_ends(&mut pieces, gap);
+    assert_eq!(pieces[1], arc);
+    assert_eq!(
+        pieces[0],
+        AxialPiece::Line {
+            start: rim,
+            end: v(4.0, 0.0, 5.0)
+        }
+    );
+    // Ends further apart than the gap, or no usable gap: nothing moves.
+    let apart = vec![
+        AxialPiece::Line {
+            start: v(0.0, 0.0, 0.0),
+            end: v(1.0, 0.0, 0.0),
+        },
+        AxialPiece::Line {
+            start: v(1.0 + 2.0 * gap, 0.0, 0.0),
+            end: v(1.0, 0.0, 5.0),
+        },
+    ];
+    for g in [gap, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut pieces = apart.clone();
+        weld_piece_ends(&mut pieces, g);
+        assert_eq!(pieces, apart, "gap {g}");
+    }
+}

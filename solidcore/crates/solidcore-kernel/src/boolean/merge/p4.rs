@@ -63,7 +63,8 @@
 //! the other operand by a hair past the contact tolerance, its distance from that wall proved
 //! within the intersection tolerance (`crate::boolean::wall_strips`), takes the class of the
 //! material just inside that wall (`strip_region`), at a common edge before the radial sector
-//! and among the remaining faces before the edge points (docs/booleans.md §6).
+//! and among the remaining faces before the edge points (docs/booleans.md §6). So does the band
+//! between the two circles a cone and a ball centred on its axis cross in (#29896).
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -334,6 +335,9 @@ pub trait ManifoldIntersector {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
     }
+    /// Record whether the intersection loop closed across common vertices so wrong-void
+    /// region recovery does not override an open-loop face before its refusal runs (#23570).
+    fn set_intersection_loop_closed(&mut self, _closed: bool) {}
     /// `PropagateOtherSrcRegionAttribs`: adapter target is `merge_p1` with source lookups
     /// and the contexts' notification handlers. Its ordinary status is ignored.
     fn propagate_regions(
@@ -912,7 +916,13 @@ fn cone_box_gap(
 /// trimmed extent, not only on its surface. The classification builds the face's UV trim
 /// curves, so it runs on a scratch copy of `b`. A point the classification cannot place
 /// counts as outside.
-fn points_in_face(k: &Kernel, b: &Brep, f: FaceId, points: &[Vec3], tol: f64) -> Result<bool> {
+pub(crate) fn points_in_face(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    points: &[Vec3],
+    tol: f64,
+) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
     let mut scratch = b.clone_sharing_surface_caches();
@@ -1262,6 +1272,7 @@ fn mark_common(
             break;
         }
     }
+    intersector.set_intersection_loop_closed(state.intersection_loop_closed);
     Ok(())
 }
 
@@ -1781,9 +1792,9 @@ fn classify_edge_faces(
             // the edge from one side of the sheet to the other, so the body's faces on both
             // sides of the edge are found in it and the orientation of its face use tells no
             // side: both got the class of that face use, and neither part of a body cut
-            // through was closed. There the side is the one the face leaves the edge on
-            // (`lamina_side_at_edge`), read below for a flood set that holds the body's faces
-            // on one side of the edge only (`on_one_side`).
+            // through was closed. Read which side borders this wall in the body's
+            // material sector (`lamina_side_at_edge`), for a flood set that holds the
+            // body's faces on one side of the edge only (`on_one_side`).
             let lamina_side = if !reverse
                 && operation == BooleanOperation::Slice
                 && eu::edge_is_lamina(other, other_edge)?
@@ -1852,11 +1863,8 @@ fn classify_edge_faces(
                          sector walks only the edge uses of faces",
                     )?,
                 )? == OrientType::Same;
-                // Two cases have no side of the sheet to read and keep upstream's reading,
-                // so their results are what they were: a face that leaves the lamina edge
-                // within 10 degrees of the sheet (it lies back on the sheet or runs on in its
-                // plane past the edge), and a flood set holding the body's faces on both
-                // sides of the edge (the sheet touches the body there and parts nothing).
+                // Keep the sector's own reading when no side was resolved or the
+                // flood reaches both walls (a touch that parts nothing).
                 let faced = match lamina_side {
                     Some(faced) if on_one_side(source, &edgeuses, &collected)? => faced,
                     _ => true,
@@ -2202,7 +2210,8 @@ fn witness(
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
 /// the region of the point just inside that wall, classified with the boundary solve. `None`
-/// where `f` is no such strip, or the point finds no region.
+/// where `f` is no such strip, or the point finds no region. A band between the two circles a
+/// cone and a ball centred on its axis cross in is read the same way (#29896).
 ///
 /// # Errors
 ///

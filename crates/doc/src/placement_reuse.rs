@@ -30,7 +30,7 @@ impl Model {
             && !doc.has_capture_position_timeline()
             && !self.has_pending_import_checks()
             && self.placement_inputs.as_ref().is_some_and(|inputs| {
-                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads()))
+                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state()))
                     && !self.is_stale()
                     && (Arc::ptr_eq(doc, &inputs.document) || (same_geometry_inputs(doc, &inputs.document) && invertible_placements(doc)))
             });
@@ -45,7 +45,7 @@ impl Model {
         self.evaluate(doc);
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
         true
     }
@@ -58,10 +58,7 @@ impl Model {
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self
-                .placement_inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
+            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state())))
             && !self.is_stale();
         let known = self.evaluated_values.clone();
         #[cfg(test)]
@@ -73,7 +70,7 @@ impl Model {
         self.refingerprint_with(doc, keep, known);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
     }
 }
@@ -377,6 +374,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             from_seed: _,
             skip: _,
             skip_members: _,
+            straight_spacing: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, components, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -653,6 +651,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             half_turn_flanks: _,
+            drilled_then_sized: _,
             far: _,
             clearance: _,
         } => {
@@ -713,6 +712,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             placements,
             components: pat_components,
             occurrences: _,
+            seeds: _,
             join: _,
             blend_copies_together: _,
         } => {
@@ -821,6 +821,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            k_factor: _,
+            bend_allowance: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1034,6 +1036,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1066,6 +1069,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::SurfaceNetwork { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
@@ -1096,6 +1100,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // so a placement that takes an id leaves every evaluation input as it was (#1147).
         next_id: _,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences: _,
         assembly: _,
@@ -1118,6 +1123,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         text_params,
         next_component_color_index: _,
         materials,
+        // Display only: which file colour shows over a material's look.
+        file_materials: _,
         print_faces,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
@@ -1175,6 +1182,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
         && *sheet == b.sheet
@@ -1242,6 +1250,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         keep_removed,
         kept_names,
         requested_kept_names: _, // Naming provenance never changes evaluated geometry.
+        split_names,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
@@ -1269,6 +1278,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
+        && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order

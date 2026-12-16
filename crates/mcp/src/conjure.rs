@@ -48,40 +48,55 @@ const ROUNDTRIP_BBOX_TOL_MM: f64 = 0.1;
 /// Default maximum STEP file size accepted by `finalize_part` (50 MB, matching CADGenBench's ceiling).
 pub(crate) const DEFAULT_MAX_STEP_BYTES: usize = 50_000_000;
 
-/// Per-session named checkpoint registry (`name -> engine checkpoint id`).
+/// Per-session named checkpoint registry (`name -> (document_id, engine checkpoint id)`).
 #[derive(Clone, Debug, Default)]
 pub struct CheckpointStore {
-    inner: Arc<Mutex<BTreeMap<String, u64>>>,
+    inner: Arc<Mutex<BTreeMap<String, (Option<String>, u64)>>>,
 }
 
 impl CheckpointStore {
-    pub fn insert(&self, name: String, id: u64) {
+    pub fn insert(&self, name: String, doc_id: Option<String>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(name, id);
+            map.insert(name, (doc_id, id));
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<u64> {
-        self.inner.lock().ok().and_then(|map| map.get(name).copied())
+    pub fn get(&self, name: &str) -> Option<(Option<String>, u64)> {
+        self.inner.lock().ok().and_then(|map| map.get(name).cloned())
     }
 
-    pub fn list(&self) -> Vec<(String, u64)> {
-        self.inner.lock().ok().map(|map| map.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default()
+    pub fn list_for_doc(&self, doc_id: Option<&str>) -> Vec<(String, u64)> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, (d, _))| d.as_deref() == doc_id || d.is_none() || doc_id.is_none())
+                    .map(|(k, (_, cid))| (k.clone(), *cid))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// Drop any named checkpoint with id >= `id` when a non-`keep` restore consumed them.
-    pub fn prune_from(&self, id: u64) {
+    /// Drop any named checkpoint on `doc_id` with id >= `id` when a non-`keep` restore consumed them.
+    pub fn prune_from(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, v| *v < id);
+            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid < id);
         }
     }
 
-    /// Remove a specific checkpoint id if present.
-    pub fn remove_id(&self, id: u64) {
+    /// Remove a specific checkpoint id on `doc_id` if present.
+    pub fn remove_id(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, v| *v != id);
+            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid != id);
         }
     }
+}
+
+fn current_document_id(b: &mut dyn Backend) -> Option<String> {
+    b.design_state()
+        .map(|s| s.document_id)
+        .or_else(|| b.call("document.revision", json!({})).ok().and_then(|v| v.get("document_id").and_then(Value::as_str).map(str::to_owned)))
 }
 
 /// Whether `screenshot` was explicitly disabled (`screenshot: false`) in tool args.
@@ -157,9 +172,9 @@ pub(crate) fn should_auto_screenshot_command(command: &str) -> bool {
     crate::step_delta::applies_to(id)
 }
 
-/// Take an internal engine checkpoint, returning its numeric id on success.
+/// Take an internal engine checkpoint without evicting user milestone slots.
 pub(crate) fn take_internal_checkpoint(b: &mut dyn Backend) -> Option<u64> {
-    b.call("engine.execute", json!({"command": "edit.checkpoint", "params": {}})).ok().and_then(|v| v.get("checkpoint").and_then(Value::as_u64))
+    b.take_internal_checkpoint()
 }
 
 /// Drop an unused internal checkpoint so Conjure's safety checkpoints never evict user/agent
@@ -373,18 +388,45 @@ pub(crate) fn validate_or_rollback(b: &mut dyn Backend, command: &str, checkpoin
 }
 
 /// Enrich a command error with Conjure corrective guidance and current model measurements.
+/// Because the command itself failed or was refused without a checkpoint restore running here,
+/// `rolled_back` is `false`.
 pub(crate) fn error_with_suggestion(b: &mut dyn Backend, command: &str, error: &str, opts: Options) -> Value {
     let (failure_type, suggestion) = corrective_suggestion(command, error);
     let payload = json!({
         "ok": false,
         "command": command,
         "failure_type": failure_type,
-        "rolled_back": true,
+        "rolled_back": false,
         "error": error,
         "suggestion": suggestion,
         "current_measurements": current_measurements_summary(b),
     });
     solidcraft_mcp_server::text_result(opts.json_text(&payload), true)
+}
+
+/// Inspect the current design's solids and return `Some(problems)` if any solid is open,
+/// unmeasurable, or has non-positive volume (used by `batch` rollback in Conjure mode).
+pub(crate) fn current_design_invalid_problems(b: &mut dyn Backend) -> Option<Vec<Value>> {
+    let m = b.call("engine.execute", json!({"command": "inspect.measure", "params": {}})).ok()?;
+    let mut problems = Vec::new();
+    for u in m["unmeasured_bodies"].as_array().into_iter().flatten() {
+        let name = u["name"].as_str().unwrap_or("body");
+        let err = u["error"].as_str().unwrap_or("unmeasurable");
+        problems.push(json!(format!("{name}: {err}")));
+    }
+    for body in m["bodies"].as_array().into_iter().flatten() {
+        let name = body["name"].as_str().unwrap_or("body");
+        if body["closed"].as_bool() != Some(true) {
+            problems.push(json!(format!("{name}: open (non-watertight) solid")));
+        }
+        if let Some(err) = body["error"].as_str() {
+            problems.push(json!(format!("{name}: {err}")));
+        }
+        if body["volume_mm3"].as_f64().is_some_and(|v| v <= 0.0) {
+            problems.push(json!(format!("{name}: non-positive volume")));
+        }
+    }
+    (!problems.is_empty()).then_some(problems)
 }
 
 /// Render a clean model PNG from `view` (`source: "model"`, never window chrome) without writing
@@ -416,7 +458,10 @@ pub(crate) fn attach_auto_screenshot(b: &mut dyn Backend, result: &mut Value, wa
     if !has_bodies {
         return;
     }
-    if let Ok((png, _info)) = render_view_png(b, "iso", DEFAULT_SHOT_WIDTH, DEFAULT_SHOT_HEIGHT, false, true)
+    let saved_cam = b.save_camera();
+    let rendered = render_view_png(b, "iso", DEFAULT_SHOT_WIDTH, DEFAULT_SHOT_HEIGHT, false, true);
+    b.restore_camera(saved_cam);
+    if let Ok((png, _info)) = rendered
         && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
     {
         content.push(json!({
@@ -466,6 +511,7 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let mut errors = Vec::new();
     let mut renderer: Option<Value> = None;
 
+    let saved_cam = b.save_camera();
     for view in &views {
         match render_view_png(b, view, width, height, grid, axes) {
             Ok((png, info)) => {
@@ -485,9 +531,7 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
             }
         }
     }
-    // Restore isometric framing so the session camera stays predictable.
-    let _ = b.call("ui.view", json!({"view": "iso"}));
-    let _ = b.call("ui.view", json!({"view": "fit"}));
+    b.restore_camera(saved_cam);
 
     let mut summary = json!({
         "views": captured,
@@ -529,8 +573,8 @@ fn view_for_section_normal(n: [f64; 3]) -> &'static str {
     }
 }
 
-/// Inspect body bounding boxes relative to a cut plane (origin + unit normal) to report which
-/// bodies the section actually intersects vs misses.
+/// Inspect body bounding boxes relative to a cut plane (origin + unit normal) using `cad_geom`
+/// to report which body bounding boxes the section plane straddles vs misses.
 fn section_intersections(b: &mut dyn Backend, origin: [f64; 3], normal: [f64; 3]) -> (Vec<Value>, Vec<Value>) {
     let mut hit = Vec::new();
     let mut missed = Vec::new();
@@ -541,24 +585,11 @@ fn section_intersections(b: &mut dyn Backend, origin: [f64; 3], normal: [f64; 3]
         let Some(name) = body["name"].as_str() else { continue };
         let Some(min) = xyz_arr(&body["bbox"]["min"]) else { continue };
         let Some(max) = xyz_arr(&body["bbox"]["max"]) else { continue };
-        // Project all 8 AABB corners onto `normal` relative to `origin`.
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &x in &[min[0], max[0]] {
-            for &y in &[min[1], max[1]] {
-                for &z in &[min[2], max[2]] {
-                    let d = (x - origin[0]) * normal[0] + (y - origin[1]) * normal[1] + (z - origin[2]) * normal[2];
-                    lo = lo.min(d);
-                    hi = hi.max(d);
-                }
-            }
-        }
         let entry = json!({
             "body": name,
-            "signed_distance_range_mm": [round3(lo), round3(hi)],
             "bbox": body["bbox"],
         });
-        if lo <= 1e-4 && hi >= -1e-4 {
+        if cad_geom::affine::aabb_straddles_plane(min, max, origin, normal, 1e-4) {
             hit.push(entry);
         } else {
             missed.push(entry);
@@ -616,14 +647,19 @@ pub(crate) fn cross_section(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     }
 
     // Checkpoint preserves any existing section planes AND keeps the undo stack untouched.
-    let cp = take_internal_checkpoint(b);
+    let Some(cp_id) = take_internal_checkpoint(b) else {
+        return solidcraft_mcp_server::text_result(
+            "cross_section: could not create a temporary checkpoint to preserve the prior section state",
+            true,
+        );
+    };
+    let saved_cam = b.save_camera();
     let sec_reply = b.call("engine.execute", json!({"command": "inspect.section", "params": Value::Object(sec_params)}));
     let sec_val = match sec_reply {
         Ok(v) => v,
         Err(e) => {
-            if let Some(id) = cp {
-                restore_internal_checkpoint(b, id);
-            }
+            let _ = restore_internal_checkpoint(b, cp_id);
+            b.restore_camera(saved_cam);
             return solidcraft_mcp_server::text_result(format!("cross_section: {e}"), true);
         }
     };
@@ -634,16 +670,13 @@ pub(crate) fn cross_section(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let (intersected, missed) = section_intersections(b, origin, normal);
     let rendered = render_view_png(b, &view, width, height, grid, axes);
 
-    // Always restore prior section state & view before returning.
-    if let Some(id) = cp {
-        if !restore_internal_checkpoint(b, id) {
-            let _ = b.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
-        }
-    } else {
+    // Always restore prior section state & camera before returning.
+    let restored_ok = restore_internal_checkpoint(b, cp_id);
+    b.restore_camera(saved_cam);
+    if !restored_ok {
         let _ = b.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
+        return solidcraft_mcp_server::text_result("cross_section: failed to restore the pre-section checkpoint; active section was cleared", true);
     }
-    let _ = b.call("ui.view", json!({"view": "iso"}));
-    let _ = b.call("ui.view", json!({"view": "fit"}));
 
     match rendered {
         Ok((png, info)) => {
@@ -682,6 +715,7 @@ pub(crate) fn cross_section(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
 
 /// `checkpoint`: save a named milestone checkpoint backed by SolidCraft's engine checkpoint stack.
 pub(crate) fn checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value>, store: &CheckpointStore, opts: Options) -> Value {
+    let doc_id = current_document_id(b);
     let reply = match b.call("engine.execute", json!({"command": "edit.checkpoint", "params": {}})) {
         Ok(v) => v,
         Err(e) => return solidcraft_mcp_server::text_result(format!("checkpoint: {e}"), true),
@@ -693,8 +727,8 @@ pub(crate) fn checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value>, store
         Some(n) => n.to_string(),
         None => format!("cp-{id}"),
     };
-    store.insert(name.clone(), id);
-    let bookmarks: Vec<Value> = store.list().into_iter().map(|(n, cid)| json!({"name": n, "checkpoint": cid})).collect();
+    store.insert(name.clone(), doc_id.clone(), id);
+    let bookmarks: Vec<Value> = store.list_for_doc(doc_id.as_deref()).into_iter().map(|(n, cid)| json!({"name": n, "checkpoint": cid})).collect();
     let payload = json!({
         "name": name,
         "checkpoint": id,
@@ -714,15 +748,26 @@ pub(crate) fn restore_checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value
         Ok(w) => w,
         Err(e) => return solidcraft_mcp_server::text_result(format!("restore_checkpoint: {e}"), true),
     };
+    let doc_id = current_document_id(b);
     let (id, label) =
         match (a.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()), a.get("checkpoint").and_then(Value::as_u64)) {
             (Some(_), Some(_)) => {
                 return solidcraft_mcp_server::text_result("restore_checkpoint: give either `name` or `checkpoint`, not both", true);
             }
             (Some(name), None) => match store.get(name) {
-                Some(id) => (id, Some(name.to_string())),
+                Some((saved_doc, id)) => {
+                    if let (Some(saved), Some(curr)) = (saved_doc.as_deref(), doc_id.as_deref())
+                        && saved != curr
+                    {
+                        return solidcraft_mcp_server::text_result(
+                            format!("restore_checkpoint: checkpoint `{name}` belongs to another document (`{saved}`, current is `{curr}`)"),
+                            true,
+                        );
+                    }
+                    (id, Some(name.to_string()))
+                }
                 None => {
-                    let avail: Vec<String> = store.list().into_iter().map(|(n, _)| n).collect();
+                    let avail: Vec<String> = store.list_for_doc(doc_id.as_deref()).into_iter().map(|(n, _)| n).collect();
                     let hint = if avail.is_empty() {
                         "no named checkpoints exist yet".to_string()
                     } else {
@@ -741,12 +786,12 @@ pub(crate) fn restore_checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value
     let reply = match b.call("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": keep}})) {
         Ok(v) => v,
         Err(e) => {
-            store.remove_id(id);
+            store.remove_id(doc_id.as_deref(), id);
             return solidcraft_mcp_server::text_result(format!("restore_checkpoint: {e}"), true);
         }
     };
     if !keep {
-        store.prune_from(id);
+        store.prune_from(doc_id.as_deref(), id);
     }
     let mut payload = json!({
         "restored": true,
@@ -768,38 +813,7 @@ pub(crate) fn restore_checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value
 /// aligns extents so `Lx >= Ly >= Lz` using a proper rotation (`det = +1`, never a mirror).
 /// When `flip_z` is true, applies an additional 180° rotation about the canonical X axis.
 pub(crate) fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
-    let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-    let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| ext[b].total_cmp(&ext[a]).then_with(|| a.cmp(&b)));
-    let mut r = [[0.0f64; 3]; 3];
-    for (new_axis, &old_axis) in order.iter().enumerate() {
-        r[new_axis][old_axis] = 1.0;
-    }
-    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    if det < 0.0 {
-        for v in &mut r[2] {
-            *v = -*v;
-        }
-    }
-    if flip_z {
-        for v in &mut r[1] {
-            *v = -*v;
-        }
-        for v in &mut r[2] {
-            *v = -*v;
-        }
-    }
-    // Translation t = -R * center so R * center + t = [0, 0, 0].
-    let mut out = [[0.0f64; 4]; 3];
-    for row in 0..3 {
-        out[row][0] = r[row][0];
-        out[row][1] = r[row][1];
-        out[row][2] = r[row][2];
-        out[row][3] = -(r[row][0] * center[0] + r[row][1] * center[1] + r[row][2] * center[2]);
-    }
-    out
+    cad_geom::affine::canonical_pose_matrix(min, max, flip_z)
 }
 
 /// Count `ADVANCED_FACE` entities in a STEP text whose bound list contains no `FACE_OUTER_BOUND`.
@@ -812,9 +826,6 @@ fn step_faces_missing_outer_bound(step_text: &str) -> usize {
         if id.starts_with('#') && rhs.starts_with("FACE_OUTER_BOUND") {
             outer_ids.insert(id.to_owned());
         }
-    }
-    if outer_ids.is_empty() {
-        return 0;
     }
     let mut missing = 0usize;
     for statement in step_text.split(';') {
@@ -843,7 +854,7 @@ fn roundtrip_verify_step(
     path: &str,
     expected_bodies: usize,
     expected_vol: f64,
-    expected_extents: Option<[f64; 3]>,
+    expected_bbox: Option<([f64; 3], [f64; 3])>,
     max_bytes: usize,
 ) -> Result<Value, (String, Option<Value>)> {
     let step_bytes = match vfs::read(path, 256 << 20) {
@@ -862,7 +873,8 @@ fn roundtrip_verify_step(
     let total_vol = measured["total"]["volume_mm3"].as_f64().unwrap_or(0.0);
     let all_closed = !bodies.is_empty() && bodies.iter().all(|b| b["closed"].as_bool() == Some(true));
     let unmeasured = measured["unmeasured_bodies"].as_array().map_or(0, Vec::len);
-    let combined_ext = combined_bbox(&bodies).map(|(lo, hi)| [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+    let got_bbox = combined_bbox(&bodies);
+    let combined_ext = got_bbox.map(|(lo, hi)| [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
     let missing_outer = std::str::from_utf8(&step_bytes).map_or(0, step_faces_missing_outer_bound);
 
     let report = json!({
@@ -870,6 +882,7 @@ fn roundtrip_verify_step(
         "all_closed": all_closed,
         "unmeasured": unmeasured,
         "volume_mm3": round3(total_vol),
+        "bbox": got_bbox.map(|(lo, hi)| json!({"min": [round3(lo[0]), round3(lo[1]), round3(lo[2])], "max": [round3(hi[0]), round3(hi[1]), round3(hi[2])]})),
         "bbox_extents_mm": combined_ext.map(|e| [round3(e[0]), round3(e[1]), round3(e[2])]),
         "faces": measured["total"]["faces"],
         "bytes": step_bytes.len(),
@@ -903,10 +916,21 @@ fn roundtrip_verify_step(
             problems.push(format!("round-trip STEP volume {} mm³ disagrees with pre-export {} mm³", round3(total_vol), round3(expected_vol)));
         }
     }
-    if let (Some(got), Some(exp)) = (combined_ext, expected_extents) {
+    if let (Some((got_lo, got_hi)), Some((exp_lo, exp_hi))) = (got_bbox, expected_bbox) {
         for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-            if (got[i] - exp[i]).abs() > ROUNDTRIP_BBOX_TOL_MM {
-                problems.push(format!("round-trip STEP {axis} extent {} mm disagrees with pre-export {} mm", round3(got[i]), round3(exp[i])));
+            let got_ext = got_hi[i] - got_lo[i];
+            let exp_ext = exp_hi[i] - exp_lo[i];
+            if (got_ext - exp_ext).abs() > ROUNDTRIP_BBOX_TOL_MM {
+                problems.push(format!("round-trip STEP {axis} extent {} mm disagrees with pre-export {} mm", round3(got_ext), round3(exp_ext)));
+            }
+            if (got_lo[i] - exp_lo[i]).abs() > ROUNDTRIP_BBOX_TOL_MM || (got_hi[i] - exp_hi[i]).abs() > ROUNDTRIP_BBOX_TOL_MM {
+                problems.push(format!(
+                    "round-trip STEP {axis} bounds [{}..{}] mm disagree with pre-export [{}..{}] mm",
+                    round3(got_lo[i]),
+                    round3(got_hi[i]),
+                    round3(exp_lo[i]),
+                    round3(exp_hi[i])
+                ));
             }
         }
     }
@@ -934,7 +958,16 @@ pub(crate) fn conjure_mode_tool(b: &mut dyn Backend, a: &Map<String, Value>, opt
         Ok(pair) => pair,
         Err(e) => return solidcraft_mcp_server::text_result(e, true),
     };
-    let active_tools: &[&str] = if enable { crate::CONJURE_TOOLS } else { crate::CORE_TOOLS };
+    let mut effective = opts;
+    effective.conjure = enable;
+    effective.conjure_text_only = text_only;
+    let active_tools: Vec<String> = if effective.conjure {
+        crate::CONJURE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
+    } else if effective.core_tools {
+        crate::CORE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        crate::tools::tool_definitions_with(effective).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+    };
     let payload = json!({
         "ok": true,
         "conjure_mode": enable,
@@ -971,13 +1004,19 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
 
     // 1. Check timeline health.
     let mut problems: Vec<String> = Vec::new();
-    if let Ok(insp) = b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false})) {
-        for feat in insp["timeline"].as_array().into_iter().flatten() {
-            if let Some(err) = feat["error"].as_str().filter(|s| !s.is_empty()) {
-                let fname = feat["name"].as_str().unwrap_or("a feature");
-                problems.push(format!("timeline feature `{fname}` fails: {err}"));
+    match b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false})) {
+        Ok(insp) => match insp["timeline"].as_array() {
+            Some(tl) => {
+                for feat in tl {
+                    if let Some(err) = feat["error"].as_str().filter(|s| !s.is_empty()) {
+                        let fname = feat["name"].as_str().unwrap_or("a feature");
+                        problems.push(format!("timeline feature `{fname}` fails: {err}"));
+                    }
+                }
             }
-        }
+            None => problems.push("document.inspect did not return a `timeline` array".into()),
+        },
+        Err(e) => problems.push(format!("document.inspect failed: {e}")),
     }
 
     // 2. Measure current bodies.
@@ -1047,14 +1086,23 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let pre_bbox = combined_bbox(&selected_bodies);
 
     // 3. Optional canonical pose inside a temporary checkpoint so the live model stays untouched.
-    let pose_cp = if canonical_pose { take_internal_checkpoint(b) } else { None };
-    let mut posed_extents = pre_bbox.map(|(lo, hi)| [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
-    let mut posed_bbox_json = pre_bbox.map(|(lo, hi)| json!({"min": lo, "max": hi}));
+    let pose_cp = if canonical_pose {
+        let Some(id) = take_internal_checkpoint(b) else {
+            return solidcraft_mcp_server::text_result(
+                "finalize_part: canonical_pose requires a temporary checkpoint to keep the live model unmoved, but no checkpoint was returned",
+                true,
+            );
+        };
+        Some(id)
+    } else {
+        None
+    };
+    let mut posed_bbox = pre_bbox;
     if canonical_pose && let Some((lo, hi)) = pre_bbox {
         let matrix = canonical_pose_matrix(lo, hi, flip_z);
         if let Err(e) = b.call("engine.execute", json!({"command": "solid.move", "params": {"bodies": export_names, "matrix": matrix}})) {
             if let Some(cp) = pose_cp {
-                restore_internal_checkpoint(b, cp);
+                let _ = restore_internal_checkpoint(b, cp);
             }
             return solidcraft_mcp_server::text_result(format!("finalize_part: canonical pose failed: {e}"), true);
         }
@@ -1067,11 +1115,12 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
                 .cloned()
                 .collect();
             if let Some((plo, phi)) = combined_bbox(&posed_bodies) {
-                posed_extents = Some([phi[0] - plo[0], phi[1] - plo[1], phi[2] - plo[2]]);
-                posed_bbox_json = Some(json!({"min": plo, "max": phi}));
+                posed_bbox = Some((plo, phi));
             }
         }
     }
+    let posed_extents = posed_bbox.map(|(lo, hi)| [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+    let posed_bbox_json = posed_bbox.map(|(lo, hi)| json!({"min": lo, "max": hi}));
 
     // 4. Export STEP + independent fresh-session round-trip check (with automatic cadmpeg fallback
     // if default writer fails round-trip and no explicit writer was forced).
@@ -1094,7 +1143,7 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
             last_err = format!("export ({writer}) failed: {e}");
             continue;
         }
-        match roundtrip_verify_step(path, export_names.len(), pre_vol, posed_extents, max_bytes) {
+        match roundtrip_verify_step(path, export_names.len(), pre_vol, posed_bbox, max_bytes) {
             Ok(rt) => {
                 roundtrip_ok = Some(rt);
                 break;
@@ -1108,15 +1157,19 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
 
     // Capture a verification render of the finalized (posed if requested) part BEFORE restoring
     // the pre-pose checkpoint so the agent sees the exact exported orientation.
+    let saved_cam = b.save_camera();
     let final_shot = if verify_views && !opts.conjure_text_only {
         render_view_png(b, "iso", DEFAULT_SHOT_WIDTH, DEFAULT_SHOT_HEIGHT, false, true).ok()
     } else {
         None
     };
+    b.restore_camera(saved_cam);
 
     // Restore live design coordinates if canonical_pose moved the body.
-    if let Some(cp) = pose_cp {
-        restore_internal_checkpoint(b, cp);
+    if let Some(cp) = pose_cp
+        && !restore_internal_checkpoint(b, cp)
+    {
+        return solidcraft_mcp_server::text_result("finalize_part: failed to restore pre-pose checkpoint after canonical pose export", true);
     }
 
     let file_bytes = vfs::read(path, 256 << 20).map(|bytes| bytes.len()).ok();

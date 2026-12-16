@@ -415,6 +415,12 @@ pub enum KindParam {
         /// A face on the cone.
         face: FaceParam,
     },
+    /// The radius of a torus's tube, the round of a round part's edge, on a view square to its
+    /// axis: R on the arc of its outline in the view that is on the torus.
+    Torus {
+        /// A face on the torus.
+        face: FaceParam,
+    },
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them; two of one cylinder make its `cylinder` dimension.
     Silhouettes {
@@ -548,6 +554,16 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<f64>,
+    /// How it writes its length, `decimal` (with its own `decimals`) or `fractional_inch` (where the
+    /// drawing's unit is the inch); the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub length_format: Option<String>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction its length is rounded to (16 when
+    /// not given, or the drawing's when the drawing is fractional too).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -559,12 +575,13 @@ pub struct AddParams {
     pub tolerance: Option<ToleranceParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
-    /// pointer is.
+    /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
+    /// between the measured ends.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
     /// A point its dimension line, arc or leader passes through, as `text_to_mm` and as edit's drag
-    /// takes it: it sets `offset_mm`, or a radial one's `text`.
+    /// takes it: it sets `offset_mm`, or a radial one's `text`. The same placement limits apply.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
@@ -615,6 +632,15 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
+    /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
+    /// drawing does again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub length_format: Option<Option<String>>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64. Given alone, it changes the fraction of a
+    /// dimension that is written as fractional inches.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -635,13 +661,14 @@ pub struct DimensionSet {
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
-    /// `offset_mm` and `text`.
+    /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can
+    /// refuse a line between the measured ends.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
     /// A drag: a point the dimension line passes through, as `text_to_mm` (a baseline set's nearest
     /// line, or the end of an ordinate set's leaders). It sets `offset_mm`, or a radial one's `text`,
-    /// which turns with its leader.
+    /// which turns with its leader. The same placement limits apply.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,

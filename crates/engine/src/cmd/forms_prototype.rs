@@ -43,6 +43,16 @@ const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
+/// The Form editor's state, as `Form::inspect` gives it: the reply of the commands whose notes end
+/// with it.
+macro_rules! form_state_doc {
+    () => {
+        " → the Form editor's state: active: true, repair, placement, tool_preview, points: control points [[x,y,z]] in mm, faces, parameters, \
+         editing_feature, finish_options, parts, consumed_features, imported, hierarchy, pipe, pipe_segments, profile, matching, match_report, \
+         edge_creases, vertex_creases, symmetry, symmetry_plane, levels, triangles, undo and redo (how many Form edits each can step through), revision"
+    };
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.blend.import","Import Blender Forms",crate::checked!("form.blend.import",blend::import)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&BLEND_IMPORT).output(output_schema_for::<params::BlendReply>)
@@ -81,9 +91,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
         .params("Exactly one of topology or project: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
-        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>),
+        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Ends the tool preview form.prototype.tool.begin opened and keeps its result as one action. Refused with no preview open, \
+             or after a repair while the replacement support preview is not refreshed and qualified",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.tool.cancel","Cancel Form Tool",crate::checked!("form.prototype.tool.cancel",tool_cancel)).icon("close")
-        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>),
+        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Ends the tool preview form.prototype.tool.begin opened and puts the Form back as it was then, its undo and redo too. \
+             Refused with no preview open",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.insert_loop","Insert Form Edge Loop",crate::checked!("form.prototype.insert_loop",insert_loop)).icon("edit")
         .noundo().doc_only().contract(&INSERT_LOOP).output(output_schema_for::<params::Reply>)
         .params("Use edge: [a,b] and fraction?: interior 0..1 (0.5), or face: active hierarchical leaf and axis: U=0/V=1 for its midpoint. tolerance?: hierarchical CAD fit tolerance in mm. Insert an edge ring or open strip. Compatible mirrored strips retain source details. Mixed-depth cuts follow exact aligned stations and existing fine seams; arbitrary mixed-depth fractions and conflicting mirror cuts remain unsupported."),
@@ -159,22 +179,34 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Takes back the last edit in the Form editor's own history, not the design's. \
+             Refused with no Form, with a tool preview open, or with nothing to undo",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.redo", "Redo Form Edit", crate::checked!("form.prototype.redo", redo)).icon("redo")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!(
+            "No parameters. Does again the last Form edit form.prototype.undo took back. \
+             Refused with no Form, with a tool preview open, or with nothing to redo",
+            form_state_doc!()
+        )),
     CommandSpec::new("form.prototype.inspect", "Inspect Form", crate::checked!("form.prototype.inspect", inspect)).icon("inspect")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params(concat!("No parameters. Changes nothing. With no Form open → active: false; else", form_state_doc!())),
     CommandSpec::new("form.prototype.close", "Cancel Form", crate::checked!("form.prototype.close", close)).icon("close")
         .noundo()
         .doc_only()
         .contract(&EMPTY)
-        .output(output_schema_for::<params::Reply>),
+        .output(output_schema_for::<params::Reply>)
+        .params("No parameters. Closes the Form editor and drops what it holds; the design is not changed → active: false"),
 ];
 fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| EngineError::Other(e.to_string()))
@@ -1128,7 +1160,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(_)) => {
             let reference = super::features::mirror_plane(s, p, CMD)?;
-            let (values, _) = s.doc.param_values();
+            let values = s.doc.evaluation_values();
             let picked = args.plane.as_ref().is_some_and(|plane| plane.0.get("face").is_some());
             let component = plane_component(s, &reference, picked);
             let frame = super::features::shown_frame(s, component);
@@ -2178,7 +2210,7 @@ mod tests {
                         let names = crate::doc::naming::face_names(body);
                         let index = names.iter().position(|name| name.starts_with(&format!("F{id}:")))?;
                         let at = crate::doc::naming::face_spot(body, index)?.point;
-                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()) })
+                        Some(crate::doc::construct::GeoRef::Face { at, name: Some(names[index].clone()), body: None })
                     })
                     .unwrap()
             };
@@ -2481,11 +2513,7 @@ mod tests {
             let support = state.body("Support").unwrap();
             let face = crate::kernel::face_geometry(&support.body, top).unwrap();
             let span = crate::kernel::face_parameter_span(&support.body, top).unwrap();
-            let eval = |u: f64, v: f64| {
-                solidcraft_geom::tess::from_kernel(
-                    face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0,
-                )
-            };
+            let eval = |u: f64, v: f64| face.surface.eval(span[0][0] + u * (span[0][1] - span[0][0]), span[1][0] + v * (span[1][1] - span[1][0])).0;
             // Native planar derivatives establish the expected physical frame
             // independently of Profile's finite-difference grid_frame helper.
             let native_u = (eval(1.0, 0.0) - eval(0.0, 0.0)).normalized().unwrap() * if reverse_u { -1.0 } else { 1.0 };
@@ -2593,9 +2621,8 @@ mod tests {
         for j in 0..=2 {
             for i in 0..=3 {
                 let uv = [1.0 - j as f64 / 2.0, i as f64 / 3.0];
-                let expected = solidcraft_geom::tess::from_kernel(
-                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0,
-                );
+                let expected =
+                    geometry.surface.eval(span[0][0] + uv[0] * (span[0][1] - span[0][0]), span[1][0] + uv[1] * (span[1][1] - span[1][0])).0;
                 assert!(profile.rest[j * 4 + i].dist(expected) < 1e-9);
             }
         }
@@ -2785,7 +2812,8 @@ mod tests {
         let finish = session.execute("form.prototype.commit", &json!({"operation":"cut","targets":["Stock"],"tolerance":0.05})).unwrap();
         let id = finish["feature"].as_u64().unwrap();
         let result = session.model.result(id).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result.warning);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some("the cut removes all of `Stock`"));
         assert!(result.state.bodies.is_empty());
         session.execute("edit.undo", &json!({})).unwrap();
         assert!(session.model.state().body("Stock").is_some());
@@ -4978,6 +5006,7 @@ mod tests {
         assert_eq!(restored.forms_prototype.as_ref().unwrap().definition(), replacement);
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_hierarchical_crease_preserves_the_exact_ridge_in_cad_and_undo() {
         use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
@@ -5867,6 +5896,7 @@ mod tests {
         sides.iter().find(|leaf| leaf.id == 1).unwrap().sides[1][0].edge
     }
 
+    #[cfg(feature = "solidcore")]
     fn curved_aligned_loop_match_fixture(order: usize) -> (Session, [usize; 2]) {
         use solidcraft_geom::bspline::NurbsSurface;
         let mut s = Session::default();
@@ -5932,6 +5962,7 @@ mod tests {
         view
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn hierarchical_loop_aligned_quarter_sculpted_cornered_support_preserves_actual_old_cad_seams() {
         for order in [1, 2] {

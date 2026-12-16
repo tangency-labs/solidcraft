@@ -33,6 +33,7 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::surface::surface::Surface;
 use core::cmp::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 /// What [`certified_scale`] finds.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,14 +276,11 @@ pub fn certified_scale(
     certified_scale_on(kernel, faces, edges, setbacks, most, round_depth())
 }
 
-/// How many steps of the search a round looks ahead: 1 (one attempt at a time) on wasm or
-/// with fewer than three threads, else the most whose attempts (`2^depth - 1`) the threads
+/// How many steps of the search a round looks ahead: 1 (one attempt at a time) with fewer
+/// than three threads ([`solidcore_par::threads`]; the browser build without its worker pool), else the most whose attempts (`2^depth - 1`) the threads
 /// hold, at most [`MOST_ROUND_DEPTH`].
 fn round_depth() -> usize {
-    if cfg!(target_arch = "wasm32") {
-        return 1;
-    }
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = solidcore_par::threads();
     let mut depth = 1;
     while depth < MOST_ROUND_DEPTH && (1_usize << (depth + 1)) - 1 <= threads {
         depth += 1;
@@ -417,10 +415,6 @@ impl FillStats {
 /// The most steps a round of the search looks ahead: 15 attempts side by side.
 const MOST_ROUND_DEPTH: usize = 4;
 
-/// A worker's stack: the fills' frames are not deep, but a plain thread's 2 MiB leaves
-/// little room.
-pub(super) const WORKER_STACK: usize = 16 << 20;
-
 impl Model<'_> {
     /// The fill at index `i` of the grid.
     fn attempt(&self, i: i32) -> core::result::Result<Attempt, Refusal> {
@@ -481,39 +475,51 @@ impl Model<'_> {
     ) {
         let (faces, edges, setbacks, most, size) =
             (self.faces, self.edges, self.setbacks, self.most, self.size);
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = tree
-                .iter()
-                .skip(1)
-                .map(|node| {
-                    let i = node.index()?;
-                    let kernel = self.kernel.metadata_view(&self.kernel.context);
-                    std::thread::Builder::new()
-                        .stack_size(WORKER_STACK)
-                        .spawn_scoped(scope, move || {
-                            let model = Model {
-                                kernel: &kernel,
-                                faces,
-                                edges,
-                                setbacks,
-                                most,
-                                size,
-                            };
-                            model.attempt(i)
-                        })
-                        .ok()
-                })
-                .collect();
-            // the first on this thread meanwhile
-            if let (Some(i), Some(slot)) = (tree.first().and_then(|s| s.index()), done.first_mut())
-            {
-                *slot = Some(self.attempt(i));
+        let rest = tree.get(1..).unwrap_or(&[]);
+        let slots: Vec<Mutex<Option<core::result::Result<Attempt, Refusal>>>> =
+            rest.iter().map(|_| Mutex::new(None)).collect();
+        let kernels: Vec<Mutex<Option<Kernel>>> = rest
+            .iter()
+            .map(|_| Mutex::new(Some(self.kernel.metadata_view(&self.kernel.context))))
+            .collect();
+        // (each attempt but the first a copy of solidcore_par: a thread of its own where there
+        // are threads, the browser's worker pool included)
+        let one = |copy: usize| {
+            let Some(i) = rest.get(copy).copied().and_then(Search::index) else {
+                return;
+            };
+            let Some(kernel) = kernels
+                .get(copy)
+                .and_then(|k| k.lock().unwrap_or_else(PoisonError::into_inner).take())
+            else {
+                return;
+            };
+            let model = Model {
+                kernel: &kernel,
+                faces,
+                edges,
+                setbacks,
+                most,
+                size,
+            };
+            let answer = model.attempt(i);
+            if let Some(slot) = slots.get(copy) {
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
             }
-            // every worker joined here, the dropped ones too (a panic in one stays its own)
-            for (slot, worker) in done.iter_mut().skip(1).zip(workers) {
-                *slot = worker.and_then(|w| w.join().ok());
-            }
+        };
+        // the first on this thread meanwhile
+        let (first, _) = solidcore_par::run_beside("solidcore-setback", rest.len(), &one, || {
+            tree.first()
+                .and_then(|s| s.index())
+                .map(|i| self.attempt(i))
         });
+        if let (Some(first), Some(slot)) = (first, done.first_mut()) {
+            *slot = Some(first);
+        }
+        // every copy finished here (a panic in one stays its own: its slot left empty)
+        for (slot, made) in done.iter_mut().skip(1).zip(slots) {
+            *slot = made.into_inner().unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -599,11 +605,15 @@ mod tests {
     }
 
     /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
-    /// degrees one at a time: the same fill or refusal and the same work, built or certify
-    /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
+    /// degrees one at a time: the same fill or refusal, built or certify only, on corners
+    /// whose fills certify at 9, below 9 only, or nowhere; certify only, the same work too.
+    /// Built one at a time, the cheap degrees go first (`CHEAP_DEGREE`): where one of them
+    /// certifies, 9 is not solved, so the fill is the same with no more programmes solved.
     #[test]
     fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
         let kernel = Kernel::default();
+        // fills a cheap degree certified, 9 not solved
+        let mut cheaper = 0;
         for (radii, setbacks) in [
             ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0]),
             ([2.0, 3.0, 4.0], [4.25; 3]),
@@ -628,14 +638,25 @@ mod tests {
                             fill_hole_probe(&kernel, &faces, &rounds, 1e-9, &mut probe, &mut stats);
                         (format!("{made:?}"), stats)
                     };
-                    assert_eq!(
-                        run(false),
-                        run(true),
-                        "{radii:?} {setbacks:?} at {k}, certify only {certify_only}"
-                    );
+                    let ((one, one_work), (beside, beside_work)) = (run(false), run(true));
+                    let at = format!("{radii:?} {setbacks:?} at {k}, certify only {certify_only}");
+                    assert_eq!(one, beside, "{at}");
+                    if certify_only {
+                        assert_eq!(one_work, beside_work, "{at}");
+                    } else {
+                        assert!(one_work.solves <= beside_work.solves, "{at}");
+                        if one_work.solves < beside_work.solves {
+                            cheaper += 1;
+                        }
+                        assert_eq!(one_work.uncertified, beside_work.uncertified, "{at}");
+                    }
                 }
             }
         }
+        assert!(
+            cheaper > 0 || solidcore_par::threads() < 3,
+            "no fill took a cheap degree"
+        );
     }
 
     #[test]
@@ -734,8 +755,9 @@ mod tests {
         }
     }
 
-    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`):
-    /// degree 9 first, then up from the least degree, and gives the same verdict; one that
+    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`,
+    /// which tries its cheap degrees before 9): degree 9 first, then up from the least
+    /// degree, and gives the same verdict; one that
     /// certifies stops at its first certified degree. An attempt whose degree 9 proves the
     /// sector conditions unmet stops there with that one programme, its verdict that of every
     /// degree by degree raising (from the least degree up, each failing attempt of the first
@@ -776,8 +798,13 @@ mod tests {
                 assert!(search.solves <= own.solves, "scale {k}");
                 assert!(search.qp_steps <= own.qp_steps, "scale {k}");
             } else {
-                assert_eq!(search.solves, own.solves, "scale {k}");
-                assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+                // the corner's own fill tries its cheap degrees (up to CHEAP_DEGREE) before
+                // 9, whose proof then ends it as it ends the attempt: the attempt's
+                // programme, and at most one more per cheap degree
+                let cheap = super::super::graph::CHEAP_DEGREE - 2;
+                assert!(own.solves >= search.solves, "scale {k}");
+                assert!(own.solves <= search.solves + cheap, "scale {k}");
+                assert!(own.qp_steps >= search.qp_steps, "scale {k}");
             }
             if !certifies {
                 assert_eq!(search.solves, 1, "degree 9's proof ends the attempt");

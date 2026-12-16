@@ -753,3 +753,42 @@ fn bar_turn_removes() -> f64 {
     }
     TAU * volume
 }
+
+/// A drum (a cylinder of radius 1 and height 1 about the line x = 10) screwed about the z axis
+/// through 280°, rising 0.5 a turn: everything it passes through. At each distance ρ from the
+/// axis its slice, in the angle and height, is a rectangle `2α(ρ)` by 1 carried along `(Θ, hΘ)`
+/// (h the rise per radian), less than a whole turn, so it sweeps `2α + Θ + hΘ·2α` and the volume
+/// is `π + 20Θ + hΘπ` (`∫2αρ dρ` the drum's cross-section π, `∫ρ dρ` over 9 to 11 is 20). Its
+/// flat ends sweep thin ramps whose walls start along the turn at the drum's seam.
+#[test]
+fn a_drum_screwed_about_a_parallel_axis() {
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let theta = degrees(280.0);
+    let h = 0.5 / TAU;
+    let swept = screwed(&drum, -140.0, 140.0, 0.5);
+    // the walls built on their continued curves pass the kernel's own check, flat corners and all
+    let report = swept
+        .check(solidcore_ops::check::CheckLevel::Basic)
+        .unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = swept.volume(1e-10).unwrap();
+    let exact = PI + 20.0 * theta + h * theta * PI;
+    assert!(
+        (v - exact).abs() <= 1e-6 * exact,
+        "volume {v}, exact {exact}"
+    );
+}
+
+/// swept/drum-screwed-across-ring-sector: that drum's helical groove milled through a ring
+/// sector. The bench's value is two independent kernels' agreement.
+#[test]
+fn a_drum_screwed_across_a_ring_sector() {
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let swept = screwed(&drum, -140.0, 140.0, 0.5);
+    matches(
+        "drum screwed across a ring sector",
+        &cut(ring_sector(), swept),
+        62.570_053_654_649_996,
+        200.454_280_452_5,
+    );
+}
