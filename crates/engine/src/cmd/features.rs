@@ -1179,13 +1179,21 @@ pub(super) fn made_now_unless_held(selection: &mut ProfileSel, held: &[&ProfileS
     go(selection, &every);
 }
 
-/// A pick that saves its sides, as the curves of each loop (sorted), for telling whether two picks
-/// are the same one: the mark of an older design's pick does not count, and a pick kept as curves
-/// or as curves with sides is the same pick when they name the same loops.
-fn saved_loops(selection: &ProfileSel) -> Option<Vec<Vec<String>>> {
-    let mut loops: Vec<Vec<String>> = match selection {
-        ProfileSel::Curves { loops, sides, .. } if !sides.is_empty() => loops.clone(),
-        ProfileSel::SidedCurves { loops, .. } => loops.iter().map(|l| l.iter().map(|s| s.curve.clone()).collect()).collect(),
+/// A pick that saves its sides, as the curves of each loop with the side saved for each (sorted),
+/// for telling whether two picks are the same one: the mark of an older design's pick does not
+/// count, and a pick kept as curves or as curves with sides is the same pick when they name the
+/// same loops on the same sides. The other side of a curve is another pick.
+fn saved_loops(selection: &ProfileSel) -> Option<Vec<Vec<(String, Option<solidcraft_doc::CurveSide>)>>> {
+    let mut loops: Vec<Vec<(String, Option<solidcraft_doc::CurveSide>)>> = match selection {
+        ProfileSel::Curves { loops, sides, .. } if !sides.is_empty() => loops
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let saved = sides.get(i).map(Vec::as_slice).unwrap_or_default();
+                l.iter().map(|c| (c.clone(), saved.iter().find(|s| s.curve == *c).map(|s| s.side))).collect()
+            })
+            .collect(),
+        ProfileSel::SidedCurves { loops, .. } => loops.iter().map(|l| l.iter().map(|s| (s.curve.clone(), Some(s.side))).collect()).collect(),
         _ => return None,
     };
     loops.iter_mut().for_each(|l| l.sort());
@@ -1197,7 +1205,7 @@ fn saved_loops(selection: &ProfileSel) -> Option<Vec<Vec<String>>> {
 /// sends back what it was opened with) leaves it the pick it was: it keeps the mark of an older
 /// design's pick, which a pick made now never has ([`made_now`]).
 pub(super) fn keep_older_mark(selection: &mut ProfileSel, held: &[&ProfileSel]) {
-    fn older(pick: &ProfileSel, mine: &[Vec<String>]) -> bool {
+    fn older(pick: &ProfileSel, mine: &[Vec<(String, Option<solidcraft_doc::CurveSide>)>]) -> bool {
         match pick {
             ProfileSel::Mixed { picks } => picks.iter().any(|pick| older(pick, mine)),
             ProfileSel::Curves { before_two_parts: true, .. } | ProfileSel::SidedCurves { before_two_parts: true, .. } => {

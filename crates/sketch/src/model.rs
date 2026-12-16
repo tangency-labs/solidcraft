@@ -1228,6 +1228,9 @@ pub struct Sketch {
     pub view: SketchView,
 }
 
+/// How far from a line (mm) a point counts as standing off it, for telling which side it is on.
+const NEAR_LINE: f64 = 1e-6;
+
 impl Sketch {
     /// Everything of the sketch a numerical solve's residuals can read besides its constraints
     /// (which a solve reads through its residual blocks, with the values it is solving for), as
@@ -1477,28 +1480,50 @@ impl Sketch {
             .collect()
     }
 
-    /// Whether the line `line` went from one side of a point of the curves `against` to the other
-    /// between here and `after`: the line (as directed, start to end) has such a point on its left
-    /// in one sketch and on its right in the other. A figure that turns as a whole keeps every
-    /// point on the side it was; a line that turns round by itself against the curves it bounds
-    /// a region with does not. The line's own ends are not asked, nor are points the line passes
-    /// through.
-    pub fn line_turned_against(&self, after: &Sketch, line: &str, against: &[&str]) -> bool {
+    /// Whether the line `line` (as directed, start to end) has a point of the curves `against`
+    /// on the other side of it in `after` than here: `Some(true)` when one went from its left to
+    /// its right or back, `Some(false)` when some point stood off the line in both sketches and
+    /// every one stayed on its side (a figure that turns as a whole keeps all of them), `None`
+    /// when no point stood off the line in both (a circle's centre on a diameter says nothing).
+    /// The line's own ends are not asked.
+    pub fn line_turned_against(&self, after: &Sketch, line: &str, against: &[&str]) -> Option<bool> {
         let Some(CurveKind::Line { a, b }) = self.curves.iter().find(|c| c.id == line).map(|c| &c.kind) else {
-            return false;
+            return None;
         };
+        // The distance of a point from the line, positive on its left.
         let side = |sketch: &Sketch, p: usize| -> Option<f64> {
             let (pa, pb) = (sketch.point(*a)?, sketch.point(*b)?);
             let d = pb - pa;
             let r = sketch.point(p)? - pa;
-            Some(d.x * r.y - d.y * r.x)
+            let length = d.x.det_hypot(d.y);
+            (length > 0.0).then(|| (d.x * r.y - d.y * r.x) / length)
         };
-        against
-            .iter()
-            .filter_map(|id| self.curves.iter().find(|c| c.id == *id))
-            .flat_map(|c| c.kind.point_ids())
-            .filter(|p| p != a && p != b)
-            .any(|p| side(self, p).zip(side(after, p)).is_some_and(|(was, now)| was * now < 0.0))
+        let mut seen = false;
+        for p in
+            against.iter().filter_map(|id| self.curves.iter().find(|c| c.id == *id)).flat_map(|c| c.kind.point_ids()).filter(|p| p != a && p != b)
+        {
+            let Some((was, now)) = side(self, p).zip(side(after, p)) else { continue };
+            if was.abs() <= NEAR_LINE || now.abs() <= NEAR_LINE {
+                continue;
+            }
+            if was * now < 0.0 {
+                return Some(true);
+            }
+            seen = true;
+        }
+        seen.then_some(false)
+    }
+
+    /// Whether a size sets which way the line `line` points: an angle from the sketch's +X or from
+    /// another line. Such a line turns by being swung round, not by its ends passing through each
+    /// other.
+    pub fn line_sense_set_by_angle(&self, line: &str) -> bool {
+        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
+        self.constraints.iter().filter(|c| !c.driven).any(|c| match c.kind {
+            ConstraintKind::LineAngle { l: m, .. } => m == l,
+            ConstraintKind::Angle { a, b, .. } => a == l || b == l,
+            _ => false,
+        })
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {

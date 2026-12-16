@@ -1345,12 +1345,17 @@ pub fn pick_shows_turn_of(
     let mut ask = |sided: &[SidedCurve]| {
         // A line only the finished sketches say turned counts when it turned against the other
         // curves of the loop: a figure that turns as a whole (a size that swings it round) has
-        // every point on the side it was.
+        // every point on the side it was. Where no point of them stands off the line (a diameter
+        // of a circle), the line is a rotation only when an angle sets which way it points; a
+        // line held by sizes along an axis turns by its ends passing through each other.
         let turned_here = |s: &&SidedCurve| {
             turned.contains(&s.curve)
                 && (!read_off.contains(&s.curve) || {
                     let others: Vec<&str> = sided.iter().map(|o| o.curve.as_str()).filter(|o| *o != s.curve).collect();
-                    before.line_turned_against(after, &s.curve, &others)
+                    match before.line_turned_against(after, &s.curve, &others) {
+                        Some(against) => against,
+                        None => !(before.line_sense_set_by_angle(&s.curve) && after.line_sense_set_by_angle(&s.curve)),
+                    }
                 })
         };
         if !sided.iter().any(|s| turned_here(&s)) {
@@ -1366,7 +1371,7 @@ pub fn pick_shows_turn_of(
 
         asked = Some(asked.unwrap_or(true) && shown);
     };
-    each_saved_loop(selection, &mut ask);
+    each_saved_loop_of(selection, true, &mut ask);
     asked
 }
 
@@ -1393,7 +1398,14 @@ pub fn pick_shows_turn_undone(
 
 /// Each loop of a pick that saved the sides of its curves.
 fn each_saved_loop(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
+    each_saved_loop_of(selection, false, ask);
+}
+
+/// [`each_saved_loop`], leaving out the picks of a design saved before the turn rule
+/// (`before_two_parts`) when `new_only`: those keep the result they always had.
+fn each_saved_loop_of(selection: &ProfileSel, new_only: bool, ask: &mut dyn FnMut(&[SidedCurve])) {
     match selection {
+        ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } if new_only && *before_two_parts => {}
         ProfileSel::Curves { loops, sides, .. } => {
             for k in 0..loops.len() {
                 if let Some(sided) = saved_sides(loops, sides, k) {
@@ -1402,7 +1414,7 @@ fn each_saved_loop(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
             }
         }
         ProfileSel::SidedCurves { loops, .. } => loops.iter().for_each(|sided| ask(sided)),
-        ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| each_saved_loop(pick, ask)),
+        ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| each_saved_loop_of(pick, new_only, ask)),
         _ => {}
     }
 }

@@ -4,6 +4,7 @@
 //! trimmed into the outline. The feature falls back to the best match and warns; it no longer
 //! fails and takes its body (and everything after it) with it.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -1897,4 +1898,229 @@ fn a_figure_swung_round_by_an_angle_size_past_a_half_turn_is_not_a_turned_line()
             assert_eq!(result(&s, "E1"), (None, None), "{pick}: {size} deg: the feature says nothing");
         }
     }
+}
+
+/// The centre of the body, `(x, y)` in the sketch's plane.
+fn middle(s: &Session) -> (f64, f64) {
+    let state = s.model.state();
+    let body = state.bodies.first().expect("a body");
+    let c = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap().measure().centroid;
+    (c.x, c.y)
+}
+
+/// A circle (centre (100, 100), radius 30) cut through its middle by the chord `l1`, which is held
+/// level and by sizes along x from the origin: `A` to its start and `200 mm - A` to its end. The
+/// pick is the circle's inside with the `piece` side of the line, `right` or `left`, extruded
+/// 10 mm. The two halves have the same volume; only the middle of the body says which one it is.
+fn diameter_held_by_distances(piece: &str) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": "A"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": "100 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.end"], "type": "distance_x", "value": "200 mm - A"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+    );
+    s
+}
+
+/// A size that reverses a diameter held by sizes along x turns the line round about the circle's
+/// middle, which is on it, so no point of the circle is on the other side of it to show it: the
+/// picked half is the other half once the line points the other way. The edit is refused and the
+/// body stays, from either side, in one step or over a size already taken.
+#[test]
+fn a_size_that_reverses_a_diameter_held_by_distances_is_refused() {
+    let paths: [&[(&str, bool)]; 3] = [&[("140", false)], &[("95", true), ("140", false)], &[("95", true), ("70", true), ("140", false)]];
+    for piece in ["right", "left"] {
+        for path in paths {
+            let mut s = diameter_held_by_distances(piece);
+            let mut was = middle(&s);
+            let mut shown = result(&s, "E1");
+            let down = if piece == "right" { -1.0 } else { 1.0 };
+            let name = format!("{piece} {path:?}");
+            assert!((was.1 - (100.0 + down * 40.0 / std::f64::consts::PI)).abs() < 1e-3, "{name}: drawn, the half is at {was:?}");
+            for (size, taken) in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                if *taken {
+                    outcome.unwrap_or_else(|e| panic!("{name}: {size} was refused: {e}"));
+                    was = middle(&s);
+                    shown = result(&s, "E1");
+                } else {
+                    let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
+                    assert!(error.contains("the values were not changed"), "{name}: {size} was accepted: {error:?}, the half is at {:?}", middle(&s));
+                    let now = middle(&s);
+                    assert!((now.0 - was.0).abs() < 1e-6 && (now.1 - was.1).abs() < 1e-6, "{name}: {size}: the body moved to {now:?} from {was:?}");
+                    assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
+                }
+            }
+        }
+    }
+}
+
+/// The same diameter swung round the circle's middle by an angle size from a fixed line (its length
+/// kept, its middle on the circle's) is not reversed through itself: the half it picks turns with
+/// it, at any angle, over the half turn and back. Nothing is refused.
+#[test]
+fn a_diameter_swung_round_the_middle_by_an_angle_size_takes_its_half_with_it() {
+    for piece in ["right", "left"] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "P", "expression": "10 deg"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+        run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 100], [20, 100]], "construction": true, "connect": false}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l2", "fixed": true}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "P"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+        );
+        let half = volume(&s);
+        assert!((half - 4500.0 * std::f64::consts::PI).abs() < 1.0, "{piece}: the half is {half}");
+        for size in [170.0_f64, 100.0, 170.0, 30.0, 190.0, 350.0, 10.0] {
+            let outcome = s.execute("parameters.change", &json!({"name": "P", "expression": format!("{size} deg")}));
+            outcome.unwrap_or_else(|e| panic!("{piece}: {size} deg was refused: {e}"));
+            assert!((volume(&s) - half).abs() < 1e-3, "{piece}: {size} deg: the body is {}", volume(&s));
+            assert_eq!(result(&s, "E1"), (None, None), "{piece}: {size} deg: the feature says nothing");
+            // The right half lies on the side of the line's right-hand normal, the left on the other.
+            let (sin, cos) = size.to_radians().det_sin_cos();
+            let toward = if piece == "right" { 1.0 } else { -1.0 };
+            let (x, y) = (100.0 + toward * sin * 40.0 / std::f64::consts::PI, 100.0 - toward * cos * 40.0 / std::f64::consts::PI);
+            let now = middle(&s);
+            assert!((now.0 - x).abs() < 1e-2 && (now.1 - y).abs() < 1e-2, "{piece}: {size} deg: the half is at {now:?}, not ({x}, {y})");
+        }
+    }
+}
+
+/// The design written out with the length parameter `name` set to `mm` millimetres and opened
+/// again, as an older release left it: the sizes were taken before this build's rules, which
+/// refuse a size that turns the line round.
+fn saved_with_length(s: &mut Session, name: &str, mm: f64) {
+    fn set(value: &mut Value, name: &str, mm: f64) -> usize {
+        match value {
+            Value::Object(map) => {
+                let own = map.get("name").and_then(Value::as_str) == Some(name) && map.get("expr").is_some_and(Value::is_string);
+                if own {
+                    let text = if map.get("unit").and_then(Value::as_str) == Some("mm") { format!("{mm}") } else { format!("{mm} mm") };
+                    map.insert("expr".into(), Value::String(text));
+                }
+                usize::from(own) + map.values_mut().map(|v| set(v, name, mm)).sum::<usize>()
+            }
+            Value::Array(items) => items.iter_mut().map(|v| set(v, name, mm)).sum(),
+            _ => 0,
+        }
+    }
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(set(&mut file, name, mm), 1, "the design has one parameter {name}");
+    *s = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).expect("the design opens"));
+}
+
+/// An older file saved with the chord's size past the circle's middle holds its pick as the
+/// release that saved it built it: the line points the other way and "right of it" is the other
+/// piece. Nothing in the file says which way the line pointed when the pick was made, so a size
+/// given to it later builds the piece the pick's words name now, with no refusal, as it did: the
+/// cap of the circle for "right", the rest for "left".
+#[test]
+fn an_older_file_saved_with_the_chord_past_the_middle_builds_its_words_when_the_size_is_changed() {
+    let (r, d, depth) = (30.0_f64, 10.0_f64, 10.0);
+    let cap = (r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt()) * depth;
+    let rest = std::f64::consts::PI * r * r * depth - cap;
+    for (piece, expected) in [("right", cap), ("left", rest)] {
+        let mut s = chord_held_by_distances("level", piece);
+        from_an_older_file(&mut s);
+        saved_with_length(&mut s, "A", 120.0);
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+        let (error, _) = result(&s, "E1");
+        assert_eq!(error, None, "{piece}: refused");
+        // The body is a mesh of the circle, a little under its exact area.
+        assert!((volume(&s) - expected).abs() < expected * 1e-4, "{piece}: built {}, the words name {expected}", volume(&s));
+    }
+}
+
+/// A pick given again to an older design's Extrude is the same pick only when it names the same
+/// curves on the same sides. The line's other side is another pick: it is made now, so it is
+/// judged as a new pick is. A depth alone keeps the older pick.
+#[test]
+fn an_older_extrude_given_the_other_side_of_its_line_is_a_new_pick() {
+    let redefine = |s: &mut Session, piece: &str| {
+        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+        let params = json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "12 mm", "operation": "new"});
+        run(s, "timeline.redefine", json!({"feature": "E1", "command": "solid.extrude", "params": params}));
+    };
+    let marked =
+        |s: &Session| serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string().contains("\"before_two_parts\":true");
+    let mut s = chord_held_by_distances("level", "right");
+    from_an_older_file(&mut s);
+    assert!(marked(&s), "the older file's pick is marked");
+    redefine(&mut s, "right");
+    assert!(marked(&s), "the same pick given again keeps its mark");
+    redefine(&mut s, "left");
+    assert!(!marked(&s), "the other side of the line is a new pick");
+}
+
+/// A plate drawn as eight lines `l1`–`l8` (its right side as five short ones), every
+/// corner placed by sizes along x and y from the origin, the pick the plate's left side. The height
+/// `H` is the y of the corner `l6` ends at.
+fn zigzag_plate(pick: &str) -> Session {
+    let mut s = crate::session();
+    let corners = [[10.0, 10.0], [40.0, 10.0], [40.6, 13.0], [40.2, 16.0], [40.6, 19.0], [40.2, 22.0], [40.0, 25.0], [10.0, 25.0]];
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "25 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    for k in 0..corners.len() {
+        run(&mut s, "sketch.line", json!({"points": [corners[k], corners[(k + 1) % corners.len()]], "connect": false}));
+    }
+    for k in 0..corners.len() {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("l{}.end", k + 1), "b": format!("l{}.start", (k + 1) % corners.len() + 1)}));
+    }
+    for (k, [x, y]) in corners.iter().enumerate() {
+        let y = if k == 6 { "H".to_string() } else { format!("{y} mm") };
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"entities": ["origin", format!("l{}.start", k + 1)], "type": "distance_x", "value": format!("{x} mm")}),
+        );
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", format!("l{}.start", k + 1)], "type": "distance_y", "value": y}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = match pick {
+        "index" => json!([0]),
+        _ => json!({"type": "sided_curves", "loops": [(1..=8).map(|k| json!({"curve": format!("l{k}"), "side": "left"})).collect::<Vec<_>>()]}),
+    };
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "profiles": profiles, "distance": "10 mm", "operation": "new", "name": "E1"}));
+    s
+}
+
+/// Dropping the corner of a line below the other end of the plate turns the line `l6` round. A pick
+/// made now is refused (the region cannot follow the turn); the same pick from an older file keeps
+/// what it always built, the part of the plate that is left, and says so.
+#[test]
+fn a_zigzag_plate_older_files_keep_what_they_built_when_a_line_turns_round() {
+    let mut s = zigzag_plate("sides");
+    let drawn = volume(&s);
+    assert!(drawn > 1.0, "the plate builds");
+    let refused = s.execute("parameters.change", &json!({"name": "H", "expression": "8.5 mm"})).expect_err("a new pick is refused");
+    assert!(refused.to_string().contains("the values were not changed"), "{refused}");
+    assert!((volume(&s) - drawn).abs() < 1e-6, "the refused edit leaves the body as it was");
+
+    let mut s = zigzag_plate("sides");
+    from_an_older_file(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "8.5 mm"}));
+    let (error, warning) = result(&s, "E1");
+    assert_eq!(error, None, "the older file builds");
+    assert!(warning.is_some(), "and says the pick found no exact profile any more");
 }
