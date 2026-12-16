@@ -15,14 +15,6 @@ use crate::det;
 use crate::prelude::*;
 use crate::ring::Ring;
 
-/// Whether a section reaches a circular bend's axis, including contact within the local
-/// radius-scaled comparison tolerance. At contact a swept wall collapses onto the axis;
-/// construct the bend by revolution rather than carrying that degenerate wall through a sweep.
-pub fn reaches_bend_axis(reach: f64, radius: f64) -> bool {
-    let tol = 1e-9 * (1.0 + radius);
-    reach >= radius - tol
-}
-
 /// Highest derivative order [`Seg2Geom::derivatives`] hands out, and therefore the highest
 /// continuity order a blend curve can be built for (4 = G4).
 pub const MAX_DERIVATIVE_ORDER: usize = 4;

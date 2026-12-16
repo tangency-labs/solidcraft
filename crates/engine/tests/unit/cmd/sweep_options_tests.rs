@@ -998,3 +998,33 @@ fn sweep_profile_touching_round_centre_cuts() {
     let got = only_volume(&s);
     assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
 }
+
+#[test]
+fn sweep_profile_past_round_centre_makes_union() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 100, "height": 20,
+        "corner": [0, 0, 0], "operation": "new", "body_name": "Base"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 10]], "radius": 2, "body": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 18], "p1": [3, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": 3, "profiles": [0], "operation": "new",
+        "path_body": "Base", "path_edges": [[50, 0, 20], [99.414, 0.586, 20], [100, 50, 20]],
+        "exact_regions": true, "all_bodies_touched": true}),
+    );
+    // Two 98 x 3 x 2 bars share a 1 x 1 x 2 corner. The bend adds a
+    // quarter disc of radius 2, 2 mm high. Its inner quarter disc of radius 1
+    // lies inside the shared corner: 2*98*3*2 - 1*1*2 + pi*2*2/4*2.
+    let want = 1176.0 + 2.0 * PI - 2.0;
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 2);
+    let got = solidcraft_kernel::measure(&world.bodies[1].body).unwrap().volume;
+    assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+}

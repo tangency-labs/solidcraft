@@ -1,1 +1,1 @@
-make: sweep sections touching a circular bend axis use the split revolution route (#32362)
+make: sweeps, pipes and welds retain circular picked-edge paths (#32362)

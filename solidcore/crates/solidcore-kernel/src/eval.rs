@@ -18,6 +18,7 @@
 pub mod agreement;
 mod boundary_reparam;
 pub mod check;
+pub mod circle;
 pub mod collapse;
 pub mod constraint;
 pub mod curve;

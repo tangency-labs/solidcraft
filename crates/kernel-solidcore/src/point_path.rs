@@ -316,6 +316,9 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
             spline_spans(knots, &ctrl, t0, t1)?
         }
         brep::Curve::RationalSpline { knots, homogeneous } => {
+            if let Some((a, center, axis, angle)) = solidcore::eval::circle::spline_circle(knots, homogeneous, t0, t1) {
+                return Ok(vec![PathSeg::Arc { a: a.into(), center: center.into(), axis: axis.into(), angle }]);
+            }
             let ctrl: Vec<HPoint> = homogeneous.iter().map(|q| HPoint { x: q[0], y: q[1], z: q[2], w: q[3] }).collect();
             spline_spans(knots, &ctrl, t0, t1)?
         }
@@ -431,5 +434,51 @@ pub(crate) fn record_curve(seg: &PathSeg) -> Result<(brep::Curve, [f64; 2])> {
             sketch_record_curve(plane, seg).ok_or_else(|| KernelError::Invalid("a sketch segment has numbers that are not finite".into()))
         }
         PathSeg::Arc { .. } => Err(KernelError::Invalid("an arc segment: give the arc to arc_curve, which takes its radius".into())),
+    }
+}
+
+#[cfg(test)]
+mod circle_tests {
+    use super::*;
+
+    #[test]
+    fn rational_circle_and_reverse_are_one_arc_but_ellipse_is_not() {
+        let w = cad_geom::det::sqrt(0.5);
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        let h = vec![[1., 0., 0., 1.], [w, w, 0., w], [0., 1., 0., 1.]];
+        for reverse in [false, true] {
+            let mut homogeneous = h.clone();
+            if reverse {
+                homogeneous.reverse();
+            }
+            let c = brep::Curve::RationalSpline { knots: knots.clone(), homogeneous };
+            let mut path = curve_path(&c, [0., 1.]).unwrap();
+            assert_eq!(path.len(), 1);
+            let PathSeg::Arc { a, center, axis, angle } = path.remove(0) else { panic!("circle became a spline") };
+            assert!(center.len() < 1e-12);
+            assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+            assert!((axis.z - if reverse { -1. } else { 1. }).abs() < 1e-12);
+            assert!((a - if reverse { Vec3::new(0., 1., 0.) } else { Vec3::new(1., 0., 0.) }).len() < 1e-12);
+            assert!(matches!(curve_path(&c, [0.2, 0.8]).unwrap().as_slice(), [PathSeg::Arc { .. }]));
+        }
+        // Four exact quadratic spans of the same circle must remain one full turn.
+        let full = vec![
+            [1., 0., 0., 1.],
+            [w, w, 0., w],
+            [0., 1., 0., 1.],
+            [-w, w, 0., w],
+            [-1., 0., 0., 1.],
+            [-w, -w, 0., w],
+            [0., -1., 0., 1.],
+            [w, -w, 0., w],
+            [1., 0., 0., 1.],
+        ];
+        let circle = brep::Curve::RationalSpline { knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.], homogeneous: full };
+        let full_path = curve_path(&circle, [0., 4.]).unwrap();
+        assert!(matches!(full_path.as_slice(), [PathSeg::Arc { angle, .. }]
+            if (*angle - std::f64::consts::TAU).abs() < 1e-12));
+        let homogeneous = h.into_iter().map(|[x, y, z, w]| [2. * x, y, z, w]).collect();
+        let c = brep::Curve::RationalSpline { knots, homogeneous };
+        assert!(matches!(curve_path(&c, [0., 1.]).unwrap().as_slice(), [PathSeg::Bezier(_)]));
     }
 }
