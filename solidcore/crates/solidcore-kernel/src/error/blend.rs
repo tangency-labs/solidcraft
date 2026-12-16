@@ -5012,8 +5012,8 @@ mod tests {
     }
 
     /// #19825: each cause the ease of a round before a setback names is no phrase, replaces
-    /// the status it keeps, has its class (a missing input is `Missing`, neither a defect
-    /// nor a refusal; a stop has its stop's kind), and is worded with its class.
+    /// the status it keeps, has its class (a missing input is `InvalidInput`, neither a
+    /// defect nor a refusal; a stop has its stop's kind), and is worded with its class.
     #[test]
     fn the_ease_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5032,7 +5032,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::EaseInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5103,9 +5103,8 @@ mod tests {
     }
 
     /// #19826: each cause the fillet removal names is no phrase, replaces the status it
-    /// keeps, has its class (a missing link of the topology it walks is `Missing`; a stop
-    /// has its stop's kind), is neither a defect nor a refusal, and is worded with its
-    /// class.
+    /// keeps, has its class (a missing input is `InvalidInput`; a stop has its stop's
+    /// kind), is neither a defect nor a refusal, and is worded with its class.
     #[test]
     fn the_removal_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5125,7 +5124,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::RemovalInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5257,7 +5256,7 @@ mod tests {
             ),
             (
                 RemovalStop::UvTrimNotMade,
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ),
             (
@@ -5298,9 +5297,9 @@ mod tests {
     }
 
     /// #19825: each cause the overflows name is no phrase, replaces the status it
-    /// keeps, has its class (a missing input is `Missing`, neither a defect nor a refusal:
-    /// the overflow's helpers read the caller's body and the executive's sheet alike), and
-    /// is worded with its class.
+    /// keeps, has its class (a missing input is `InvalidInput`, neither a defect nor a
+    /// refusal: the overflow's helpers read the caller's body and the executive's sheet
+    /// alike), and is worded with its class.
     #[test]
     fn the_cliff_overflow_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5313,7 +5312,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::OverflowInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5352,7 +5351,7 @@ mod tests {
         }
         assert_eq!(
             BlendFailure::OverflowInputMissing(OverflowInput::FaceSurface).to_string(),
-            "missing: a face a blend's overflow reads has no surface"
+            "invalid_input: a face a blend's overflow reads has no surface"
         );
     }
 

@@ -1941,6 +1941,7 @@ impl SolidError {
     /// A callee refused an argument this routine built: the kernel's fault here. Any other
     /// error passes through unchanged (RFC 0024 §8.2).
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn own_argument(self, operation: &'static str, why: &'static str) -> Self {
         if matches!(self.kind(), ErrorKind::InvalidInput) {
             Failure::new(
