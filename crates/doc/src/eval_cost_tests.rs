@@ -16848,6 +16848,160 @@ fn tapped_wall_extent_ignores_reference_triangles() {
     assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
 }
 
+/// #33535: a body's component is stamped when its feature is built, so results kept across a
+/// change to `Document::body_components` alone would leave default-scope features working on the
+/// wrong bodies.
+mod recorded_component_moves {
+    use super::*;
+
+    /// A 10 high box at `(x, y, z)`, `size` square, built in component `component`.
+    fn add(doc: &mut Document, (x, y, z): (f64, f64, f64), size: &str, operation: Operation, component: u64) -> u64 {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, y, z)),
+            length: size.into(),
+            width: size.into(),
+            height: "10".into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = component;
+        id
+    }
+
+    /// Each body's name, volume, face count, stamped component and recorded component.
+    fn shown(m: &Model, d: &Document) -> Vec<(String, i64, usize, u64, u64)> {
+        let state = m.state();
+        let bodies = state.bodies.iter();
+        bodies
+            .map(|b| {
+                let volume = (b.body.volume_at(1e-3).unwrap() * 10.0).round() as i64;
+                (b.name.clone(), volume, b.body.face_count(), b.component, d.model_body_component(b))
+            })
+            .collect()
+    }
+
+    fn fresh(doc: &Document) -> Model {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        model
+    }
+
+    #[test]
+    fn a_record_only_move_does_not_leave_a_cut_body_behind() {
+        let mut doc = Document::new("stale");
+        let part = doc.add_component(Some("A"), 0).unwrap();
+        add(&mut doc, (0.0, 0.0, 0.0), "10", Operation::NewBody, 0);
+        add(&mut doc, (6.0, 0.0, 0.0), "10", Operation::NewBody, 0);
+        add(&mut doc, (4.0, 2.0, 5.0), "4", Operation::Cut, 0);
+        let mut model = fresh(&doc);
+        doc.body_components.insert("Body2".into(), part);
+        model.evaluate(&doc);
+        let volume = model.state().body("Body2").unwrap().body.volume_at(1e-3).unwrap();
+        assert!((volume - 1000.0).abs() < 1e-6, "the body left the cut's component whole: {volume}");
+    }
+
+    /// The kept model after a body moves into or out of the tool's component, by the records
+    /// alone, equals a fresh evaluation: for each operation, a root and a sub-component tool,
+    /// and a tool already there, added after or edited after the move; then once moved back.
+    #[test]
+    fn a_kept_model_matches_a_fresh_one_after_the_records_move_a_body() {
+        for operation in [Operation::Cut, Operation::Join, Operation::Intersect] {
+            for (tool_in_part, into) in [(false, false), (false, true), (true, false), (true, true)] {
+                for phase in ["there", "added", "edited"] {
+                    let case = format!("{operation:?}, tool in a part: {tool_in_part}, body moves in: {into}, tool {phase}");
+                    let mut doc = Document::new("stale");
+                    let part = doc.add_component(Some("A"), 0).unwrap();
+                    let (own, other) = if tool_in_part { (part, 0) } else { (0, part) };
+                    add(&mut doc, (0.0, 0.0, 0.0), "10", Operation::NewBody, own);
+                    add(&mut doc, (6.0, 0.0, 0.0), "10", Operation::NewBody, own);
+                    let (before, after) = if into { (other, own) } else { (own, other) };
+                    doc.body_components.insert("Body2".into(), before);
+                    let tool = (phase != "added").then(|| add(&mut doc, (4.0, 2.0, 5.0), "4", operation, own));
+                    // A later feature of its own, evaluated on whatever the tool left.
+                    add(&mut doc, (30.0, 0.0, 0.0), "2", Operation::NewBody, 0);
+                    let mut model = fresh(&doc);
+                    for (step, component) in [("moved", after), ("moved back", before)] {
+                        doc.body_components.insert("Body2".into(), component);
+                        model.evaluate(&doc);
+                        if phase == "added" && step == "moved" {
+                            add(&mut doc, (4.0, 2.0, 5.0), "4", operation, own);
+                            model.evaluate(&doc);
+                        } else if phase == "edited"
+                            && step == "moved"
+                            && let Some(FeatureKind::Box { height, .. }) = tool.and_then(|id| doc.feature_mut(id)).map(|f| &mut f.kind)
+                        {
+                            *height = "9".into();
+                            model.evaluate(&doc);
+                        }
+                        assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc), "{case}, {step}");
+                        assert!(model.is_current(&doc), "{case}, {step}");
+                    }
+                    // Removing the record puts the body back in its feature's component.
+                    doc.body_components.remove("Body2");
+                    model.evaluate(&doc);
+                    assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc), "{case}, record removed");
+                }
+            }
+        }
+    }
+
+    /// Only a change to a kept body's component evaluates anything again, and only from the
+    /// first state that holds that body.
+    #[test]
+    fn a_record_change_evaluates_again_only_from_the_body_it_moves() {
+        let mut doc = Document::new("stale");
+        let part = doc.add_component(Some("A"), 0).unwrap();
+        for i in 0..6 {
+            add(&mut doc, (12.0 * f64::from(i), 0.0, 0.0), "10", Operation::NewBody, 0);
+        }
+        let mut model = fresh(&doc);
+        // A record of no body, and one that says what the body's feature already does.
+        for name in ["Gone", "Body3"] {
+            doc.body_components.insert(name.into(), if name == "Gone" { part } else { 0 });
+            assert!(model.is_current(&doc), "{name}");
+            model.evaluate(&doc);
+            assert_eq!((model.last_recomputed, model.last_restored), (0, 0), "{name}");
+        }
+        doc.body_components.insert("Body5".into(), part);
+        assert!(!model.is_current(&doc), "the kept states hold the body in the root");
+        model.evaluate(&doc);
+        assert!(model.last_recomputed + model.last_restored <= 2, "{} {}", model.last_recomputed, model.last_restored);
+        assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc));
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (0, 0));
+    }
+
+    /// A saved model holding a body in another component than the design records (as one saved
+    /// from stale results did) is put right as it is loaded, also where only its final state was
+    /// kept and a linked design's loader takes it.
+    #[test]
+    fn a_saved_model_with_a_stale_component_is_evaluated_again() {
+        let mut doc = Document::new("stale");
+        let part = doc.add_component(Some("A"), 0).unwrap();
+        add(&mut doc, (0.0, 0.0, 0.0), "10", Operation::NewBody, 0);
+        add(&mut doc, (6.0, 0.0, 0.0), "10", Operation::NewBody, 0);
+        let saved = fresh(&doc).saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).unwrap().is_current(&doc));
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).unwrap();
+        assert!(Model::adopt_final_only(&doc, &thinned).unwrap().has_unkept(), "a sound file is taken as it is");
+        for (kept, mut file) in [("every state", saved), ("the final state", thinned)] {
+            for body in file.records["model_bodies"].as_array_mut().unwrap() {
+                if body["name"] == "Body2" {
+                    body["component"] = serde_json::json!(part);
+                }
+            }
+            for model in [Model::adopt(&doc, &file), Model::adopt_final_only(&doc, &file)] {
+                let model = model.unwrap();
+                assert_eq!(shown(&model, &doc), shown(&fresh(&doc), &doc), "{kept}");
+                assert!(model.is_current(&doc), "{kept}");
+            }
+        }
+    }
+}
+
 /// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
 /// evaluation) takes each body's component from the features' component table instead of
 /// searching the timeline for every body of every state.

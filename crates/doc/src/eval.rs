@@ -4145,6 +4145,9 @@ pub struct Model {
     poses: std::collections::HashMap<u64, u64>,
     /// The reached-component digest each feature was last evaluated at, by feature id.
     component_keys: std::collections::HashMap<u64, u64>,
+    /// The [`Document::body_components`] the components on the results' bodies were stamped from
+    /// ([`Stamps`]); `None` when unknown.
+    stamped_records: Option<BTreeMap<String, u64>>,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -8446,6 +8449,46 @@ fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<Mod
     Arc::new(st)
 }
 
+/// The component evaluation stamps on a body that was not transferred: the one the design records
+/// for its name, else its feature's, else the root.
+fn stamped_component(records: &BTreeMap<String, u64>, features: &std::collections::HashMap<u64, u64>, b: &ModelBody) -> u64 {
+    records.get(&b.name).or_else(|| features.get(&b.feature)).copied().unwrap_or(0)
+}
+
+/// Which kept bodies may carry another component than `records` ([`Document::body_components`])
+/// now give them. A kept state's stamps decide what a later feature's default scope reaches, so a
+/// result whose state holds one that no longer holds is evaluated again, with those after it
+/// (#33535).
+struct Stamps<'a> {
+    records: &'a BTreeMap<String, u64>,
+    /// The names recorded otherwise than when the results were stamped; `None` when that is not
+    /// known (a saved model): every body is looked at.
+    changed: Option<std::collections::HashSet<String>>,
+}
+
+impl<'a> Stamps<'a> {
+    fn since(stamped: Option<&BTreeMap<String, u64>>, records: &'a BTreeMap<String, u64>) -> Self {
+        let changed = stamped.map(|was| {
+            if was == records {
+                return Default::default();
+            }
+            let new = records.iter().filter(|(name, c)| was.get(*name) != Some(*c));
+            let gone = was.iter().filter(|(name, _)| !records.contains_key(*name));
+            new.chain(gone).map(|(name, _)| name.clone()).collect()
+        });
+        Self { records, changed }
+    }
+
+    /// Whether every body of `st` carries the component an evaluation would stamp on it now.
+    fn hold(&self, st: &ModelState, features: &std::collections::HashMap<u64, u64>) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|c| c.is_empty())
+            || st.bodies.iter().all(|b| {
+                b.transferred || changed.is_some_and(|c| !c.contains(&b.name)) || b.component == stamped_component(self.records, features, b)
+            })
+    }
+}
+
 /// Whether `f` (starting from `st`) reads none of the bodies of `moved`: it reads no bodies, or
 /// only bodies it names or would cut or join, none of them those. Anything else (a picked face,
 /// a projection, To Object, ...) is taken as reading them.
@@ -10683,11 +10726,24 @@ impl Model {
         self.kept.0.clone()
     }
 
+    /// Whether every result's bodies are in the components `doc` records for them ([`Stamps`]).
+    pub(crate) fn stamps_hold(&self, doc: &Document) -> bool {
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
+        if stamps.changed.as_ref().is_some_and(|c| c.is_empty()) {
+            return true;
+        }
+        let mut features = std::collections::HashMap::with_capacity(doc.features.len());
+        for f in &doc.features {
+            features.entry(f.id).or_insert(f.component);
+        }
+        self.results.iter().filter(|r| !r.skipped).all(|r| stamps.hold(&r.state, &features))
+    }
+
     /// Whether the results are `doc`'s evaluation: one per feature, each on the inputs `doc`
     /// gives it, none stale, so [`Model::evaluate`] would keep every one of them. A document
     /// changed without an evaluation since is not.
     pub fn is_current(&self, doc: &Document) -> bool {
-        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() {
+        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() || !self.stamps_hold(doc) {
             return false;
         }
         let driven_meta = doc.driven_params();
@@ -10933,6 +10989,9 @@ impl Model {
             reuse = false;
         }
         self.certify_at = certify;
+        // Components are stamped on bodies as they are built; kept results built before the design
+        // recorded a body elsewhere do not stand.
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> = doc
@@ -11155,6 +11214,7 @@ impl Model {
                         .filter(current)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
+                        .filter(|old| old.skipped || stamps.hold(&old.state, feature_component))
                         // A failed feature's error may name the components it reaches
                         // (`empty_boolean_targets`): it stands only while they are as they were, as
                         // a cached, rolled back or primed result does.
@@ -11920,10 +11980,7 @@ impl Model {
                         for b in &mut next.bodies {
                             b.envelope = envelopes.contains(&b.feature);
                             if !b.transferred {
-                                b.component = match eval_doc.body_components.get(&b.name) {
-                                    Some(c) => *c,
-                                    None => feature_component.get(&b.feature).copied().unwrap_or(0),
-                                };
+                                b.component = stamped_component(&eval_doc.body_components, feature_component, b);
                             }
                         }
                         exact_size(&mut next);
@@ -12100,6 +12157,9 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
+        if self.stamped_records.as_ref() != Some(&doc.body_components) {
+            self.stamped_records = Some(doc.body_components.clone());
+        }
         for r in &self.results {
             if let Some(layout) = import_layouts.get_mut(&r.id) {
                 layout.result = r.fingerprint;

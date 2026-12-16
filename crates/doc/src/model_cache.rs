@@ -2307,14 +2307,20 @@ impl Model {
             poses,
             ..Model::default()
         };
-        if skip_unkept_eval {
+        // A file may hold results from before the design recorded a body in another component
+        // (#33535): those are evaluated again here, as a linked design's loader reads the final
+        // state without evaluating. Another build's model, taken only to show at once, is left to
+        // the next evaluation, and none of it goes into the cache as what these inputs give.
+        model.stamped_records = model.stamps_hold(doc).then(|| doc.body_components.clone());
+        let stale = model.stamped_records.is_none();
+        if skip_unkept_eval && !stale {
             drop(pass1_cache);
             log::info!(
                 "the saved model kept the final state ({} of {} features kept): adopting final state without evaluating omitted intermediate states",
                 model.results.len().saturating_sub(unkept),
                 model.results.len()
             );
-        } else if unkept > 0 || posed {
+        } else if unkept > 0 || posed || (stale && fingerprints_match) {
             drop(pass1_cache);
             // The features whose state the file did not keep, each evaluated again from the state
             // before it: nothing else in the model is missing then.
@@ -2365,7 +2371,7 @@ impl Model {
                     }
                 }
             }
-        } else if let Some(cache) = pass1_cache {
+        } else if let Some(cache) = pass1_cache.filter(|_| !stale) {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
