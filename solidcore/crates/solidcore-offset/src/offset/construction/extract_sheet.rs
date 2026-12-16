@@ -240,16 +240,8 @@ fn thicken_and_extract(
     // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
     // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
     // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
-    for f in bp1::faces(source, None)? {
-        let turned = raw.sheets.iter().any(|s| {
-            d_side_source(&raw, s.id, distance).is_some_and(|(of, turned)| of == f && turned)
-        });
-        if turned {
-            return Err(failed(OffsetFailure::SheetFaceVanishes {
-                face: f,
-                distance,
-            }));
-        }
+    if let Some(face) = turned_face(k, source, &raw, distance)? {
+        return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
     }
     // Where its neighbours' mitres meet past an edge of a face, its loop runs back over
     // itself there, which S3 cannot cut: the face trimmed away whole is refused naming it, as
@@ -309,6 +301,34 @@ fn thicken_and_extract(
         &options.extract,
     )
     .map_err(|e| not_joined(EXTRACTION, None, e))
+}
+
+/// The first face of `source`, in its face order, whose `d`-side sheet in `raw` S1 found
+/// turned inside out: one pass over the sheets (polling cancellation per sheet) collects their
+/// source faces, then the face order picks the one named.
+///
+/// # Errors
+///
+/// A cancellation.
+fn turned_face(
+    k: &Kernel,
+    source: &Brep,
+    raw: &RawOffsetSurface,
+    distance: f64,
+) -> Result<Option<FaceId>> {
+    let mut turned = BTreeSet::new();
+    for s in &raw.sheets {
+        k.check_cancelled(OP)?;
+        if let Some((of, true)) = d_side_source(raw, s.id, distance) {
+            turned.insert(of);
+        }
+    }
+    if turned.is_empty() {
+        return Ok(None);
+    }
+    Ok(bp1::faces(source, None)?
+        .into_iter()
+        .find(|f| turned.contains(f)))
 }
 
 /// A gap S2's closedness check found in `raw`, at `face` and `edge` of the input, as
@@ -867,6 +887,75 @@ mod tests {
             assert_eq!(n, Vec3::new(0.0, 0.0, 4.0), "at {at}");
         }
         assert_eq!(vector_area(&[]), Vec3::ZERO);
+    }
+
+    /// The turned-face check names the first face in the body's face order whose `d`-side
+    /// sheet is turned inside out, whatever order the sheets come in, and ignores a turned
+    /// sheet on the other side; it polls cancellation as it goes through the sheets.
+    #[test]
+    fn a_turned_face_is_the_first_in_face_order_and_its_scan_can_be_cancelled() {
+        use solidcore_kernel::geom::extent2d::Extent2d;
+        use solidcore_kernel::geom::vector2d::Vec2;
+        use solidcore_kernel::kernel::CancelToken;
+        use solidcore_kernel::surface::plane::Plane;
+        use solidcore_kernel::surface::surface::p2::Surface;
+
+        use super::super::mitres::TrimmedSheet;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&block, None).unwrap();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let sheet = |id: usize, face: FaceId, class: SheetClass, side: SheetSide| TrimmedSheet {
+            id: SheetId(id),
+            role: SheetRole::OffsetFace {
+                source: face,
+                displacement: 0.0,
+                class,
+                side,
+            },
+            surface: Surface::from(plane.clone()),
+            uv_domain: domain,
+            tolerance: 0.0,
+            outward_reversed: false,
+            loops: Vec::new(),
+        };
+        // d < 0: the `d` side is the reversed one. Face 0 is turned on the forward side only,
+        // face 4 before face 2 among the sheets, face 1 not turned.
+        let raw = RawOffsetSurface {
+            tolerance: 1e-6,
+            sheets: vec![
+                sheet(0, faces[0], SheetClass::Inverted, SheetSide::Forward),
+                sheet(1, faces[1], SheetClass::Regular, SheetSide::Reversed),
+                sheet(2, faces[4], SheetClass::Inverted, SheetSide::Reversed),
+                sheet(3, faces[2], SheetClass::Inverted, SheetSide::Reversed),
+            ],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+            dropped_spines: Vec::new(),
+            vertex_graph_corners: Vec::new(),
+            unextended: Vec::new(),
+        };
+        assert_eq!(turned_face(&k, &block, &raw, -1.0).unwrap(), Some(faces[2]));
+        // d > 0: only face 0's forward sheet is on the `d` side and turned
+        assert_eq!(turned_face(&k, &block, &raw, 1.0).unwrap(), Some(faces[0]));
+        let plain = RawOffsetSurface {
+            sheets: vec![sheet(0, faces[1], SheetClass::Regular, SheetSide::Reversed)],
+            ..raw.clone()
+        };
+        assert_eq!(turned_face(&k, &block, &plain, -1.0).unwrap(), None);
+        // the first poll of the scan stops it
+        k.set_cancel_token(CancelToken::after_polls(1));
+        let error = turned_face(&k, &block, &raw, -1.0).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
     }
 
     /// A gap the closedness check finds stays the gap where an unmoved sheet at it kept its
