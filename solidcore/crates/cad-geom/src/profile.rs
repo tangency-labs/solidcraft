@@ -1574,7 +1574,7 @@ fn text_retained_cubic(
 /// Other contours must have disjoint control boxes at every changed stretch.
 /// No change, including subdivision, is returned without a proved bad interval.
 /// Unresolved arithmetic, exhausted subdivision or an unproved deviation retains
-/// the original cubic. Work is bounded by 8192 nodes and depth 24 for hostile input.
+/// the original cubic. Work is bounded by 8192 nodes, depth 24 and 256 expansion steps per range.
 pub fn cubic_cleanup_corners(
     points: [Vec2; 4],
     tolerance: f64,
@@ -1626,10 +1626,39 @@ pub fn cubic_cleanup_corners(
     if ranges.is_empty() || ranges.iter().any(|r| !r.2) {
         return None;
     }
+    // A certified bad interval can be much narrower than the modelling scale:
+    // its two shoulders would then collapse into one profile vertex. Enclose
+    // it in a stretch whose endpoint separation is at least the radius minimum.
+    // The deviation and contour-clearance certificates below still apply to
+    // the entire expanded stretch, not just to its bad-radius subset.
+    let mut expanded: Vec<(f64, f64)> = Vec::new();
+    for (mut lo, mut hi, _) in ranges {
+        let mut separated = false;
+        for _ in 0..256 {
+            let [a, _, _, d] = text_hull_restrict(original, lo, hi);
+            if d.sub(a).norm2().lo >= threshold.hi {
+                separated = true;
+                break;
+            }
+            let padding = (hi - lo) / 16.0;
+            lo = (lo - padding).max(0.0);
+            hi = (hi + padding).min(1.0);
+        }
+        if !separated {
+            return None;
+        }
+        if let Some(last) = expanded.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            expanded.push((lo, hi));
+        }
+    }
     let mut out = Vec::new();
     let mut cursor = 0.0;
     let mut end = points.into_iter().next()?;
-    for (lo, hi, _) in ranges {
+    for (lo, hi) in expanded {
         let [a, b, c, d] = text_hull_restrict(original, lo, hi);
         let (v, w) = (b.sub(a), d.sub(c));
         let determinant = v.cross(w);
@@ -1821,6 +1850,11 @@ mod tests {
             let corner = lines[0].end();
             let b = lines[1].end();
             assert_eq!(corner, lines[1].start());
+            // The arch has exact box [0,12] x [0,9], diagonal 15.
+            // Distinct shoulders must survive profile endpoint joining; the
+            // radius minimum (15/10000) exceeds its 0.0001 mm join tolerance
+            // at every scale in this fixture.
+            assert!(a.dist(b) >= 0.0015 * scale);
             assert!(
                 a.dist(b) <= tolerance
                     && a.dist(corner) <= tolerance
