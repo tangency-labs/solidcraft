@@ -61,13 +61,10 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
     }
 }
 
-/// Deepest assembly nesting followed.
-pub const MAX_ASSEMBLY_DEPTH: usize = 32;
-/// Most body instances in one import (kernel-api's, which bounds records as they are read).
-pub use solidcraft_kernel_api::import_records::MAX_BODIES;
-/// Most product occurrences and mapped representations visited (a shared sub-assembly used
-/// twice at every level would otherwise grow exponentially).
-pub const MAX_VISITS: usize = 100_000;
+/// An import's limits: the deepest assembly nesting followed, the most body instances, and the
+/// most product occurrences and mapped representations visited (kernel-api's, which every reader
+/// of an assembly applies alike, the stub build's too).
+pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
 /// Work limit for the extra representation walks used to find template products and

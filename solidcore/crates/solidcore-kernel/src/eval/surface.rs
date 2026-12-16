@@ -728,7 +728,12 @@ fn nurbs(
             "a spline surface of {nu} × {nv} points"
         )));
     }
-    let mut ctrl = Vec::with_capacity(nu * nv);
+    let mut ctrl = Vec::new();
+    ctrl.try_reserve_exact(nu * nv).map_err(|_| {
+        EvalError::TooLarge(format!(
+            "a spline surface of {nu} × {nv} points: no memory for its net"
+        ))
+    })?;
     for j in 0..nv {
         for row in rows {
             ctrl.push(
