@@ -369,7 +369,7 @@ pub(crate) fn show(ctx: &egui::Context, app: &mut SolveApp) -> (bool, Option<(Co
     let window = ui_kit::Window::new(id(), "settings", tr!("ui.joint_rules.title"));
     // While a prompt is open Enter is the prompt's: the window, drawn first, leaves it alone.
     let window = if modal { window } else { window.fields() };
-    let (closed, action) = window.cards(3.0).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
+    let (closed, action) = window.cards(4.5).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
         ui.add_enabled_ui(!modal, |ui| desktop_fields(ui, |host| body(host, &mut m, library)));
     });
     if !modal && (closed || action == ui_kit::Action::Cancel) {
@@ -496,15 +496,17 @@ fn body(host: &mut impl ToolBody, m: &mut Manager, library: &mut Library) {
     }
 }
 
-/// The limits, grouped by the edition they come from: each with its value, clause and confidence.
+/// The limits, grouped by the edition they come from and whether they were checked against it: each
+/// with its value and clause.
 fn table(host: &mut impl ToolBody, s: &Snapshot) {
     let mut groups: Vec<ResultGroup> = Vec::new();
     for [label, value, clause, edition, confidence] in limit_rows(s) {
-        let value = [value, clause, confidence].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+        let source = [edition, confidence].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+        let value = [value, clause].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
         let row = ResultRow { label, help: value.clone(), value };
-        match groups.iter_mut().find(|g| g.key == edition) {
+        match groups.iter_mut().find(|g| g.key == source) {
             Some(group) => group.rows.push(row),
-            None => groups.push(ResultGroup { key: edition.clone(), label: edition, severity: ResultSeverity::Normal, rows: vec![row] }),
+            None => groups.push(ResultGroup { key: source.clone(), label: source, severity: ResultSeverity::Normal, rows: vec![row] }),
         }
     }
     let columns = [tr!("ui.joint_rules.limit"), tr!("ui.joint_rules.value")];
