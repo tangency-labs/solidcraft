@@ -726,7 +726,11 @@ fn a_top_level_circular_pattern_of_a_cut_through_every_body_stays_at_the_top_lev
     run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Slab"}));
     at_top(&mut s);
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
-    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [30, -5, 6], "operation": "cut", "name": "Pocket", "targets": ["*"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 10, "height": 4, "corner": [30, -5, 6], "operation": "cut", "name": "Pocket", "targets": ["*"]}),
+    );
     at_top(&mut s);
     let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
     assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
@@ -747,7 +751,11 @@ fn a_top_level_circular_pattern_of_cuts_in_two_components_stays_at_the_top_level
     let b = part_with_pocket(&mut s, "PartB");
     run(&mut s, "timeline.rename", json!({"feature": "Pocket", "name": "PocketB"}));
     at_top(&mut s);
-    let made = run(&mut s, "solid.pattern.circular", json!({"features": ["PocketA", "PocketB"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}));
+    let made = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["PocketA", "PocketB"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}),
+    );
     assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
     let got = volume(&mut s);
     let want = 2.0 * (PART_PLATE - 4.0 * PART_POCKET);
