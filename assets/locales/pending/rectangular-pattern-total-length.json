@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.pattern_count_total": "Quantity and Total Length",
+    "ui.pattern_total_length": "Total Length"
+  },
+  "de": {
+    "ui.pattern_count_total": "Anzahl und belegte Länge",
+    "ui.pattern_total_length": "Belegte Länge"
+  },
+  "ar": {
+    "ui.pattern_count_total": "العدد والطول الكلي",
+    "ui.pattern_total_length": "الطول الكلي"
+  },
+  "he": {
+    "ui.pattern_count_total": "כמות ואורך כולל",
+    "ui.pattern_total_length": "אורך כולל"
+  },
+  "ja": {
+    "ui.pattern_count_total": "数量と占有長さ",
+    "ui.pattern_total_length": "占有長さ"
+  },
+  "vi": {
+    "ui.pattern_count_total": "Số lượng và chiều dài chiếm chỗ",
+    "ui.pattern_total_length": "Chiều dài chiếm chỗ"
+  },
+  "zh": {
+    "ui.pattern_count_total": "数量和占用总长",
+    "ui.pattern_total_length": "占用总长"
+  },
+  "ko": {
+    "ui.pattern_count_total": "수량 및 점유 길이",
+    "ui.pattern_total_length": "점유 길이"
+  }
+}

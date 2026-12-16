@@ -105,12 +105,16 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 mod carry_on;
 mod exact_round;
 mod past_opening;
+mod resize;
 mod rim_cone;
 mod room;
 mod wall_carried_down;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
+};
+pub use resize::{
+    remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
@@ -400,6 +404,15 @@ pub struct BlendOptions {
     /// What a round bigger than a face beside its edge does at that face's far edge
     /// ([`EdgeOverflow::KeepEdges`] unless asked).
     pub edge_overflow: EdgeOverflow,
+    /// The caller's own check of the body it hands in found it valid at level 2 (the same
+    /// check of the same body: an application that checked the body when it kept it), so the
+    /// blend takes that body as checked instead of checking it again for [`Expect::with_valid`].
+    /// Only a pass is told: an input the caller has not checked, or that failed, is checked
+    /// here as before. Taken once, for the body as it comes in and only while nothing has
+    /// written to it ([`Brep::write_stamps`]); a blend of any other body, or of this one once
+    /// changed (a second pass, an end piece), checks its own input. `false` (the default):
+    /// the input is checked.
+    pub input_checked: bool,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -2925,6 +2938,17 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    // the caller's pass of the body as it comes in, taken once by its level-2 check
+    // ([`blend_expect`]) and never forwarded to a blend of another body
+    let _checked = EntryChecked::of(
+        options
+            .input_checked
+            .then(|| crate::session::read_locked(body, |b| b.write_stamps())),
+    );
+    let options = BlendOptions {
+        input_checked: false,
+        ..options
+    };
     let made = blend_impl_in(
         body,
         order,
@@ -5818,7 +5842,47 @@ fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
 /// # Errors
 /// Those of [`Expect::under`] and of the check.
 fn blend_expect(k: &mut Kernel, b: &mut Brep, contract: Contract) -> solidcore::Result<Expect> {
-    Expect::under(k, b, Proof::default(), contract)?.with_valid(k, b)
+    let checked = EntryChecked::is(b);
+    let expect = Expect::under(k, b, Proof::default(), contract)?;
+    // the entry body its caller checked ([`BlendOptions::input_checked`]), still as it came in
+    if checked && EntryChecked::take(b) {
+        return Ok(expect.checked_valid());
+    }
+    expect.with_valid(k, b)
+}
+
+thread_local! {
+    /// The write stamps of the body a blend took in whose level-2 check its caller passed
+    /// ([`BlendOptions::input_checked`]), until [`blend_expect`] takes it.
+    static ENTRY_CHECKED: std::cell::RefCell<Option<solidcore::topology::WriteStamps>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`ENTRY_CHECKED`] for one blend, put back as it was when dropped (also by a panic).
+struct EntryChecked(Option<solidcore::topology::WriteStamps>);
+
+impl EntryChecked {
+    /// Holds `stamps` (`None`: no pass told) for the blend under way.
+    fn of(stamps: Option<solidcore::topology::WriteStamps>) -> EntryChecked {
+        EntryChecked(ENTRY_CHECKED.with(|e| e.replace(stamps)))
+    }
+
+    /// Whether `b` is the entry body its caller checked, nothing written to it since.
+    fn is(b: &Brep) -> bool {
+        ENTRY_CHECKED.with(|e| e.borrow().as_ref() == Some(&b.write_stamps()))
+    }
+
+    /// [`EntryChecked::is`], taking the pass: it serves one check.
+    fn take(b: &Brep) -> bool {
+        Self::is(b) && ENTRY_CHECKED.with(|e| e.replace(None)).is_some()
+    }
+}
+
+impl Drop for EntryChecked {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ENTRY_CHECKED.with(|e| *e.borrow_mut() = previous);
+    }
 }
 
 /// The result contract on the body in place ([`finish_under`]).
