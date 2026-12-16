@@ -139,7 +139,10 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     let m = b.mesh();
     let edges = naming::edge_name_index(b);
     let faces = naming::names(b);
-    let mid = |i: usize| edge_mid(&m, i);
+    // The edge's middle on its exact curve (the curve the kernel holding the body gives), so an
+    // operation handed this point finds the edge exactly; the middle of the display polyline
+    // stands off a curved edge by up to the mesh's chord. A mesh body's edges are its polylines.
+    let mid = |i: usize| if b.body.is_mesh() { edge_mid(&m, i) } else { solidcraft_kernel::edge_middle(&b.body, i).ok().flatten() };
     // Several edges between the same two faces are numbered by where they lie: not exact.
     let verified = |i: usize| {
         m.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
@@ -250,10 +253,12 @@ fn named_now<'a>(faces: &'a Names, part: &'a str) -> &'a str {
 /// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
 /// it does not read as an edge name.
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
-    use crate::persistent_name::{EdgeName, Suffix};
-    let mut e = EdgeName::parse(name).ok()?;
-    let mut tied = false;
-    for f in &mut e.faces {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
+    fn untie(f: &mut FaceName) -> bool {
+        let mut tied = false;
+        if let Base::Inner { offsets, .. } = &mut f.base {
+            tied |= untie(offsets);
+        }
         match f.suffixes.last_mut() {
             Some(Suffix::Numbered(_)) => {
                 f.suffixes.pop();
@@ -265,6 +270,12 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
             }
             _ => {}
         }
+        tied
+    }
+    let mut e = EdgeName::parse(name).ok()?;
+    let mut tied = false;
+    for f in &mut e.faces {
+        tied |= untie(f);
     }
     tied.then_some(e)
 }
@@ -288,7 +299,18 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     }
     let wanted = without_face_ties(name)?;
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
-    (without_face_ties(naming::edge_name_index(b).names.get(j)?)? == wanted).then_some(j)
+    let names = naming::edge_name_index(b);
+    let current = names.names.get(j)?;
+    if let Some(current) = without_face_ties(current) {
+        // Retied pieces are identified by the exact pick and their unchanged face
+        // roles. Their positional numbers need not be verified history names.
+        return (current == wanted).then_some(j);
+    }
+    // Recovering an obsolete piece as a whole wall additionally requires verified
+    // faces: unlike retied pieces, the current name carries no piece numbers.
+    let current = crate::persistent_name::EdgeName::parse(current).ok()?;
+    let faces = naming::names(b);
+    (current == wanted && m.edge_faces.get(j)?.iter().all(|f| faces.verified(*f as usize))).then_some(j)
 }
 
 /// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
@@ -3617,6 +3639,51 @@ mod tests {
         assert!(found >= 2, "the slot's walls should leave numbered edges beside the sphere: {found}");
     }
 
+    #[test]
+    fn a_named_curved_edge_is_found_at_a_point_of_its_exact_curve() {
+        use crate::{Document, Model, point_expr};
+        // A slot cut across a sphere: the slot's walls meet the sphere along arcs. A name found
+        // away from its point hands on the edge's middle, and an operation given that point must
+        // find the edge exactly, so it lies on the sphere (the middle of the display polyline
+        // stands inside it by the chord's sagitta).
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::Sphere { center: point_expr(Vec3::ZERO), radius: "50".into(), operation: Operation::NewBody }, None).unwrap();
+        let slot = FeatureKind::Box {
+            corner: point_expr(Vec3::new(-17., -60., 22.)),
+            length: "34".into(),
+            width: "120".into(),
+            height: "30".into(),
+            centred: false,
+            turn: None,
+            operation: Operation::Cut,
+        };
+        doc.add_feature(slot, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let m = body.mesh();
+        let mut arcs = 0;
+        for (i, name) in edge_name_index(body).names.iter().enumerate() {
+            if !name.starts_with("F1:") {
+                continue;
+            }
+            let hit = locate_edge(body, name, Vec3::new(0., 0., -500.)).unwrap_or_else(|e| panic!("`{name}`: {e}"));
+            assert_eq!(hit.edge, i, "`{name}` found another edge");
+            assert!(!hit.on_point);
+            assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap(), "`{name}`: the exact middle");
+            assert!(
+                (hit.point.dist(Vec3::ZERO) - 50.0).abs() < 1e-9,
+                "`{name}`: {:?} is off the sphere by {}",
+                hit.point,
+                hit.point.dist(Vec3::ZERO) - 50.0
+            );
+            let polyline = edge_mid(&m, i).unwrap();
+            arcs += usize::from((polyline.dist(Vec3::ZERO) - 50.0).abs() > 1e-6);
+        }
+        assert!(arcs >= 2, "the slot's walls should meet the sphere along arcs whose polylines stand inside it: {arcs}");
+    }
+
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("BlendBox".into(), solid, 1);
@@ -3711,6 +3778,16 @@ mod tests {
         for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
         }
+    }
+
+    #[test]
+    fn inner_face_piece_numbers_are_normalized_without_changing_roles_or_edge_ties() {
+        let saved = "F5:inner:F4:bottom|F5:inner:F4:side:c1#2";
+        let whole = crate::persistent_name::EdgeName::parse("F5:inner(F4:bottom)|F5:inner(F4:side:c1)").unwrap();
+        assert_eq!(without_face_ties(saved), Some(whole.clone()));
+        assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
     }
 
     #[test]
