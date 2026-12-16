@@ -1395,8 +1395,7 @@ impl Sewer {
                     ed.v[0] == a
                 } else {
                     // A closed edge: which way round does the segment go the edge's curve?
-                    solidcore_ops::curve::closed_runs_forward(&ac.0, ac.1, &bc.0, bc.1)
-                        .is_ok_and(|forward| forward != (ed.rev != s.rev))
+                    solidcore_ops::curve::closed_runs_forward(&ac.0, ac.1, &bc.0, bc.1).is_ok_and(|forward| forward != (ed.rev != s.rev))
                 };
                 return (e, fwd);
             }

@@ -1176,9 +1176,15 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
     let text = iges_file(&[]);
     let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
     let mut t = Tr {
-        f: &f, o: Out { lines: Vec::new() }, warnings: Vec::new(), tol: 1e-5,
-        surf_cache: HashMap::new(), curve_work: 0, composites: Vec::new(),
-        splines: Vec::new(), curves: HashMap::new(),
+        f: &f,
+        o: Out { lines: Vec::new() },
+        warnings: Vec::new(),
+        tol: 1e-5,
+        surf_cache: HashMap::new(),
+        curve_work: 0,
+        composites: Vec::new(),
+        splines: Vec::new(),
+        curves: HashMap::new(),
     };
     let mut sw = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
     // A--B is 0.150 mm; A--C and C--B are each 0.075 mm. All incident

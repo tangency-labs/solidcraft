@@ -1493,19 +1493,37 @@ mod tests {
 
     #[test]
     fn iges_closed_direction_ignores_knot_spacing() {
-        let points = vec![[1., 0., 0.], [0., 1., 0.], [-1., 0., 0.], [0., -1., 0.], [1., 0., 0.]];
-        let a = Curve::Spline { knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.], points: points.clone() };
-        let b = Curve::Spline { knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.], points: points.clone() };
+        let points = vec![
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+            [1., 0., 0.],
+        ];
+        let a = Curve::Spline {
+            knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.],
+            points: points.clone(),
+        };
+        let b = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: points.clone(),
+        };
         assert!(closed_runs_forward(&a, [0., 1.], &b, [0., 1.]).unwrap());
         let mut reversed = points;
         reversed.reverse();
-        let c = Curve::Spline { knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.], points: reversed };
+        let c = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: reversed,
+        };
         assert!(!closed_runs_forward(&a, [0., 1.], &c, [0., 1.]).unwrap());
     }
 
     #[test]
     fn iges_edge_samples_use_vertices_inside_longer_curves() {
-        let a = Curve::Line { start: [-1., 0., 0.], end: [11., 0., 0.] };
+        let a = Curve::Line {
+            start: [-1., 0., 0.],
+            end: [11., 0., 0.],
+        };
         let ends = [[0., 0., 0.], [10., 0., 0.]];
         let samples = edge_vertex_samples(&a, [0., 1.], ends, 1e-6, &[0., 0.5, 1.]).unwrap();
         // The bounded line is x=10t, hence its midpoint is x=5.
@@ -3224,7 +3242,10 @@ pub fn closed_runs_forward(a: &Curve, ar: [f64; 2], b: &Curve, br: [f64; 2]) -> 
         return Err(Error::Argument);
     };
     let distance = |p: [f64; 3]| {
-        p.iter().zip(candidate.point).map(|(x, y)| (x - y) * (x - y)).sum::<f64>()
+        p.iter()
+            .zip(candidate.point)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
     };
     Ok(distance(first.point) < distance(last.point))
 }
@@ -3247,7 +3268,11 @@ pub fn edge_vertex_samples(
         return Err(Error::Argument);
     }
     let closed = ends[0] == ends[1];
-    let interval = if closed { range } else { [a.parameter.min(b.parameter), a.parameter.max(b.parameter)] };
+    let interval = if closed {
+        range
+    } else {
+        [a.parameter.min(b.parameter), a.parameter.max(b.parameter)]
+    };
     let (_, mut samples) = samples_at_fractions(curve, Some(interval), fractions)?;
     if !closed && a.parameter > b.parameter {
         samples.reverse();
