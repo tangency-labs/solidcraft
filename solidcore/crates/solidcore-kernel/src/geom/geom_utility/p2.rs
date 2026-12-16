@@ -64,7 +64,11 @@
 //! - [`best_fit_plane_to_points`] uses [`p1::best_fit_line_to_points`]'s least-squares
 //!   line (`WR-10`), so collinear point sets return [`PointSetType::Linear`] with the line
 //!   tangent; pinned v1.0.1's skewed line made them fall through to
-//!   [`PointSetType::Planar`].
+//!   [`PointSetType::Planar`]. Its gap is the largest unsigned distance to the plane
+//!   (pinned v1.0.1 took the largest signed one, so points below the plane never counted).
+//! - [`intersect_two_planes`] judges parallel planes coincident by their unsigned
+//!   distances (pinned v1.0.1 compared signed ones, so antiparallel planes any distance
+//!   apart were called coincident).
 
 use crate::error::geom::GeomFailure;
 use crate::error::{ignore_status, Result, SolidError};
@@ -250,7 +254,7 @@ pub struct BestFitPlane {
     pub point: Point3,
     /// Plane normal (`Planar`/`Scattered`), line tangent (`Linear`) or zero.
     pub normal: Vec3,
-    /// Largest signed point/plane gap (point/line or point/centroid gap for the
+    /// Largest unsigned point/plane gap (point/line or point/centroid gap for the
     /// lower-dimensional classifications).
     pub max_plane_gap: f64,
     /// Largest point/centroid gap.
@@ -977,8 +981,10 @@ pub fn intersect_two_planes(
 
     if plane3_norm.length_squared() < EFF_ZERO_SQ {
         let scaled_zero = EFF_ZERO * (1.0 + max2(p1.max_dimension(), p2.max_dimension()));
-        let dist1 = (p2 - p1).dot(v1);
-        let dist2 = (p1 - p2).dot(v2);
+        // Unsigned: a plane facing the other way lies on the far side of its own normal, so
+        // the signed distances of antiparallel planes are both negative however far apart.
+        let dist1 = (p2 - p1).dot(v1).abs();
+        let dist2 = (p1 - p2).dot(v2).abs();
         return Ok(PlanesIntersection::Parallel {
             coincident: dist1 < scaled_zero && dist2 < scaled_zero,
         });
@@ -1021,9 +1027,10 @@ pub fn best_fit_plane_to_points(points: &[Point3], tol3d: f64) -> Result<BestFit
     let [smallest, _, _] = vectors;
     fit.normal = smallest.unitize_or_z();
 
+    // Unsigned: a point below the plane is as far from it as one above.
     let mut max_gap = 0.0;
     for &p in points {
-        let dist = fit.normal.dot(p - fit.point);
+        let dist = fit.normal.dot(p - fit.point).abs();
         if max_gap < dist {
             max_gap = dist;
         }
@@ -1555,6 +1562,27 @@ mod tests {
         ));
     }
 
+    /// Parallel planes are coincident when each lies on the other, whichever way their normals
+    /// face. Antiparallel planes 5 apart (either side) are not: the signed distances of
+    /// z = 0 facing +z and z = -5 facing -z are both -5, below any tolerance (SCX catalogue 92).
+    #[test]
+    fn antiparallel_planes_apart_are_not_coincident() {
+        let z = v(0.0, 0.0, 1.0);
+        for (height, facing) in [(-5.0, -z), (5.0, -z), (-5.0, z), (5.0, z), (-1e-3, -z)] {
+            assert_eq!(
+                intersect_two_planes(Point3::ZERO, z, v(3.0, -2.0, height), facing).unwrap(),
+                PlanesIntersection::Parallel { coincident: false },
+                "z = 0 facing +z against z = {height} facing {facing:?}"
+            );
+        }
+        for facing in [z, -z] {
+            assert_eq!(
+                intersect_two_planes(Point3::ZERO, z, v(3.0, -2.0, 0.0), facing).unwrap(),
+                PlanesIntersection::Parallel { coincident: true }
+            );
+        }
+    }
+
     #[test]
     fn sphere_circles_parallel() {
         let z = v(0.0, 0.0, 1.0);
@@ -1783,5 +1811,32 @@ mod tests {
         let s_fit = best_fit_plane_to_points(&tetra, 1e-6).unwrap();
         assert_eq!(s_fit.set_type, PointSetType::Scattered);
         assert!(s_fit.max_plane_gap > 0.1);
+    }
+
+    /// A 5 x 5 grid on z = 0 and one point at (2, 2, h), h = +-1 (SCX catalogue 93). The
+    /// centroid is (2, 2, h/26) and the scatter matrix is diagonal with the least variance
+    /// along z, so the plane is z = h/26: the grid is 1/26 from it and the point 25/26, on
+    /// the other side. The gap is 25/26 for either sign; a point below counts as one above.
+    #[test]
+    fn plane_fit_gap_counts_points_on_either_side() {
+        for h in [1.0, -1.0] {
+            let mut pts: Vec<Point3> = (0..25)
+                .map(|i| v(f64::from(i % 5), f64::from(i / 5), 0.0))
+                .collect();
+            pts.push(v(2.0, 2.0, h));
+            let fit = best_fit_plane_to_points(&pts, 0.5).unwrap();
+            assert!(
+                fit.normal.dot(v(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-12,
+                "{fit:?}"
+            );
+            assert!((fit.point.z - h / 26.0).abs() < 1e-14, "{fit:?}");
+            assert!(
+                (fit.max_plane_gap - 25.0 / 26.0).abs() < 1e-12,
+                "h = {h}: {fit:?}"
+            );
+            assert_eq!(fit.set_type, PointSetType::Scattered, "h = {h}");
+            let loose = best_fit_plane_to_points(&pts, 1.0).unwrap();
+            assert_eq!(loose.set_type, PointSetType::Planar, "h = {h}");
+        }
     }
 }
