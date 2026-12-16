@@ -14157,6 +14157,159 @@ fn a_shell_thicker_than_a_chamfer_round_a_notch_drops_it_from_its_cavity() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
+/// tangency-labs/solidcore#3668, the issue's stand-in: a 60 x 36 x 15 box, its four upright
+/// edges rounded 4 and its four bottom edges chamfered 1, shelled with a wall of 3, open at
+/// the top and closed, axis-aligned and turned. With c = 4 - π, the body is 14 above the
+/// chamfer at 2160 - 16 c and, s from 1 to 0 inside its outline below, the frame
+/// ∫ ((60 - 2s)(36 - 2s) - c (4 - s)²) ds = 2160 - 96 + 4/3 - 37 c / 3 in the chamfer:
+/// 32102.4630638. The chamfer's inset closes at a wall of 1 / (2 - √2) = 1.707, so the
+/// hollow is the 54 x 30 box with corners of 1, 12 high when open (19429.6991118, leaving
+/// 12672.7639520) and 9 when closed (14572.2743339, leaving 17530.1887299). The outside has
+/// 18 faces (top, bottom, 4 sides, 4 rounds, 4 strips, 4 cones), 40 edges in five rings of
+/// 8 and 24 vertices; the hollow 8 walls and a floor (and a ceiling when closed), 24 edges
+/// and 16 vertices.
+#[test]
+fn the_stand_in_shell_of_a_rounded_box_with_a_chamfered_bottom_builds_at_a_wall_of_3() {
+    all_fixes();
+    let size = [60.0, 36.0, 15.0];
+    // the helper's closed form against the sums above
+    let whole = chamfered_bottom_volume(size, [0.0; 2], 4.0, 4.0, 1.0);
+    assert!(rel(whole, 32_102.463_063_798_38) < 1e-12, "{whole}");
+    for (high, left) in [(12.0, 12_672.763_951_955_3), (9.0, 17_530.188_729_916_07)] {
+        let hollow = chamfered_bottom_volume([54.0, 30.0, high], [0.0; 2], 1.0, 7.0, 0.0);
+        assert!(rel(whole - hollow, left) < 1e-12, "{high}: {hollow}");
+    }
+    let cases = [(4.0, 1.0, 3.0)];
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], Some(&turn), &cases);
+    assert!(misses.is_empty(), "turned:\n{}", misses.join("\n"));
+}
+
+/// A second chamfer follows the entire bottom rim of a box with two rounded back corners
+/// and an existing bevel along the front. The 1 mm chamfer's side strips have five edges
+/// where they meet that bevel. At a wall of 2 the side strips and two corner cones disappear
+/// from the cavity, while the second chamfer's front strip still bounds the inner floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 36.0, 15.0]).unwrap();
+    let round = [[0.0, 36.0, 7.5], [60.0, 36.0, 7.5]].map(|at| edge_at(&b, at));
+    blend(&b, Blend::Round, &round, &[6.0], &[], Corners::Filled).unwrap();
+
+    let front = edge_at(&b, [30.0, 0.0, 0.0]);
+    blend(&b, Blend::Chamfer, &[front], &[4.0], &[], Corners::Filled).unwrap();
+
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let arc = 6.0 / sqrt2;
+    let rim = [
+        [30.0, 4.0, 0.0],
+        [0.0, 18.0, 0.0],
+        [60.0, 18.0, 0.0],
+        [30.0, 36.0, 0.0],
+        [6.0 - arc, 30.0 + arc, 0.0],
+        [54.0 + arc, 30.0 + arc, 0.0],
+    ]
+    .map(|at| edge_at(&b, at));
+    blend(&b, Blend::Chamfer, &rim, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(b.counts().unwrap(), [15, 35, 22]);
+
+    // At height z the bottom chamfer narrows the sides and back by (1 - z)+. The two
+    // front bevel lines are y + z = 4 and y + (1 + sqrt(2)) z = 5. Their intersection
+    // is at z = 1 / sqrt(2). Between breakpoints the section's area is quadratic,
+    // so Simpson's rule integrates it exactly.
+    let corner_loss = 2.0 - PI / 2.0;
+    let slope = 1.0 + sqrt2;
+    let outer_area = |z: f64| {
+        let setback = (1.0 - z).max(0.0);
+        let front_y = 0.0_f64.max(4.0 - z).max(5.0 - slope * z);
+        (60.0 - 2.0 * setback) * (36.0 - setback - front_y) - corner_loss * (6.0 - setback).powi(2)
+    };
+    let outer: f64 = [0.0, 1.0 / sqrt2, 1.0, 4.0, 15.0]
+        .windows(2)
+        .map(|span| {
+            let (lo, hi) = (span[0], span[1]);
+            (hi - lo) * (outer_area(lo) + 4.0 * outer_area((lo + hi) / 2.0) + outer_area(hi)) / 6.0
+        })
+        .sum();
+    assert!(rel(volume(&b), outer) < 1e-9, "{} for {outer}", volume(&b));
+
+    // The front planes move in by two times the lengths of their section normals.
+    // At the inner floor z = 2 the first bevel cuts a right triangle with legs 2 sqrt(2).
+    // The second cuts an additional triangle of width `extra` and height `extra / sqrt(2)`.
+    let extra = 1.0 + 2.0 * (1.0 + slope * slope).sqrt() - 4.0 * sqrt2;
+    let cavity =
+        13.0 * (56.0 * 32.0 - corner_loss * 16.0) - 56.0 * (4.0 + extra * extra / (2.0 * sqrt2));
+
+    let rotated = b.copy().unwrap();
+    let turn =
+        crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4).unwrap();
+    rotated.transform(&turn).unwrap();
+    let turn_back = crate::affine::inverse(&turn).unwrap();
+    let want = outer - cavity;
+
+    // At x = 2 the front bevel's inset runs from the inner floor to the first
+    // bevel's inset. Both faces beside that new edge are analytic planes.
+    let z = 2.0 + extra / sqrt2;
+    let ends = [
+        [2.0, 2.0 + 2.0 * sqrt2 + extra, 2.0],
+        [2.0, 4.0 + 2.0 * sqrt2 - z, z],
+    ];
+    let near = |p: [f64; 3], q: [f64; 3]| p.into_iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-8);
+    for (body, placement, back) in [
+        (&b, "axis-aligned", None),
+        (&rotated, "45 degrees about Z", Some(&turn_back)),
+    ] {
+        let o = order(body);
+        let top = face(body, &o, |bx| bx.min.z > 14.999);
+        shell(body, &o, &[top], -2.0).unwrap_or_else(|err| panic!("{placement}: {err:?}"));
+        let got = volume(body);
+        assert!(rel(got, want) < 1e-9, "{placement}: {got} for {want}");
+        // The cavity has the rounded rectangle's six sides and two extra front bevels.
+        // Its two additional front seams add four vertices and six edges to a rounded prism.
+        assert_eq!(body.counts().unwrap(), [24, 59, 38], "{placement}");
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1, "{placement}");
+        assert!(body.is_manifold_solid().unwrap(), "{placement}");
+        assert_eq!(
+            body.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{placement}"
+        );
+        // The inverse turn is about the origin, so it carries the axes back too.
+        let in_fixture = |p| back.map_or(p, |turn| crate::affine::apply_point(turn, p));
+        let new_edge = record
+            .edges
+            .iter()
+            .find(|edge| {
+                let [a, b] = edge
+                    .vertices
+                    .map(|i| in_fixture(record.vertices[i as usize].point));
+                (near(a, ends[0]) && near(b, ends[1])) || (near(a, ends[1]) && near(b, ends[0]))
+            })
+            .unwrap_or_else(|| panic!("{placement}: the clipped edge is missing"));
+        assert!(matches!(new_edge.curve, Curve::Line { .. }), "{placement}");
+        let mut supports = [false; 2];
+        for edge_use in &new_edge.uses {
+            let Surface::Plane { u_axis, v_axis, .. } =
+                &record.faces[edge_use.face as usize].surface
+            else {
+                panic!("{placement}: the new edge is on a non-planar face");
+            };
+            let (u, v) = (in_fixture(*u_axis), in_fixture(*v_axis));
+            supports[0] |= u[0].abs() < 1e-8 && v[0].abs() < 1e-8;
+            let along_bevel = |axis: [f64; 3]| (axis[1] + slope * axis[2]).abs() < 1e-8;
+            supports[1] |= along_bevel(u) && along_bevel(v);
+        }
+        assert_eq!(new_edge.uses.len(), 2, "{placement}");
+        assert_eq!(supports, [true; 2], "{placement}");
+    }
+}
+
 /// solidcraft#31609: a wall of half the block's height or width has no hollow, and is still
 /// refused for that.
 #[test]
