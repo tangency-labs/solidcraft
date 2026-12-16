@@ -848,10 +848,10 @@ fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
 /// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
 #[test]
 fn loft_sheet_space_follows_one_two_and_three_rails() {
-    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let s1 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 0.0, -4.0),
                 Vec3::new(-20.0, 0.0, -1.0),
@@ -863,7 +863,7 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
         }],
     });
     let s2 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 40.0, -4.0),
                 Vec3::new(-20.0, 40.0, -1.0),
@@ -1327,13 +1327,13 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
 /// and a section too large for the skin are typed refusals, which a caller may build another way.
 #[test]
 fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
-    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
     // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
     let v = |z: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
         })
     };
     for fit in [RailFit::Scale, RailFit::Stretch] {
@@ -1355,7 +1355,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // area. Refused by its kind (curve 1 of sections 1 and 2), not by the skin failing.
     let ell = |dx: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
         })
     };
     let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
@@ -1369,14 +1369,14 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // A third section off the line: skinned at degree 2 across all three, the strip between the
     // two copies of the leg bends off it, so it has area and the loft builds.
     let lifted = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
     });
     let three = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), lifted], &[], RailFit::Scale).unwrap();
     assert!(measure(&three).unwrap().area > 0.0);
     // Moved across it instead, every strip has area.
     let across = |dy: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
+            pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
         })
     };
     assert!(loft_sheet_space_with_rails(&[across(0.0), across(-10.0)], &[], RailFit::Scale).is_ok());
@@ -1384,7 +1384,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     // More pieces in a section than the exact loft takes: TooLarge, not an invalid input.
     let zigzag = |z: f64| {
         SpaceLoftSection::Space(PointPath {
-            pieces: vec![PathPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
+            pieces: vec![PointPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
         })
     };
     let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
@@ -1401,13 +1401,13 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
 /// closed section with no area are refused.
 #[test]
 fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
-    use crate::{PathPiece, PathSeg, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
     let ring = |order: &[usize], z: f64| {
         let mut pts: Vec<Vec3> = order.iter().map(|i| quad[*i] + Vec3::new(0.0, 0.0, z)).collect();
         pts.push(pts[0]);
-        SpaceLoftSection::Space(PointPath { pieces: vec![PathPiece::Polyline(pts)] })
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(pts)] })
     };
     for (what, second) in [("as drawn", ring(&[0, 1, 2, 3], 30.0)), ("started at another corner, the other way", ring(&[2, 1, 0, 3], 30.0))] {
         let b = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), second], &[], RailFit::Scale).unwrap();
@@ -1428,13 +1428,13 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
         let at = |x: f64, y: f64, h: f64| Vec3::new(x, y, h + z);
         SpaceLoftSection::Space(PointPath {
             pieces: vec![
-                PathPiece::Spans(vec![PathSeg::Arc {
+                PointPiece::Spans(vec![PathSeg::Arc {
                     a: at(10.0, 0.0, 0.0),
                     center: at(0.0, 0.0, 0.0),
                     axis: Vec3::new(0.0, 0.0, 1.0),
                     angle: std::f64::consts::PI,
                 }]),
-                PathPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
+                PointPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
             ],
         })
     };
@@ -1447,14 +1447,14 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
         assert!(off(&b, Vec3::new(0.0, 10.0, z)) < 1e-9 && off(&b, Vec3::new(0.0, -5.0, z - 4.0)) < 1e-9, "at z = {z}");
     }
 
-    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
+    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
     let mixed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), open], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&mixed, KernelError::Invalid(m) if m.contains("all open or all closed")), "{mixed:?}");
     let rail = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 30.0)];
     let railed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), ring(&[0, 1, 2, 3], 30.0)], &[rail], RailFit::Scale).unwrap_err();
     assert!(matches!(&railed, KernelError::Failed(m) if m.contains("not supported yet") && m.contains("guide rails")), "{railed:?}");
     let flat = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
     });
     let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
@@ -1467,16 +1467,16 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
 /// is not.
 #[test]
 fn flat_space_region_is_a_loft_section_in_its_own_plane() {
-    use crate::{LoftShape, PathPiece, PathSeg, PointPath, flat_space_region, loft_regions_shaped};
+    use crate::{LoftShape, PathSeg, PointPath, PointPiece, flat_space_region, loft_regions_shaped};
 
     let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
     // Four lines, as four drawn 3D lines; `lift` raises the second corner off the plane.
     let square = |order: [usize; 4], z: f64, lift: f64| {
         let p = |k: usize| corners[order[k % 4]] + Vec3::new(0.0, 0.0, z + if order[k % 4] == 1 { lift } else { 0.0 });
-        PointPath { pieces: (0..4).map(|k| PathPiece::Polyline(vec![p(k), p(k + 1)])).collect() }
+        PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![p(k), p(k + 1)])).collect() }
     };
     let circle = |z: f64| PointPath {
-        pieces: vec![PathPiece::Spans(vec![PathSeg::Arc {
+        pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {
             a: Vec3::new(5.0, 0.0, z),
             center: Vec3::new(0.0, 0.0, z),
             axis: Vec3::new(0.0, 0.0, 1.0),
@@ -1520,20 +1520,20 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     let bent = flat_space_region(&square([0, 1, 2, 3], 0.0, 0.01), &[]).unwrap_err();
     assert!(matches!(&bent, KernelError::Invalid(m) if m.contains("not flat")), "{bent:?}");
     assert!(flat_space_region(&square([0, 1, 2, 3], 0.0, 1e-7), &[]).is_ok());
-    let open = PointPath { pieces: vec![PathPiece::Polyline(corners.to_vec())] };
+    let open = PointPath { pieces: vec![PointPiece::Polyline(corners.to_vec())] };
     let gap = flat_space_region(&open, &[]).unwrap_err();
     assert!(matches!(&gap, KernelError::Invalid(m) if m.contains("not closed")), "{gap:?}");
 
     // One polyline round the square keeps its corners; two half circles, each one drawn curve
     // of two quarter turns, run on within each half and not across.
-    let ring = PointPath { pieces: vec![PathPiece::Polyline(corners.iter().chain(&corners[..1]).copied().collect())] };
+    let ring = PointPath { pieces: vec![PointPiece::Polyline(corners.iter().chain(&corners[..1]).copied().collect())] };
     let (_, _, these, pieces) = flat_space_region(&ring, &[]).unwrap();
     assert_eq!((these, pieces), (vec![false; 4], vec![vec![0; 4]]));
     let quarter = |a: Vec3| PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: PI / 2.0 };
     let halves = PointPath {
         pieces: vec![
-            PathPiece::Spans(vec![quarter(Vec3::new(5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, 5.0, 0.0))]),
-            PathPiece::Spans(vec![quarter(Vec3::new(-5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, -5.0, 0.0))]),
+            PointPiece::Spans(vec![quarter(Vec3::new(5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, 5.0, 0.0))]),
+            PointPiece::Spans(vec![quarter(Vec3::new(-5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, -5.0, 0.0))]),
         ],
     };
     let (_, region, these, pieces) = flat_space_region(&halves, &[]).unwrap();
@@ -1544,7 +1544,7 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
         pieces: (0..4)
             .map(|k| {
                 let (a, b) = (corners[k], corners[(k + 1) % 4]);
-                PathPiece::Spans(vec![PathSeg::Line { a: a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b }])
+                PointPiece::Spans(vec![PathSeg::Line { a: a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b }])
             })
             .collect(),
     };
@@ -1561,14 +1561,14 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
 /// there and back encloses no area. A hole drawn as a circle turning by −2π is the circle.
 #[test]
 fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
-    use crate::{PathPiece, PathSeg, PointPath, flat_space_region};
+    use crate::{PathSeg, PointPath, PointPiece, flat_space_region};
 
     let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
     let polylines = |by: f64| PointPath {
         pieces: (0..4)
             .map(|k| {
                 let (a, b) = (corners[k], corners[(k + 1) % 4]);
-                PathPiece::Polyline(vec![a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b])
+                PointPiece::Polyline(vec![a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b])
             })
             .collect(),
     };
@@ -1577,12 +1577,12 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     let (_, met, _, _) = flat_space_region(&polylines(1e-5), &[]).unwrap();
     assert!(close(met.outer.signed_area(), 400.0, 1e-6), "{}", met.outer.signed_area());
 
-    let lines = |pts: &[Vec3]| PointPath { pieces: pts.windows(2).map(|w| PathPiece::Spans(vec![PathSeg::Line { a: w[0], b: w[1] }])).collect() };
+    let lines = |pts: &[Vec3]| PointPath { pieces: pts.windows(2).map(|w| PointPiece::Spans(vec![PathSeg::Line { a: w[0], b: w[1] }])).collect() };
     // The first side ends `left` short of the corner; a short line from `gap` past that end runs on to it.
     let short = |left: f64, gap: f64| {
         let end = corners[1] - Vec3::new(left, 0.0, 0.0);
         let mut path = lines(&[corners[0], end]);
-        path.pieces.push(PathPiece::Spans(vec![PathSeg::Line { a: end + Vec3::new(gap, 0.0, 0.0), b: corners[1] }]));
+        path.pieces.push(PointPiece::Spans(vec![PathSeg::Line { a: end + Vec3::new(gap, 0.0, 0.0), b: corners[1] }]));
         path.pieces.extend(lines(&[corners[1], corners[2], corners[3], corners[0]]).pieces);
         path
     };
@@ -1597,7 +1597,7 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     assert!(matches!(&hole, KernelError::Invalid(m) if m.contains("hole") && m.contains("encloses no area")), "{hole:?}");
 
     let back = PointPath {
-        pieces: vec![PathPiece::Spans(vec![PathSeg::Arc {
+        pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {
             a: Vec3::new(5.0, 0.0, 0.0),
             center: Vec3::ZERO,
             axis: Vec3::new(0.0, 0.0, 1.0),
