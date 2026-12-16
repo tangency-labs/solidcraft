@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::curve::ellipse::Ellipse;
+use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
@@ -147,17 +147,20 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
-type CircularRims<'a> = BTreeMap<[u64; 3], Vec<(&'a Ellipse, f64)>>;
+type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
 const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
 
 /// Closed circular edges grouped by their exact centre. Open arcs may cross or meet
 /// a trim without producing a full band between the two rims.
-fn circular_rims<'a>(k: &Kernel, body: &'a Brep) -> Result<CircularRims<'a>> {
+fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
     let mut rims = CircularRims::new();
     for id in body.edges().ids() {
         k.check_cancelled(OP_DISTINCT_RIMS)?;
         let edge = body.edge(id)?;
-        let Some(CurveKind::Ellipse(circle)) = edge.curve.as_ref().map(Curve::kind) else {
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        let CurveKind::Ellipse(circle) = curve.kind() else {
             continue;
         };
         let radius = circle.radius();
@@ -168,9 +171,18 @@ fn circular_rims<'a>(k: &Kernel, body: &'a Brep) -> Result<CircularRims<'a>> {
         if start.is_none() || start != end {
             continue;
         }
+        let Some(radial) = RadialSupport::curve(curve) else {
+            continue;
+        };
         let center = circle.position.origin();
-        let key = [center.x, center.y, center.z].map(|x| (x + 0.0).to_bits());
-        rims.entry(key).or_default().push((circle, edge.tolerance));
+        let coords = [center.x, center.y, center.z];
+        if !coords.into_iter().all(f64::is_finite) {
+            continue;
+        }
+        let key = coords.map(|x| (x + 0.0).to_bits());
+        rims.entry(key)
+            .or_default()
+            .push((radial, circle.position.z_axis(), edge.tolerance));
     }
     Ok(rims)
 }
@@ -189,21 +201,16 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         let Some(other_rims) = b_rims.get(&center) else {
             continue;
         };
-        for (rim, tol) in rims {
-            let normal = rim.position.z_axis();
-            for &(other, other_tol) in other_rims {
+        for (rim, normal, tol) in rims {
+            for &(other, other_normal, other_tol) in other_rims {
                 k.check_cancelled(OP_DISTINCT_RIMS)?;
-                let other_normal = other.position.z_axis();
                 if normal != other_normal && normal != -other_normal {
                     continue;
                 }
-                let r = rim.radius();
-                let s = other.radius();
-                let separation = (r - s).abs() - gamma(2) * (r + s);
-                // Use the radii as the scale of the copies' rounding. The common centre
-                // cancels out of the distance, including far from the origin.
-                let reach = coincidence_reach_3d(k, tol, other_tol, r.max(s));
-                if separation > 0.0 && separation <= reach {
+                let Some((separation, size)) = rim.concentric_separation(other) else {
+                    continue;
+                };
+                if separation <= coincidence_reach_3d(k, tol, other_tol, size) {
                     smallest = smallest.min(separation);
                 }
             }
