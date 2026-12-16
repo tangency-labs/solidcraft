@@ -563,7 +563,7 @@ pub struct ConstructionParams {
 /// What `sketch.construction` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstructionResult {
-    /// How many curves changed.
+    /// How many curves and points changed.
     pub changed: usize,
     /// Whether they are construction now.
     pub construction: bool,

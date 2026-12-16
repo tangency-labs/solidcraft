@@ -416,7 +416,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CONSTRUCTION_CONTRACT)
         .output(output_schema_for::<ConstructionResult>)
-        .params(concat!("curves: [ids], value?: bool (default: construction unless all of them already are)", sketch_target_doc!())),
+        .params(concat!("curves?: [ids], points?: [point ids], at least one of them (a construction point is left out of a Hole made from the whole sketch; the origin never changes); value?: bool (default: construction unless all of them already are; a control polygon segment stays construction). A centerline made construction stops being one, and a line made normal becomes finite → changed: how many curves and points changed, construction: whether they are construction now", sketch_target_doc!())),
     CommandSpec::new("sketch.delete", "Delete Sketch Entities", crate::checked!("sketch.delete", sketch_delete)).in_sketch_part().icon("delete")
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
@@ -6491,7 +6491,7 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = if p.get("curves").is_some_and(|v| !v.is_null()) { string_list(cmd, p, "curves")? } else { Vec::new() };
     let point_ids = if p.get("points").is_some_and(|v| !v.is_null()) { string_list(cmd, p, "points")? } else { Vec::new() };
     if ids.is_empty() && point_ids.is_empty() {
-        return Err(bad(cmd, "`curves` must list curve ids"));
+        return Err(bad(cmd, "`curves` or `points` must list ids"));
     }
     let want = bool_(p, "value");
     let (n, info) = edit_solve(s, p, cmd, false, |sk, _| {
