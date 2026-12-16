@@ -3268,17 +3268,12 @@ fn retarget_closed_batch(app: &mut SolveApp) {
     }
 }
 
-/// Send the leading contiguous batch of queued messages targeting the same tab as one prompt, in order.
-fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
-    let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
-    // `after_turn` has already paused for a closed tab, so reaching here is a Send.
-    retarget_closed_batch(app);
-    let batch_tab = app.agent_chat.pending.first().and_then(|p| p.target_tab);
-    let chat = &mut app.agent_chat;
+fn collect_pending_batch(
+    chat: &mut AgentChat,
+    max: usize,
+) -> Option<(Option<u64>, bool, Option<Result<Vec<u8>, String>>, Vec<attach::Attachment>, Context, Vec<QuotePill>, String)> {
     chat.pending_edit = None;
-    if chat.pending.is_empty() {
-        return;
-    }
+    let batch_tab = chat.pending.first()?.target_tab;
     let batch_len = chat.pending.iter().take_while(|p| p.target_tab == batch_tab).count().max(1);
     let mut all: Vec<Pending> = chat.pending.drain(..batch_len).collect();
     let captured_png = all.iter_mut().rev().find_map(|p| p.view_png.take());
@@ -3308,8 +3303,18 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
         let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
         chat.notice(tr!("ui.agent_chat_files_left_out", max = &max, files = &left.join(", ")), true);
     }
-    let text = texts.join("\n\n");
-    let text: String = text.chars().take(MAX_PROMPT).collect();
+    let text: String = texts.join("\n\n").chars().take(MAX_PROMPT).collect();
+    Some((batch_tab, image, captured_png, files, context, quotes, text))
+}
+
+/// Send the leading contiguous batch of queued messages targeting the same tab as one prompt, in order.
+fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
+    let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
+    // `after_turn` has already paused for a closed tab, so reaching here is a Send.
+    retarget_closed_batch(app);
+    let Some((batch_tab, image, captured_png, files, context, quotes, text)) = collect_pending_batch(&mut app.agent_chat, max) else {
+        return;
+    };
     submit_on_tab(app, ctx, batch_tab, captured_png, text, image, context, files, quotes, interrupted);
 }
 
@@ -4624,6 +4629,7 @@ fn take_loaded_on(chat: &mut AgentChat, ctx: &egui::Context) {
 #[allow(clippy::too_many_arguments)]
 fn poll_background_events(
     chat: &mut AgentChat,
+    session_tab: u64,
     session: &mut solidcraft_engine::Session,
     cam: &solidcraft_viewport::Camera,
     preferences: &mut crate::prefs::Prefs,
@@ -4650,7 +4656,6 @@ fn poll_background_events(
         match chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
                 end_turn_on(chat, session);
-                after_turn_background(chat, session, cam, preferences, entries, viewport_dark, show_grid);
                 turn_ended = true;
             }
             Some(Outcome::Permission(Question { key, .. })) if chat.turn.is_none() => {
@@ -4715,16 +4720,24 @@ fn poll_background_events(
             && !chat.config_pending
             && let Some(saved) = chat.queued.take()
         {
-            let view_png =
-                saved.image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-            start_turn_with_on(chat, session, None, saved.text, saved.image, saved.at, saved.files, None, view_png);
+            if saved.target_tab.is_some_and(|tab| tab != session_tab) {
+                chat.hold_unsent(saved);
+            } else {
+                let target_tab = saved.target_tab.or(Some(session_tab));
+                let view_png = saved
+                    .image
+                    .then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
+                start_turn_with_on(chat, session, target_tab, saved.text, saved.image, saved.at, saved.files, None, view_png);
+            }
         }
     }
     turn_ended
 }
 
+#[allow(clippy::too_many_arguments)]
 fn after_turn_background(
     chat: &mut AgentChat,
+    session_tab: u64,
     session: &solidcraft_engine::Session,
     cam: &solidcraft_viewport::Camera,
     preferences: &crate::prefs::Prefs,
@@ -4737,6 +4750,10 @@ fn after_turn_background(
     if chat.state() != State::Ready || chat.pending.is_empty() {
         return;
     }
+    if chat.pending.first().and_then(|p| p.target_tab).is_some_and(|tab| tab != session_tab) {
+        chat.stopped = true;
+        return;
+    }
     let interrupted = if steering && !matches!(reason.as_str(), "auth" | "error") {
         reason == "cancelled"
     } else if !chat.stopped && reason.is_empty() {
@@ -4746,32 +4763,9 @@ fn after_turn_background(
     };
     let takes_paths = agents::pick_entry(entries, chat.agent_id.as_deref(), &preferences.agent_default).is_some_and(|e| !e.kind.is_api());
     let max = if takes_paths { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
-    chat.pending_edit = None;
-    let all = std::mem::take(&mut chat.pending);
-    let image = all.iter().any(|p| p.image);
-    let mut files = Vec::new();
-    let mut context = Context::default();
-    let mut quotes = Vec::new();
-    let mut texts = Vec::new();
-    for p in all {
-        let by = context.last_group();
-        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
-        files.extend(p.files);
-        context.merge(p.context.shifted(by));
-        for q in p.quotes {
-            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
-        }
-        if !p.text.trim().is_empty() {
-            let shifted = pills::shift(&p.text, by);
-            texts.push(pills::shift_quotes(&shifted, quote_by));
-        }
-    }
-    let (files, left) = within_caps(files, max);
-    if !left.is_empty() {
-        let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
-        chat.notice(tr!("ui.agent_chat_files_left_out", max = &max, files = &left.join(", ")), true);
-    }
-    let text: String = texts.join("\n\n").chars().take(MAX_PROMPT).collect();
+    let Some((batch_tab, image, captured_png, files, context, quotes, text)) = collect_pending_batch(chat, max) else {
+        return;
+    };
     let pictures = files
         .iter()
         .filter_map(|f| match &f.content {
@@ -4791,8 +4785,9 @@ fn after_turn_background(
     let at = chat.items.len().checked_sub(1);
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
-    let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+    let view_png = captured_png
+        .or_else(|| image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1)));
+    start_turn_with_on(chat, session, batch_tab.or(Some(session_tab)), text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
@@ -4817,8 +4812,9 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let cam_copy = slot.cam;
             let SolveApp { session, chat_jobs, control_held, docs, preferences, policy, agent_chat, .. } = app;
             take_loaded_on(&mut chat, ctx);
+            let mut ended = false;
             if target == current_tab {
-                let _ = poll_background_events(&mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
+                ended = poll_background_events(&mut chat, target, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
                 for (id, signed_in) in chat.login_results.drain() {
                     agent_chat.login_results.insert(id.clone(), signed_in);
                     agent_chat.settings.tests.remove(&id);
@@ -4828,8 +4824,9 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
-                release_idle |= poll_background_events(
+                ended = poll_background_events(
                     &mut chat,
+                    target,
                     &mut target_slot.session,
                     &target_slot.cam,
                     preferences,
@@ -4838,6 +4835,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                     viewport_dark,
                     show_grid,
                 );
+                release_idle |= ended;
                 for (id, signed_in) in chat.login_results.drain() {
                     agent_chat.login_results.insert(id.clone(), signed_in);
                     agent_chat.settings.tests.remove(&id);
@@ -4861,20 +4859,35 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             } else {
                 app.docs.slot_for_tab(target).is_some_and(|s| s.jobs.chat_jobs.has_chat_work())
             };
-            if let Some(slot) = app.docs.slot_mut(idx) {
+            let SolveApp { docs, preferences, .. } = app;
+            if let Some(slot) = docs.slot_mut(idx) {
+                slot.agent_chat = chat;
+                if ended {
+                    after_turn_background(&mut slot.agent_chat, slot_tab, &slot.session, &slot.cam, preferences, &entries, viewport_dark, show_grid);
+                }
                 if target_busy {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                } else if matches!(chat.state(), State::Busy | State::Starting) || !chat.held.is_empty() {
+                } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 }
-                slot.agent_chat = chat;
             }
             continue;
         }
         let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
-        if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
+        if poll_background_events(
+            &mut slot.agent_chat,
+            slot_tab,
+            &mut slot.session,
+            &slot.cam,
+            preferences,
+            policy,
+            &entries,
+            viewport_dark,
+            show_grid,
+        ) {
+            after_turn_background(&mut slot.agent_chat, slot_tab, &slot.session, &slot.cam, preferences, &entries, viewport_dark, show_grid);
             release_idle = true;
         }
         for (id, signed_in) in slot.agent_chat.login_results.drain() {

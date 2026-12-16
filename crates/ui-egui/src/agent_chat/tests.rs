@@ -12658,3 +12658,134 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert_eq!(short, "100k / 200k (50%)");
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_queued_startup_prompt_for_other_tab_holds_unsent() {
+    let (mut app, script_a, ctx) = app_with_script();
+    app.preferences.agent_shared_session = false;
+    app.session.doc_mut().name = "TabA".into();
+
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let tab_b = app.docs.active_tab();
+    crate::documents::switch(&mut app, 0);
+
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.queued = Some(SavedPrompt { text: "for other tab".into(), image: false, at: None, files: Vec::new(), target_tab: Some(tab_b) });
+
+    // Switch to Tab B so Tab A connects/readies in the background.
+    crate::documents::switch(&mut app, 1);
+    script_a.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+
+    let slot_a = app.docs.slot(0).unwrap();
+    assert!(script_a.prompts().is_empty(), "queued prompt for other tab must not auto-send on Ready: {:?}", script_a.prompts());
+    assert!(slot_a.agent_chat.queued.is_none());
+    assert!(slot_a.agent_chat.stopped);
+    assert_eq!(slot_a.agent_chat.pending.len(), 1);
+    assert_eq!(slot_a.agent_chat.pending[0].target_tab, Some(tab_b));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_after_turn_pauses_for_other_tab_sends_untargeted_and_never_mixes_targets() {
+    let (mut app, script_a, ctx) = app_with_script();
+    app.preferences.agent_shared_session = false;
+    app.session.doc_mut().name = "TabA".into();
+    send(&mut app, &ctx, "initial on A".into());
+    let prompts_after_initial = script_a.prompts().len();
+
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let tab_b = app.docs.active_tab();
+
+    // 1. Queued request targeting Tab B pauses on background turn end with target intact.
+    {
+        let slot_a = app.docs.slot_mut(0).unwrap();
+        slot_a.agent_chat.pending.push(Pending {
+            text: "for B".into(),
+            image: false,
+            view_png: None,
+            target_tab: Some(tab_b),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+    }
+    ended(&script_a, "");
+    poll(&mut app, &ctx);
+    let slot_a = app.docs.slot(0).unwrap();
+    assert_eq!(script_a.prompts().len(), prompts_after_initial, "must not send request for another tab: {:?}", script_a.prompts());
+    assert!(slot_a.agent_chat.stopped);
+    assert_eq!(slot_a.agent_chat.pending.len(), 1);
+    assert_eq!(slot_a.agent_chat.pending[0].target_tab, Some(tab_b));
+
+    // 2. Untagged request auto-sends on turn end, while a following request targeting Tab B stays queued separately.
+    {
+        let slot_a = app.docs.slot_mut(0).unwrap();
+        slot_a.agent_chat.pending.clear();
+        slot_a.agent_chat.stopped = false;
+        slot_a.agent_chat.pending.push(Pending {
+            text: "untargeted msg".into(),
+            image: false,
+            view_png: None,
+            target_tab: None,
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        slot_a.agent_chat.pending.push(Pending {
+            text: "for B after".into(),
+            image: false,
+            view_png: None,
+            target_tab: Some(tab_b),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        slot_a.agent_chat.state = Some(State::Busy);
+    }
+    ended(&script_a, "");
+    poll(&mut app, &ctx);
+
+    let prompt_calls: Vec<String> = script_a.calls().into_iter().filter(|c| c.starts_with("prompt:")).collect();
+    assert_eq!(prompt_calls.len(), prompts_after_initial + 1, "expected only the untargeted batch to send: {prompt_calls:?}");
+    let last_prompt = prompt_calls.last().expect("a prompt");
+    assert!(last_prompt.contains("untargeted msg") && !last_prompt.contains("for B after"), "{last_prompt}");
+
+    let slot_a = app.docs.slot(0).unwrap();
+    assert_eq!(slot_a.agent_chat.pending.len(), 1);
+    assert_eq!(slot_a.agent_chat.pending[0].text, "for B after");
+    assert_eq!(slot_a.agent_chat.pending[0].target_tab, Some(tab_b));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_redirected_turn_end_still_sends_prompt_queued_for_own_slot_tab() {
+    let (mut app, script_a, ctx) = app_with_script();
+    app.preferences.agent_shared_session = false;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.session.doc_mut().name = "TabA".into();
+    let tab_a = app.docs.active_tab();
+
+    send(&mut app, &ctx, "start on A".into());
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let tab_t = app.docs.slot(1).unwrap().tab;
+    rebind_turn_to_background_tab(&mut app, tab_t);
+    let undo_t_before = app.docs.slot_for_tab(tab_t).unwrap().session.undo.len();
+
+    // User queues a prompt while still on A (targeting A), then switches away to B.
+    send(&mut app, &ctx, "follow up for A".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    assert_ne!(app.docs.current_tab(), tab_a);
+
+    let prompts_before = script_a.calls().into_iter().filter(|c| c.starts_with("prompt:")).count();
+    ended(&script_a, "");
+    poll(&mut app, &ctx);
+
+    let prompts_after: Vec<String> = script_a.calls().into_iter().filter(|c| c.starts_with("prompt:")).collect();
+    assert_eq!(prompts_after.len(), prompts_before + 1, "slot A's queued prompt for A must auto-send: {prompts_after:?}");
+    let slot_a = app.docs.slot(0).unwrap();
+    assert!(slot_a.agent_chat.has_active_turn());
+    assert_eq!(slot_a.agent_chat.target_tab(), Some(tab_a), "new turn on slot A must target slot tab A, not T");
+    assert_eq!(app.docs.slot_for_tab(tab_t).unwrap().session.undo.len(), undo_t_before, "tab T undo history stays intact");
+}
