@@ -11245,7 +11245,9 @@ fn a_negative_value_for_a_suppressed_dimension_moves_nothing() {
             (changed, sketch(&s).points.iter().map(|p| (p.pos.x, p.pos.y)).collect::<Vec<_>>())
         };
         let ((changed, points), (deleted_changed, deleted_points)) = (after(true), after(false));
+        assert_eq!(deleted_changed, Ok(()), "{kind}");
         assert_eq!(changed, deleted_changed, "{kind}");
+        assert_eq!(points.len(), deleted_points.len(), "{kind}");
         assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{kind}: {points:?} {deleted_points:?}");
     }
 }
@@ -11275,7 +11277,7 @@ fn a_break_at_a_point_a_suppressed_midpoint_names_is_as_with_it_deleted() {
         (out["sketch"]["dof"].clone(), sk.driving_constraints().count(), points)
     };
     let ((dof, ties, points), (deleted_dof, deleted_ties, deleted_points)) = (after(true), after(false));
-    assert_eq!((dof, ties), (deleted_dof, deleted_ties));
+    assert_eq!((dof, ties, points.len()), (deleted_dof, deleted_ties, deleted_points.len()));
     assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
 }
 
@@ -11294,7 +11296,10 @@ fn a_suppressed_arc_length_lets_a_chamfer_shorten_the_arc_as_with_it_deleted() {
         } else {
             run(&mut s, "sketch.delete", json!({"entities": [id]}));
         }
-        s.execute("sketch.chamfer.equal_distance", &json!({"a": "side", "b": a, "distance": 2})).map(|_| ()).map_err(|e| e.to_string())
+        run(&mut s, "sketch.chamfer.equal_distance", json!({"a": "side", "b": a, "distance": 2}));
+        sketch(&s).points.iter().map(|p| (p.pos.x, p.pos.y)).collect::<Vec<_>>()
     };
-    assert_eq!(after(true), after(false));
+    let (points, deleted_points) = (after(true), after(false));
+    assert_eq!(points.len(), deleted_points.len());
+    assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
 }

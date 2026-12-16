@@ -407,7 +407,8 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
         }
     }
     for (index, plane) in annotations.planes.iter().enumerate() {
-        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+        // A suppressed dimension, which a paste can bring onto a plane, is as if deleted (#26053).
+        for c in plane.sketch.driving_constraints().filter(|c| c.kind.is_dimension()) {
             match dimension(bodies, plane, c) {
                 Ok(mut d) => {
                     d.datum = on_sizes.iter().find(|(p, id, _)| *p == index && *id == c.id).map(|(_, _, letters)| letters.clone());

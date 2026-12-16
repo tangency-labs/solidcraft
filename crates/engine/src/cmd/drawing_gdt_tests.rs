@@ -1255,3 +1255,29 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
         assert_eq!(places(&s), want, "{rotation}");
     }
 }
+
+/// A suppressed dimension is as if deleted (#26053), also one pasted onto an annotation plane.
+#[test]
+fn step_export_with_pmi_leaves_out_a_suppressed_pasted_dimension() {
+    let export = |suppress: bool| {
+        let mut s = model_fixture();
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length"}));
+        let id = d["created"]["dimensions"][0].clone();
+        if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [id]}));
+        }
+        run(&mut s, "sketch.copy", json!({"entities": ["l1"]}));
+        run(&mut s, "sketch.paste", json!({"sketch": plane}));
+        run(&mut s, "sketch.finish", json!({}));
+        let path = std::env::temp_dir().join(format!("sc-pmi-suppressed-{}-{suppress}.step", std::process::id()));
+        let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        let _ = std::fs::remove_file(&path);
+        reply["pmi"].clone()
+    };
+    assert_eq!(export(true), export(false));
+}
