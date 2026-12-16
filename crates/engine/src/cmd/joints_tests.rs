@@ -3023,6 +3023,53 @@ fn joint_origin_visibility_distinguishes_names_and_checks_the_whole_request() {
     }
 }
 
+/// A part with a joint origin on it, the origin selected, and what `selection.get` says of it.
+fn selected_seat(s: &mut Session) -> u64 {
+    run(s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(s, "solid.box", json!({"length":10, "width":10, "height":10}));
+    run(s, "component.activate", json!({"component":"root"}));
+    let part = occ(s, "Part");
+    run(s, "joint.origin", json!({"name":"Seat", "occurrence":part, "point":[1,2,3]}));
+    run(s, "select.set", json!({"items":[{"type":"joint_origin", "name":"Seat"}]}));
+    part
+}
+
+fn seat(s: &mut Session) -> Value {
+    run(s, "selection.get", json!({}))["items"][0].clone()
+}
+
+/// #32824: `selection.get` says a joint origin is shown only while its triad is drawn: its own
+/// eye, its part and the Joints folders of the design and of its placement can each hide it.
+#[test]
+fn a_selected_joint_origin_is_reported_shown_only_while_its_triad_is_drawn() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["visible"], true);
+    for hide in [json!({"joints":[{"origin":"Seat"}]}), json!({"paths":[[part]]}), json!({"tree_folders":["c0/joints"]})] {
+        let mut p = hide.clone();
+        p["visible"] = json!(false);
+        run(&mut s, "browser.visibility", p.clone());
+        assert_eq!(seat(&mut s)["visible"], false, "{hide}");
+        p["visible"] = json!(true);
+        run(&mut s, "browser.visibility", p);
+        assert_eq!(seat(&mut s)["visible"], true, "{hide}");
+    }
+    s.visibility.hidden_folders.push(format!("{}/joints", Session::folder_scope(&[part])));
+    assert_eq!(seat(&mut s)["visible"], false);
+}
+
+/// #32824: `selection.get` puts a joint origin where its triad is drawn, which is with its part
+/// while that has a move not captured yet.
+#[test]
+fn a_selected_joint_origin_is_reported_where_its_moved_part_shows_it() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["position"], json!([1.0, 2.0, 3.0]));
+    run(&mut s, "occurrence.move", json!({"occurrence":part, "translate":[10,0,0], "capture":false}));
+    assert_eq!(s.doc.occurrences[0].transform, solidcraft_doc::IDENTITY);
+    assert_eq!(seat(&mut s)["position"], json!([11.0, 2.0, 3.0]));
+}
+
 /// #1160: hiding a joint hides only its glyph. It is saved with the design and is an undo step
 /// of its own (#2219, like other visibility), the hinge still drives its leaf while hidden, and
 /// the folder hides and shows every joint at once.

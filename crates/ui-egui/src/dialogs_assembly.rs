@@ -5576,18 +5576,7 @@ mod pick_tests;
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
-    let Some(o) = s.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
-    if !s.joint_origin_visible(name) || s.folder_hidden("c0/joints") {
-        return false;
-    }
-    if o.origin.occurrence == 0 {
-        return true;
-    }
-    let Some(occ) = s.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-    // The origin's own placement, not its component's first one (copies hide separately).
-    let mut path = s.doc.first_path(occ.parent);
-    path.push(occ.id);
-    s.occurrence_visible(&path) && !s.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    s.joint_origin_drawn(name)
 }
 
 /// Named joint origins in the viewport: a small triad where each sits.

@@ -173,7 +173,7 @@ impl<'a> Context<'a> {
                 }
             }
             Sel::JointOrigin { name } => {
-                v.insert("visible".into(), json!(self.s.joint_origin_visible(name)));
+                v.insert("visible".into(), json!(self.s.joint_origin_drawn(name)));
                 if let Some(position) = anchor_of(self.s, sel) {
                     v.insert("position".into(), json!(position));
                 }
@@ -299,7 +299,8 @@ fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
         }
         Sel::JointOrigin { name } => {
             let origin = s.doc.assembly.origins.iter().find(|origin| &origin.name == name)?;
-            let frame = s.doc.origin_world(&s.model.state(), &origin.origin).ok()?;
+            // Where its triad is shown: with its part, when that has a move not captured yet.
+            let frame = s.placed_document().origin_world(&s.model.state(), &origin.origin).ok()?;
             Some(solidcraft_doc::apply_point(&frame, Vec3::ZERO))
         }
         // A construction or origin point: where it sits.

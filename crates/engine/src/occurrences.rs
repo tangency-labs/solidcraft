@@ -1243,6 +1243,24 @@ impl Session {
         self.joint_visible(id) && !self.folder_hidden("c0/joints")
     }
 
+    /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
+    /// parents), and the Joints folder shown in the design and on that placement? Hidden hardware
+    /// keeps no triad.
+    pub fn joint_origin_drawn(&self, name: &str) -> bool {
+        let Some(o) = self.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
+        if !self.joint_origin_visible(name) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if o.origin.occurrence == 0 {
+            return true;
+        }
+        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
+        // The origin's own placement, not its component's first one (copies hide separately).
+        let mut path = self.doc.first_path(occ.parent);
+        path.push(occ.id);
+        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    }
+
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty
     /// path), `o:<ids joined by />` for a placement.
     pub fn folder_scope(path: &[u64]) -> String {
