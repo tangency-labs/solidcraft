@@ -13,6 +13,9 @@
 //! | `radius_reaching_side_edge_end`, `max_ball_over_side_edge` (private) | `SmBlendCorner::RadiusReachingSideEdgeEnd`; interior peak when the side edge's far end lies back on G (#21938; not the fork's) |
 //! | `refuse_end_past_side_edge` (private) | `SmBlendCorner::RefuseEndPastSideEdge` |
 //! | `cap_end_whose_rail_misses_side_edge`, `MissedEnd`, `SweptEdgeContext`, `rail_edge_at` (private) | none (a rail that never reaches its side edge, which turns back short of it, ends the round run on past the vertex square to its centre line where the side edge is nearest the rail, with the smooth End's cap; at the vertex where the edge does not dip) |
+//! | `blend_face_closes_at` (private) | none (a face of the blended edge closes to a point at the vertex, as a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle: no End at a smooth vertex; the rail on that face crosses onto the face beyond, which meets the blend's other face there too, where the End is) |
+//! | `side_edgeuse_at_vertex` (private) | none (the side edge at the vertex of an End whose rail's end was last looked for past the side edge's far end) |
+//! | `end_rail_on_rolled_edge_end` (private) | none (#24374: a rail rolled onto a sharp edge ends where that edge ends on the end face; asked before `RefuseEndOverflowingSideEdge` too) |
 //! | `blend_runs_out_past_vertex` (private) | none (a round run on past a smooth vertex keeps going past its side edge's end) |
 //! | [`describe_end_past_side_edge`]   | `SmBlendCorner::DescribeEndPastSideEdge`  |
 //! | `refuse_end_overflowing_side_edge` (private), [`describe_end_overflowing_side_edge`] | `SmBlendCorner::RefuseEndOverflowingSideEdge` (54a4ee7, 63c7962) |
@@ -55,7 +58,7 @@ use crate::blend::fillet_corner::topology::{
     check_tangential_edgeuse_at_vertex, find_side_edgeuse, same_convexity_edges,
 };
 use crate::blend::fillet_geom::p1::{
-    FilStatus, FilletBrep, FilletEdgeType, FilletSolverId, FilletVertexType,
+    FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
@@ -68,6 +71,7 @@ use crate::error::blend::{
 use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -142,6 +146,9 @@ pub struct EndRefusal {
     pub fit: f64,
     /// The blended edge the fit names.
     pub edge: Option<EdgeId>,
+    /// The typed reason, where the refusal has one the executive notes with it (not the
+    /// fork's): an application reads it to answer the refusal.
+    pub reason: Option<crate::blend::fillet_executive::NoRoomReason>,
 }
 
 /// The face of `eu`; [`edge_use_without_face`] without one.
@@ -298,7 +305,352 @@ pub fn end_at_smooth_vertex(
         true,
         true,
     )?;
-    Ok(!found.is_empty())
+    Ok(
+        !found.is_empty()
+            && !blend_face_closes_at(k, target, vertex, fil_eu, all_eus, tan_tol_deg)?,
+    )
+}
+
+/// Not the fork's: whether a face C of the blended edge (of `fil_eu`) closes to a point at
+/// `vertex` before an end face E: another of C's edges, sharp and of the blend's
+/// convexity, leaves `vertex` along the blended edge, within `tan_tol_deg`, and its face
+/// beyond, E, meets the blend's other face along an edge at `vertex` too (a chamfer
+/// narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone).
+/// No rail on C reaches the plane through `vertex` square to the edge, whatever the radius:
+/// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
+/// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
+/// and convexity tests.
+fn blend_face_closes_at(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+) -> Result<bool> {
+    let fil_edge = edge_of(target, fil_eu)?;
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let Some(along) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(false);
+    };
+    let cos_tol = det::cos(tan_tol_deg * (PI / 180.0));
+    for &eu in all_eus {
+        let other = edge_of(target, eu)?;
+        if other == fil_edge
+            || edge::start_vertex(target, other)? == edge::end_vertex(target, other)?
+        {
+            continue;
+        }
+        // C, the face that closes, and E, the face beyond the edge
+        let [f0, f1] = [face_of(target, eu)?, radial_face(target, eu)?];
+        let (closing, beyond) = match (fil_faces.contains(&f0), fil_faces.contains(&f1)) {
+            (true, false) => (f0, f1),
+            (false, true) => (f1, f0),
+            _ => continue,
+        };
+        let Some(leave) = leaving_vertex(k, target, other, vertex)? else {
+            continue;
+        };
+        if leave.dot(along) <= cos_tol
+            || check_tangential_edgeuse_at_vertex(k, target, eu, vertex, tan_tol_deg)?
+            || !same_convexity_edges_round_vertex(k, target, fil_eu, other)?
+        {
+            continue;
+        }
+        // E is the End's end face: it meets the blend's other face at the vertex too
+        let open = if fil_faces[0] == closing {
+            fil_faces[1]
+        } else {
+            fil_faces[0]
+        };
+        for &side in all_eus {
+            let side_faces = [face_of(target, side)?, radial_face(target, side)?];
+            if side_faces.contains(&open) && side_faces.contains(&beyond) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnifeOverhang {
+    /// The corner is a knife overhang with no transverse end face and its adjacent folded-back
+    /// face clears the blend: close it with a planar cap at `vertex` ([`super::BlendEnd::Capped`]).
+    Capped,
+    /// Measured geometry shows this is not a knife-overhang End (for example, an open sheet
+    /// with no material region, a transverse end face such as a square or bevelled edge, or a
+    /// folded-back face on the blend's own side).
+    NotApplicable,
+    /// A candidate matched the topological checks, but a surface binormal or directional
+    /// curvature evaluation failed so clearance could not be proved; kept distinct from
+    /// [`Self::NotApplicable`] so callers decide explicitly whether to fall back.
+    Unmeasurable,
+}
+
+/// Whether a 1-blend End at `vertex` has no transverse end face because the blended edge
+/// `fil_eu` continues tangentially along one of its faces into an edge of the opposite
+/// convexity while its other side edge at `vertex` is a knife edge whose adjacent face folds
+/// back away from the blend (for example, a tab overhanging a rounded edge, #29842).
+///
+/// Design basis (planar end-cap termination following Vida, Martin & Varady 1994, "A survey of
+/// blending methods that use parametric surfaces", CAD 26(5), and `MakeEndAtSmoothVertex` for
+/// corners lacking a transverse end face): when `fil_eu` continues collinearly into an
+/// opposite-convexity edge on `f_cont`, the face across `cont_eu` is tangent to `fil_eu` at
+/// `vertex`, and when `knife_eu` on `f_knife` is a 0-degree knife edge (antiparallel face
+/// normals `n_knife · n_across ≈ -1`), the face `f_across` is also tangent to `f_knife` at
+/// `vertex`. Neither non-blend face rises across the blend's rail above `f_knife`, so an End on
+/// an extended end face cannot intersect that rail. Comparing second-order normal curvatures
+/// along the faces' inward binormals (`delta = κ_across - κ_knife`, both projected onto
+/// `f_knife`'s inward material normal `n_knife`) proves which side of `f_knife` `f_across`
+/// separates toward: `delta < 0` is a 0-degree air wedge (cleared by a convex blend that
+/// removes material on `+n_knife`), and `delta > 0` is a 0-degree solid wedge (cleared by a
+/// concave blend that adds material on `-n_knife`). In either cleared case, a planar cap
+/// through `vertex` ([`super::BlendEnd::Capped`]) closes the blend cleanly along `knife_eu`.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for missing edge/face topology; cancellations, fuel exhaustion and
+/// `Unported` errors propagate. Non-fatal evaluation failures during the curvature probe return
+/// `Ok(KnifeOverhang::Unmeasurable)` rather than collapsing into `NotApplicable`.
+#[allow(clippy::too_many_lines)]
+pub fn end_at_knife_overhang(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+    earlier_pass_faces: &[FaceId],
+) -> Result<KnifeOverhang> {
+    use crate::topology::edgeuse::p3 as eu3;
+
+    let total = all_eus.len();
+    if total < 3 {
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    let Some(idx) = all_eus.iter().position(|&eu| eu == fil_eu) else {
+        return Ok(KnifeOverhang::NotApplicable);
+    };
+    let prev_idx = if idx == 0 { total - 1 } else { idx - 1 };
+    let next_idx = if idx + 1 == total { 0 } else { idx + 1 };
+    let (Some(&prev_eu), Some(&next_eu)) = (all_eus.get(prev_idx), all_eus.get(next_idx)) else {
+        return Ok(KnifeOverhang::NotApplicable);
+    };
+    let sides = [prev_eu, next_eu];
+    if sides[0] == sides[1] {
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    let fil_edge = edge_of(target, fil_eu)?;
+    if edge::is_closed(target, fil_edge)? || !edge::is_manifold(target, fil_edge)? {
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    // Open sheets have no non-void material region; only solid edges can bound a material/air
+    // knife wedge.
+    let mut fil_has_material = false;
+    for eu in edge::edgeuses(target, fil_edge, None, None)? {
+        if let Some(shell) = eu1::shell(target, eu)? {
+            if let Some(region) = eu1::shell_region(target, shell)? {
+                if target.region(region)?.is_void() == 0 {
+                    fil_has_material = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !fil_has_material {
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    let tan_tol_rad = tan_tol_deg * (PI / 180.0);
+    if crate::blend::fillet_solver::p5::is_knife_edge(k, target, fil_edge, tan_tol_rad)? {
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    let Some(leave_fil) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(KnifeOverhang::NotApplicable);
+    };
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let cos_tol = det::cos(tan_tol_rad);
+    let mut unmeasurable = false;
+
+    for (cont_eu, knife_eu) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+        let cont_edge = edge_of(target, cont_eu)?;
+        let knife_edge = edge_of(target, knife_eu)?;
+        if cont_edge == fil_edge
+            || knife_edge == fil_edge
+            || cont_edge == knife_edge
+            || edge::is_closed(target, cont_edge)?
+            || edge::is_closed(target, knife_edge)?
+            || !edge::is_manifold(target, cont_edge)?
+            || !edge::is_manifold(target, knife_edge)?
+        {
+            continue;
+        }
+        let cont_faces = [face_of(target, cont_eu)?, radial_face(target, cont_eu)?];
+        let knife_faces = [face_of(target, knife_eu)?, radial_face(target, knife_eu)?];
+        if cont_faces.iter().any(|f| earlier_pass_faces.contains(f))
+            || knife_faces.iter().any(|f| earlier_pass_faces.contains(f))
+        {
+            continue;
+        }
+        // `cont_eu` and `knife_eu` must lie on the two distinct faces of `fil_eu`.
+        let Some(&f_cont) = fil_faces.iter().find(|f| cont_faces.contains(f)) else {
+            continue;
+        };
+        let Some(&f_knife) = fil_faces
+            .iter()
+            .find(|&&f| f != f_cont && knife_faces.contains(&f))
+        else {
+            continue;
+        };
+        // Continuing edge: sharp, collinearly opposite to `fil_eu`, opposite convexity.
+        if check_tangential_edgeuse_at_vertex(k, target, cont_eu, vertex, tan_tol_deg)? {
+            continue;
+        }
+        let Some(leave_cont) = leaving_vertex(k, target, cont_edge, vertex)? else {
+            continue;
+        };
+        if leave_fil.dot(leave_cont) >= -cos_tol {
+            continue;
+        }
+        if same_convexity_edges_round_vertex(k, target, fil_eu, cont_edge)? {
+            continue;
+        }
+        // Knife edge: leaves across `fil_eu` (not a collinear cusp), and its two faces have
+        // antiparallel normals at `vertex`.
+        let Some(leave_knife) = leaving_vertex(k, target, knife_edge, vertex)? else {
+            continue;
+        };
+        if leave_fil.dot(leave_knife).abs() >= cos_tol {
+            continue;
+        }
+        // Find the material-side edge use of `knife_edge` on `f_knife` so its face normal
+        // points into the solid.
+        let mut mat_knife_eu = None;
+        for eu in edge::edgeuses(target, knife_edge, None, None)? {
+            if eu1::face(target, eu)? != Some(f_knife) {
+                continue;
+            }
+            let Some(shell) = eu1::shell(target, eu)? else {
+                continue;
+            };
+            let Some(region) = eu1::shell_region(target, shell)? else {
+                continue;
+            };
+            if target.region(region)?.is_void() == 0 {
+                mat_knife_eu = Some(eu);
+                break;
+            }
+        }
+        let Some(eu_knife) = mat_knife_eu else {
+            continue;
+        };
+        let eu_across = radial_of(target, eu_knife)?;
+        let ivl = edge::interval(target, knife_edge)?;
+        let t = if edge::start_vertex(target, knife_edge)? == Some(vertex) {
+            ivl.min()
+        } else if edge::end_vertex(target, knife_edge)? == Some(vertex) {
+            ivl.max()
+        } else {
+            continue;
+        };
+        let opts = eu3::BinormalOptions {
+            want_uv_vector: true,
+        };
+        let ev_knife = match eu3::evaluate_binormal_uv(k, target, eu_knife, t, false, &opts) {
+            Ok(ev) => ev,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
+        };
+        let ev_across = match eu3::evaluate_binormal_uv(k, target, eu_across, t, false, &opts) {
+            Ok(ev) => ev,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
+        };
+        let n_knife = ev_knife.eval.face_normal;
+        let n_across = ev_across.eval.face_normal;
+        if !(n_knife.dot(n_across) < 0.0 && n_knife.is_parallel_to(n_across, tan_tol_deg)) {
+            continue;
+        }
+        // Check which side of `f_knife` the adjacent face curves toward: for a convex blend
+        // (removing solid on the `+n_knife` side), `f_across` must fold away into air
+        // (`delta < 0` in `n_knife`); for a concave blend (adding material on the `-n_knife`
+        // side), `f_across` must fold into solid (`delta > 0`).
+        let (Some(uv_dir_k), Some(uv_dir_a)) = (ev_knife.uv_vector, ev_across.uv_vector) else {
+            unmeasurable = true;
+            continue;
+        };
+        let f_across = face_of(target, eu_across)?;
+        let (Some(s_knife), Some(s_across)) = (
+            target.face(f_knife)?.surface.as_ref(),
+            target.face(f_across)?.surface.as_ref(),
+        ) else {
+            unmeasurable = true;
+            continue;
+        };
+        let dk =
+            match s_knife.evaluate_directional_derivs(k, ev_knife.eval.uv, uv_dir_k, 2, true, true)
+            {
+                Ok(d) => d,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {
+                    unmeasurable = true;
+                    continue;
+                }
+            };
+        let da = match s_across.evaluate_directional_derivs(
+            k,
+            ev_across.eval.uv,
+            uv_dir_a,
+            2,
+            true,
+            true,
+        ) {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
+        };
+        let (Some(dk1), Some(dk2), Some(da1), Some(da2)) =
+            (dk.get(1), dk.get(2), da.get(1), da.get(2))
+        else {
+            unmeasurable = true;
+            continue;
+        };
+        let (sk, sa) = (dk1.dot(*dk1), da1.dot(*da1));
+        if sk < EFF_ZERO || sa < EFF_ZERO {
+            unmeasurable = true;
+            continue;
+        }
+        let fillet_concave = is_concave_edge(k, target, fil_edge)?;
+        let kappa_knife = n_knife.dot(*dk2) / sk;
+        let kappa_across = n_knife.dot(*da2) / sa;
+        let delta = kappa_across - kappa_knife;
+        let tol_kappa = EFF_ZERO * (1.0 + kappa_knife.abs() + kappa_across.abs());
+        let clears_blend = if fillet_concave {
+            delta > tol_kappa
+        } else {
+            delta < -tol_kappa
+        };
+        if clears_blend {
+            return Ok(KnifeOverhang::Capped);
+        }
+    }
+    Ok(if unmeasurable {
+        KnifeOverhang::Unmeasurable
+    } else {
+        KnifeOverhang::NotApplicable
+    })
 }
 
 /// The edges of `all_eus` (edge uses of the edges round `vertex`) that the edge of `fil_eu`
@@ -1276,6 +1628,7 @@ fn run_on_into_the_part(
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
 }
 
@@ -1697,6 +2050,163 @@ pub fn side_edgeuse_across_rolled_edge(
     Ok(None)
 }
 
+/// Not the fork's (#23834): the side edge of `eu` continued across its end `at` where the end
+/// face runs on tangentially past it ([`end_face_runs_on_past_side_edge`]'s vertex): `eu`'s
+/// edge E lies between the rail's face F (`eu`'s face) and the end face G, the edge N at `at`
+/// between F and a face H, and the third edge between G and H, whose faces meet tangentially at
+/// `at`. G and H are one smooth surface there, so a rail that runs past E's end along F ends on
+/// N, as a rail continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]) or
+/// across a rolled-over edge ([`side_edgeuse_across_rolled_edge`]): a rib's top round whose
+/// rail passes the ends of the fillets at the rib's foot ends on those fillets' rims on the
+/// top. `rail_face` is F, one of E's faces. Returns N's edge use on F. `None` otherwise, and for
+/// a closed edge or an `at` that is not E's end.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+pub fn side_edgeuse_across_end_face_run_on(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    rail_face: FaceId,
+    ang_tol_deg: f64,
+) -> Result<Option<EdgeuseId>> {
+    let Some(radial) = eu1::radial(target, eu)? else {
+        return Ok(None);
+    };
+    let Some(e) = eu1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    if edge::is_closed(target, e)?
+        || (edge::start_vertex(target, e)? != Some(at) && edge::end_vertex(target, e)? != Some(at))
+    {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (eu1::face(target, eu)?, eu1::face(target, radial)?) else {
+        return Ok(None);
+    };
+    // F the rail's face, G the end face: E's two faces
+    let (f, g) = if a == rail_face {
+        (a, b)
+    } else if b == rail_face {
+        (b, a)
+    } else {
+        return Ok(None);
+    };
+    if f == g {
+        return Ok(None);
+    }
+    let edges = vertex::edges(target, at, None)?;
+    if edges.len() != 3 {
+        return Ok(None);
+    }
+    // N between F and H, the third edge between G and the same H
+    let (mut on_f, mut on_g) = (None, None);
+    for &x in &edges {
+        if x == e {
+            continue;
+        }
+        let faces = edge::faces(target, x, None)?;
+        let [a, b] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let other = |of: FaceId| {
+            if *a == of {
+                Some(*b)
+            } else if *b == of {
+                Some(*a)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = other(f).filter(|&h| h != g) {
+            on_f = Some((x, h));
+        } else if let Some(h) = other(g).filter(|&h| h != f) {
+            on_g = Some((x, h));
+        }
+    }
+    let (Some((n, h)), Some((t, h_g))) = (on_f, on_g) else {
+        return Ok(None);
+    };
+    if h != h_g || h == f || h == g || edge::is_closed(target, n)? {
+        return Ok(None);
+    }
+    // F meets H at a sharp edge N: where N is tangent too, the rail's face runs on into H
+    // and the rail rolls over N ([`side_edgeuse_across_rolled_edge`]), which is not this end
+    let n_eu = eu1::primary_edgeuse(target, n)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    if check_tangential_edgeuse_at_vertex(k, target, n_eu, at, ang_tol_deg)? {
+        return Ok(None);
+    }
+    // G runs on into H tangentially: within the kernel's angle tolerance, not the corner's
+    // tangency tolerance (#5181: a 220 mm chamfer's end face meets an 8° taper, inside the
+    // corner's 10°, and its rail runs on past the side edge onto the taper's line as before)
+    let t_eu = eu1::primary_edgeuse(target, t)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    let run_on_tol_deg = ang_tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
+    if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, run_on_tol_deg)? {
+        return Ok(None);
+    }
+    for x in edge::edgeuses(target, n, None, None)? {
+        if eu1::face(target, x)? != Some(f) {
+            continue;
+        }
+        if let Some(r) = eu1::radial(target, x)? {
+            if eu1::face(target, r)? == Some(h) {
+                return Ok(Some(x));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Not the fork's: the side edge at the corner's vertex of an End whose rail's end was last
+/// looked for on `looked_on` (on the rail's face F). The rail's end is looked for on the side
+/// edge continued past its far end (across a seam's vertex, a rolled edge or the end face's
+/// tangent run-on), and a rail that misses the side edge without running past that end is
+/// recorded on the last edge looked on. The edge use on F of F's one other edge at the vertex
+/// then; `looked_on` where its edge meets the vertex, or where F has no single other edge
+/// there.
+///
+/// # Errors
+/// Those of the topology walks.
+fn side_edgeuse_at_vertex(
+    target: &Brep,
+    corner: &FilletCorner,
+    looked_on: EdgeuseId,
+) -> Result<EdgeuseId> {
+    let Some(vertex) = corner.vertex else {
+        return Ok(looked_on);
+    };
+    let edge = edge_of(target, looked_on)?;
+    if edge::start_vertex(target, edge)? == Some(vertex)
+        || edge::end_vertex(target, edge)? == Some(vertex)
+    {
+        return Ok(looked_on);
+    }
+    let Some(rail_face) = eu1::face(target, looked_on)? else {
+        return Ok(looked_on);
+    };
+    let blended = match corner.solver_eus.as_deref().and_then(<[_]>::first) {
+        Some(&fil_eu) => Some(edge_of(target, fil_eu)?),
+        None => None,
+    };
+    let mut found = None;
+    for e in vertex::edges(target, vertex, None)? {
+        if Some(e) == blended {
+            continue;
+        }
+        let Some(on_f) = edge::edgeuse_of_face(target, e, Some(rail_face))? else {
+            continue;
+        };
+        if found.is_some() {
+            return Ok(looked_on);
+        }
+        found = Some(on_f);
+    }
+    Ok(found.unwrap_or(looked_on))
+}
+
 /// The fork's `SmBlendCorner::SideEdgeChainTo` (63c7962): the side edge at the corner's
 /// vertex continued across seams' vertices ([`side_edgeuse_across_seam_vertex`]) up to
 /// `last`, the side edge use the rail's end was last looked for on: its edge uses in order
@@ -1829,6 +2339,7 @@ fn refuse_end_overflowing_side_edge(
         comment: describe_end_overflowing_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
     })
 }
 
@@ -2277,6 +2788,65 @@ pub fn largest_ball_ending_on_end_face(
     Ok(fit)
 }
 
+/// Not the fork's (SolidCraft #27668): whether `rib` is the end rib of a convex blend's End
+/// of mixed convexity one of whose rails was found past its side edge (on the edge's line
+/// continued, off the edge by more than the corner's tolerance) at a point inside the
+/// body's material: the rail's face stopped short of the end face there (a second wall
+/// hangs from it), and the rail ran on into that wall. A rail past its side edge outside
+/// the body (past the face's far edge) is not this.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without blended edge use, edge or curve; those of the concavity
+/// test, the drop and the classification.
+fn mixed_end_rail_in_material(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    rib: EdgeId,
+) -> Result<bool> {
+    if pseudo.fillet_edge(rib)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace {
+        return Ok(false);
+    }
+    let fil_eu = corner
+        .solver_eus
+        .as_ref()
+        .and_then(|eus| eus.first().copied())
+        .ok_or_else(|| filleted_eus_not_given(corner))?;
+    let fil_edge = edge_of(target, fil_eu)?;
+    if is_concave_edge(k, target, fil_edge)? {
+        return Ok(false);
+    }
+    let (start_fv, end_fv) = edge_ends(pseudo, rib)?;
+    for fv in [start_fv, end_fv] {
+        let record = pseudo.fillet_vertex(fv)?;
+        if !record.is_processed() || record.point_class() != PointClassType::Edgeuse {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            continue;
+        };
+        let point = pseudo.vertex_point(fv)?;
+        let side_edge = edge_of(target, side_eu)?;
+        let on_side = curve_of(target, side_edge)?.drop_point(
+            k,
+            &edge::interval(target, side_edge)?,
+            point,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if on_side.success && on_side.distance <= corner.approx_tol_3d {
+            continue;
+        }
+        if crate::blend::fillet_overflow::in_material(k, target, point)?.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The fork's `SmBlendCorner::RefuseEndPastSideEdge` (41a39ec): an End whose rail runs
 /// past its side edge's far end P, refused naming the radius at which the rail reaches P.
 /// `None` where the rail does not run past P.
@@ -2302,6 +2872,7 @@ fn end_refusal_past_side_edge(
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
 }
 
@@ -2814,6 +3385,7 @@ fn calc_end_cap_edges(
                 comment: ROLLS_INTO_SMOOTH_END.to_string(),
                 fit: 0.0,
                 edge: eu1::edge(target, blended)?,
+                reason: None,
             }));
         }
         // Not the fork's (#2406): the rail's end on the side face's own edge at the
@@ -3205,7 +3777,27 @@ fn runs_on_across_seam(
         comment: RUNS_ON_ACROSS_SEAM.to_string(),
         fit: 0.0,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
+}
+
+/// Whether the rail end `record` lies on an edge use of one of `concave_rims` (not the fork's,
+/// #24779; [`calc_end_edge_geom`]).
+///
+/// # Errors
+/// Those of the edge use's edge.
+fn on_concave_rim(
+    target: &Brep,
+    record: &crate::blend::fillet_geom::p1::FilletVertex,
+    concave_rims: &[EdgeId],
+) -> Result<bool> {
+    if concave_rims.is_empty() || record.point_class() != PointClassType::Edgeuse {
+        return Ok(false);
+    }
+    let Some(EntityRef::Edgeuse(on)) = record.point_class_object() else {
+        return Ok(false);
+    };
+    Ok(concave_rims.contains(&edge_of(target, on)?))
 }
 
 /// The fork's `SmBlendCorner::CalcEndEdgeGeom` (41a39ec) before its closing
@@ -3216,7 +3808,10 @@ fn runs_on_across_seam(
 /// side edge's line past the edge's end, or, in a cliff overflow (`cliff_overflow`), off
 /// the fillet — is, in a cliff overflow, left open (`note_open_end`, the end rib deleted),
 /// else refused naming the radius at which the rail reaches the side edge's far end
-/// ([`EndRefusal`]).
+/// ([`EndRefusal`]). Not the fork's (#24779): a concave round's End of mixed convexity whose
+/// side edge is one of `concave_rims`, the rims of a cliff overflow's concave overflow trim
+/// (whose walls continued trim the blend over them), is left open the same way, whether its
+/// rail passes over that edge or touches it, not refused.
 ///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for missing vertices, edge uses, faces, surfaces or curves;
@@ -3231,6 +3826,7 @@ pub fn calc_end_edge_geom(
     corner: &mut FilletCorner,
     solvers: &dyn SweptSolvers,
     cliff_overflow: bool,
+    concave_rims: &[EdgeId],
     note_open_end: &mut dyn FnMut(EdgeuseId, VertexId, FaceId, bool) -> Result<()>,
 ) -> Result<EndEdges> {
     let end = corner.blend.map(|b| b.end).unwrap_or_default();
@@ -3240,6 +3836,10 @@ pub fn calc_end_edge_geom(
         if let Some(refusal) = runs_on_across_seam(k, target, corner)? {
             return Ok(EndEdges::Refused(refusal));
         }
+    }
+    if end == super::BlendEnd::Met {
+        // (asked again, in the adjusted corners' pass) its ribs are its edges
+        return Ok(EndEdges::Built);
     }
     if end == super::BlendEnd::AtSmooth || end == super::BlendEnd::Capped {
         // the cap's edges on the side faces (they need only the vertices), then the end rib
@@ -3252,6 +3852,11 @@ pub fn calc_end_edge_geom(
     // rail that misses the side edge of the other convexity passes over it, and the round
     // would run on past the end face, adding material over it: refused, naming the largest
     // radius whose rail still ends on that edge (54a4ee7, RefuseEndOverflowingSideEdge).
+    // Not the fork's (#24779): where that side edge is a rim of the concave overflow trim
+    // (`concave_rims`: the rail runs off its face across it into the void, or touches it), the
+    // end face continued cuts the blend there and the trim at creases keeps what lies inside
+    // the body: left open below as a convex blend's mixed rib is.
+    let mut concave_passes_over = false;
     let first_is_side = match corner.edges.first() {
         Some(&e) => pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace,
         None => false,
@@ -3277,17 +3882,21 @@ pub fn calc_end_edge_geom(
                 continue;
             };
             let record = pseudo.fillet_vertex(fv)?;
+            if on_concave_rim(target, record, concave_rims)? {
+                concave_passes_over = true;
+                break;
+            }
             if record.status() != FilStatus::NoIntRailEu
                 || record.point_class() != PointClassType::Edgeuse
             {
                 continue;
             }
-            let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            let Some(EntityRef::Edgeuse(looked_on)) = record.point_class_object() else {
                 return Err(not_on_side_edge_use(fv));
             };
             // the side edge from the vertex, continued across seams' vertices up to where
             // the rail's end was last looked for (CalcRailIntEdgeuse; 63c7962)
-            let chain = side_edge_chain_to(k, target, corner, side_eu)?;
+            let chain = side_edge_chain_to(k, target, corner, looked_on)?;
             let side_eu = *chain.first().ok_or_else(|| {
                 missing_defect(
                     OP,
@@ -3295,6 +3904,17 @@ pub fn calc_end_edge_geom(
                 )
             })?;
             if same_convexity_edges(k, target, fil_eu, side_eu, vertex)? {
+                continue;
+            }
+            // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
+            // edge contact) does not pass over its side edge: it runs on R to R's end P, the
+            // side edge's far end, and misses the side edge there by its fit only
+            // (`end_rail_on_rolled_edge_end`), where it is ended. The refusal below would
+            // judge it with F's offset surface, R's pipe, and name the round's own radius less
+            // the part's tolerance (2.99999 for a 3 round, 7.99999 for an 8).
+            if end_rail_on_rolled_edge_end(
+                k, target, pseudo, corner, solvers, fil_eu, fv, looked_on,
+            )? {
                 continue;
             }
             let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
@@ -3308,10 +3928,28 @@ pub fn calc_end_edge_geom(
             .map(EndEdges::Refused);
         }
     }
+    // Not the fork's (SolidCraft #27668): a convex blend's End of mixed convexity (its rib
+    // across the end face continued and the cap's two edges), in a cliff overflow, where a
+    // rail ran off its face into the body's material before its side edge ended it: left
+    // open below as a single-rib End is, its cap with it; so is a concave one whose rail
+    // passes over its side edge (#24779, above)
+    let mixed_rib = match corner.edges.first().copied() {
+        Some(rib)
+            if cliff_overflow
+                && end == super::BlendEnd::OnEndFace
+                && corner.edges.len() == 3
+                && first_is_side
+                && (concave_passes_over
+                    || mixed_end_rail_in_material(k, target, pseudo, corner, rib)?) =>
+        {
+            Some(rib)
+        }
+        _ => None,
+    };
     let end_rib = if corner.edges.len() == 1 {
         corner.edges.first().copied()
     } else {
-        None
+        mixed_rib
     };
     // An end on more than one end face (MakeEndOnEndFace: a corner of more than three
     // edges of one convexity) has its two rail ends and no end rib: the global merge cuts
@@ -3423,6 +4061,11 @@ pub fn calc_end_edge_geom(
             )?;
             off = !on_side.success || on_side.distance > corner.approx_tol_3d;
         }
+        // (#24779) a rail end on a rim of the concave overflow trim (a touch where the rail
+        // is nowhere on its face): the wall continued trims the blend there instead
+        if !off && concave_passes_over && on_concave_rim(target, record, concave_rims)? {
+            off = true;
+        }
         if off {
             *miss = true;
             if cliff_overflow {
@@ -3437,6 +4080,32 @@ pub fn calc_end_edge_geom(
         miss_fv = Some(if misses[0] { start_fv } else { end_fv });
     }
     let both_miss = cliff_overflow && misses[0] && misses[1];
+    // Not the fork's (#23834): a rail whose end lies on the edge beyond its side edge, across
+    // the side edge's far end where the end face G runs on tangentially into a face H
+    // ([`side_edgeuse_across_end_face_run_on`]), ends where the round meets G and H, which
+    // are one smooth surface there: no single end face holds the End's rib. The end rib is
+    // deleted and the global merge cuts the round on G and H, as where the end face runs on
+    // past a side edge the rail runs past (below). Only where the rail's search took that
+    // step (`FilletVertex::end_face_run_on`): a rail end reached on such an edge another way
+    // (a half-arc rim's halves across their seam) keeps its End.
+    if !cliff_overflow && miss_fv.is_none() && end_rib.is_some() {
+        for fv in [start_fv, end_fv] {
+            let record = pseudo.fillet_vertex(fv)?;
+            let on = match record.point_class_object() {
+                Some(EntityRef::Edgeuse(on)) => Some(on),
+                _ => None,
+            };
+            if record.point_class() == PointClassType::Edgeuse
+                && on.is_some()
+                && record.end_face_run_on() == on
+            {
+                let rib = rib_of(end_rib)?;
+                pseudo.delete_wire_fillet_edge(k, rib)?;
+                corner.edges.clear();
+                return Ok(EndEdges::GlobalMerge);
+            }
+        }
+    }
     let Some(miss_fv) = miss_fv else {
         return Ok(EndEdges::Built);
     };
@@ -3446,9 +4115,10 @@ pub fn calc_end_edge_geom(
         return Ok(EndEdges::Built);
     }
     // The side edge the rail missed, and the fillet's side face it does not bound.
-    let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+    let Some(EntityRef::Edgeuse(looked_on)) = record.point_class_object() else {
         return Err(not_on_side_edge_use(miss_fv));
     };
+    let side_eu = side_edgeuse_at_vertex(target, corner, looked_on)?;
     let fil_eu = corner
         .solver_eus
         .as_ref()
@@ -3501,23 +4171,36 @@ pub fn calc_end_edge_geom(
         solvers.solver_of_edgeuse(fil_eu)?;
         let vertex = corner_vertex(corner)?;
         note_open_end(fil_eu, vertex, end_face, false)?;
-        let rib = rib_of(end_rib)?;
-        pseudo.delete_wire_fillet_edge(k, rib)?;
+        if mixed_rib.is_some() {
+            // the cap goes with its rib: the open end's cut bounds the blend instead
+            for e in corner.edges.clone() {
+                pseudo.delete_wire_fillet_edge(k, e)?;
+            }
+        } else {
+            let rib = rib_of(end_rib)?;
+            pseudo.delete_wire_fillet_edge(k, rib)?;
+        }
         corner.edges.clear();
     } else if !runs_on
         && !both_miss
         && (blend_runs_out_past_vertex(k, target, corner)?
-            || end_face_runs_on_past_side_edge(
+            || (end_face_runs_on_past_side_edge(
                 k,
                 target,
                 corner,
                 side_eu,
                 rail_face(fil_faces, side_faces),
-            )?)
+            )? && radius_reaching_side_edge_end(
+                k, target, corner, solvers, fil_eu, side_eu, other_face,
+            )?
+            .0))
     {
         // Not the fork's: the end face runs on tangentially past the side edge's far end
-        // (`end_face_runs_on_past_side_edge`): the end rib is deleted and the global merge
-        // cuts the round where it meets the end face and its continuation, as WR-303's did.
+        // (`end_face_runs_on_past_side_edge`) and the rail runs past that end
+        // (`radius_reaching_side_edge_end`; a rail that misses its side edge short of it
+        // ends at the vertex, `cap_end_whose_rail_misses_side_edge`): the end rib is
+        // deleted and the global merge cuts the round where it meets the end face and its
+        // continuation, as WR-303's did.
         // Not where the rail, run on past the end of its side edges, runs into the part
         // (#21936): nothing ends the blend there, and it is refused as the fork refuses a
         // rail past its side edge's end.
@@ -3563,6 +4246,19 @@ pub fn calc_end_edge_geom(
         // (the TangentRollover corner vertex, recomputed there)
         return Ok(EndEdges::Built);
     } else if !runs_on && !both_miss {
+        // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
+        // edge contact) ends where R ends on the end face, at the side edge's far end P
+        // (`end_rail_on_rolled_edge_end`): the End is on its end face as usual. Only an End with
+        // its one end rib, as the cap there was (not an end on more than one end face)
+        if !(misses[0] && misses[1])
+            && end_rib.is_some()
+            && !on_end_faces
+            && end_rail_on_rolled_edge_end(
+                k, target, pseudo, corner, solvers, fil_eu, miss_fv, side_eu,
+            )?
+        {
+            return Ok(EndEdges::Built);
+        }
         // The rail runs past its side edge's far end P onto the faces beyond (or misses a
         // side edge whose far end lies back on G). Refused, naming the largest radius whose
         // rail still reaches its side edge; when both rails missed their side edges, take
@@ -3662,6 +4358,136 @@ fn other_rail_end(
     }
 }
 
+/// Not the fork's (#24374): an End on its end face E whose rail on F rolled off F onto a sharp
+/// convex edge R of F (#24403's edge contact, [`FilletSolver::rolled_edges`]: the ball rolls on
+/// R itself) and was found nowhere on F's side edge (`miss_fv`, `side_eu`). The round's
+/// contact line on that side is R, so the round passes through R; where R ends at the side
+/// edge's far end P, which lies on E as the side edge does, the round meets E at P and the
+/// rail ends there. Its end is placed at P (on the side edge, at P's parameter), as an end the
+/// side edge touches is (`MissedEnd::Snapped`), and the End is on E as usual: its rib S ∩ E
+/// runs from the other rail's end to P.
+///
+/// The rail's end is looked for as the ball's contact on the side edge, which a contact held
+/// on R meets only at the side edge's end, where R's support ends; and the tests that follow
+/// judge the rail from that support, whose point is R's at every angle of its fan, so a ball
+/// dropped at P takes whichever normal of the fan the drop gives: the rail was taken as
+/// running past P (the fan's normal F's) or as grazing the side edge (the round through P, a
+/// cap of no depth), and refused both ways. A concave round's End of mixed convexity (its end
+/// rib and the cap's two edges: the round on the L wall, the strip, the lobes) asks it first,
+/// before the refusal of a rail passing over its side edge of the other convexity, which judges
+/// the ball by F's offset surface (R's pipe) and names the round's own radius less the part's
+/// tolerance; the End is then built as one whose rail reaches its side edge.
+///
+/// Placed only where the traced rail comes to P within the bound the roll-over proves a rail
+/// on the edge it rolled onto by (the solver's tolerance and twice R's zone, as its
+/// `rail_on_edge` does): a rail ending short of P is left to the tests that follow. Returns
+/// whether it was placed; not where no rail of the solver rolled onto an edge or this one did
+/// not, the rail's end was not looked for on its side edge, F is not bounded by both R and the
+/// side edge, R does not end at the side edge's end away from the corner's vertex, or the rail
+/// does not come to it.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the solver, its edge use, the rail's edge or curve or the side
+/// edge's curve; those of the topology lookups and the drops.
+#[allow(clippy::too_many_arguments)]
+fn end_rail_on_rolled_edge_end(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    miss_fv: VertexId,
+    side_eu: EdgeuseId,
+) -> Result<bool> {
+    use crate::blend::fillet_geom::p4::set_vertex_point;
+
+    let fs = solvers.solver_of_edgeuse(fil_eu)?;
+    if fs.rolled_edges.iter().all(Option::is_none)
+        || pseudo.fillet_vertex(miss_fv)?.fillet_vertex_type() != FilletVertexType::RailXEdgeuse
+    {
+        return Ok(false);
+    }
+    let rail_index = match pseudo.rail_index_of_vertex(fs.first_fillet_geom()?, Some(miss_fv)) {
+        Ok(index) => index,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let Some(rolled) = fs.rolled_edges.get(rail_index).copied().flatten() else {
+        return Ok(false);
+    };
+    // F, the face the rail rolled off: bounded by R and by the side edge
+    let rail_face = face_of(target, solver_edgeuse(fs, rail_index)?)?;
+    let side_edge = edge_of(target, side_eu)?;
+    if rolled.edge == side_edge
+        || !edge::faces(target, side_edge, None)?.contains(&rail_face)
+        || !edge::faces(target, rolled.edge, None)?.contains(&rail_face)
+    {
+        return Ok(false);
+    }
+    // P: the side edge's end away from the corner's vertex, an end of R
+    let rolled_ends = [
+        edge::start_vertex(target, rolled.edge)?,
+        edge::end_vertex(target, rolled.edge)?,
+    ];
+    // without the corner's vertex, the far end can't be told from the near one
+    if corner.vertex.is_none() {
+        return Ok(false);
+    }
+    let Some(far) = [
+        edge::start_vertex(target, side_edge)?,
+        edge::end_vertex(target, side_edge)?,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&v| Some(v) != corner.vertex && rolled_ends.contains(&Some(v))) else {
+        return Ok(false);
+    };
+    let p = vertex::point(target, far)?;
+    // the traced rail comes to P
+    let rail = rail_edge_at(pseudo, miss_fv)?;
+    let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?;
+    let on_rail = rail_curve.drop_point(
+        k,
+        &rail_curve.natural_interval(),
+        p,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    let tolerance = target.tolerance();
+    let zone = tolerance.max(edge::tolerance(target, rolled.edge)?);
+    // rounded up: the sum and the product, gamma_2
+    let reach =
+        (fs.approx_tol_3d.max(tolerance) + 2.0 * zone) * (1.0 + crate::nurbs::math::gamma(2));
+    if !on_rail.success
+        || !reach.is_finite()
+        || on_rail.distance.is_nan()
+        || on_rail.distance > reach
+    {
+        return Ok(false);
+    }
+    // P's parameter on the side edge
+    let on_side = curve_of(target, side_edge)?.drop_point(
+        k,
+        &edge::interval(target, side_edge)?,
+        p,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if !on_side.success {
+        return Ok(false);
+    }
+    set_vertex_point(pseudo.brep_mut(), miss_fv, p)?;
+    let record = pseudo.fillet_vertex_mut(miss_fv)?;
+    record.set_original_t_param(on_side.parameter);
+    record.set_status(FilStatus::Processed);
+    Ok(true)
+}
+
 /// A defect where the topology, solver or geometry the capped End reads is missing, though
 /// the corner it works on was built with it.
 fn nul() -> SolidError {
@@ -3740,6 +4566,114 @@ impl crate::blend::fillet_geom::p5::FilletEdgeContext for SweptEdgeContext<'_> {
     }
 }
 
+/// The distance of `p` from the rail `curve` and the parameter of its foot there.
+fn rail_gap(k: &Kernel, curve: &Curve, p: Point3) -> Result<(f64, f64)> {
+    let ivl = curve.natural_interval();
+    let d = curve.drop_point(
+        k,
+        &ivl,
+        p,
+        None,
+        BIG_DOUBLE,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    Ok(if d.success {
+        (d.distance, d.parameter)
+    } else {
+        (BIG_DOUBLE, ivl.min())
+    })
+}
+
+/// Not the fork's (#32020): the pieces the side edge of `side_eu` is split into by seams
+/// ([`side_edgeuse_across_seam_vertex`]), walked both ways from `side_eu`, any one of them,
+/// which comes first.
+///
+/// # Errors
+/// Those of the topology walk.
+fn side_edge_pieces(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+    side_eu: EdgeuseId,
+) -> Result<Vec<EdgeId>> {
+    let tol_deg = rad_to_deg(corner.tangency_tol_radians);
+    let first = eu1::edge(target, side_eu)?.ok_or_else(nul)?;
+    let mut pieces = vec![first];
+    let (start, end) = edge::start_end_vertices(target, first)?;
+    for way in [start, end].into_iter().flatten() {
+        let (mut eu, mut at) = (side_eu, way);
+        for _ in 0..SIDE_EDGE_CHAIN_STEPS {
+            let Some(next) = side_edgeuse_across_seam_vertex(k, target, eu, at, tol_deg)? else {
+                break;
+            };
+            let e = eu1::edge(target, next)?.ok_or_else(nul)?;
+            if pieces.contains(&e) {
+                break;
+            }
+            pieces.push(e);
+            (eu, at) = (
+                next,
+                edge::other_vertex(target, e, Some(at))?.ok_or_else(nul)?,
+            );
+        }
+    }
+    Ok(pieces)
+}
+
+/// Where the curve `side_curve`, over `side_ivl`, comes nearest the rail: the distance and the
+/// parameter there, from the nearest of [`NEAREST_APPROACH_SAMPLES`] samples by the golden
+/// section between its neighbours. `None` where no sample has a foot on the rail.
+///
+/// # Errors
+/// Those of the evaluations.
+fn nearest_approach(
+    k: &Kernel,
+    rail_curve: &Curve,
+    side_curve: &Curve,
+    side_ivl: &Extent1d,
+) -> Result<Option<(f64, f64)>> {
+    let gap_at = |t: f64| -> Result<f64> {
+        Ok(rail_gap(k, rail_curve, side_curve.evaluate_point(k, t)?)?.0)
+    };
+    let mut best = (BIG_DOUBLE, side_ivl.min());
+    let mut lo = side_ivl.min();
+    let mut hi = side_ivl.max();
+    let step = (side_ivl.max() - side_ivl.min()) / (NEAREST_APPROACH_SAMPLES as f64);
+    for i in 0..=NEAREST_APPROACH_SAMPLES {
+        let t = (side_ivl.min() + step * (i as f64)).min(side_ivl.max());
+        let gap = gap_at(t)?;
+        if gap < best.0 {
+            best = (gap, t);
+            lo = (t - step).max(side_ivl.min());
+            hi = (t + step).min(side_ivl.max());
+        }
+    }
+    if best.0 >= BIG_DOUBLE {
+        return Ok(None);
+    }
+    let gold = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = hi - gold * (hi - lo);
+    let mut e = lo + gold * (hi - lo);
+    let (mut at_c, mut at_e) = (gap_at(c)?, gap_at(e)?);
+    for _ in 0..END_FACE_SOLVE_STEPS {
+        if at_c <= at_e {
+            hi = e;
+            e = c;
+            at_e = at_c;
+            c = hi - gold * (hi - lo);
+            at_c = gap_at(c)?;
+        } else {
+            lo = c;
+            c = e;
+            at_c = at_e;
+            e = lo + gold * (hi - lo);
+            at_e = gap_at(e)?;
+        }
+    }
+    Ok(Some(if at_c <= at_e { (at_c, c) } else { (at_e, e) }))
+}
+
 /// Samples of the side edge the search for its nearest approach to the rail starts from.
 const NEAREST_APPROACH_SAMPLES: usize = 64;
 
@@ -3810,10 +4744,16 @@ fn cap_end_whose_rail_misses_side_edge(
     if !same_convexity_edges(k, target, fil_eu, side_eu, vertex)? {
         return Ok(MissedEnd::NotTaken);
     }
-    // not an edge the blended edge runs on into: that End's rail is expected on it
+    // not an edge the blended edge runs on into: that End's rail is expected on it, unless
+    // a face of the blended edge closes to a point at the vertex (the other rail crosses
+    // that face's edge onto the end face first)
+    let mut closes = false;
     if let Some(all) = corner.all_eus.as_deref() {
         let tol = rad_to_deg(corner.tangency_tol_radians);
-        if !continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?.is_empty() {
+        closes = blend_face_closes_at(k, target, vertex, fil_eu, all, tol)?;
+        if !closes
+            && !continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?.is_empty()
+        {
             return Ok(MissedEnd::NotTaken);
         }
     }
@@ -3836,10 +4776,29 @@ fn cap_end_whose_rail_misses_side_edge(
     // the miss is the geometry's: the traced rail and the side edge do not meet
     let rail = rail_edge_at(pseudo, miss_fv)?;
     let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?.clone();
-    let side_edge = eu1::edge(target, side_eu)?.ok_or_else(nul)?;
-    let side_curve = edge::curve(target, side_edge)?
-        .ok_or_else(nul)?
-        .clone_for_evaluation()?;
+    // the End at the side edge's other end, whose blend this one may meet (#32020)
+    let facing = pseudo.fillet_vertex(miss_fv)?.facing_end;
+    let pieces = if facing.is_some() {
+        side_edge_pieces(k, target, corner, side_eu)?
+    } else {
+        vec![eu1::edge(target, side_eu)?.ok_or_else(nul)?]
+    };
+    // Q, the side edge's point nearest the rail, over all its pieces: where a seam lies beside
+    // it, the pieces on both sides of the seam have the seam's vertex as their nearest sample
+    let mut nearest: Option<(f64, f64, EdgeId)> = None;
+    for piece in pieces {
+        let curve = edge::evaluation_curve(target, piece)?.ok_or_else(nul)?;
+        let ivl = edge::interval(target, piece)?;
+        if let Some((gap, t)) = nearest_approach(k, &rail_curve, &curve, &ivl)? {
+            if nearest.is_none_or(|(least, _, _)| gap < least) {
+                nearest = Some((gap, t, piece));
+            }
+        }
+    }
+    let Some((_, t_q, side_edge)) = nearest else {
+        return Ok(MissedEnd::NotTaken);
+    };
+    let side_curve = edge::evaluation_curve(target, side_edge)?.ok_or_else(nul)?;
     let side_ivl = edge::interval(target, side_edge)?;
     let crossings = rail_curve.global_curve_intersect::<NoObject>(
         k,
@@ -3853,64 +4812,9 @@ fn cap_end_whose_rail_misses_side_edge(
         return Ok(MissedEnd::NotTaken);
     }
 
-    // Q, the side edge's point nearest the rail, and T, its foot on the rail: the nearest of
-    // the samples, then the golden section between its neighbours
-    let rail_ivl = rail_curve.natural_interval();
-    let gap_at = |k: &Kernel, t: f64| -> Result<(f64, f64)> {
-        let p = side_curve.evaluate_point(k, t)?;
-        let d = rail_curve.drop_point(
-            k,
-            &rail_ivl,
-            p,
-            None,
-            BIG_DOUBLE,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        Ok(if d.success {
-            (d.distance, d.parameter)
-        } else {
-            (BIG_DOUBLE, rail_ivl.min())
-        })
-    };
-    let mut best = (BIG_DOUBLE, side_ivl.min());
-    let mut lo = side_ivl.min();
-    let mut hi = side_ivl.max();
-    let step = (side_ivl.max() - side_ivl.min()) / (NEAREST_APPROACH_SAMPLES as f64);
-    for i in 0..=NEAREST_APPROACH_SAMPLES {
-        let t = (side_ivl.min() + step * (i as f64)).min(side_ivl.max());
-        let (gap, _) = gap_at(k, t)?;
-        if gap < best.0 {
-            best = (gap, t);
-            lo = (t - step).max(side_ivl.min());
-            hi = (t + step).min(side_ivl.max());
-        }
-    }
-    if best.0 >= BIG_DOUBLE {
-        return Ok(MissedEnd::NotTaken);
-    }
-    let gold = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let mut c = hi - gold * (hi - lo);
-    let mut e = lo + gold * (hi - lo);
-    let (mut at_c, mut at_e) = (gap_at(k, c)?.0, gap_at(k, e)?.0);
-    for _ in 0..END_FACE_SOLVE_STEPS {
-        if at_c <= at_e {
-            hi = e;
-            e = c;
-            at_e = at_c;
-            c = hi - gold * (hi - lo);
-            at_c = gap_at(k, c)?.0;
-        } else {
-            lo = c;
-            c = e;
-            at_c = at_e;
-            e = lo + gold * (hi - lo);
-            at_e = gap_at(k, e)?.0;
-        }
-    }
-    let t_q = if at_c <= at_e { c } else { e };
-    let (gap, t_t) = gap_at(k, t_q)?;
+    // and T, its foot on the rail
     let q = side_curve.evaluate_point(k, t_q)?;
+    let (gap, t_t) = rail_gap(k, &rail_curve, q)?;
     let t_pt = rail_curve.evaluate_point(k, t_t)?;
     let at_vertex = vertex::point(target, vertex)?;
     let corner_id = pseudo
@@ -3929,8 +4833,10 @@ fn cap_end_whose_rail_misses_side_edge(
     }
 
     // the side edge is nearest the rail at the vertex: the smooth End's cap, both rails
-    // ending on the plane through the vertex square to the edge, its edges to the vertex
-    if q.distance(at_vertex) <= tol {
+    // ending on the plane through the vertex square to the edge, its edges to the vertex;
+    // where a face of the blended edge closes there, its rail ends on its edge with E and
+    // the rib S ∩ E rises from there to the crest on that plane
+    if q.distance(at_vertex) <= tol && !closes {
         let cap = end_cap_surface(k, target, corner, solver, fil_eu, vertex, faces)?;
         let rib = *corner.edges.first().ok_or_else(nul)?;
         let rib_start = edge::vertex(pseudo.brep(), rib)?.ok_or_else(nul)?;
@@ -4098,6 +5004,7 @@ fn cap_end_whose_rail_misses_side_edge(
             comment: describe_end_edge_grazing_rail(width, radius - width),
             fit: radius - width,
             edge: eu1::edge(target, fil_eu)?,
+            reason: None,
         }));
     }
 
@@ -4112,6 +5019,9 @@ fn cap_end_whose_rail_misses_side_edge(
     record.set_point_class(PointClassType::Face, Some(EntityRef::Face(rail_face)));
     record.set_fillet_vertex_type(FilletVertexType::RailXExtendedEdgeuse);
     record.set_status(FilStatus::Processed);
+    if facing.is_some() {
+        corner.met_at = Some([t_pt, d_pt]);
+    }
     let d_fv = new_corner_vertex(k, pseudo, corner_id)?;
     set_vertex_point(pseudo.brep_mut(), d_fv, d_pt)?;
     let record = pseudo.fillet_vertex_mut(d_fv)?;
@@ -4119,14 +5029,6 @@ fn cap_end_whose_rail_misses_side_edge(
     record.set_fillet_vertex_type(FilletVertexType::Precomputed);
     record.set_status(FilStatus::Processed);
     corner.vertices.push(d_fv);
-    let q_fv = new_corner_vertex(k, pseudo, corner_id)?;
-    set_vertex_point(pseudo.brep_mut(), q_fv, q)?;
-    let record = pseudo.fillet_vertex_mut(q_fv)?;
-    record.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
-    record.set_original_t_param(t_q);
-    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
-    record.set_status(FilStatus::Processed);
-    corner.vertices.push(q_fv);
     let rib_on = |pseudo: &mut FilletBrep,
                   from: VertexId,
                   to: VertexId,
@@ -4144,12 +5046,23 @@ fn cap_end_whose_rail_misses_side_edge(
     let rib_p = rib_on(pseudo, d_fv, miss_fv, None)?;
     corner.edges.push(rib_e);
     corner.edges.push(rib_p);
-    for (from, to, face) in [(miss_fv, q_fv, rail_face), (q_fv, d_fv, end_face)] {
-        let fe_id = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner_id))?;
-        let fe = pseudo.fillet_edge_mut(fe_id)?;
-        fe.set_fillet_edge_type(FilletEdgeType::Precomputed);
-        fe.set_original_face(Some(face));
-        corner.edges.push(fe_id);
+    // no cap where the blend of the End facing this one goes on from the rib on P
+    if facing.is_none() {
+        let q_fv = new_corner_vertex(k, pseudo, corner_id)?;
+        set_vertex_point(pseudo.brep_mut(), q_fv, q)?;
+        let record = pseudo.fillet_vertex_mut(q_fv)?;
+        record.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
+        record.set_original_t_param(t_q);
+        record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+        record.set_status(FilStatus::Processed);
+        corner.vertices.push(q_fv);
+        for (from, to, face) in [(miss_fv, q_fv, rail_face), (q_fv, d_fv, end_face)] {
+            let fe_id = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner_id))?;
+            let fe = pseudo.fillet_edge_mut(fe_id)?;
+            fe.set_fillet_edge_type(FilletEdgeType::Precomputed);
+            fe.set_original_face(Some(face));
+            corner.edges.push(fe_id);
+        }
     }
     // the rib on E, computed while the end face is still the corner's side face
     {
@@ -4170,9 +5083,39 @@ fn cap_end_whose_rail_misses_side_edge(
     }
     corner.end_cap = Some(cap);
     if let Some(blend) = corner.blend.as_mut() {
-        blend.end = super::BlendEnd::Capped;
+        blend.end = if facing.is_some() {
+            super::BlendEnd::Met
+        } else {
+            super::BlendEnd::Capped
+        };
     }
     Ok(MissedEnd::Capped)
+}
+
+/// Not the fork's (#32020): that the End `id` of `corners`, which ends on the blend facing it
+/// ([`super::BlendEnd::Met`]), does: another such End ends at the same two points, within the
+/// corner's tolerance. The two search the same side edge for its nearest approach to their own
+/// rails, one circle where the blends are revolved about one axis; where the rails are not one
+/// curve, or one falls short of the other, a piece of the wall would stay between the blends.
+///
+/// # Errors
+/// A stage failure where no End does.
+pub fn blends_meet(corners: &[FilletCorner], id: FilletCornerId) -> Result<()> {
+    let own = corners.get(id.0 as usize).ok_or_else(nul)?;
+    let [rail_end, rib_end] = own.met_at.ok_or_else(nul)?;
+    let met = corners.iter().enumerate().any(|(i, other)| {
+        i != id.0 as usize
+            && other.blend.is_some_and(super::BlendCorner::is_met_end)
+            && other.met_at.is_some_and(|[rail, rib]| {
+                rail.distance(rail_end) <= own.approx_tol_3d
+                    && rib.distance(rib_end) <= own.approx_tol_3d
+            })
+    });
+    if met {
+        Ok(())
+    } else {
+        Err(unbuildable(OP, CornerStep::EndRailNotPastSideEdge))
+    }
 }
 
 /// The fork's `SmBlendCorner::CreateEndPatchOfEnd`'s branch for an End at a smooth vertex

@@ -99,6 +99,9 @@ pub struct AppState {
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
     pub listener_entry_failures: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's last failed run, until its next successful one: shown in its panels and read
+    /// by the plugin (`plugin.last_failure`). Application state, never design data.
+    pub run_failures: run_failures::RunFailures,
     /// Last successful listener result; the future panel adapter may consume this data.
     pub listener_data: std::sync::Arc<BTreeMap<String, Value>>,
     /// Latest linked-file observations, outside saved designs and undo snapshots.
@@ -452,6 +455,8 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
 
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
+/// Even a reader that can also write (a STEP insert's `split_to_files`) never writes there:
+/// its scope holds those folders read-only ([`solidcraft_io::vfs::PathScope::with_read_only`]).
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
@@ -472,7 +477,8 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
+/// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
+/// active component or the open drawing.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -481,6 +487,9 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || computed.edit_start_sequence != 0
         || live.pending_moves != computed.pending_moves
         || live.visibility != computed.visibility
+        || live.active_component != computed.active_component
+        || live.active_occurrence_path != computed.active_occurrence_path
+        || live.open_drawing != computed.open_drawing
 }
 
 /// The first feature of `after` that fails and did not fail the same way in `before`, or that the
@@ -541,8 +550,9 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 
 /// The sensitive group of a command, or `None` when it acts on the open design alone.
 pub fn command_group(id: &str) -> Option<&'static str> {
-    // Whether the run is a preview: it reads nothing past the run itself.
-    if id == "plugin.preview" {
+    // Whether the run is a preview, and the plugin's own last failure: they read nothing past
+    // the plugin itself.
+    if id == "plugin.preview" || id == "plugin.last_failure" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -551,9 +561,12 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
+        // The library places are app settings, so a plugin never adds a folder it was granted.
+        _ if id.starts_with("library.places.") => Some("app"),
         "plugin" => Some("plugin"),
         "doc" => Some("doc"),
-        "file" | "library" => Some("file"),
+        // Markups are a file beside the design, with their pictures.
+        "file" | "library" | "markup" => Some("file"),
         "settings" | "ui" | "diagnostics" => Some("app"),
         _ if FILE_COMMANDS.contains(&id) || id.starts_with("sketch.insert_") => Some("file"),
         _ => None,
@@ -748,7 +761,7 @@ fn update_dialog_with_schema(
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let result = {
+    let (messages, result) = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
@@ -768,9 +781,10 @@ fn update_dialog_with_schema(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
-        let (_, result) = craft_plugin_wasm::dialog_fields(
+        let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
             &package.manifest,
             &package.component,
@@ -778,13 +792,14 @@ fn update_dialog_with_schema(
             &baseline,
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
-        result
+        (host.messages, result)
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
+    let (messages, result): (Vec<_>, craft_plugin::Result<String>) =
+        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }));
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
-        Err(error) if complete => Err(error.into()),
+        Err(error) if complete => Err(messages::with_log(error, messages)),
         Err(error) => {
             let mut update = dialog::apply(schema, &baseline, protected, None, false)?;
             update.warning = Some(error.to_string());
@@ -873,6 +888,7 @@ pub fn run_workspace_hook(
                     view: None,
                     param_warnings: vec![],
                     messages: vec![],
+                    usage: None,
                 },
                 PanelUpdates { plugin, approval, ..Default::default() },
             ));
@@ -910,7 +926,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
+    result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -930,9 +946,13 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     }
 }
 
+/// The most fuel a design listener or workspace hook runs on, whatever it asks for or Max plugin
+/// fuel allows.
+pub(crate) const FIXED_ENTRY_FUEL: u64 = 1_000_000;
+
 fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
     Limits {
-        fuel: requested.fuel.min(1_000_000).min(ceilings.max_fuel),
+        fuel: requested.fuel.min(FIXED_ENTRY_FUEL).min(ceilings.max_fuel),
         memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
         deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
         host_calls: requested.host_calls.min(ceilings.max_host_calls),
@@ -1014,6 +1034,7 @@ fn run_package(
             forms: Vec::new(),
             form_source: Some((package.manifest.id.clone(), rt.entries.clone())),
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let approved = host.granted_folders();
@@ -1025,7 +1046,11 @@ fn run_package(
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
-        let value = result?;
+        // Keep what the plugin logged before it failed: after a panic it is all its author gets.
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Err(messages::with_log(error, host.messages)),
+        };
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
         accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
@@ -1036,6 +1061,7 @@ fn run_package(
             view: host.view,
             param_warnings: vec![],
             messages: host.messages,
+            usage: host.usage,
         })
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -1065,6 +1091,7 @@ pub mod messages;
 mod package;
 mod panels;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
+pub mod run_failures;
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1101,6 +1128,8 @@ pub struct SolidCraftHost {
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
+    /// What the finished entry used of its budgets, for the run's reply.
+    usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
 }
@@ -1234,7 +1263,7 @@ impl PluginHost for SolidCraftHost {
             .map(|c| CommandSchema {
                 name: c.id.into(),
                 input_schema: c.contract.map(|c| c.input_schema().to_value()).unwrap_or_else(|| json!({"type":"object"})),
-                output_schema: c.output.map(|f| f().to_value()).unwrap_or(json!({})),
+                output_schema: c.output.map(|f| crate::schema::published_output_schema(c.id, f)).unwrap_or(json!({})),
                 effect: c.effect,
                 group: command_group(c.id).map(String::from),
             })
@@ -1285,7 +1314,16 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                (solidcraft_io::vfs::PathScope::new(folders.iter().cloned()), Some(resolved))
+                // An input reader reaches folders granted for reading only, but never writes in
+                // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
+                // write, new folder and removal there is refused by the scope itself.
+                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
+                let scope = match solidcraft_io::vfs::current_scope() {
+                    Some(caller) => own.intersect(&caller),
+                    None => own,
+                };
+                (scope, Some(resolved))
             }
             _ => (Default::default(), None),
         };
@@ -1464,6 +1502,9 @@ impl PluginHost for SolidCraftHost {
             });
         }
         grant_covers(&self.input_folders, path, false)
+    }
+    fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
+        self.usage = Some(usage);
     }
     fn log(&mut self, message: &str) {
         self.log_level(craft_plugin::LogLevel::Info, message);

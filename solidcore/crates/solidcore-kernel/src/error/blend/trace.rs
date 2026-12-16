@@ -116,6 +116,15 @@ pub enum TraceFailure {
         /// The chamfer's distance.
         distance: f64,
     },
+    /// The round fades to nothing at `at` on the edge: the edge's faces touch there (their
+    /// normals agree) and meet at an angle everywhere else, so the round narrows to a point
+    /// at `at`. Its ball's system is singular there and the fading round is not built yet
+    /// ([`ErrorKind::Unsupported`]); status `SM_ERR`. Not upstream (#22694, #12047): the
+    /// edge was refused as smooth.
+    RoundFades {
+        /// The point on the edge where the faces touch.
+        at: [f64; 3],
+    },
     /// The next section of the trace, at curve parameter `t`, has no tangent, so the span
     /// to it cannot be tested ([`ErrorKind::Degenerate`]).
     SectionTangentZero {
@@ -204,6 +213,7 @@ impl TraceFailure {
             Self::NoSingleSurfaceFoot { .. } => ErrorKind::NotFound,
             Self::RailKnotsNotRefinable { .. } => ErrorKind::InvalidInput,
             Self::RailPointsDiverged { .. } => ErrorKind::StationDidNotConverge,
+            Self::RoundFades { .. } => ErrorKind::Unsupported,
             Self::SectionTangentZero { .. } => ErrorKind::Degenerate,
             Self::SectionValuesFailed => ErrorKind::Failed,
             Self::SkinningFailed => ErrorKind::Failed,
@@ -240,6 +250,7 @@ impl TraceFailure {
             Self::NoSingleSurfaceFoot { .. } => SM_ERR,
             Self::RailKnotsNotRefinable { .. } => SM_ERR,
             Self::RailPointsDiverged { .. } => SM_ERR,
+            Self::RoundFades { .. } => SM_ERR,
             Self::SectionTangentZero { .. } => SM_ERR,
             Self::SectionValuesFailed => SM_ERR,
             Self::SkinningFailed => SM_ERR,
@@ -311,6 +322,10 @@ impl core::fmt::Display for TraceFailure {
             Self::RailPointsDiverged { gap, distance } => write!(
                 f,
                 "the rail points are {gap} apart, more than ten times the distance {distance}"
+            ),
+            Self::RoundFades { at: [x, y, z] } => write!(
+                f,
+                "the round fades to nothing at ({x}, {y}, {z}), where the edge's faces touch: a fading round is not built yet"
             ),
             Self::SectionTangentZero { t } => {
                 write!(f, "the next section's tangent has no length at t = {t}")
@@ -391,6 +406,12 @@ mod tests {
             (TraceFailure::TraceHasNoPoints, SM_ERR_NULL_POINTER),
             (TraceFailure::SkinningFailed, SM_ERR),
             (TraceFailure::ChordTooShort { length: 0.0 }, SM_ERR),
+            (
+                TraceFailure::RoundFades {
+                    at: [0.0, 0.0, 30.0],
+                },
+                SM_ERR,
+            ),
         ];
         for (cause, status) in causes {
             let e = SolidError::blend_trace("blend::op", cause);

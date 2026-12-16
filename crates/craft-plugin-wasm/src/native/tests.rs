@@ -35,6 +35,14 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
+    /// The host builds the token, so no plugin can make it too big: the size check is there for a
+    /// host that does, and its refusal has to name the size it refused (#25891).
+    design_token_json_bytes: usize,
+    /// A command reply of this many bytes (more than the 11 bytes of JSON around it); 0 keeps the
+    /// small default every other test uses. A reply over the host's JSON limit is refused, and the
+    /// refusal has to say which call it refused and how large the reply was (#25866).
+    reply_bytes: usize,
 }
 impl PluginHost for App {
     fn time_limit_clock_stopped(&self) -> bool {
@@ -65,6 +73,12 @@ impl PluginHost for App {
         Ok(self.user_data.keys().cloned().collect())
     }
     fn design_token(&self) -> Result<Option<craft_plugin::DesignToken>> {
+        if self.design_token_json_bytes > 0 {
+            // The ids, field names, quotes and braces around this document id come to 66 bytes, so
+            // the token serializes to exactly design_token_json_bytes.
+            let document_id = "d".repeat(self.design_token_json_bytes.saturating_sub(66));
+            return Ok(Some(craft_plugin::DesignToken { document_id, revision: "0123456789abcdef0123456789abcdef:7".into() }));
+        }
         Ok((!self.no_design)
             .then(|| craft_plugin::DesignToken { document_id: "design-one".into(), revision: "0123456789abcdef0123456789abcdef:7".into() }))
     }
@@ -83,6 +97,10 @@ impl PluginHost for App {
         ]
     }
     fn run_command(&mut self, name: &str, _: &Value) -> Result<Value> {
+        if self.reply_bytes > 0 {
+            // The JSON around the text is 11 bytes, so the reply comes to exactly `reply_bytes`.
+            return Ok(json!({"blob": "x".repeat(self.reply_bytes - 11)}));
+        }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
         }
@@ -917,21 +935,39 @@ fn raised_host_call_budget_commits_three_hundred_calls_and_exhaustion_rolls_back
 }
 
 #[test]
+fn an_over_large_command_reply_names_the_command_and_both_sizes() {
+    // #25866: a plugin's run ended with "plugin limit exceeded: command result size", which named no
+    // command and no size, so its author could not tell which call to make smaller.
+    let reply = MAX_JSON_BYTES + 1;
+    let mut app = App { reply_bytes: reply, ..App::default() };
+    let failure = run(&mut app, &manifest(), &component("call $box"), "make", &json!({})).unwrap_err();
+    let HostError::LimitExceeded { limit } = failure else { panic!("not the size refusal: {failure:?}") };
+    assert!(limit.contains("command result size") && limit.contains("app.write"), "{limit}");
+    // Both numbers exactly: the limit the host holds, and the reply's own serialized size above it.
+    let sizes: Vec<u64> = limit.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse().ok()).collect();
+    assert_eq!(sizes, vec![MAX_JSON_BYTES as u64, reply as u64], "the two sizes are not in it: {limit}");
+}
+
+#[test]
 fn native_host_time_does_not_consume_guest_deadline() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let mut deadline = GuestDeadline::new(5000);
     deadline.transition(CallHook::CallingWasm, at(0));
     deadline.transition(CallHook::CallingHost, at(1000));
+    assert_eq!(deadline.running_ms(), 1000);
     assert!(!deadline.expired(at(81000)), "80 seconds of native work must not consume guest time");
+    assert_eq!(deadline.running_ms(), 1000, "usage must exclude native work too");
     // A native host can invoke a guest callback; count that guest interval too.
     deadline.transition(CallHook::CallingWasm, at(81000));
     deadline.transition(CallHook::ReturningFromWasm, at(82000));
+    assert_eq!(deadline.running_ms(), 2000, "guest callbacks contribute to usage");
     assert!(!deadline.expired(at(162000)));
     deadline.transition(CallHook::ReturningFromHost, at(162000));
     assert!(!deadline.expired(at(164999)));
     assert!(deadline.expired(at(165000)));
     deadline.transition(CallHook::ReturningFromWasm, at(165000));
+    assert_eq!(deadline.running_ms(), 5000);
     assert!(deadline.expired(at(165000)), "completion and post-return are charged");
     let mut maximum = GuestDeadline::new(u64::MAX);
     maximum.transition(CallHook::CallingWasm, start);
@@ -1284,7 +1320,8 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
-        limits: StoreLimitsBuilder::new().build(),
+        fuel_remaining: 0,
+        limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
         max_calls: Limits::default().host_calls,
@@ -1380,6 +1417,76 @@ fn files_inside_grant_work_and_escape_is_refused() {
     assert!(state.read_file("data".into(), "../hello.txt".into()).is_err());
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A size refusal names the limit, its value and the size at hand. The bare limit name told a plugin
+/// author nothing about which call to make smaller (#25891, after #25866 did the command replies).
+#[test]
+fn a_size_refusal_names_the_limit_and_the_size_at_hand() {
+    use crate::native::{design_state, files, log, storage};
+    let over = MAX_JSON_BYTES + 1;
+
+    let mut st = state(App::default());
+    assert!(storage::Host::put_blob(&mut st, "big".into(), vec![0; over], false, false).is_err());
+    assert_eq!(refused_limit(&mut st), "storage write size (1048576 bytes): 1048577 bytes");
+    let mut st = state(App::default());
+    assert!(storage::Host::get_blob(&mut st, None, "big".into(), 0, over as u32).is_err());
+    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
+    let mut st = state(App::default());
+    assert!(storage::Host::get_document(&mut st, None, 0, over as u32).is_err());
+    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
+
+    // A file over the limit, in both directions. The read stops one byte past the limit, so its
+    // number says the file is over it rather than its full size. Each state is closed before the
+    // folder is removed: Windows keeps an open folder handle in the way.
+    let root = std::env::temp_dir().join(format!("craft-plugin-size-limits-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("big.bin"), vec![0; over]).unwrap();
+    {
+        let mut st = state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        );
+        assert!(files::Host::read_file(&mut st, "data".into(), "big.bin".into()).is_err());
+        assert_eq!(refused_limit(&mut st), "file read size (1048576 bytes): 1048577 bytes");
+    }
+    {
+        let mut st = state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        );
+        assert!(files::Host::write_file(&mut st, "data".into(), "copy.bin".into(), vec![0; over]).is_err());
+        assert_eq!(refused_limit(&mut st), "file write size (1048576 bytes): 1048577 bytes");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+
+    // The two log limits are different, and only the one that was hit can be acted on.
+    let mut st = state(App::default());
+    log::Host::log(&mut st, log::Level::Warn, "x".repeat(MAX_LOG_MESSAGE_BYTES + 1));
+    assert_eq!(refused_limit(&mut st), "log message length (1024 bytes): 1025 bytes");
+    let mut st = state(App::default());
+    for _ in 0..MAX_LOG_BYTES / MAX_LOG_MESSAGE_BYTES {
+        log::Host::log(&mut st, log::Level::Info, "y".repeat(MAX_LOG_MESSAGE_BYTES));
+    }
+    log::Host::log(&mut st, log::Level::Info, "one over".into());
+    assert_eq!(refused_limit(&mut st), "log total bytes (65536 bytes): 65544 bytes");
+
+    // The design token is the host's own value, so no plugin can make it too big. The refusal is for
+    // a host that hands over one that is, and it still has to name both sizes.
+    let mut st = state(App { design_token_json_bytes: over, ..App::default() });
+    st.design_tokens = true;
+    assert!(design_state::Host::get_token(&mut st).is_err());
+    assert_eq!(refused_limit(&mut st), "design token JSON size (1048576 bytes): 1048577 bytes");
+}
+
+/// The size limit a failed run reports, as the plugin's author reads it.
+fn refused_limit(st: &mut State<App>) -> String {
+    match st.failed.take() {
+        Some(HostError::LimitExceeded { limit }) => limit,
+        other => panic!("expected a size limit, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2652,6 +2759,8 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
     }
+    // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
+    drop((allowed, edge, importing, exhausted, cancelled));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3035,6 +3144,48 @@ fn cache_entries(root: &Path) -> Vec<PathBuf> {
 fn compile_cached(bytes: &[u8], cache: &wasmtime::Cache) -> Result<(Engine, Component)> {
     compile_on(bytes, 512 * 1024, Tier::Optimized, true, Some(cache.clone()))
 }
+/// #29796: compiled plugin code gives the system unwinder no tables (`.eh_frame`) outside Windows,
+/// so dropping it never removes them from libgcc's list. The background compile drops the
+/// baseline code it replaces; at process exit, while that list is being torn down, removing
+/// them aborted `solidcraft-cli plugin test` after a passing report (3 runs in 10,000).
+#[test]
+fn compiled_plugin_code_registers_no_unwind_tables_outside_windows() {
+    let bytes = importer_component();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let (_, component) = compile_on(&bytes, 512 * 1024, tier, false, None).unwrap();
+        let image = component.serialize().unwrap();
+        // Wasmtime's section for the tables: `.pdata` on Windows, `.eh_frame` elsewhere.
+        let has = |name: &[u8]| image.windows(name.len()).any(|w| w == name);
+        if cfg!(windows) {
+            assert!(has(b".pdata"), "{tier:?}");
+        } else {
+            assert!(!has(b".eh_frame"), "{tier:?}");
+        }
+    }
+}
+/// Without those tables, a host function's panic under a Wasm call still reaches the caller as a
+/// panic, with either compiler: Wasmtime catches it at the host boundary and resumes it outside Wasm.
+#[test]
+fn a_host_panic_under_wasm_reaches_the_caller_without_unwind_tables() {
+    let module = wat::parse_str(r#"(module (import "host" "boom" (func $boom)) (func (export "run") call $boom))"#).unwrap();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let engine = engine_for(512 * 1024, tier, false, None).unwrap();
+        let module = wasmtime::Module::new(&engine, &module).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(1_000_000).unwrap();
+        store.set_epoch_deadline(1);
+        let mut linker = wasmtime::Linker::new(&engine);
+        fn boom() {
+            panic!("host boom")
+        }
+        linker.func_wrap("host", "boom", boom).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run").unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.call(&mut store, ())));
+        let message = caught.err().and_then(|p| p.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some("host boom"), "{tier:?}");
+    }
+}
 #[test]
 fn a_compiled_component_is_read_back_from_the_disk_cache_by_a_new_engine() {
     let root = cache_folder();
@@ -3365,4 +3516,77 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
+
+// Extend the existing text fixture; wat::parse_str builds it in the test, with no
+// committed Wasm or separate guest toolchain (as for with_capability_query).
+fn with_control_probe(probe: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!("{}\n{probe}\n)", &source[..end])).unwrap()
+}
+
+#[test]
+fn control_usage_reports_live_budgets_without_spending_host_calls() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $control
+        (type $usage (record (field "fuel-used" u64) (field "fuel-limit" u64)
+          (field "host-calls-used" u64) (field "host-calls-limit" u64)
+          (field "elapsed-ms" u64) (field "deadline-ms" u64)))
+        (export "run-usage" (type $run-usage (eq $usage)))
+        (export "usage" (func (result $run-usage)))))
+      (alias export $control "usage" (func $usage))
+      (core func $usage-lowered (canon lower (func $usage) (memory $memory)))
+      (core module $probe
+        (import "probe" "usage" (func $usage (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check (local $n i32)
+          i32.const 128 call $usage
+          i32.const 1000 local.set $n
+          (loop $work
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $work)
+          i32.const 192 call $usage
+          ;; Fuel grows across guest work; limits are the effective manifest budgets.
+          i32.const 192 i64.load i32.const 128 i64.load i64.le_u if unreachable end
+          i32.const 136 i64.load i64.const 100000 i64.ne if unreachable end
+          i32.const 200 i64.load i64.const 100000 i64.ne if unreachable end
+          ;; Neither observation spends a host call.
+          i32.const 144 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 208 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 152 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 216 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 168 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 232 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 224 i64.load i32.const 160 i64.load i64.lt_u if unreachable end)
+        (start $check))
+      (core instance $probe-imports
+        (export "usage" (func $usage-lowered))
+        (export "memory" (memory $memory)))
+      (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+    "#,
+    );
+    let mut manifest = manifest();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = 37;
+    // Validate the imported record type before exercising its live values. The
+    // function signature must use the exported type alias, as generated WIT does.
+    crate::check_component(&manifest, &bytes).unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn previous_control_interface_without_usage_still_loads_and_runs() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $previous-control
+        (export "progress" (func (param "fraction" float32) (param "message" string)))
+        (export "cancelled" (func (result bool)))))
+    "#,
+    );
+    let mut app = App::default();
+    run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
 }

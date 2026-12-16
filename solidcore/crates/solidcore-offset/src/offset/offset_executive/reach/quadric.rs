@@ -3,12 +3,13 @@
 //! Not upstream. Krawczyk's operator (Krawczyk 1969; Moore 1977) proves a displacement
 //! `d` with `Q_a(p + d) = Q_b(p + d) = 0` and `n.d = h`. On an edge, `p` and `n` are
 //! the old point and tangent over an entire parameter piece, and `h = 0`. At a corner
-//! they are the vertex and the third face's normal, with `h = n.(origin - p)`.
+//! they are the vertex and the third face's normal, with `h = n.(origin - p)`; where the
+//! third face is curved too, its equation `Q_c(p + d) = 0` takes the plane's place.
 //! Newton supplies only the centre: acceptance is strict interval inclusion, for every
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
 
-use super::{mean_value, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
+use super::{mean_value, round_up, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
 use crate::geom::expansion as exact;
 use crate::geom::krawczyk::{inverse_of_columns3, krawczyk, newton};
 
@@ -50,7 +51,8 @@ pub(super) fn norm_defect(axis: Vec3) -> Option<Ivl> {
     defect.is_finite().then_some(defect)
 }
 
-/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius.
+/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius (1 for
+/// a sphere or a torus, which have no nappe to keep).
 /// The cone is `v.v - z² - (r + tz)²`: this does not assume that a stored unit axis has
 /// exactly unit squared length. All arithmetic, including its parameter derivative, is
 /// rounded outward.
@@ -90,7 +92,39 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let r = Di::constant(radius);
             Some((v.dot(v) - r * r, v.scale(two), Di::constant(1.0)))
         }
-        _ => None,
+        // `(|v|² + R² − r²)² − 4R² (|v|² − (v·a)²)`, as `implicit::lies_on` proves it
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let v = x.sub(Dv::constant(centre));
+            let a = Dv::constant(axis);
+            let along = v.dot(a);
+            // products of the radii round: taken as intervals, not as rounded points
+            let (major, minor) = (Di::constant(major), Di::constant(minor));
+            let g = v.dot(v) + (major * major - minor * minor);
+            let rr4 = two * two * major * major;
+            let radial = v.sub(a.scale(along));
+            let f = g * g - rr4 * (v.dot(v) - along * along);
+            let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));
+            Some((f, gradient, Di::constant(1.0)))
+        }
+        Implicit::Plane { .. } => None,
+    }
+}
+
+/// [`evaluate`], and for a plane its height `n.(x − o)` over it with its normal as stored
+/// (not unit: the height is zero on the plane whatever its length), for [`meet`]'s
+/// equations: a plane beside a torus, or with one at a corner, is met as a quadric is.
+fn evaluate_or_plane(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
+    match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = Dv::constant(normal);
+            Some((x.sub(Dv::constant(origin)).dot(n), n, Di::constant(1.0)))
+        }
+        _ => evaluate(q, x),
     }
 }
 
@@ -148,6 +182,9 @@ pub(super) struct Radical {
     /// The quadric the plane meets where the two do: the first of two cylinders, the
     /// cylinder of a cone and a cylinder.
     on: Implicit,
+    /// Whether the two quadrics are proved to cross at an angle wherever they meet on the
+    /// plane ([`Radical::crosses`]).
+    crossing: bool,
 }
 
 impl Radical {
@@ -191,6 +228,7 @@ impl Radical {
                     normal: w.sub(axis.scale(k * z)),
                     height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
                     on: *a,
+                    crossing: false,
                 })
             }
             // a cone and a cylinder, the cone's origin `o₁` (`n` from the other origin is
@@ -231,7 +269,114 @@ impl Radical {
             normal: axis.scale(Di::constant(t)),
             height: Di::constant(r2) - Di::constant(r1),
             on: cylinder,
+            crossing: false,
         })
+    }
+
+    /// The radical planes of `a` and `b`, on each of which they meet where its quadric
+    /// ([`Radical::quadric`]) meets it: [`Radical::of`]'s one, or the two of a sphere and a
+    /// cylinder whose axis line holds the sphere's centre ([`Radical::sphere_and_cylinder`]).
+    /// `kept`: whether both surfaces stay, so that a tangent meeting is their own edge.
+    /// `None` for any other pair, or where the meeting is not decided.
+    pub fn planes(a: &Implicit, b: &Implicit, kept: bool) -> Option<Vec<Self>> {
+        if let Some(one) = Self::of(a, b) {
+            return Some(vec![one]);
+        }
+        match (a, b) {
+            (Implicit::Cone { .. }, Implicit::Sphere { .. }) => {
+                Self::sphere_and_cylinder(a, b, kept)
+            }
+            (Implicit::Sphere { .. }, Implicit::Cone { .. }) => {
+                Self::sphere_and_cylinder(b, a, kept)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `a` and `b` are a sphere and a cylinder tangent along one circle exactly: equal
+    /// radii, the centre on the axis line ([`Radical::sphere_and_cylinder`]'s one plane).
+    pub fn touching(a: &Implicit, b: &Implicit) -> bool {
+        let pair = match (a, b) {
+            (Implicit::Cone { .. }, Implicit::Sphere { .. }) => {
+                Self::sphere_and_cylinder(a, b, true)
+            }
+            (Implicit::Sphere { .. }, Implicit::Cone { .. }) => {
+                Self::sphere_and_cylinder(b, a, true)
+            }
+            _ => None,
+        };
+        pair.is_some_and(|planes| planes.len() == 1)
+    }
+
+    /// The radical planes of the cylinder `cylinder` (origin `o`, an axis `a` of unit length
+    /// exactly, radius `r_c`) and the sphere `sphere` (centre `c`, radius `r_s`) whose centre
+    /// is on the cylinder's axis line, shown in error-free arithmetic ([`on_one_line`]): with
+    /// `v = x − o`, `z = a·v` and `m = a·(c − o)`, so that `c − o = m a`, the sphere is
+    /// `v·v − 2 m z + m² − r_s²` and the cylinder `v·v − z² − r_c²`; their difference
+    /// `(z − m)² − (r_s² − r_c²)` is zero on the two planes `z = m ± √(r_s² − r_c²)` square to
+    /// the axis, the two circles where they meet. In closed form, so a meeting near a
+    /// tangent one (a ball end moved off the pin it is tangent to) is decided, which Krawczyk's
+    /// operator cannot do (the two gradients are parallel there). `r_s² − r_c²` is zero
+    /// exactly for equal radii, enclosed otherwise.
+    ///
+    /// Two planes where `r_s² − r_c²` is certified positive. Where it is zero (the sphere
+    /// tangent to the cylinder along the circle `z = m`), the one plane `z = m` only if both
+    /// surfaces stay (`kept`), the meeting their edge as it stands; a moved one tangent to a
+    /// kept one is not decided here (`None`), nor are two surfaces with no common point or a
+    /// difference not certified apart from zero. Nor is an axis not of unit length exactly:
+    /// the cylinder's polynomial is then not the one [`super::along_line`] takes.
+    fn sphere_and_cylinder(
+        cylinder: &Implicit,
+        sphere: &Implicit,
+        kept: bool,
+    ) -> Option<Vec<Self>> {
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius: rc,
+            tan_angle,
+        } = *cylinder
+        else {
+            return None;
+        };
+        let Implicit::Sphere { centre, radius: rs } = *sphere else {
+            return None;
+        };
+        let unit = norm_defect(axis).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0);
+        if !(tan_angle == 0.0 && rc > 0.0 && rs > 0.0 && unit && on_one_line(origin, centre, axis))
+        {
+            return None;
+        }
+        let normal = Dv::constant(axis);
+        let m = Dv::constant(centre).sub(Dv::constant(origin)).dot(normal);
+        let plane = |height: Di, crossing: bool| Self {
+            origin,
+            normal,
+            height,
+            on: *cylinder,
+            crossing,
+        };
+        if rs == rc {
+            return kept.then(|| vec![plane(m, false)]);
+        }
+        let (rs, rc) = (Di::constant(rs), Di::constant(rc));
+        let gap = (rs - rc) * (rs + rc);
+        if gap.v.lo <= 0.0 || !gap.v.lo.is_finite() {
+            return None;
+        }
+        let half = gap.sqrt();
+        Some(vec![plane(m - half, true), plane(m + half, true)])
+    }
+
+    /// Whether the two quadrics are proved to cross at an angle wherever they meet on this
+    /// plane, whatever the enclosures of one edge piece decide: a sphere and a cylinder on
+    /// two circles apart, where the sphere's normal leans `√(r_s² − r_c²) / r_s` along the
+    /// axis off the cylinder's, which has none ([`Radical::sphere_and_cylinder`]). `false`
+    /// where that is not shown here (the pieces decide). The reach marks such an edge
+    /// crossing only where the two faces were tangent along their axis circle exactly
+    /// ([`Radical::touching`]).
+    pub fn crosses(&self) -> bool {
+        self.crossing
     }
 
     /// The plane's normal and its height `n·(x − p)` over `p`.
@@ -441,18 +586,72 @@ pub(super) fn plane_apart_near(point: Vec3, normal: Vec3, q: &Implicit, p: Vec3)
     None
 }
 
+/// Whether the plane and cylinder are disjoint in a ball of radius `h` about `p`.
+/// For `v = x − origin`, let `z = a·v` and `v = za/|a|² + w`. The cylinder's
+/// implicit equation `v·v − z² = r²` gives
+/// `|w|² = r² − (1 − |a|²) z² / |a|²`. Including that term in the radial bound
+/// accounts for rounding in the stored axis. The plane's signed value is enclosed
+/// over the ball's projection `a·(p − origin) ± h|a|` on the axis.
+pub(super) fn plane_cylinder_apart_in_ball(
+    point: Vec3,
+    normal: Vec3,
+    q: &Implicit,
+    p: Vec3,
+    h: f64,
+) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return false;
+    };
+    if tan_angle != 0.0 || !h.is_finite() {
+        return false;
+    }
+    let i = Ivl::from;
+    let of = |v: Vec3| [i(v.x), i(v.y), i(v.z)];
+    let dot =
+        |[a, b, c]: I3, [x, y, z]: I3| a.mul_ulp(x).add_ulp(b.mul_ulp(y)).add_ulp(c.mul_ulp(z));
+    let sub = |[a, b, c]: I3, [x, y, z]: I3| [a.sub_ulp(x), b.sub_ulp(y), c.sub_ulp(z)];
+    let (a, n) = (of(axis), of(normal));
+    let norm_sq = dot(a, a);
+    if !norm_sq.is_finite() || norm_sq.lo <= 0.0 {
+        return false;
+    }
+    let axial_radius = i(round_up(norm_sq.sqrt().hi)).mul_ulp(i(h)).hi;
+    let z = dot(a, sub(of(p), of(origin))).add_ulp(Ivl::new(-axial_radius, axial_radius));
+    let defect = i(1.0).sub_ulp(norm_sq).div_ulp(norm_sq);
+    let rho_sq = i(radius)
+        .mul_ulp(i(radius))
+        .sub_ulp(defect.mul_ulp(z.mul_ulp(z)));
+    let along = dot(n, a).div_ulp(norm_sq);
+    let across = sub(n, a.map(|c| c.mul_ulp(along)));
+    let swing = i(round_up(rho_sq.sqrt().hi))
+        .mul_ulp(i(round_up(dot(across, across).sqrt().hi)))
+        .hi;
+    let height = dot(n, sub(of(origin), of(point)))
+        .add_ulp(along.mul_ulp(z))
+        .add_ulp(Ivl::new(-swing, swing));
+    height.lo > 0.0 || height.hi < 0.0
+}
+
 /// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface
 /// [`evaluate`] does not take).
 pub(super) fn gradient_at(q: &Implicit, p: Vec3) -> Option<Dv> {
     evaluate(q, Dv::constant(p)).map(|(_, g, _)| g)
 }
 
-/// A plane through a displacement `d`, `normal.d = height`, based at `point`.
+/// A plane through a displacement `d`, `normal.d = height`, based at `point`; or, at a
+/// vertex of three curved surfaces, the third's equation in the plane's place.
 #[derive(Clone, Copy)]
 pub(super) struct Section {
     pub point: Dv,
     pub normal: Dv,
     pub height: Di,
+    third: Option<Implicit>,
 }
 
 impl Section {
@@ -462,6 +661,7 @@ impl Section {
             point,
             normal,
             height: Di::constant(0.0),
+            third: None,
         }
     }
 
@@ -473,17 +673,32 @@ impl Section {
             point,
             normal,
             height: Dv::constant(origin).sub(point).dot(normal),
+            third: None,
+        }
+    }
+
+    /// A vertex of three curved surfaces: the displacement lies on `third`, not on a plane.
+    pub fn surfaces(point: Vec3, third: Implicit) -> Self {
+        Self {
+            point: Dv::constant(point),
+            normal: Dv::constant(Vec3::new(0.0, 0.0, 0.0)),
+            height: Di::constant(0.0),
+            third: Some(third),
         }
     }
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
         let x = self.point.add(d);
-        let (fa, ga, _) = evaluate(a, x)?;
-        let (fb, gb, _) = evaluate(b, x)?;
-        Some((
-            [fa, fb, self.normal.dot(d) - self.height],
-            [ga, gb, self.normal],
-        ))
+        let (fa, ga, _) = evaluate_or_plane(a, x)?;
+        let (fb, gb, _) = evaluate_or_plane(b, x)?;
+        let (fc, gc) = match self.third {
+            Some(c) => {
+                let (f, g, _) = evaluate_or_plane(&c, x)?;
+                (f, g)
+            }
+            None => (self.normal.dot(d) - self.height, self.normal),
+        };
+        Some(([fa, fb, fc], [ga, gb, gc]))
     }
 }
 
@@ -497,6 +712,7 @@ pub(super) struct Meeting {
 /// section's root. `mid` and `dt` give mean-value enclosures of the equations at the box's
 /// centre; their rates hold the displacement fixed, as Krawczyk's value requires.
 /// Failed convergence or a nappe not proved positive returns no meeting, never separation.
+#[allow(clippy::large_types_passed_by_value)] // a section and its third surface
 pub(super) fn meet(
     k: &Kernel,
     a: &Implicit,
@@ -561,7 +777,8 @@ pub(super) fn meet(
     };
     let d = enclosed(root);
     let x = over.point.add(d);
-    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate(a, x), evaluate(b, x)) else {
+    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate_or_plane(a, x), evaluate_or_plane(b, x))
+    else {
         return Ok(None);
     };
     if !(ra.v.lo >= 0.0 && rb.v.lo >= 0.0) {
@@ -575,7 +792,15 @@ pub(super) fn meet(
     if !distance.is_finite() {
         return Ok(None);
     }
-    let det = ga.cross(gb).dot(over.normal);
+    // a third surface's own nappe, and its gradient in the plane's normal's place
+    let across = match over.third {
+        Some(c) => match evaluate_or_plane(&c, x) {
+            Some((_, gc, rc)) if rc.v.lo >= 0.0 => gc,
+            _ => return Ok(None),
+        },
+        None => over.normal,
+    };
+    let det = ga.cross(gb).dot(across);
     Ok(Some(Meeting {
         distance,
         transverse: det.excludes_zero(),

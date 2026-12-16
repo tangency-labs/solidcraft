@@ -16,7 +16,7 @@ fn all_authored_surfaces_and_native_studios_render_from_saved_exact_bindings() {
     let mut receipts = Vec::new();
     for (kind, count) in [("surface", 48), ("studio", 25)] {
         for index in 1..=count {
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.register_render_job_host(host.clone()).unwrap();
             session.execute("solid.box", &json!({"length":20,"width":15,"height":4,"body_name":"Original coupon"})).unwrap();
             let geometry = session.doc.features.clone();

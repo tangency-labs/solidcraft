@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The Mac App Store build's app (packaging/macos/mas.sh, issue #26091). mas.sh adds
+     com.apple.application-identifier and com.apple.developer.team-identifier from APPLE_TEAM_ID;
+     they must match the embedded provisioning profile. No hardened runtime on the store build, so
+     none of the com.apple.security.cs.* entitlements of entitlements.plist. -->
+<plist version="1.0">
+<dict>
+	<!-- Required for every Mac App Store app. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Open, Save, Export and Import panels, and files opened from Finder. -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<!-- Reopening recent files, linked designs and picked folders after a relaunch
+	     (crates/bookmarks). -->
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+	<!-- Workshop, Printables, AI providers, problem reports, usage statistics, design links and
+	     the navigation bridge on loopback. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- The control channel and MCP on 127.0.0.1 (apps/solidcraft/src/control_server.rs) that AI
+	     assistants drive the app through. Loopback only. -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- 3D mice read through HID (apps/solidcraft/src/space_mouse.rs). -->
+	<key>com.apple.security.device.usb</key>
+	<true/>
+</dict>
+</plist>

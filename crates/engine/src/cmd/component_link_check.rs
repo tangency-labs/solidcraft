@@ -299,7 +299,7 @@ fn compare(
     // Read as Update Links reads it: a link that keeps the design's components holds the bodies of
     // each component's first placement only, so the file's bodies are taken the same way.
     let structure = super::tree::Keep::of(link.tree.as_ref()).structure();
-    let ((_, read, _, _, properties, _, notes), _, _) =
+    let ((_, read, _, _, properties, _, notes), ..) =
         source_bodies(&file, &bytes, link, super::StepImportMode::default(), validation, structure, false).map_err(|e| e.to_string())?;
     check.warnings.extend(read.warnings.iter().cloned());
     check.warnings.extend(notes);
@@ -709,7 +709,8 @@ fn rename_bodies(
 /// The model is refreshed after a rename, which the next one reads.
 fn rename_now(s: &mut Session, from: &str, to: &str) -> std::result::Result<(), String> {
     let held = s.doc.clone();
-    match super::super::browser::rename_one(s, "component.update_links", from, to) {
+    // As Relink: a name a Remove feature's body holds is refused, not moved aside.
+    match super::super::browser::rename_one(s, "component.update_links", from, to, false) {
         Ok(_) => {
             s.refresh();
             Ok(())

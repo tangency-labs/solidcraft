@@ -1,23 +1,24 @@
-//! A Gazebo model folder of the design (docs/sdf.md): `model.config`, `model.sdf`, a binary STL
-//! in metres for each body and, for each decal, its image and a COLLADA quad that lays the image
-//! on the face. This is the layout of a model in a Gazebo model path: the folder is the model,
-//! `model.config` names it and its SDF file, and `model.sdf` names every other file relative to
-//! itself (or as `model://<name>/<file>`).
+//! A Gazebo model folder of the design (docs/sdf.md): `model.config`, `model.sdf`, a `meshes/`
+//! folder with a binary STL in metres for each body and, for each decal, an OBJ quad whose texture
+//! coordinates lay the image on the face, and a `textures/` folder with each decal's image. This
+//! is the layout of a model in a Gazebo model path: the folder is the model, `model.config` names
+//! it and its SDF file, and `model.sdf` names every other file relative to itself (or as
+//! `model://<name>/<file>`).
 //!
 //! The model is one link in the design's frame (Z up, metres): one visual per body in the body's
 //! colour, a collision per closed body, and one visual per decal whose material takes the image
 //! as its albedo map, as Gazebo's PBR materials do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use cad_values::Vec3;
 use solidcraft_doc::{Document, IDENTITY, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::urdf::{
-    BodyMass, CollisionGeom, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, decal_dae, image_kind, inertial,
-    metres, num, token, triple, walk, xyz_rpy,
+    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, num,
+    token, triple, walk, xyz_rpy,
 };
 use crate::{IoError, MeshQuality, Result};
 
@@ -25,11 +26,92 @@ use crate::{IoError, MeshQuality, Result};
 /// it (newer readers convert it as they load it).
 pub const SDF_VERSION: &str = "1.9";
 
+/// The model folder's subfolder for every mesh: the bodies' STLs and the decals' quads.
+pub const MESHES: &str = "meshes";
+/// The model folder's subfolder for every image the decals show.
+pub const TEXTURES: &str = "textures";
+
+/// `file` in the model folder's subfolder `sub`, as `model.sdf` names it and as it is written.
+fn in_sub(sub: &str, file: &str) -> String {
+    format!("{sub}/{file}")
+}
+
+/// A link's `<gravity>` line: none while gravity pulls on it (SDFormat's default), else one that
+/// turns it off for the link.
+fn gravity_text(gravity: bool) -> &'static str {
+    if gravity { "" } else { "      <gravity>false</gravity>\n" }
+}
+
+/// Whether `file` is an image (a decal's PNG or JPEG), which goes in [`TEXTURES`].
+fn is_image(file: &str) -> bool {
+    let ext = std::path::Path::new(file).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg"))
+}
+
+/// What of `file`'s bytes says what it holds: an STL's without its 80-byte header, which names
+/// the part, so the same mesh of two parts compares the same; every other file's whole.
+fn content<'a>(file: &str, bytes: &'a [u8]) -> &'a [u8] {
+    let stl = std::path::Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    if stl { bytes.get(80..).unwrap_or(bytes) } else { bytes }
+}
+
+/// `files` with each content once ([`content`], compared in full where the hashes agree): the
+/// files kept, in order, and for each file left out the kept file it is the same as.
+fn distinct_files(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, HashMap<String, String>) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut kept: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut same_as = HashMap::new();
+    for (file, bytes) in files {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        is_image(&file).hash(&mut hasher);
+        content(&file, &bytes).hash(&mut hasher);
+        let hash = hasher.finish();
+        let twin = by_hash.get(&hash).and_then(|at| {
+            at.iter()
+                .filter_map(|&k| kept.get(k))
+                .find(|(n, b)| is_image(n) == is_image(&file) && content(n, b) == content(&file, &bytes))
+                .map(|(n, _)| n.clone())
+        });
+        if let Some(name) = twin {
+            same_as.insert(file, name);
+        } else {
+            by_hash.entry(hash).or_default().push(kept.len());
+            kept.push((file, bytes));
+        }
+    }
+    (kept, same_as)
+}
+
+/// A decal as a Wavefront OBJ quad in metres, Z up: its rectangle on both sides, each lifted
+/// [`DECAL_LIFT_MM`] off the face (the back one wound the other way, so one side faces out
+/// whichever way the face does), with texture coordinates that put the image's bottom-left corner
+/// at (0, 0) and its top-right at (1, 1), as the corners are given. The image is the visual's
+/// albedo map in `model.sdf`, so the quad names no material. `None` when the corners are not
+/// finite or give no plane.
+pub(crate) fn decal_obj(name: &str, corners: &[Vec3; 4]) -> Option<String> {
+    let (normal, front, back) = solidcraft_kernel::affine::offset_quad(corners.map(|p| [p.x, p.y, p.z]), DECAL_LIFT_MM)?;
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    let mut obj = format!("# Exported by SolidCraft: decal {name}; units: m, Z up\no {name}\n");
+    for [x, y, z] in front.into_iter().chain(back) {
+        obj += &format!("v {}\n", triple(Vec3::new(x, y, z) * 1e-3));
+    }
+    obj += "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n";
+    obj += &format!("vn {}\nvn {}\n", triple(normal), triple(-normal));
+    // Front counter-clockwise about the normal (bottom-left, bottom-right, top-right; bottom-left,
+    // top-right, top-left); the back the same corners the other way round. OBJ counts from 1.
+    obj += "f 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\nf 5/1/2 7/3/2 6/2/2\nf 5/1/2 8/4/2 7/3/2\n";
+    Some(obj)
+}
+
 /// Choices for [`sdf_model`] (`file.export` parameters).
 #[derive(Clone, Debug)]
 pub struct SdfOptions {
     /// The model's name, in `model.config` and `model.sdf`; also its folder's name.
     pub name: String,
+    /// Gravity pulls on the links, the default; false writes `<gravity>false</gravity>` on every
+    /// link, so a simulator leaves them where their joints hold them.
+    pub gravity: bool,
     /// Scenery Gazebo never moves (`<static>`), the default; false gives the link the bodies'
     /// mass and inertia.
     pub is_static: bool,
@@ -41,8 +123,11 @@ pub struct SdfOptions {
     pub quality: MeshQuality,
     /// The bodies to write, by name; empty: every body.
     pub bodies: Vec<String>,
-    /// The design's shown decals.
+    /// The design's shown decals, where the design shows them ([`sdf_model`]).
     pub decals: Vec<SdfDecal>,
+    /// The same decals in their components' frames ([`sdf_robot`]): each is drawn on every link
+    /// of its component.
+    pub component_decals: Vec<crate::urdf::UrdfDecal>,
     /// `model.config`'s description.
     pub description: String,
 }
@@ -58,8 +143,8 @@ pub struct SdfDecal {
     pub image: Vec<u8>,
 }
 
-/// The model folder's files (name in the folder, bytes): meshes and images first, then
-/// `model.config`, and `model.sdf` last.
+/// The model folder's files (path in the folder, `/` between folders, and bytes): meshes (in
+/// [`MESHES`]) and images (in [`TEXTURES`]) first, then `model.config`, and `model.sdf` last.
 #[derive(Clone, Debug, Default)]
 pub struct SdfPackage {
     pub files: Vec<(String, Vec<u8>)>,
@@ -74,8 +159,10 @@ pub struct SdfPackage {
     pub report: Option<RobotReport>,
 }
 
-/// The design `world` holds (bodies placed, coloured as shown) as a Gazebo model.
-pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Result<SdfPackage> {
+/// The design `world` holds (bodies placed, coloured as shown) as a Gazebo model. `definitions`
+/// is the state `world` was placed from: the placed bodies are weighed, not their meshes, and a
+/// sheet's perforation holes are found from where its body was.
+pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, options: &SdfOptions) -> Result<SdfPackage> {
     let name = options.name.trim();
     if name.is_empty() || name.len() > 255 || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
         return Err(IoError::Invalid(format!("model name `{name}`: give a name with no `/`, `\\` or `:`")));
@@ -91,7 +178,7 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let (meshed, mut warnings) = if sel.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality))?
+        crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality.into()))?
     };
     let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
     let mut out = SdfPackage::default();
@@ -99,14 +186,16 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let mut visuals = String::new();
     let mut masses: Vec<BodyMass> = Vec::new();
     for (b, mesh) in &meshed {
-        let (positions, triangles) = crate::weld(&mesh.positions, &mesh.triangles, crate::weld_eps(&b.body));
-        let welded = Mesh { positions, triangles, ..Mesh::default() };
-        if welded.triangles.is_empty() {
+        let (positions, triangles, _) = crate::weld_body_mesh(&b.body, &mesh.positions, &mesh.triangles, false);
+        let (stl_mesh, has_facets, stl_closed) = crate::prepare_metres_stl(&b.body, &positions, &triangles);
+        let stl_bytes = crate::stl_binary(&[stl_mesh], &b.name);
+        if !has_facets || crate::stl_binary_facet_count(&stl_bytes) == 0 {
             warnings.push(format!("body `{}` has nothing to draw: left out", b.name));
             continue;
         }
-        let file = names.file_with(&b.name, "stl");
-        out.files.push((file.clone(), crate::stl_binary(&[metres(&welded)], &b.name)));
+        let welded = Mesh { positions, triangles, ..Mesh::default() };
+        let file = in_sub(MESHES, &names.file_with(&b.name, "stl"));
+        out.files.push((file.clone(), stl_bytes));
         let [r, g, bl] = b.body.color().unwrap_or(crate::GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0));
         let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
         let colour = format!("{} {} {} 1", num(f64::from(r)), num(f64::from(g)), num(f64::from(bl)));
@@ -117,18 +206,26 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
             "      <visual name=\"{}\">\n        {geometry}\n        <material>\n          <ambient>{colour}</ambient>\n          <diffuse>{colour}</diffuse>\n          <specular>0 0 0 1</specular>\n        </material>{transparency}\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", b.name))),
         );
-        match welded.mass_properties() {
-            Some(mp) => {
-                visuals += &format!(
-                    "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
-                    attr(&names.take(&format!("{}_collision", b.name)))
-                );
-                // g/cm³ to kg/mm³. Materials are assigned to the body's definition, which every
-                // occurrence of its component shares, not to the occurrence's display name.
-                let rho = doc.density(b.definition_name()) * 1e-6;
-                masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|row| row.map(|x| x * rho))));
+        // What it collides with is a matter of its mesh, whether or not it can be weighed.
+        let collides = welded.mass_properties().is_some() && stl_closed;
+        if collides {
+            visuals += &format!(
+                "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
+                attr(&names.take(&format!("{}_collision", b.name)))
+            );
+        }
+        // The exact definition is weighed and moved where it is placed, as for URDF. Materials are
+        // assigned to the definition, which every occurrence of its component shares.
+        let (definition, at) = placed_from(definitions, b);
+        match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name())) {
+            Ok(Some(mass)) => {
+                masses.push(mass);
+                if !collides {
+                    warnings.push(format!("body `{}` has no closed STL mesh at 32-bit float precision: it is drawn, with no collision", b.name));
+                }
             }
-            None => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
+            Ok(None) => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
+            Err(e) => warnings.push(format!("body `{}`: its mass could not be measured: {e}", b.name)),
         }
         out.bodies += 1;
     }
@@ -137,16 +234,18 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
             warnings.push(format!("decal `{}`: its image is neither PNG nor JPEG: left out", d.name));
             continue;
         };
-        let image = names.file_with(&d.name, ext);
-        let Some(dae) = decal_dae(&d.name, &d.corners, &image) else {
+        let mesh_file = names.file_with(&d.name, "obj");
+        let stem = mesh_file.strip_suffix(".obj").unwrap_or(&mesh_file).to_string();
+        let Some(obj) = decal_obj(&stem, &d.corners) else {
             warnings.push(format!("decal `{}`: its corners lie on one line or are not finite: left out", d.name));
             continue;
         };
-        let mesh = names.file_with(&d.name, "dae");
+        let image = in_sub(TEXTURES, &names.file_with(&d.name, ext));
+        let mesh = in_sub(MESHES, &mesh_file);
         out.files.push((image.clone(), d.image.clone()));
-        out.files.push((mesh.clone(), dae.into_bytes()));
-        // The mesh's own texture coordinates lay the image; the albedo map is the image again, so
-        // Gazebo's PBR material shows it (the mesh's own material serves readers without one).
+        out.files.push((mesh.clone(), obj.into_bytes()));
+        // The quad's own texture coordinates lay the image, which Gazebo's PBR material takes as
+        // its albedo map.
         visuals += &format!(
             "      <visual name=\"{}\">\n        <geometry><mesh><uri>{}</uri></mesh></geometry>\n        <material>\n          <ambient>1 1 1 1</ambient>\n          <diffuse>1 1 1 1</diffuse>\n          <specular>0 0 0 1</specular>\n          <emissive>0 0 0 1</emissive>\n          <pbr>\n            <metal>\n              <albedo_map>{}</albedo_map>\n              <metalness>0</metalness>\n              <roughness>1</roughness>\n            </metal>\n          </pbr>\n        </material>\n        <cast_shadows>false</cast_shadows>\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", d.name))),
@@ -158,7 +257,7 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let inertial_xml = if options.is_static {
         String::new()
     } else {
-        let i = inertial(&masses, &IDENTITY).unwrap_or_else(|| {
+        let i = solidcraft_geom::inertia::combine(&masses, &IDENTITY).unwrap_or_else(|| {
             warnings.push("no closed body gives the model a mass: it has a token mass of 1 mg".into());
             token()
         });
@@ -180,14 +279,23 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
         "<?xml version=\"1.0\"?>\n<model>\n  <name>{name_xml}</name>\n  <version>1.0</version>\n  <sdf version=\"{version}\">model.sdf</sdf>\n  <description>{}</description>\n</model>\n",
         attr(&options.description)
     );
+    let gravity = gravity_text(options.gravity);
     let sdf = format!(
-        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
+        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{gravity}{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
         options.is_static
     );
     out.files.push(("model.config".into(), config.into_bytes()));
     out.files.push(("model.sdf".into(), sdf.into_bytes()));
     out.warnings = warnings;
     Ok(out)
+}
+
+/// `b`'s definition body and the placement that took it to where `b` is.
+fn placed_from<'a>(definitions: &'a ModelState, b: &'a ModelBody) -> (&'a ModelBody, solidcraft_doc::Mat) {
+    definitions
+        .body(b.definition_name())
+        .and_then(|d| Some((d, solidcraft_doc::mat_mul(&b.source_transform, &solidcraft_doc::mat_inverse(&d.source_transform)?))))
+        .unwrap_or((b, IDENTITY))
 }
 
 /// What an SDF model says of one joint's motion link: SDFormat 1.9 has no element for it.
@@ -298,10 +406,17 @@ fn inertial_text(i: &Inertial) -> String {
 /// The design as a Gazebo model with its whole kinematic tree (docs/sdf.md): a link for each
 /// placement with its mass and inertia, a joint for each joint value with its limits and dynamics,
 /// and the designs linked components name expanded when `robot` asks for it, all in one `model.sdf`
-/// beside an STL for each link. `st` holds the bodies in their components' own frames, painted, as
+/// with an STL for each link in [`MESHES`]. `st` holds the bodies in their components' own frames, painted, as
 /// [`crate::urdf`] takes them. Every link is written at the pose `robot` names, and each joint's
 /// limits are those the design gives, moved by the value the pose holds it at, as a joint's zero
-/// in SDF is where the link poses put it. Decals are not written.
+/// in SDF is where the link poses put it.
+///
+/// Every placement of a component is a link of its own: a further placement of a sub-assembly
+/// has its own copies of the joints inside it, so each copy moves on its own in the simulation.
+/// The links of a component share its one STL, and a mesh or image the same as another (an STL
+/// compared without its header) is written once. Each decal of [`SdfOptions::component_decals`]
+/// is a visual of each link of its component: an OBJ quad in [`MESHES`] whose albedo map is its
+/// image in [`TEXTURES`].
 pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &RobotOptions) -> Result<SdfPackage> {
     let name = options.name.trim();
     if name.is_empty() || name.len() > 255 || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
@@ -312,26 +427,42 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     }
     let active = doc.active_assembly();
     let doc = &*active;
-    let walked = walk(doc, st, name, &UrdfOptions { quality: options.quality, robot: robot.clone(), ..UrdfOptions::default() })?;
+    let walk_options = UrdfOptions {
+        quality: options.quality,
+        robot: robot.clone(),
+        decals: options.component_decals.clone(),
+        jointed_copies: true,
+        decal_obj: true,
+        ..UrdfOptions::default()
+    };
+    let walked = walk(doc, st, name, &walk_options)?;
     let mut warnings: Vec<String> = Vec::new();
-    if !options.decals.is_empty() {
-        warnings.push("decals are not written in a model with its kinematics: left out".to_string());
-    }
     warnings.extend(walked.notes.into_iter().map(note_text));
+    // Each content once: a file left out is written as the kept one with the same bytes.
+    let (files, same_as) = distinct_files(walked.meshes);
+    let kept = |file: &str| same_as.get(file).cloned().unwrap_or_else(|| file.to_string());
+    let decal_images = walked.decal_images;
     if walked.scopes.iter().any(|s| !s.assembly.links.is_empty()) {
         warnings.push(NO_MIMIC.to_string());
     }
     let values = if robot.pose == crate::urdf::Pose::Reference { &walked.reference } else { &walked.current };
     let value = |j: &UrdfJoint| j.source.and_then(|(id, k)| values.get(&id)?.get(k).copied()).unwrap_or(0.0);
     let frames = walked.model.link_frames(value);
-    let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
+    // Every mesh the walk names is written in `meshes/`, every image in `textures/`, each under
+    // the name of the file kept for its content.
+    let uri = |file: &str| {
+        let file = kept(file);
+        let file = in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file);
+        if options.model_uris { format!("model://{}/{file}", options.folder) } else { file }
+    };
     let SdfNames { links: link_names, joints: joint_names, mut taken, notes: renamed } =
         sdf_names(walked.model.links.iter().map(|l| l.name.as_str()), walked.model.joints.iter().map(|j| j.name.as_str()));
     warnings.extend(renamed);
     let mut links = String::new();
-    let mut drawn = 0;
+    let (mut drawn, mut out_decals) = (0, 0);
     for ((l, frame), link_name) in walked.model.links.iter().zip(&frames).zip(&link_names) {
         links += &format!("    <link name=\"{}\">\n      <pose>{}</pose>\n", attr(link_name), pose_text(frame));
+        links += gravity_text(options.gravity);
         // A moving link with no `<inertial>` weighs 1 kg in SDF: the token mass every URDF link
         // without a body has stands in, as it does there.
         if !options.is_static {
@@ -355,6 +486,20 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
                 }
             }
             links += "      </visual>\n";
+        }
+        // Each decal of the link's component: its quad where the component's meshes are, its
+        // image the albedo map of Gazebo's PBR material.
+        for (k, file) in l.decals.iter().enumerate() {
+            let Some(image) = decal_images.get(file) else { continue };
+            out_decals += 1;
+            links += &format!(
+                "      <visual name=\"{}_decal_{}\">\n        <pose>{}</pose>\n        <geometry><mesh><uri>{}</uri></mesh></geometry>\n        <material>\n          <ambient>1 1 1 1</ambient>\n          <diffuse>1 1 1 1</diffuse>\n          <specular>0 0 0 1</specular>\n          <emissive>0 0 0 1</emissive>\n          <pbr>\n            <metal>\n              <albedo_map>{}</albedo_map>\n              <metalness>0</metalness>\n              <roughness>1</roughness>\n            </metal>\n          </pbr>\n        </material>\n        <cast_shadows>false</cast_shadows>\n      </visual>\n",
+                attr(link_name),
+                k + 1,
+                pose_text(&l.mesh_origin),
+                attr(&uri(file)),
+                attr(&uri(image)),
+            );
         }
         for (k, g) in l.collision.iter().enumerate() {
             let (origin, geometry) = match g {
@@ -388,11 +533,13 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     }
     for (j, joint_name) in walked.model.joints.iter().zip(&joint_names) {
         let (Some(parent), Some(child)) = (link_names.get(j.parent), link_names.get(j.child)) else { continue };
-        let kind = match (j.step, j.limit) {
-            (Step::Fixed, _) => "fixed",
-            (Step::Revolute, None) => "continuous",
-            (Step::Revolute, Some(_)) => "revolute",
-            (Step::Prismatic, _) => "prismatic",
+        // A revolute without a limit is a `revolute` with no `<limit>`, which turns freely (SDFormat
+        // defaults its limits to ±1e16): Gazebo Sim's DART physics has no `continuous` joint, and
+        // builds one as a fixed joint.
+        let kind = match j.step {
+            Step::Fixed => "fixed",
+            Step::Revolute => "revolute",
+            Step::Prismatic => "prismatic",
         };
         written += 1;
         joints += &format!(
@@ -441,7 +588,8 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
         "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n{links}{joints}  </model>\n</sdf>\n",
         options.is_static
     );
-    let mut out = SdfPackage { files: walked.meshes, bodies: drawn, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
+    let files = files.into_iter().map(|(file, bytes)| (in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file), bytes)).collect();
+    let mut out = SdfPackage { files, bodies: drawn, decals: out_decals, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
     out.files.push(("model.config".into(), config.into_bytes()));
     out.files.push(("model.sdf".into(), sdf.into_bytes()));
     out.warnings = warnings;
@@ -482,28 +630,30 @@ mod tests {
     fn options(decals: Vec<SdfDecal>) -> SdfOptions {
         SdfOptions {
             name: "Panel".into(),
+            gravity: true,
             is_static: true,
             model_uris: false,
             folder: "Panel".into(),
             quality: MeshQuality::Standard,
             bodies: Vec::new(),
             decals,
+            component_decals: Vec::new(),
             description: "a <panel>".into(),
         }
     }
 
-    /// A decal becomes its image and a COLLADA quad in the folder, and a visual of the model's one
-    /// link whose PBR material takes the image as its albedo map, both named relative to
-    /// `model.sdf` (or as `model://Panel/…`); `model.config` names the model and its SDF file.
+    /// A decal becomes its image in `textures/` and an OBJ quad in `meshes/`, and a visual of the
+    /// model's one link whose PBR material takes the image as its albedo map, both named relative
+    /// to `model.sdf` (or as `model://Panel/…`); `model.config` names the model and its SDF file.
     #[test]
     fn a_decal_is_a_mesh_visual_whose_albedo_map_is_its_image() {
         let doc = Document::new("t");
         let world = ModelState::default();
         let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 20.0, 10.0), Vec3::new(0.0, 20.0, 10.0)];
         let decal = SdfDecal { name: "Aruco 13".into(), corners, image: png() };
-        let pkg = sdf_model(&doc, &world, &options(vec![decal.clone()])).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &options(vec![decal.clone()])).unwrap();
         let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(files, ["Aruco_13.png", "Aruco_13.dae", "model.config", "model.sdf"]);
+        assert_eq!(files, ["textures/Aruco_13.png", "meshes/Aruco_13.obj", "model.config", "model.sdf"]);
         assert_eq!(pkg.files[0].1, png(), "the image is written as it is");
         assert_eq!((pkg.bodies, pkg.decals), (0, 1));
 
@@ -523,31 +673,32 @@ mod tests {
         }
         assert!(!elements.iter().any(|e| e == "inertial" || e == "collision"), "static, and a decal has no collision: {sdf}");
         assert!(sdf.contains("<model name=\"Panel\">") && sdf.contains("<static>true</static>"), "{sdf}");
-        assert!(texts.iter().any(|t| t == "Aruco_13.dae") && texts.iter().any(|t| t == "Aruco_13.png"), "{sdf}");
+        assert!(texts.iter().any(|t| t == "meshes/Aruco_13.obj") && texts.iter().any(|t| t == "textures/Aruco_13.png"), "{sdf}");
 
-        // The quad: the image's corners in metres, 0.2 mm off the face on each side.
-        let dae = String::from_utf8(pkg.files[1].1.clone()).unwrap();
-        let (_, texts) = read(&dae);
-        assert!(texts.iter().any(|t| t == "Aruco_13.png") && texts.iter().any(|t| t == "0 0 1 0 1 1 0 1"), "{dae}");
-        let positions: Vec<f64> = texts
-            .iter()
-            .find(|t| t.split_whitespace().count() == 24)
-            .map(|t| t.split_whitespace().filter_map(|x| x.parse().ok()).collect())
-            .unwrap_or_default();
-        let z: Vec<f64> = positions.chunks(3).map(|p| p[2]).collect();
+        // The quad: the image's corners in metres, 0.2 mm off the face on each side, the image's
+        // bottom-left at the first corner and its top-right at the third.
+        let obj = String::from_utf8(pkg.files[1].1.clone()).unwrap();
+        let rows = |tag: &str| -> Vec<Vec<f64>> {
+            obj.lines().filter_map(|l| l.strip_prefix(tag)).map(|l| l.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect()
+        };
+        let positions = rows("v ");
+        assert_eq!(rows("vt "), [vec![0.0, 0.0], vec![1.0, 0.0], vec![1.0, 1.0], vec![0.0, 1.0]], "{obj}");
+        let z: Vec<f64> = positions.iter().map(|p| p[2]).collect();
         assert!(z.len() == 8 && z[..4].iter().all(|z| (z - 0.0102).abs() < 1e-12) && z[4..].iter().all(|z| (z - 0.0098).abs() < 1e-12), "{z:?}");
-        assert!((positions[3] - 0.04).abs() < 1e-12 && positions[4].abs() < 1e-12, "bottom-right at (40, 0) mm");
+        assert!((positions[1][0] - 0.04).abs() < 1e-12 && positions[1][1].abs() < 1e-12, "bottom-right at (40, 0) mm");
+        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 4, "two triangles a side: {obj}");
 
         // Found through a model path: every file as model://Panel/….
-        let pkg = sdf_model(&doc, &world, &SdfOptions { model_uris: true, ..options(vec![decal.clone()]) }).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { model_uris: true, ..options(vec![decal.clone()]) }).unwrap();
         let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
         assert!(
-            sdf.contains("<uri>model://Panel/Aruco_13.dae</uri>") && sdf.contains("<albedo_map>model://Panel/Aruco_13.png</albedo_map>"),
+            sdf.contains("<uri>model://Panel/meshes/Aruco_13.obj</uri>")
+                && sdf.contains("<albedo_map>model://Panel/textures/Aruco_13.png</albedo_map>"),
             "{sdf}"
         );
 
         // Not static: a token mass, with a warning, when nothing gives it one.
-        let pkg = sdf_model(&doc, &world, &SdfOptions { is_static: false, ..options(vec![decal.clone()]) }).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { is_static: false, ..options(vec![decal.clone()]) }).unwrap();
         let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
         assert!(sdf.contains("<static>false</static>") && sdf.contains("<mass>1e-6</mass>"), "{sdf}");
         assert!(pkg.warnings.iter().any(|w| w.contains("token mass")), "{:?}", pkg.warnings);
@@ -564,14 +715,14 @@ mod tests {
             SdfDecal { name: "Gif".into(), corners: [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y], image: b"GIF89a".to_vec() },
             SdfDecal { name: "Line".into(), corners, image: png() },
         ];
-        let pkg = sdf_model(&doc, &world, &options(bad)).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &options(bad)).unwrap();
         let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(files, ["model.config", "model.sdf"]);
         assert_eq!(pkg.warnings.len(), 2, "{:?}", pkg.warnings);
-        assert!(matches!(sdf_model(&doc, &world, &options(Vec::new())), Err(IoError::Empty)));
-        assert!(sdf_model(&doc, &world, &SdfOptions { bodies: vec!["Nope".into()], ..options(Vec::new()) }).is_err());
+        assert!(matches!(sdf_model(&doc, &world, &world, &options(Vec::new())), Err(IoError::Empty)));
+        assert!(sdf_model(&doc, &world, &world, &SdfOptions { bodies: vec!["Nope".into()], ..options(Vec::new()) }).is_err());
         for name in ["", "  ", "a/b", "a\\b", "c:", "x\ny"] {
-            assert!(sdf_model(&doc, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
+            assert!(sdf_model(&doc, &world, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
         }
     }
 
@@ -630,5 +781,39 @@ mod tests {
         assert!(none.is_empty() && zero == 0);
         let (free, zero) = world_anchors(&links, &[0], false, &mut taken);
         assert!(free.is_empty() && zero == 0, "{free}");
+    }
+
+    #[test]
+    fn zero_facet_f32_mesh_is_omitted_from_sdf_files_and_collision() {
+        let base = Vec3::new(1e6, 1e6, 1e6);
+        let tiny_pos = [base, base + Vec3::new(0.01, 0.0, 0.0), base + Vec3::new(0.0, 0.01, 0.0), base + Vec3::new(0.0, 0.0, 0.01)];
+        let mut obj_tet = String::new();
+        for p in tiny_pos {
+            obj_tet += &format!("v {} {} {}\n", p.x, p.y, p.z);
+        }
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            obj_tet += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        let imp = crate::mesh_import_feature(obj_tet.as_bytes(), "tiny.obj").unwrap();
+        let mut doc = Document::new("t");
+        let id = doc.add_feature(imp.kind, Some(&imp.name)).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(id).unwrap().error.is_none());
+        let world = model.state();
+        let pkg = sdf_model(
+            &doc,
+            &world,
+            &world,
+            &options(vec![SdfDecal {
+                name: "D".into(),
+                corners: [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 0.0)],
+                image: png(),
+            }]),
+        )
+        .unwrap();
+        assert_eq!(pkg.bodies, 0);
+        assert!(pkg.files.iter().all(|(path, _)| !path.ends_with(".stl")), "{:?}", pkg.files.iter().map(|(p, _)| p).collect::<Vec<_>>());
+        assert!(pkg.warnings.iter().any(|w| w.contains("has nothing to draw")), "{:?}", pkg.warnings);
     }
 }

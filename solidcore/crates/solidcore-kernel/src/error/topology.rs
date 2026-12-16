@@ -35,11 +35,12 @@
 //! | [`TopologyFailure::CurvesNotAdjacent`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotInOneLoop`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotJoined`] | `SM_ERR` |
+//! | [`TopologyFailure::CurvesNotOneCurve`] | `SM_ERR` |
 //! | [`TopologyFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`TopologyFailure::DefinitionWithoutSourceTopology`] | `SM_ERR_NULL_POINTER` |
 //! | [`TopologyFailure::DegenerateEdgeInterval`] | `SM_ERR` |
 //! | [`TopologyFailure::DegenerateUvDomain`] | `SM_ERR` |
-//! | [`TopologyFailure::DropFailed`]      | the drop's own recorded status |
+//! | [`TopologyFailure::DropFailed`]      | its stop's status ([`DropStop::status`]) |
 //! | [`TopologyFailure::EdgeCurveAlreadySet`] | `SM_ERR` |
 //! | [`TopologyFailure::EdgeCurveNotJoinable`] | `SM_ERR` |
 //! | [`TopologyFailure::EdgeEndOffVertex`] | `SM_ERR` |
@@ -90,6 +91,7 @@
 //! | [`TopologyFailure::LoopMatesDisagree`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopNotOnFace`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopOrientationUndecided`] | `SM_ERR` |
+//! | [`TopologyFailure::LoopPointOffSurface`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::LoopRecordWithoutEdgeuse`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitFaceEarly`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitNoFace`] | `SM_ERR` |
@@ -164,7 +166,6 @@
 //! | [`TopologyFailure::RadialSweepNeedsCones`] | `SM_ERR` |
 //! | [`TopologyFailure::RadialSweepNotOutward`] | `SM_ERR` |
 //! | [`TopologyFailure::RayFoundNoRegion`] | `SM_ERR` |
-//! | [`TopologyFailure::RayHitsAtStart`] | `SM_ERR` |
 //! | [`TopologyFailure::RecipientIsVertexShell`] | `SM_ERR` |
 //! | [`TopologyFailure::RecordTypeUnknown`] | `SM_ERR` |
 //! | [`TopologyFailure::SeamSplitFailed`] | `SM_ERR` |
@@ -230,8 +231,10 @@
 //! [`TopologyFailure::SheetReoriented`], for a caller that stops on it.
 
 use super::{
-    EntityRef, ErrorKind, Failure, Reason, SM_ERR, SM_ERR_ASSERT_FAILURE, SM_ERR_INVALID_INPUT,
-    SM_ERR_NULL_POINTER, SM_ERR_OUT_OF_MEMORY,
+    EntityRef, ErrorKind, Failure, Reason, SM_ERR, SM_ERR_ASSERT_FAILURE,
+    SM_ERR_BAD_FIND_DEGEN_PARAM, SM_ERR_DEGENERATE_SURFACE, SM_ERR_INVALID_INPUT,
+    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_NULL_POINTER, SM_ERR_OUTSIDE_OF_DOMAIN,
+    SM_ERR_OUT_OF_MEMORY, SM_ERR_UNKNOWN, SM_SUCCESS,
 };
 
 /// Why a topology routine fails.
@@ -334,6 +337,11 @@ pub enum TopologyFailure {
     /// failure is the cause. Class `failed`; whether it is a defect or a refusal is its
     /// cause's ([`crate::SolidError::is_defect`] follows the chain).
     CurvesNotJoined,
+    /// Not upstream (#30988): two edges meeting at different parameters of their curves are
+    /// not one curve running on through the vertex (their curvatures there differ by more than
+    /// the joined edge's tolerance allows over the deleted edge), so they are not joined.
+    /// [`ErrorKind::Unsupported`].
+    CurvesNotOneCurve,
     /// A failure that is the kernel's fault, reviewed at its site, with the written reason:
     /// `why` names the step that failed and why that is the kernel's fault, not the
     /// geometry's. A defect ([`ErrorKind::StageFailed`]); status `SM_ERR` unless its site
@@ -351,11 +359,11 @@ pub enum TopologyFailure {
     /// The face's UV domain has no extent in u or in v, so no point can be sampled inside it. A
     /// fact of the body as supplied, so of kind [`ErrorKind::InvalidInput`].
     DegenerateUvDomain,
-    /// Dropping the edge use's curve onto its face failed earlier, with `status`, and the
-    /// edge use keeps that failure.
+    /// Dropping the edge use's curve onto its face failed earlier, and the edge use keeps
+    /// that failure.
     DropFailed {
-        /// The status the drop recorded (a comparison detail).
-        status: i32,
+        /// Why the drop stopped, as its record keeps it.
+        stop: DropStop,
     },
     /// The edge already has its curve, so a second `SetEdgeCurve` for it sets nothing.
     /// [`ErrorKind::InvalidInput`].
@@ -469,8 +477,9 @@ pub enum TopologyFailure {
     /// orientable, or it is an open sheet the closed-solid orientation does not take. Class
     /// `failed`.
     GatheredBothSides,
-    /// The nearest hit of the ray is `distance` along it, below `tolerance`: at the ray's
-    /// start or behind it. Class `failed`.
+    /// The nearest hit of a ray fired to classify a point (against a B-rep or a shell) is
+    /// `distance` along it, below `tolerance`: at the ray's start or behind it, so the hit
+    /// does not say which side the start is on. Class `failed`.
     HitAtRayStart {
         /// The ray parameter of the nearest hit.
         distance: f64,
@@ -552,6 +561,15 @@ pub enum TopologyFailure {
     /// The orientation of a face's loop is undecided: its area is zero or unresolved, or
     /// the walk that measures it failed. Class `failed`.
     LoopOrientationUndecided,
+    /// A vertex loop's point the caller gave lies on none of the pieces (with a loop, so a
+    /// face) a creased surface is split into at its creases: `gap` from the nearest, past the
+    /// tolerance (not upstream, solidcraft#31818). [`ErrorKind::InvalidInput`].
+    LoopPointOffSurface {
+        /// The point.
+        at: [f64; 3],
+        /// Its distance from the nearest piece.
+        gap: f64,
+    },
     /// A loop record of the caller's data names no edge use that was built.
     /// [`ErrorKind::InvalidInput`].
     LoopRecordWithoutEdgeuse,
@@ -788,9 +806,6 @@ pub enum TopologyFailure {
     RadialSweepNotOutward,
     /// No ray toward the B-rep's edges found the region it starts in. Class `failed`.
     RayFoundNoRegion,
-    /// The ray fired at the shell hits it at the ray's own start, so the hit does not say which
-    /// side the start is on.
-    RayHitsAtStart,
     /// The shell the caller asked to move members into is a vertex shell, which holds only its
     /// vertex, and the source has members to move. Its argument, so of kind
     /// [`ErrorKind::InvalidInput`].
@@ -1055,6 +1070,77 @@ impl core::fmt::Display for SideOpen {
     }
 }
 
+/// Why a curve drop gave up: what its failure record keeps
+/// (`surface::surface::p2::DropOutcome::Stopped`) and what [`TopologyFailure::DropFailed`]
+/// carries. Each named stop is one upstream status; [`DropStop::Step`] keeps any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropStop {
+    /// The surface is degenerate where the curve drops (`SM_ERR_DEGENERATE_SURFACE`).
+    DegenerateSurface,
+    /// The curve leaves the surface's domain (`SM_ERR_OUTSIDE_OF_DOMAIN`).
+    OutsideDomain,
+    /// The parameter of the surface's degenerate side was not found
+    /// (`SM_ERR_BAD_FIND_DEGEN_PARAM`).
+    NoDegenerateParameter,
+    /// A drop point is off the surface normal line by more than the tolerance
+    /// (`SM_ERR_NOT_WITHIN_TOLERANCE`).
+    NotWithinTolerance,
+    /// No drop wrote the record (`DropOutcome::Unset`), and a caller read it as a failure
+    /// (`SM_ERR_UNKNOWN`). Never in a record: an unwritten record is `DropOutcome::Unset`.
+    Unrecorded,
+    /// A step of the drop failed with this upstream status: never `SM_SUCCESS` and never
+    /// the status of a stop above. The number is kept while the goldens record statuses
+    /// ([`crate::SolidError::sm_status`]).
+    Step(i32),
+}
+
+impl DropStop {
+    /// The stop an upstream status names, `None` for `SM_SUCCESS` (a drop that did not
+    /// stop).
+    #[must_use]
+    pub const fn from_status(status: i32) -> Option<Self> {
+        Some(match status {
+            SM_SUCCESS => return None,
+            SM_ERR_DEGENERATE_SURFACE => Self::DegenerateSurface,
+            SM_ERR_OUTSIDE_OF_DOMAIN => Self::OutsideDomain,
+            SM_ERR_BAD_FIND_DEGEN_PARAM => Self::NoDegenerateParameter,
+            SM_ERR_NOT_WITHIN_TOLERANCE => Self::NotWithinTolerance,
+            SM_ERR_UNKNOWN => Self::Unrecorded,
+            other => Self::Step(other),
+        })
+    }
+
+    /// The upstream status of this stop (the inverse of [`DropStop::from_status`]).
+    #[must_use]
+    pub const fn status(self) -> i32 {
+        match self {
+            Self::DegenerateSurface => SM_ERR_DEGENERATE_SURFACE,
+            Self::OutsideDomain => SM_ERR_OUTSIDE_OF_DOMAIN,
+            Self::NoDegenerateParameter => SM_ERR_BAD_FIND_DEGEN_PARAM,
+            Self::NotWithinTolerance => SM_ERR_NOT_WITHIN_TOLERANCE,
+            Self::Unrecorded => SM_ERR_UNKNOWN,
+            Self::Step(status) => status,
+        }
+    }
+
+    /// The stop's [`ErrorKind`]: [`ErrorKind::OutsideDomain`] and
+    /// [`ErrorKind::NotWithinTolerance`] for those two stops, [`ErrorKind::Failed`] for the
+    /// other named ones (an unwritten record too, for now), and the status's kind
+    /// ([`super::kind_of_status`]) for a failed step.
+    #[must_use]
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Self::OutsideDomain => ErrorKind::OutsideDomain,
+            Self::NotWithinTolerance => ErrorKind::NotWithinTolerance,
+            Self::DegenerateSurface | Self::NoDegenerateParameter | Self::Unrecorded => {
+                ErrorKind::Failed
+            }
+            Self::Step(status) => super::kind_of_status(status),
+        }
+    }
+}
+
 impl TopologyFailure {
     /// The status the C++ reports for the failure (a comparison detail).
     pub(crate) const fn comparison_status(&self) -> i32 {
@@ -1076,6 +1162,7 @@ impl TopologyFailure {
             | Self::CurvesNotAdjacent
             | Self::CurvesNotInOneLoop
             | Self::CurvesNotJoined
+            | Self::CurvesNotOneCurve
             | Self::Defect { .. }
             | Self::DegenerateEdgeInterval
             | Self::DegenerateUvDomain
@@ -1166,7 +1253,6 @@ impl TopologyFailure {
             | Self::RadialSweepNeedsCones
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::RecipientIsVertexShell
             | Self::RecordTypeUnknown { .. }
             | Self::SeamSplitFailed
@@ -1242,6 +1328,7 @@ impl TopologyFailure {
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
             | Self::LoopIndexOutOfRange { .. }
+            | Self::LoopPointOffSurface { .. }
             | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
@@ -1254,7 +1341,7 @@ impl TopologyFailure {
             | Self::ProtoEdgeWithoutDefinitions
             | Self::VerticesNotJoinable
             | Self::ZeroLengthVector => SM_ERR_INVALID_INPUT,
-            Self::DropFailed { status } => *status,
+            Self::DropFailed { stop } => stop.status(),
             Self::Inconsistent(_) | Self::GatheredBothSides | Self::EdgesOnDifferentBreps => {
                 SM_ERR_ASSERT_FAILURE
             }
@@ -1273,8 +1360,9 @@ impl TopologyFailure {
     /// [`TopologyFailure::InvalidValue`] and for a check of the caller's arguments, state or
     /// body, [`ErrorKind::Unsupported`] for a kind or configuration the routine does not
     /// handle, [`ErrorKind::NotWithinTolerance`] for a trim curve end off its edge, the
-    /// drop status's kind for [`TopologyFailure::DropFailed`], [`ErrorKind::Failed`]
-    /// otherwise. [`TopologyFailure::Defect`] is [`ErrorKind::StageFailed`], a defect.
+    /// stop's kind for [`TopologyFailure::DropFailed`] ([`DropStop::kind`]),
+    /// [`ErrorKind::Failed`] otherwise. [`TopologyFailure::Defect`] is
+    /// [`ErrorKind::StageFailed`], a defect.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
@@ -1329,7 +1417,6 @@ impl TopologyFailure {
             | Self::RadialRimsOffEndPlane
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::SeamSplitFailed
             | Self::SectionPlaneNotMade
             | Self::SheetReoriented
@@ -1392,6 +1479,7 @@ impl TopologyFailure {
             | Self::LoopJumpsInUv
             | Self::LoopMatesDisagree
             | Self::LoopNotOnFace
+            | Self::LoopPointOffSurface { .. }
             | Self::LoopRecordWithoutEdgeuse
             | Self::LoopWithoutNormal
             | Self::LoopsMisoriented
@@ -1454,6 +1542,7 @@ impl TopologyFailure {
             Self::CurveEndWithoutTangent
             | Self::CurveNotBSpline { .. }
             | Self::CurveStoreFull
+            | Self::CurvesNotOneCurve
             | Self::EdgeCurveNotJoinable { .. }
             | Self::EdgeNotDeletable
             | Self::EdgeNotManifold
@@ -1471,9 +1560,7 @@ impl TopologyFailure {
             | Self::VoidOwnerUndecided
             | Self::WireEndSqueezed => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::StageFailed,
-            // the one kind still read from a status: the drop's own, which it records with
-            // statuses of several kinds (#21871)
-            Self::DropFailed { status } => ErrorKind::of_status(*status),
+            Self::DropFailed { stop } => stop.kind(),
             Self::EdgeEndOffVertex { .. } | Self::TrimCurveOffEnd { .. } => {
                 ErrorKind::NotWithinTolerance
             }
@@ -1555,6 +1642,9 @@ impl core::fmt::Display for TopologyFailure {
             Self::CurvesNotAdjacent => f.write_str("the two curves are not adjacent in their loop"),
             Self::CurvesNotInOneLoop => f.write_str("the curves are not in one loop"),
             Self::CurvesNotJoined => f.write_str("the edges' curves could not be joined"),
+            Self::CurvesNotOneCurve => {
+                f.write_str("the edges' curves do not run on as one curve through the vertex")
+            }
             Self::Defect { why } => write!(f, "{}: {why}", ErrorKind::StageFailed),
             Self::DefinitionWithoutSourceTopology => {
                 f.write_str("the definition has no source topology")
@@ -1684,6 +1774,11 @@ impl core::fmt::Display for TopologyFailure {
             Self::LoopOrientationUndecided => {
                 f.write_str("a loop's orientation on the face is undecided")
             }
+            Self::LoopPointOffSurface { at: [x, y, z], gap } => write!(
+                f,
+                "the vertex loop's point ({x}, {y}, {z}) lies on no piece of the creased surface \
+                 that bounds a face: it is {gap} from the nearest"
+            ),
             Self::LoopRecordWithoutEdgeuse => f.write_str("a loop record names no built edge use"),
             Self::LoopSplitFaceEarly => f.write_str("a face was split off before its loop closed"),
             Self::LoopSplitNoFace => f.write_str("the closed loop split off no new face"),
@@ -1831,7 +1926,6 @@ impl core::fmt::Display for TopologyFailure {
             }
             Self::RadialSweepNotOutward => f.write_str("the radial sweep is not an outward solid"),
             Self::RayFoundNoRegion => f.write_str("no ray toward the edges found the region"),
-            Self::RayHitsAtStart => f.write_str("the ray hits the shell at its start"),
             Self::RecipientIsVertexShell => {
                 f.write_str("the recipient is a vertex shell and the source is not empty")
             }
@@ -2058,7 +2152,6 @@ mod tests {
             (TopologyFailure::RadialRimsOffEndPlane, ErrorKind::Failed),
             (TopologyFailure::RadialSweepNotOutward, ErrorKind::Failed),
             (TopologyFailure::RayFoundNoRegion, ErrorKind::Failed),
-            (TopologyFailure::RayHitsAtStart, ErrorKind::Failed),
             (TopologyFailure::SeamSplitFailed, ErrorKind::Failed),
             (TopologyFailure::SectionPlaneNotMade, ErrorKind::Failed),
             (TopologyFailure::SheetReoriented, ErrorKind::Failed),
@@ -2084,7 +2177,7 @@ mod tests {
             (TopologyFailure::OutOfMemory("x"), SM_ERR_OUT_OF_MEMORY),
             (
                 TopologyFailure::DropFailed {
-                    status: SM_ERR_OUTSIDE_OF_DOMAIN,
+                    stop: DropStop::OutsideDomain,
                 },
                 SM_ERR_OUTSIDE_OF_DOMAIN,
             ),
@@ -2566,6 +2659,7 @@ mod tests {
                 K::Unsupported,
             ),
             (TopologyFailure::CurvesNotJoined, SM_ERR, K::Failed),
+            (TopologyFailure::CurvesNotOneCurve, SM_ERR, K::Unsupported),
             (
                 TopologyFailure::EdgeWithoutCurve,
                 SM_ERR_NULL_POINTER,
@@ -2889,7 +2983,6 @@ mod tests {
                 SM_ERR,
                 ErrorKind::Failed,
             ),
-            (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
                 SM_ERR,
@@ -3177,5 +3270,76 @@ mod tests {
             &crate_sites(&PHRASES),
             PINNED,
         );
+    }
+
+    /// The topology and healing routines that skip a failed call decide on the error's
+    /// variant, never on whether it carries a status: their library code asks none of
+    /// `upstream_status().is_some()`, `upstream_status().is_none()`, `sm_status().is_some()`
+    /// and `sm_status().is_none()` (RFC 0024 step 2d). The one left, `find_sector`'s sector
+    /// search in `topology/brep/p6.rs`, is matched on its cause by the typed-errors
+    /// clean-up; a file at 0 loses its line.
+    #[test]
+    fn the_topology_and_heal_skips_read_no_status() {
+        use super::super::bare_scan::{library_code, library_files};
+        const ASKS: [&str; 4] = [
+            ".upstream_status().is_some()",
+            ".upstream_status().is_none()",
+            ".sm_status().is_some()",
+            ".sm_status().is_none()",
+        ];
+        #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
+        const PINNED: &[(&str, usize)] = &[
+            ("topology/brep/p6.rs", 1),
+        ];
+        let mut found = Vec::new();
+        for (rel, text) in library_files("topology", 80)
+            .into_iter()
+            .chain(library_files("heal", 10))
+        {
+            // rustfmt may break a chain over lines
+            let code: String = library_code(&text)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let n: usize = ASKS.iter().map(|ask| code.matches(ask).count()).sum();
+            if n > 0 {
+                found.push((rel, n));
+            }
+        }
+        let pinned: Vec<(String, usize)> = PINNED.iter().map(|&(f, n)| (f.to_owned(), n)).collect();
+        assert_eq!(found, pinned, "status asks in topology and heal");
+    }
+
+    /// A stop gives back the status it was made from, and `DropFailed` keeps the status and
+    /// the kind it had when it carried that status (`kind_of_status`); only a drop that
+    /// succeeded makes no stop (RFC 0024 §8.4). The statuses are every number a goldens
+    /// runner writes into a drop record (0 to 1100), the named stops, both sides of them and
+    /// the extremes.
+    #[test]
+    fn a_drop_stop_keeps_the_status_and_the_kind_of_the_failure_it_replaces() {
+        for status in (-2..=1200).chain([i32::MIN, i32::MAX]) {
+            let Some(stop) = DropStop::from_status(status) else {
+                assert_eq!(status, SM_SUCCESS);
+                continue;
+            };
+            assert_eq!(stop.status(), status, "{stop:?}");
+            let failure = TopologyFailure::DropFailed { stop };
+            assert_eq!(failure.comparison_status(), status, "{stop:?}");
+            assert_eq!(
+                failure.kind(),
+                crate::error::kind_of_status(status),
+                "{stop:?}"
+            );
+        }
+        for (status, stop) in [
+            (SM_ERR_DEGENERATE_SURFACE, DropStop::DegenerateSurface),
+            (SM_ERR_OUTSIDE_OF_DOMAIN, DropStop::OutsideDomain),
+            (SM_ERR_BAD_FIND_DEGEN_PARAM, DropStop::NoDegenerateParameter),
+            (SM_ERR_NOT_WITHIN_TOLERANCE, DropStop::NotWithinTolerance),
+            (SM_ERR_UNKNOWN, DropStop::Unrecorded),
+            (SM_ERR, DropStop::Step(SM_ERR)),
+        ] {
+            assert_eq!(DropStop::from_status(status), Some(stop));
+        }
     }
 }

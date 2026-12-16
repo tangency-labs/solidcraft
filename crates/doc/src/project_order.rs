@@ -55,7 +55,7 @@ pub(super) fn family_edges(mesh: &Mesh, selected: &std::collections::BTreeSet<us
 }
 
 /// `faces`: the faces the edges bound. Where boundaries touch at a vertex (a pinch: an even number of
-/// boundary edges meet there), the walk stays on the face it came along, or else takes the first
+/// boundary edge ends meet there), the walk stays on the face it came along, or else takes the first
 /// edge in geometric order; either way every loop closes. An odd number is a real branch.
 fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
     let bounds = mesh.bounds();
@@ -145,7 +145,17 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
             incident.dedup();
             let mut candidates: Vec<usize> = incident.iter().copied().filter(|e| !used.get(*e).copied().unwrap_or(true)).collect();
             if candidates.len() > 1 {
-                if incident.len() % 2 != 0 {
+                // A closed edge contributes two ends at this vertex, even though it is
+                // only one candidate. Count incidences before deciding this is a branch.
+                let degree = incident
+                    .iter()
+                    .filter_map(|e| mesh.edges.get(*e))
+                    .map(|p| {
+                        usize::from(p.first().is_some_and(|a| a.dist(current) <= join))
+                            + usize::from(p.last().is_some_and(|b| b.dist(current) <= join))
+                    })
+                    .sum::<usize>();
+                if degree % 2 != 0 {
                     return Err(DocError::Invalid("face projection has a branched boundary".into()));
                 }
                 let face_of = |e: usize| -> Vec<u32> {
@@ -178,6 +188,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too
     /// few, zero or not numbers fall back to each triangle's own normal, and so do normals
@@ -232,7 +243,7 @@ mod tests {
     fn coarsely_tessellated_round_silhouette_fits_an_arc() {
         use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
-        let on = |deg: f64| Vec2::new(5. + 5. * deg.to_radians().cos(), 5. + 5. * deg.to_radians().sin());
+        let on = |deg: f64| Vec2::new(5. + 5. * deg.to_radians().det_cos(), 5. + 5. * deg.to_radians().det_sin());
         let mut chain = vec![Vec2::new(0., -20.)];
         chain.extend([180., 169.5, 135., 100.5, 90.].map(on));
         chain.push(Vec2::new(45., 10.));
@@ -381,7 +392,7 @@ mod tests {
         let c = v(7.9995, 7.9995);
         let (p, q) = (v(10., c.y), v(c.x, 10.));
         let exact: Vec<Vec2> =
-            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin())).collect();
+            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin())).collect();
         let square = |top: Vec<LinkGeom>| {
             let mut out = vec![LinkGeom::Line(v(0., 0.), v(10., 0.)), LinkGeom::Line(v(10., 0.), p), LinkGeom::Arc { c, a: p, b: q }];
             out.extend(top);
@@ -390,7 +401,7 @@ mod tests {
         };
         // The top side a line, or an arc of radius 10 (a shallow round on it) and then a line.
         let bulge = v(c.x, 20.);
-        let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+        let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
         let cases =
             [square(vec![LinkGeom::Line(q, v(0., 10.))]), square(vec![LinkGeom::Arc { c: bulge, a: from, b: q }, LinkGeom::Line(from, v(0., 10.))])];
         // Ends as the sketch takes them: an arc ends on the circle through its start.
@@ -427,12 +438,12 @@ mod tests {
         // the 1e-4 a profile joins ends across, the round is refitted as before the fix for
         // tangency-labs/solidcore#2908, and the profile still closes.
         let exact: Vec<Vec2> =
-            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin())).collect();
+            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin())).collect();
         for s in [1e-8, 1e-6, 1e-5, 5e-5, 9e-5] {
             let c = v(8., 8. + s);
             let (p, q) = (v(10., c.y), v(8., 10. + s));
             let bulge = v(8., 20. + s);
-            let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+            let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
             let fitted = vec![
                 LinkGeom::Line(v(0., 0.), v(10., 0.)),
                 LinkGeom::Line(v(10., 0.), p),
@@ -457,14 +468,14 @@ mod tests {
         // their circles (centres (8, 8) and (8, 20)) by `s` in the same direction. Both refits move
         // their joint from (8, 10 + s) to (8, 10), so the two refitted arcs still meet, as they do
         // before the fix for tangency-labs/solidcore#2908, even where `s` is past a profile's 1e-4.
-        let round = (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin()));
-        let side = [261., 263., 265., 267., 269.].map(|d: f64| v(8. + 10. * d.to_radians().cos(), 20. + 10. * d.to_radians().sin()));
+        let round = (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin()));
+        let side = [261., 263., 265., 267., 269.].map(|d: f64| v(8. + 10. * d.to_radians().det_cos(), 20. + 10. * d.to_radians().det_sin()));
         let exact: Vec<Vec2> = round.chain(side).collect();
         for s in [1e-5, 2e-4, 5e-4] {
             let c = v(8., 8. + s);
             let (p, q) = (v(10., c.y), v(8., 10. + s));
             let bulge = v(8., 20. + s);
-            let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+            let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
             let fitted = vec![
                 LinkGeom::Line(v(0., 0.), v(10., 0.)),
                 LinkGeom::Line(v(10., 0.), p),
@@ -491,6 +502,39 @@ mod tests {
                         out.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, h)| ends(h)).map(|x| x.dist(e)).fold(f64::INFINITY, f64::min);
                     assert!(gap < 1e-9, "shift {s}: gap {gap} at {e:?}: {out:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn closed_edges_touching_a_boundary_count_both_ends() {
+        // A square touches one or two closed triangular edges at (1, 1).
+        // Their shared vertex has degree 4 or 6, despite only 3 or 4 distinct edges.
+        for loops in 1..=2 {
+            for reverse in [false, true] {
+                let v = |x, y| Vec3::new(x, y, 0.);
+                let mut edges = vec![
+                    vec![v(0., 0.), v(1., 0.)],
+                    vec![v(1., 0.), v(1., 1.)],
+                    vec![v(1., 1.), v(0., 1.)],
+                    vec![v(0., 1.), v(0., 0.)],
+                    vec![v(1., 1.), v(2., 1.), v(2., 2.), v(1., 1.)],
+                ];
+                if loops == 2 {
+                    edges.push(vec![v(1., 1.), v(1., 2.), v(0.5, 2.), v(1., 1.)]);
+                }
+                if reverse {
+                    for edge in &mut edges {
+                        edge.reverse();
+                    }
+                    edges.reverse();
+                }
+                let mesh =
+                    Mesh { positions: edges.iter().flatten().copied().collect(), edge_faces: vec![vec![0]; edges.len()], edges, ..Mesh::default() };
+                let ordered = face_edges(&mesh, 0, &Plane::XY).unwrap();
+                let expected: BTreeSet<_> = (0..mesh.edges.len()).collect();
+                assert_eq!(ordered.len(), expected.len());
+                assert_eq!(ordered.into_iter().collect::<BTreeSet<_>>(), expected);
             }
         }
     }
@@ -564,6 +608,38 @@ mod tests {
         ] {
             assert_eq!(super::super::merge_family_lines(geometry.clone()).unwrap(), geometry);
         }
+    }
+
+    #[test]
+    fn family_line_normalization_large_pocket_plate() {
+        use solidcraft_kernel::api::Vec2;
+        use solidcraft_sketch::LinkGeom;
+        // A plate outline and 600 disjoint square pockets. Split every straight
+        // side at its midpoint to represent coplanar face subdivision: 4808
+        // input pieces exceed the former pairwise-work cap, and yield 2404 sides.
+        let mut geometry = Vec::new();
+        let mut expected = Vec::new();
+        let pockets = (0..600).map(|i| ((i % 30) as f64 * 4., (i / 30) as f64 * 4., 2.));
+        for (x, y, size) in std::iter::once((-2., -2., 130.)).chain(pockets) {
+            let corners = [Vec2::new(x, y), Vec2::new(x + size, y), Vec2::new(x + size, y + size), Vec2::new(x, y + size)];
+            for side in 0..4 {
+                let a = corners[side];
+                let b = corners[(side + 1) % 4];
+                let midpoint = (a + b) * 0.5;
+                geometry.extend([LinkGeom::Line(a, midpoint), LinkGeom::Line(midpoint, b)]);
+                expected.push(LinkGeom::Line(a, b));
+            }
+        }
+        assert_eq!(super::super::merge_family_lines(geometry).unwrap(), expected);
+
+        // Nearby endpoints in adjacent grid cells must still meet.
+        let epsilon = f64::EPSILON * 32.;
+        let a = Vec2::new(1. - epsilon, 0.);
+        let b = Vec2::new(1. + epsilon, 0.);
+        assert_eq!(
+            super::super::merge_family_lines(vec![LinkGeom::Line(Vec2::ZERO, a), LinkGeom::Line(b, Vec2::new(2., 0.))]).unwrap(),
+            vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(2., 0.))]
+        );
     }
 
     fn rectangles() -> Mesh {

@@ -10,25 +10,24 @@
 //! refuses, in the same words. A double-click on the feature in the History opens it again filled
 //! in ([`reopen`]).
 
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Field as ToolField};
 use std::collections::BTreeMap;
-use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+pub use crate::tool_form::shaft_figure::{Look, View, paint};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
-use solidcraft_engine::cmd::{SplineCircle, SplinePart, SplinePreview, shaft_spline_preview};
+use solidcraft_engine::cmd::{SplinePreview, shaft_spline_preview};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, SplineCorner, SplineForm, SplineMake, SplineMaster};
 use solidcraft_engine::schema::shaft_spline::MasterSplineParam;
 use solidcraft_engine::{Sel, Session};
-use solidcraft_theme::Tokens;
 use solidcraft_ui_text::{format, tr_by_id};
 
 use crate::SolveApp;
-use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind, face_sel, face_sel_on, form_row, named_refill, shown_expr};
+use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind, face_sel, face_sel_on, named_refill, shown_expr};
 use crate::selection::{FACES, SelInput, point_value as pt};
-use crate::ui_kit::BackingTooltipExt as _;
 
 /// The command the dialog fills in.
 pub const COMMAND: &str = "shaft_spline.insert";
@@ -1197,46 +1196,101 @@ pub fn title() -> &'static str {
 }
 
 /// A number row: its field, flagged when the refusal names its key. Returns accepted Enter.
-fn number_row(ui: &mut egui::Ui, s: &mut Spline, f: Field, flagged: bool) -> bool {
+fn number_row(host: &mut impl ToolBody, s: &mut Spline, f: Field, flagged: bool) -> bool {
     let text = s.text_mut(f.key);
-    form_row(ui, f.label, |ui| {
-        let (enter, response) = crate::ui_kit::checked_field(ui, text, "", flagged);
-        let centre = response.rect.center();
-        response.backing_on_hover_text(tr_by_id(f.help));
-        crate::scenario::publish_handle(&format!("dialog:shaft_spline:{}", f.key), centre);
-        enter
-    })
+    render(
+        host,
+        [ToolField::accessory(f.key, Accessory::Checked { label: f.label, value: text, hint: "", flagged })
+            .with_help(tr_by_id(f.help))
+            .target(&format!("dialog:shaft_spline:{}", f.key))],
+    )
 }
 
 /// The row a picked shaft's diameter sets while the spline keeps it: the number that fits (a dash
 /// while the rows make none), shown in a field that cannot be typed in.
-fn fitted_row(ui: &mut egui::Ui, f: Field, shown: Option<String>, flagged: bool) {
+fn fitted_row(host: &mut impl ToolBody, f: Field, shown: Option<String>, flagged: bool) {
     let mut text = shown.unwrap_or_else(|| "\u{2013}".to_string());
-    form_row(ui, f.label, |ui| {
-        let response = ui.add_enabled_ui(false, |ui| crate::ui_kit::checked_field(ui, &mut text, "", flagged).1).inner;
-        crate::scenario::publish_handle(&format!("dialog:shaft_spline:{}", f.key), response.rect.center());
-    });
+    render(
+        host,
+        [ToolField::accessory(f.key, Accessory::Checked { label: f.label, value: &mut text, hint: "", flagged })
+            .enabled(false)
+            .target(&format!("dialog:shaft_spline:{}", f.key))],
+    );
 }
 
 /// A choice row. Returns whether the choice changed.
-fn choice(ui: &mut egui::Ui, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> bool {
+fn choice(host: &mut impl ToolBody, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> bool {
     let before = *selected;
-    crate::ui_kit::choice_row(ui, label, id, selected, options);
+    render(host, [ToolField::choice(id, label, selected, options)]);
     *selected != before
 }
 
-/// A chamfer's Type: the Chamfer tool's types, in its order. The row under it follows the choice.
-fn chamfer_type_row(ui: &mut egui::Ui, selected: &mut usize, rows: &ChamferRows) {
-    let response = crate::ui_kit::choice_row(ui, "shaft_spline.chamfer_type", &format!("ss_{}", rows.choice), selected, &CHAMFER_TYPES);
-    let centre = response.rect.center();
-    response.backing_on_hover_text(tr!("shaft_spline.chamfer_type_help"));
-    crate::scenario::publish_handle(&format!("dialog:shaft_spline:{}", rows.choice), centre);
+/// Section rows own their displayed draft until the shared renderer returns. Only edited
+/// fields write back, so a hidden or fitted value keeps its authored expression.
+enum SectionInput<'a> {
+    Number(Field, String),
+    Choice(&'static str, &'static str, &'a mut usize, &'a [&'a str], Option<&'static str>),
+    Toggle(&'static str, &'static str, &'a mut bool, &'static str),
+}
+
+fn render_number_section(
+    host: &mut impl ToolBody,
+    id: &str,
+    title: &str,
+    open: bool,
+    inputs: &mut [SectionInput<'_>],
+    flagged: Option<&str>,
+) -> bool {
+    let targets: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            let key = match input {
+                SectionInput::Number(field, _) => field.key,
+                SectionInput::Choice(key, ..) | SectionInput::Toggle(key, ..) => key,
+            };
+            format!("dialog:shaft_spline:{key}")
+        })
+        .collect();
+    let children = inputs
+        .iter_mut()
+        .zip(&targets)
+        .map(|(input, target)| match input {
+            SectionInput::Number(f, text) => {
+                ToolField::accessory(f.key, Accessory::Checked { label: f.label, value: text, hint: "", flagged: flagged == Some(f.key) })
+                    .with_help(tr_by_id(f.help))
+                    .target(target)
+            }
+            SectionInput::Choice(key, label, selected, options, help) => {
+                let field = ToolField::choice(key, label, selected, options).target(target);
+                match help {
+                    Some(help) => field.with_help(tr_by_id(help)),
+                    None => field,
+                }
+            }
+            SectionInput::Toggle(key, label, value, help) => ToolField::toggle(key, tr_by_id(label), value).with_help(tr_by_id(help)).target(target),
+        })
+        .collect();
+    render(host, [ToolField::section(id, title, open, children)])
+}
+
+fn section_number(s: &Spline, field: Field) -> SectionInput<'static> {
+    SectionInput::Number(field, s.value(field.key).to_owned())
+}
+
+fn store_section_numbers(s: &mut Spline, inputs: Vec<SectionInput<'_>>) {
+    for input in inputs {
+        if let SectionInput::Number(field, text) = input
+            && s.value(field.key) != text
+        {
+            s.set(field.key, &text);
+        }
+    }
 }
 
 /// The dialog's rows (under the pick inputs, which the dialog shows itself): the drawing, the
 /// selections, the numbers, the sections and the read-outs. Returns whether Enter was accepted in
 /// a value.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[SelInput]) -> bool {
     let doc = &app.session.doc;
     let picks = Picks::of(inputs);
     s.sync_picks(&app.session, picks);
@@ -1244,12 +1298,12 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     // set starts from the size that fitted.
     if picks.shaft.is_some() {
         let fitted = s.fitted(doc, picks);
-        form_row(ui, "", |ui| {
-            let r = crate::ui_kit::checkbox(ui, tr!("shaft_spline.fit_shaft"), &mut s.fit);
-            let rect = r.rect;
-            r.backing_on_hover_text(tr!("shaft_spline.fit_shaft_help"));
-            crate::scenario::publish_handle("dialog:shaft_spline:fit", rect.center());
-        });
+        render(
+            host,
+            [ToolField::toggle("fit_shaft", tr!("shaft_spline.fit_shaft"), &mut s.fit)
+                .with_help(tr!("shaft_spline.fit_shaft_help"))
+                .target("dialog:shaft_spline:fit")],
+        );
         if !s.fit
             && let Some(v) = fitted
         {
@@ -1261,31 +1315,29 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     // The rows that go to the command only (the cutter's diameter, the chamfers) are refused in words like the
     // rest: their row is marked, and the line under the drawing says why.
     s.command_bad = if s.worked.as_ref().is_some_and(|w| w.result.is_ok()) { s.command_params(doc, picks).err() } else { None };
-    drawing(ui, doc, s);
+    drawing(host, doc, s);
     let flagged = s.refusal().and_then(|b| b.key.clone());
     let is = |key: &str| flagged.as_deref() == Some(key);
     let mut enter = false;
     let kinds: Vec<&str> = TYPES.iter().map(|t| t.1).collect();
-    choice(ui, "shaft_spline.type", "ss_type", &mut s.kind, &kinds);
+    choice(host, "shaft_spline.type", "ss_type", &mut s.kind, &kinds);
     // A picked face says what is cut: Make is for a new part only.
     if !picks.any() {
         let makes: Vec<&str> = MAKES.iter().map(|m| m.1).collect();
-        choice(ui, "shaft_spline.make", "ss_make", &mut s.make, &makes);
+        choice(host, "shaft_spline.make", "ss_make", &mut s.make, &makes);
     }
     let eval = |text: &str| crate::length_input::eval(doc, text, ValueKind::Unitless).ok();
     // Involute teeth take three or more, the others two or more.
     let least_teeth = if s.kind == 0 { 3 } else { 2 };
     let teeth = s.text_mut("teeth");
-    enter |= form_row(ui, TEETH_LABEL, |ui| {
-        let enter = crate::ui_kit::count_field(ui, teeth, &crate::ui_kit::Count { min: least_teeth, max: 2000, eval: &eval });
-        let rect = ui.min_rect();
-        if is("teeth") {
-            let t = Tokens::get();
-            ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.warning), egui::StrokeKind::Inside);
-        }
-        crate::scenario::publish_handle("dialog:shaft_spline:teeth", rect.center());
-        enter
-    });
+    enter |= render(
+        host,
+        [ToolField::control(
+            "teeth",
+            crate::tool_form::Control::Count { label: TEETH_LABEL, value: teeth, range: least_teeth..=2000, evaluate: &eval },
+        )
+        .target("dialog:shaft_spline:teeth")],
+    );
     let shaft: &[Field] = match s.kind {
         0 => &INVOLUTE,
         1 => &STRAIGHT,
@@ -1303,166 +1355,143 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, s: &mut Spline, inputs: &[SelInpu
     let fit_key = s.fit_field().key;
     for f in std::iter::once(&LENGTH).chain(sizes) {
         if fitting && f.key == fit_key {
-            fitted_row(ui, *f, fitted.map(|v| crate::length_input::shown(doc, v)), is(f.key));
+            fitted_row(host, *f, fitted.map(|v| crate::length_input::shown(doc, v)), is(f.key));
             continue;
         }
-        enter |= number_row(ui, s, *f, is(f.key));
-    }
-    if let Some(e) = crate::ui_kit::section(ui, "ss_form", "shaft_spline.tooth_form", true, |ui| {
-        let mut enter = false;
-        for f in form {
-            enter |= number_row(ui, s, *f, is(f.key));
-        }
-        enter
-    }) {
-        enter |= e;
+        enter |= number_row(host, s, *f, is(f.key));
     }
     let straight = s.kind != 0;
     let fit: &[Field] = if straight { &FIT_STRAIGHT } else { &FIT_INVOLUTE };
-    if let Some(e) = crate::ui_kit::section(ui, "ss_fit", "shaft_spline.fit", true, |ui| {
-        let mut enter = false;
-        for f in fit {
-            enter |= number_row(ui, s, *f, is(f.key));
+    for (id, title, definitions) in [("ss_form", "shaft_spline.tooth_form", form), ("ss_fit", "shaft_spline.fit", fit)] {
+        let mut rows: Vec<_> = definitions.iter().map(|f| section_number(s, *f)).collect();
+        enter |= render_number_section(host, id, title, true, &mut rows, flagged.as_deref());
+        store_section_numbers(s, rows);
+    }
+    if straight {
+        let options = CORNERS.map(|(_, label)| label);
+        let mut corner = s.corner.get(s.kind).copied().unwrap_or_default();
+        let show_size = corner != 0;
+        let mut rows = vec![SectionInput::Choice("corner", "shaft_spline.corners", &mut corner, &options, None)];
+        if show_size {
+            rows.push(section_number(s, TIP_SIZE));
         }
-        enter
-    }) {
-        enter |= e;
-    }
-    if straight
-        && let Some(e) = crate::ui_kit::section(ui, "ss_corners", "shaft_spline.tip_corners", false, |ui| {
-            let corners: Vec<&str> = CORNERS.iter().map(|c| c.1).collect();
-            let kind = s.kind;
-            if let Some(corner) = s.corner.get_mut(kind) {
-                choice(ui, "shaft_spline.corners", "ss_corner", corner, &corners);
-            }
-            if s.corner.get(kind).is_some_and(|c| *c != 0) { number_row(ui, s, TIP_SIZE, is(TIP_SIZE.key)) } else { false }
-        })
-    {
-        enter |= e;
-    }
-    // The spline's own chamfers, each where its part is cut or made: on the ends of the shaft's teeth, at the
-    // entries of the hub's bore. Each has its size, its Type and the row the type adds.
-    let chamfers: Vec<(bool, ChamferRows)> =
-        [(false, END_CHAMFERS), (true, ENTRY_CHAMFERS)].into_iter().filter(|(hub, _)| s.has_part(picks, *hub)).collect();
-    if !chamfers.is_empty()
-        && let Some(e) = crate::ui_kit::section(ui, "ss_chamfers", "shaft_spline.chamfers", false, |ui| {
-            let mut enter = false;
-            for (hub, rows) in chamfers {
-                enter |= number_row(ui, s, rows.size, is(rows.size.key));
-                chamfer_type_row(ui, s.chamfer_type_mut(hub), &rows);
-                if let Some(second) = rows.second(s.chamfer_type(hub)) {
-                    enter |= number_row(ui, s, second, is(second.key));
-                }
-            }
-            enter
-        })
-    {
-        enter |= e;
-    }
-    // On a picked shaft each tooth space can end in the curve the cutter leaves.
-    if picks.shaft.is_some()
-        && let Some(e) = crate::ui_kit::section(ui, "ss_groove", "shaft_spline.groove_end", false, |ui| {
-            form_row(ui, "", |ui| {
-                let r = crate::ui_kit::checkbox(ui, tr!("shaft_spline.cutter_round"), &mut s.cutter);
-                let rect = r.rect;
-                r.backing_on_hover_text(tr!("shaft_spline.cutter_round_help"));
-                crate::scenario::publish_handle("dialog:shaft_spline:cutter", rect.center());
-            });
-            if s.cutter { number_row(ui, s, CUTTER, is(CUTTER.key)) } else { false }
-        })
-    {
-        enter |= e;
-    }
-    if let Some(e) = crate::ui_kit::section(ui, "ss_master", "shaft_spline.master", false, |ui| {
-        form_row(ui, "", |ui| {
-            let r = crate::ui_kit::checkbox(ui, tr!("shaft_spline.master_cut"), &mut s.master);
-            let rect = r.rect;
-            r.backing_on_hover_text(tr!("shaft_spline.master_help"));
-            if is("master_spline") {
-                let t = Tokens::get();
-                ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.warning), egui::StrokeKind::Inside);
-            }
-            crate::scenario::publish_handle("dialog:shaft_spline:master", rect.center());
-        });
-        if !s.master {
-            return false;
+        enter |= render_number_section(host, "ss_corners", "shaft_spline.tip_corners", false, &mut rows, flagged.as_deref());
+        store_section_numbers(s, rows);
+        if let Some(value) = s.corner.get_mut(s.kind) {
+            *value = corner;
         }
-        let forms: Vec<&str> = FORMS.iter().map(|f| f.1).collect();
-        choice(ui, "shaft_spline.master_form", "ss_master_form", &mut s.form, &forms);
-        number_row(ui, s, MASTER_ANGLE, is(MASTER_ANGLE.key))
-    }) {
-        enter |= e;
     }
-    if s.make != 0
-        && !picks.any()
-        && let Some(e) = crate::ui_kit::section(ui, "ss_hub", "shaft_spline.hub", true, |ui| number_row(ui, s, HUB_DIAMETER, is(HUB_DIAMETER.key)))
-    {
-        enter |= e;
+    let mut end_type = s.chamfer_type(false);
+    let mut entry_type = s.chamfer_type(true);
+    let mut chamfers = Vec::new();
+    for (hub, definition, selected) in [(false, END_CHAMFERS, &mut end_type), (true, ENTRY_CHAMFERS, &mut entry_type)] {
+        if s.has_part(picks, hub) {
+            let second = definition.second(*selected);
+            chamfers.push(section_number(s, definition.size));
+            chamfers.push(SectionInput::Choice(
+                definition.choice,
+                "shaft_spline.chamfer_type",
+                selected,
+                &CHAMFER_TYPES,
+                Some("shaft_spline.chamfer_type_help"),
+            ));
+            if let Some(second) = second {
+                chamfers.push(section_number(s, second));
+            }
+        }
     }
-    readouts(ui, doc, s);
+    if !chamfers.is_empty() {
+        enter |= render_number_section(host, "ss_chamfers", "shaft_spline.chamfers", false, &mut chamfers, flagged.as_deref());
+    }
+    store_section_numbers(s, chamfers);
+    *s.chamfer_type_mut(false) = end_type;
+    *s.chamfer_type_mut(true) = entry_type;
+    if picks.shaft.is_some() {
+        let show_diameter = s.cutter;
+        let mut cutter = s.cutter;
+        let mut rows = vec![SectionInput::Toggle("cutter", "shaft_spline.cutter_round", &mut cutter, "shaft_spline.cutter_round_help")];
+        if show_diameter {
+            rows.push(section_number(s, CUTTER));
+        }
+        enter |= render_number_section(host, "ss_groove", "shaft_spline.groove_end", false, &mut rows, flagged.as_deref());
+        store_section_numbers(s, rows);
+        s.cutter = cutter;
+    }
+    let show_master = s.master;
+    let mut master = s.master;
+    let mut master_form = s.form;
+    let options = FORMS.map(|(_, label)| label);
+    let mut rows = vec![SectionInput::Toggle("master", "shaft_spline.master_cut", &mut master, "shaft_spline.master_help")];
+    if show_master {
+        rows.push(SectionInput::Choice("master_form", "shaft_spline.master_form", &mut master_form, &options, None));
+        rows.push(section_number(s, MASTER_ANGLE));
+    }
+    enter |= render_number_section(host, "ss_master", "shaft_spline.master", false, &mut rows, flagged.as_deref());
+    store_section_numbers(s, rows);
+    s.master = master;
+    s.form = master_form;
+    if s.make != 0 && !picks.any() {
+        let mut rows = vec![section_number(s, HUB_DIAMETER)];
+        enter |= render_number_section(host, "ss_hub", "shaft_spline.hub", true, &mut rows, flagged.as_deref());
+        store_section_numbers(s, rows);
+    }
+    readouts(host, doc, s);
     // A changed value is worked out on the next frame, which this asks for.
     if s.stale(doc, picks) {
-        ui.ctx().request_repaint();
+        host.request_repaint();
     }
     enter
 }
 
 /// The numbers the values make, under the rows: in how many positions the hub goes on, how far it
 /// turns, and the clearances as they come out.
-fn readouts(ui: &mut egui::Ui, doc: &Document, s: &Spline) {
+fn readouts(host: &mut impl ToolBody, doc: &Document, s: &Spline) {
     let preview = s.preview();
     let n = preview.map(|p| &p.numbers);
     let none = || "\u{2013}".to_string();
     let length = |mm: Option<f64>| mm.map_or_else(none, |v| crate::length_input::shown(doc, v));
-    crate::ui_kit::section(ui, "ss_numbers", "shaft_spline.as_made", true, |ui| {
-        crate::ui_kit::value_row(ui, "shaft_spline.positions", &n.map_or_else(none, |n| n.positions.to_string()));
-        crate::ui_kit::value_row(ui, "shaft_spline.turning_play", &n.map_or_else(none, |n| format!("\u{b1}{}\u{b0}", plain(n.turning_play, 3))));
-        crate::ui_kit::value_row(ui, "shaft_spline.side_each", &length(n.map(|n| n.side_clearance_each)));
-        crate::ui_kit::value_row(ui, "shaft_spline.tip_gap", &length(n.map(|n| n.tip_gap)));
-        crate::ui_kit::value_row(ui, "shaft_spline.root_gap", &length(n.map(|n| n.root_gap)));
-        if s.kind == 0 {
-            crate::ui_kit::value_row(ui, "shaft_spline.form_gap", &length(n.and_then(|n| n.form_gap)));
-        }
-    });
+    let mut rows = vec![
+        ("shaft_spline.positions", n.map_or_else(none, |n| n.positions.to_string())),
+        ("shaft_spline.turning_play", n.map_or_else(none, |n| format!("±{}°", plain(n.turning_play, 3)))),
+        ("shaft_spline.side_each", length(n.map(|n| n.side_clearance_each))),
+        ("shaft_spline.tip_gap", length(n.map(|n| n.tip_gap))),
+        ("shaft_spline.root_gap", length(n.map(|n| n.root_gap))),
+    ];
+    if s.kind == 0 {
+        rows.push(("shaft_spline.form_gap", length(n.and_then(|n| n.form_gap))));
+    }
+    let fields = rows.iter().map(|(key, value)| ToolField::value(key, key, value)).collect();
+    render(host, [ToolField::section("ss_numbers", "shaft_spline.as_made", true, fields)]);
 }
 
 /// A number with at most `places` decimals and no trailing zeros.
-fn plain(v: f64, places: usize) -> String {
+pub(crate) fn plain(v: f64, places: usize) -> String {
     let text = format!("{v:.places$}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" || text.is_empty() { "0".to_string() } else { text.to_string() }
 }
 
 /// The Show choice, the drawing and its caption line.
-fn drawing(ui: &mut egui::Ui, doc: &Document, s: &mut Spline) {
-    let t = Tokens::get();
+fn drawing(host: &mut impl ToolBody, doc: &Document, s: &mut Spline) {
     let shows: Vec<&str> = if s.master { SHOWS.to_vec() } else { SHOWS.iter().take(2).copied().collect() };
     if s.show >= shows.len() {
         s.show = 0;
     }
-    choice(ui, "shaft_spline.show", "ss_show", &mut s.show, &shows);
-    let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, (width * 0.75).round()), Sense::hover());
-    crate::scenario::publish_rect("dialog:shaft_spline:drawing", rect);
+    choice(host, "shaft_spline.show", "ss_show", &mut s.show, &shows);
     let refused = s.refusal().cloned();
     let shown = s.preview().or(s.good.as_ref()).cloned();
     let unit = crate::length_input::unit(doc).to_string();
     let scale = solidcraft_engine::doc::expr::unit_info(&unit).map_or(1.0, |(_, scale)| scale);
     let view = View::from_index(s.show);
     let look = Look { dim: refused.is_some(), unit: (&unit, scale) };
-    match &shown {
-        Some(preview) => paint(ui.painter(), rect, preview, view, &look),
-        None => frame(ui.painter(), rect),
-    }
+    host.shaft_figure("dialog:shaft_spline:drawing", shown.as_deref(), view, &look);
     let caption = match (&refused, &shown) {
         (Some(b), _) => b.words.clone(),
         (None, Some(p)) => caption(doc, p, view),
         (None, None) => String::new(),
     };
-    let tone = if refused.is_some() { crate::ui_kit::StatusTone::Warning } else { crate::ui_kit::StatusTone::Dim };
-    let r = crate::ui_kit::status_line(ui, &caption, tone);
-    crate::scenario::publish_rect("dialog:shaft_spline:caption", r.rect);
-    ui.add_space(t.space_4);
+    let message = if refused.is_some() { ToolField::warning("caption", &caption) } else { ToolField::hint("caption", &caption) };
+    render(host, [message.target("dialog:shaft_spline:caption")]);
 }
 
 /// The caption under the drawing: what the view shows, in numbers.
@@ -1487,225 +1516,6 @@ fn caption(doc: &Document, p: &SplinePreview, view: View) -> String {
             format(if n.pitch_diameter.is_some() { "shaft_spline.caption_whole_involute" } else { "shaft_spline.caption_whole" }, &args)
         }
     }
-}
-
-/// What the drawing shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum View {
-    /// The whole spline about its axis, +X to the right.
-    Whole,
-    /// Two or three ordinary teeth close up, the middle one pointing up.
-    Teeth,
-    /// The master spline close up, pointing up.
-    Master,
-}
-
-impl View {
-    fn from_index(i: usize) -> View {
-        match i {
-            1 => View::Teeth,
-            2 => View::Master,
-            _ => View::Whole,
-        }
-    }
-}
-
-/// How the drawing is painted: dimmed (the values make no spline; this is the last that did) and
-/// the design's length unit with its size in mm, for the scale bar.
-pub struct Look<'a> {
-    pub dim: bool,
-    pub unit: (&'a str, f64),
-}
-
-/// The empty frame of the drawing.
-fn frame(p: &egui::Painter, rect: Rect) {
-    let t = Tokens::get();
-    p.rect_filled(rect, t.control_radius, t.control_fill);
-    p.rect_stroke(rect, t.control_radius, Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);
-}
-
-/// Where the drawing's millimetres go on the screen: the point at the middle of the rectangle, the
-/// direction that points up (radians from +X) and the pixels per millimetre.
-#[derive(Clone, Copy, Debug)]
-struct Place {
-    centre: [f64; 2],
-    up: f64,
-    scale: f64,
-    middle: Pos2,
-}
-
-impl Place {
-    fn at(&self, p: [f64; 2]) -> Pos2 {
-        let (dx, dy) = (p[0] - self.centre[0], p[1] - self.centre[1]);
-        let (s, c) = (FRAC_PI_2 - self.up).sin_cos();
-        let (x, y) = (dx * c - dy * s, dx * s + dy * c);
-        pos2(self.middle.x + (x * self.scale) as f32, self.middle.y - (y * self.scale) as f32)
-    }
-}
-
-fn polar(r: f64, a: f64) -> [f64; 2] {
-    [r * a.cos(), r * a.sin()]
-}
-
-/// The radius of a circle of the preview.
-fn radius(p: &SplinePreview, which: SplineCircle) -> Option<f64> {
-    p.circles.iter().find(|(c, _)| *c == which).map(|(_, r)| *r)
-}
-
-/// Where the view puts the spline.
-fn place(rect: Rect, p: &SplinePreview, view: View) -> Place {
-    let (w, h) = (f64::from(rect.width()).max(1.0), f64::from(rect.height()).max(1.0));
-    let middle = rect.center();
-    let outer = p.circles.iter().map(|(_, r)| *r).fold(0.0_f64, f64::max).max(1e-6);
-    let close = |at: f64, pitches: f64| {
-        let low = radius(p, SplineCircle::ShaftMinor).unwrap_or(0.0);
-        let high = radius(p, SplineCircle::HubMajor).or_else(|| radius(p, SplineCircle::ShaftMajor)).unwrap_or(outer);
-        let depth = (high - low).max(outer * 1e-3);
-        let mid = (low + high) / 2.0;
-        let across = (pitches * mid * p.pitch).max(depth * 1.2);
-        let tall = depth * 2.0;
-        let scale = (w / across).min(h / tall);
-        Place { centre: polar(mid, at), up: at, scale, middle }
-    };
-    match (view, &p.master) {
-        (View::Teeth, _) => close(p.tooth_at, 2.6),
-        (View::Master, Some(m)) => close(m.angle.to_radians(), 3.4),
-        _ => Place { centre: [0.0, 0.0], up: FRAC_PI_2, scale: 0.46 * w.min(h) / outer, middle },
-    }
-}
-
-/// Points of a circle about the axis within the view, as screen points: the whole circle in the whole view
-/// (centred on the axis), the arc that can be seen in a close-up.
-fn circle_points(place: &Place, r: f64, rect: Rect) -> Vec<Pos2> {
-    let whole = place.centre == [0.0, 0.0];
-    // Across the view from its centre: the arc that can be seen, with some to spare.
-    let seen = (f64::from(rect.width().max(rect.height())) / place.scale).max(0.0);
-    let half = if r > 0.0 && !whole { (seen / r).min(std::f64::consts::PI) } else { std::f64::consts::PI };
-    // A close-up is centred on the direction that points up in it.
-    let at = if whole { 0.0 } else { place.up };
-    let steps = 160;
-    (0..=steps).map(|k| place.at(polar(r, at - half + 2.0 * half * f64::from(k) / f64::from(steps)))).collect()
-}
-
-/// Draws the preview into `rect`: the shaft lightly filled with a strong outline, the hub in a
-/// quieter stroke, the named circles dashed and thin, the master spline's arcs thick with a mark
-/// for its angle from +X, and a scale bar. Every colour is a theme token; nothing is drawn outside
-/// `rect`.
-pub fn paint(painter: &egui::Painter, rect: Rect, p: &SplinePreview, view: View, look: &Look<'_>) {
-    let t = Tokens::get();
-    frame(painter, rect);
-    let painter = painter.with_clip_rect(rect.shrink(1.0).intersect(painter.clip_rect()));
-    let place = place(rect, p, view);
-    let fade = |c: Color32| if look.dim { c.gamma_multiply(0.35) } else { c };
-    let ink = fade(t.form_ink);
-    let quiet = fade(t.form_dim);
-    let accent = fade(t.form_primary);
-    // The shaft's fill: a fan from the axis, which every ray from it crosses once.
-    for o in p.outlines.iter().filter(|o| o.part == SplinePart::Shaft) {
-        let fill = if o.made { fade(t.form_dim.gamma_multiply(0.22)) } else { fade(t.form_dim.gamma_multiply(0.1)) };
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(place.at([0.0, 0.0]), fill);
-        for q in &o.points {
-            mesh.colored_vertex(place.at(*q), fill);
-        }
-        let n = u32::try_from(o.points.len()).unwrap_or(0);
-        for i in 1..=n {
-            let next = if i == n { 1 } else { i + 1 };
-            mesh.add_triangle(0, i, next);
-        }
-        painter.add(Shape::mesh(mesh));
-    }
-    // The named circles, dashed and thin.
-    let dash = Stroke::new(0.8, quiet.gamma_multiply(0.8));
-    let mut labelled: Vec<f32> = Vec::new();
-    for (which, r) in &p.circles {
-        let points = circle_points(&place, *r, rect);
-        if *which == SplineCircle::HubOutside {
-            painter.add(Shape::line(points, Stroke::new(1.2, quiet)));
-            continue;
-        }
-        painter.extend(crate::ui_kit::dashed_line(&points, rect, dash, 4.0, 3.0));
-        if view != View::Whole
-            && let Some(end) = points.iter().filter(|q| rect.shrink(2.0).contains(**q)).max_by(|a, b| a.x.total_cmp(&b.x))
-        {
-            let font = egui::FontId::proportional(t.font_small);
-            if labelled.iter().all(|y| (y - end.y).abs() > t.font_small) {
-                labelled.push(end.y);
-                painter.text(pos2(end.x - 2.0, end.y - 1.0), egui::Align2::RIGHT_BOTTOM, tr_by_id(circle_name(*which)), font, quiet);
-            }
-        }
-    }
-    // The outlines: the hub quieter, the shaft strong.
-    for o in p.outlines.iter().filter(|o| o.part == SplinePart::Hub) {
-        let stroke = if o.made { Stroke::new(1.2, quiet) } else { Stroke::new(0.8, quiet.gamma_multiply(0.6)) };
-        painter.add(Shape::closed_line(o.points.iter().map(|q| place.at(*q)).collect(), stroke));
-    }
-    for o in p.outlines.iter().filter(|o| o.part == SplinePart::Shaft) {
-        let stroke = if o.made { Stroke::new(1.6, ink) } else { Stroke::new(1.0, ink.gamma_multiply(0.6)) };
-        painter.add(Shape::closed_line(o.points.iter().map(|q| place.at(*q)).collect(), stroke));
-    }
-    // The master spline: its arcs thick, and in the whole view its angle from +X.
-    if let Some(m) = &p.master {
-        for arc in [m.shaft_arc, m.hub_arc] {
-            let steps = 48;
-            let points: Vec<Pos2> =
-                (0..=steps).map(|k| place.at(polar(arc.radius, arc.start + (arc.end - arc.start) * f64::from(k) / f64::from(steps)))).collect();
-            painter.add(Shape::line(points, Stroke::new(3.0, accent)));
-        }
-        if view == View::Whole {
-            let reach = radius(p, SplineCircle::ShaftMinor).unwrap_or(0.0) * 0.6;
-            let angle = m.angle.to_radians();
-            let mark = Stroke::new(1.0, accent);
-            let origin = place.at([0.0, 0.0]);
-            painter.line_segment([origin, place.at([reach * 1.25, 0.0])], Stroke::new(0.8, quiet));
-            painter.line_segment([origin, place.at(polar(reach * 1.25, angle))], mark);
-            let steps = 32;
-            let points: Vec<Pos2> = (0..=steps).map(|k| place.at(polar(reach, angle * f64::from(k) / f64::from(steps)))).collect();
-            painter.add(Shape::line(points, mark));
-            painter.circle_filled(place.at(polar(reach * 1.25, angle)), 2.0, accent);
-        }
-    }
-    scale_bar(&painter, rect, &place, look, quiet);
-}
-
-/// The word for a circle in the drawing.
-fn circle_name(which: SplineCircle) -> &'static str {
-    match which {
-        SplineCircle::ShaftMajor => "shaft_spline.circle_major",
-        SplineCircle::ShaftMinor => "shaft_spline.circle_minor",
-        SplineCircle::Pitch => "shaft_spline.circle_pitch",
-        SplineCircle::HubMajor => "shaft_spline.circle_hub_major",
-        SplineCircle::HubMinor => "shaft_spline.circle_hub_minor",
-        SplineCircle::HubOutside => "shaft_spline.circle_hub_outside",
-    }
-}
-
-/// A bar of a round length in the design's unit, about a quarter of the drawing wide, at its
-/// lower left, with its length.
-fn scale_bar(painter: &egui::Painter, rect: Rect, place: &Place, look: &Look<'_>, color: Color32) {
-    let t = Tokens::get();
-    let (unit, mm_per_unit) = look.unit;
-    let want = f64::from(rect.width()) * 0.25 / place.scale / mm_per_unit.max(1e-12);
-    if !(want.is_finite() && want > 0.0) {
-        return;
-    }
-    let power = 10f64.powf(want.log10().floor());
-    let step = [1.0, 2.0, 5.0].into_iter().rev().find(|m| m * power <= want).unwrap_or(1.0) * power;
-    let pixels = (step * mm_per_unit * place.scale) as f32;
-    let left = pos2(rect.left() + t.space_8, rect.bottom() - t.space_8);
-    let right = left + vec2(pixels, 0.0);
-    let stroke = Stroke::new(1.0, color);
-    painter.line_segment([left, right], stroke);
-    for x in [left, right] {
-        painter.line_segment([x - vec2(0.0, 3.0), x + vec2(0.0, 3.0)], stroke);
-    }
-    painter.text(
-        right + vec2(t.space_4, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format!("{} {unit}", plain(step, 6)),
-        egui::FontId::proportional(t.font_small),
-        color,
-    );
 }
 
 /// The command OK runs with nothing picked (see [`commands_with`]).

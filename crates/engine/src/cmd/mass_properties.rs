@@ -24,8 +24,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
 use solidcraft_doc::{
     Component, Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, MassGapReason, Mat, ModelState, Occurrence, OverrideMode, PhysicalOverride,
@@ -66,15 +66,18 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          warnings, mass_complete?: false and incomplete_mass_bodies?: [{component, body, reason}] (with apply_overrides, only when an \
          open body without a replacing override adds 0 kg or a body is made of the default material). mass: {mass_kg, \
          center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
-         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; null when a closed body's mesh does not close \
-         and no replacing override gives the inertia, then the occurrence or group lists inertia_omitted_bodies and, unless a \
-         saved mass of it leaves its inertia unknown, partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the \
-         tensor of the other bodies about the same centre)} or null when massless. Read-only; pending \
+         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; integrated on the exact surfaces, a mesh \
+         body's summed over its triangles; null when a closed body's inertia is unknown (a mesh body whose mesh does not \
+         close, or a failed exact integration, named in warnings) and no replacing override gives the inertia, then the \
+         occurrence or group lists inertia_omitted_bodies and, unless a saved mass of it leaves its inertia unknown, \
+         partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the tensor of the other bodies about the same \
+         centre)} or null when massless. Read-only; pending \
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
-/// tensor about it (kg·mm², world axes; `None` when a closed body's mesh did not close).
+/// tensor about it (kg·mm², world axes; `None` when a closed body's inertia is unknown: a mesh
+/// body whose mesh did not close, or a failed exact integration).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MassBody {
     pub mass: f64,
@@ -551,7 +554,7 @@ pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -
                 };
             }
         };
-        let (gyration, inertia_error) = match solidcraft_io::mass_properties(&body.body) {
+        let (gyration, inertia_error) = match solidcraft_io::inertia_properties(&body.body) {
             Ok(Some(mut moments)) => {
                 if let Some(sheet) = sheet {
                     match sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY) {
