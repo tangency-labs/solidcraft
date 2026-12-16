@@ -172,9 +172,18 @@ pub(super) fn kernel_piece(p: &Piece) -> solidcore::Result<KPiece> {
                     "a spline centerline with non-positive weights or non-finite coordinates",
                 ));
             }
+            // Match the curve-list conversion: unit weights describe a polynomial,
+            // rather than a rational curve with a constant denominator. Keeping it
+            // polynomial avoids cancellation in its rational derivative construction.
+            let polynomial = points.iter().all(|p| p.get(3) == Some(&1.0));
             let mut control = Vec::new();
             for &[x, y, z, w] in points {
-                control.push(CPoint::new(x * w, y * w, z * w, w));
+                let point = Vec3::new(x, y, z);
+                control.push(if polynomial {
+                    CPoint::from_point(point)
+                } else {
+                    CPoint::weighted(point, w)
+                });
             }
             KPiece::Spline(Curve::new(control, degree, knots.clone())?)
         }
