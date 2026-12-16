@@ -66,9 +66,24 @@ pub fn load_in(base: Option<&Path>, given: &str) -> Result<Package, String> {
     Package::load(&folder).map_err(|e| e.to_string())
 }
 
-/// Indices into `packages` whose code prefixes match `code`.
+/// Indices into `packages` that `code` can mean. When several could read it, those that accept
+/// the whole code are kept; with none (a code still being typed, or a wrong one), those whose fixed
+/// prefix it starts with. So a generator whose codes begin with free text doesn't take the
+/// codes of the others. This can run the packages' scripts: keep the answer while a code stands.
 pub fn matching_indices(packages: &[Installed], code: &str) -> Vec<usize> {
-    packages.iter().enumerate().filter_map(|(i, p)| p.package.matches_code_prefix(code).then_some(i)).collect()
+    let all: Vec<usize> = packages.iter().enumerate().filter_map(|(i, p)| p.package.matches_code_prefix(code).then_some(i)).collect();
+    if all.len() < 2 {
+        return all;
+    }
+    let keep = |wanted: &dyn Fn(&Package) -> bool| -> Vec<usize> {
+        all.iter().copied().filter(|&i| packages.get(i).is_some_and(|p| wanted(p.package.as_ref()))).collect()
+    };
+    let accepted = keep(&|p| p.parse(code).is_ok());
+    if !accepted.is_empty() {
+        return accepted;
+    }
+    let fixed = keep(&|p| p.matches_fixed_prefix(code));
+    if fixed.is_empty() { all } else { fixed }
 }
 
 /// Find the unique installed package in `base` whose code prefixes match `code`.

@@ -318,3 +318,44 @@ fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
         assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:HIWIN MGN")).is_none());
     });
 }
+
+/// The part-generators library holds generators whose codes begin with free text and whose script
+/// says which codes they make. Typing another generator's code picks that generator, also while the
+/// code is half typed, and a code the script makes picks the free-text one.
+#[test]
+fn a_generator_that_reads_any_text_does_not_take_another_ones_code() {
+    use solidcraft_engine::generator::installed;
+    let (free, _) = example();
+    std::fs::write(
+        free.0.join("generator.toml"),
+        "format = \"solidcraft-generator/2\"\nid = \"any-text\"\nname = \"Any text\"\nmodel = \"tnut.sc\"\n\
+         [parameters]\npart_type = { type = \"text\", min = 1, max = 20, escape = \"[A-Za-z0-9-]\" }\nlength = { type = \"int\", min = 20, max = 100, unit = \"mm\" }\n\
+         [[template]]\npattern = \"{part_type}\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        free.0.join("generator.rhai"),
+        "fn resolve(fields) {\n    if fields.part_type != \"NUT7\" { refuse(\"invalid\", \"not a NUT7 ordering code\"); }\n    #{ parameters: #{ length: 70 } }\n}\n",
+    )
+    .unwrap();
+    let any = Installed { path: free.0.clone(), package: Arc::new(Package::load(&free.0).unwrap()) };
+    let (_dir, app, mut d) = opened();
+    let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+    // The free-text generator comes first, so picking the other cannot pass by default.
+    g.packages.as_mut().unwrap().insert(0, any);
+    let packages = g.packages.clone().unwrap();
+    for (code, wanted) in [("TN-40", vec![1]), ("TN-4", vec![1]), ("NUT7", vec![0])] {
+        assert_eq!(installed::matching_indices(&packages, code), wanted, "{code}");
+    }
+    let ctx = egui::Context::default();
+    for (code, wanted) in [("TN-40", 1), ("NUT7", 0), ("TN-40", 1)] {
+        g.code = code.into();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            rows(&app, ui, g);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(g.package, wanted, "{code}");
+        assert!(g.reading.as_ref().unwrap().2.is_ok(), "{code}");
+    }
+}
