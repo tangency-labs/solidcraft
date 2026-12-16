@@ -18927,3 +18927,41 @@ fn cam_profile_uses_retained_curves() {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }
+
+/// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a
+/// hole, the same solid as its flanks in half turns: the joined flank walls meet the shaft's and
+/// the hole's cylinders where the Boolean reads them right, and the screw-wall rule
+/// (`solidcore` `boolean::screw_edge_run`) refuses none of them. The half-turn layout's cut is
+/// the one measured against the closed form in `solidcore-ops`' sweep tests.
+#[test]
+fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
+    for designation in ["M8", "1/4-20 UNC"] {
+        let t = crate::thread_forms::read_thread(designation).unwrap();
+        let (d, p) = (t.major_diameter, t.pitch);
+        let h = 8.0 * p;
+        for internal in [false, true] {
+            let volume_with = |continuous: bool| {
+                let mut doc = Document::new("thread");
+                let pick = if internal {
+                    block(&mut doc, "Part", Vec3::ZERO, [3.0 * d, 3.0 * d, h]);
+                    doc.add_feature(cutter(Vec3::new(1.5 * d, 1.5 * d, -1.0), (d - p) / 2.0, h + 2.0), None).unwrap();
+                    Vec3::new(1.5 * d + (d - p) / 2.0, 1.5 * d, h / 2.0)
+                } else {
+                    shaft(&mut doc, "Part", Vec3::ZERO, d / 2.0, h);
+                    Vec3::new(d / 2.0, 0.0, h / 2.0)
+                };
+                let mut kind = marking(pick);
+                if let FeatureKind::Thread { designation: des, modeled, continuous_flanks, series, .. } = &mut kind {
+                    *des = Some(designation.into());
+                    *modeled = true;
+                    *continuous_flanks = continuous;
+                    *series = t.series;
+                }
+                doc.add_feature(kind, None).unwrap();
+                volume(&built(&doc), "Part")
+            };
+            let (joined, pieces) = (volume_with(true), volume_with(false));
+            assert!((joined - pieces).abs() <= 1e-9 * pieces.abs(), "{designation} internal {internal}: continuous {joined}, half turns {pieces}");
+        }
+    }
+}
