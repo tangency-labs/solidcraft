@@ -353,25 +353,9 @@ pub(crate) fn mesh_of(
     })
 }
 
-/// Where the record of held bodies was read, and how often ([`record_reads`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecordReads {
-    /// Records made from held bodies: one for each body whose record was read.
-    pub conversions: u64,
-    /// Reads of a held body's record, a body's first included.
-    pub reads: u64,
-    /// By the line that read: `(file, line, reads, conversions)`, by file and line.
-    pub sites: Vec<RecordReadSite>,
-}
-
-/// One line that read the record of held bodies ([`RecordReads::sites`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordReadSite {
-    pub file: &'static str,
-    pub line: u32,
-    pub reads: u64,
-    pub conversions: u64,
-}
+/// Where the record of held bodies was read, and how often ([`record_reads`]): kernel-api's values,
+/// so a build with no kernel names them too.
+pub use solidcraft_kernel_api::held::{RecordReadSite, RecordReads};
 
 static SITES: Mutex<BTreeMap<(&'static str, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
 

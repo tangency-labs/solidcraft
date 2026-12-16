@@ -753,7 +753,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
 /// mm): SMLib certifies the corner's fill convex only from that setback on ([`fillet_setback`]).
-pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
+pub use solidcraft_kernel_api::op_values::SETBACK_AT_LEAST;
 
 /// [`fillet`] with corner setbacks: each `(at, distance)` sets back the corner at the vertex
 /// nearest `at`, a vertex where every edge is rounded, so its patch starts `distance` along

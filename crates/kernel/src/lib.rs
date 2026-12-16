@@ -39,11 +39,38 @@
 /// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
+/// Where converted imports are kept: kernel-api's trait, as the solidcore build names it.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::import::ImportStore;
+/// The stub build's direction and frame measures and their refusal, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::measure::ParallelTurnError;
+/// The stub build's STEP and IGES export, under the solidcore build's names: kernel-api's values,
+/// every write refused.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::step_export::{
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 // The geometry-making operations the line above would re-export unmarked: each marks its family.
 #[cfg(feature = "solidcore")]
 mod unrouted;
+/// The stub build's paths of the STEP files the tests share, as the solidcore build names them:
+/// the same files (this crate sits beside crates/kernel-solidcore). Their texts, which the
+/// solidcore build stages as package inputs, are left to it: the stub reads no STEP.
+#[cfg(not(feature = "solidcore"))]
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/cylinder_seam.step`."]
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/plate_100_holes.step`."]
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/washer.step`."]
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::assemble;
@@ -54,19 +81,28 @@ pub use stub::bead;
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+#[cfg(not(feature = "solidcore"))]
+pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, distance_to_line, frame_z_deviation, rigid_pose_delta, turn_to_parallel};
 /// The stub build's exact face and edge reads, under the names the solidcore build re-exports from
 /// its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
+#[cfg(not(feature = "solidcore"))]
+pub use stub::export::{
+    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
+    step_export_products, step_export_with_face_ids,
+};
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
-    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, records_digest, records_from_bodies, records_import, records_import_shared,
-    records_import_shared_with_workers, records_noted, records_text, step_import, step_import_selection_shared, step_import_shared,
-    step_import_shared_with_workers, step_import_unchecked,
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
+    iges_native_system, iges_native_system_bytes, import_trims, records_digest, records_from_bodies, records_import, records_import_shared,
+    records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes, step_check_memory,
+    step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked, step_read_pmi,
+    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -79,6 +115,12 @@ pub use stub::ops::*;
 /// adapter, each unanswered.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::path::{path_nearest, path_plane_normal};
+/// The stub build's process-level kernel calls, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::process::{
+    RecordReadSite, RecordReads, available_memory_bytes, crash_test, crash_test_worker_panic, crash_test_worker_panic_raw, fuzz, guarded,
+    is_result_only_check_refusal, map_with_local_pools, native_call_in_flight, on_pool_thread, profile, record_reads, start, within_polls,
+};
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
@@ -115,12 +157,15 @@ pub mod curves;
 pub mod datum;
 pub mod developables;
 pub mod evaluate;
-#[cfg(feature = "solidcore")]
 mod exchange;
 pub mod failure;
-#[cfg(feature = "solidcore")]
-pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
-#[cfg(feature = "solidcore")]
+pub use exchange::decode_native_body;
+pub use exchange::{step_brep_with_forms, step_string};
+/// An import's limits, which every reader of an assembly applies alike, in every build: the
+/// deepest nesting followed, the most bodies, and the most occurrences visited.
+pub use solidcraft_kernel_api::import_records::{
+    MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH, MAX_BODIES as IMPORT_MAX_BODIES, MAX_VISITS as IMPORT_MAX_VISITS,
+};
 pub mod dxf;
 /// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
 #[cfg(feature = "backend-occt")]
@@ -146,15 +191,20 @@ pub use modelling::{
     trim_keep, union_all, wedge,
 };
 
+/// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
+/// build.
+pub use cad_geom::affine::direction_cosine;
+pub use cad_geom::vector::directions_aligned;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+/// The display mesh's facet angle (`cad-mesh`'s), in every build.
+pub use solidcraft_kernel_api::DISPLAY_ANGLE;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
-/// A sweep's options (orientation, twist, end scale, guide rails), kernel-api's, under the name the
-/// application has always used, in every build.
-pub use solidcraft_kernel_api::SweepOptions as SweepControl;
+/// A sweep's options (orientation, twist, end scale, guide rails), kernel-api's, in every build.
+pub use solidcraft_kernel_api::SweepOptions;
 /// A body's seam extremes and edge polylines, as values, in every build.
 pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
@@ -175,10 +225,13 @@ pub use solidcraft_kernel_api::heal_preference::{
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
-    Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, ExtendMode,
-    FaceOffset, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, Growth, IsoLine, LoftArrowsGiven,
-    LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_FAIR_ITERATIONS, MeetingEdge, OffsetFrom, OpenStretch, PatchReport, PatchSpec,
-    RadiusSpline, RepairOptions, Ruled, RuledCorners, RuledMode, RunArc, SectionNearest, SpaceLoftSection, Taper, UntrimHoles,
+    Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
+    EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
+    Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
+    MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom,
+    OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled,
+    RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, Taper,
+    ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -189,6 +242,8 @@ pub use solidcraft_kernel_api::watch;
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
+/// What a body's check found, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{Checked, NotChecked};
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{
@@ -197,7 +252,7 @@ pub use solidcraft_kernel_api::{
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
-pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
+pub use solidcraft_kernel_api::{PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.
@@ -274,7 +329,6 @@ pub mod mesh_fit;
 pub mod midsurface;
 /// A morph's checks, answered by the kernel that runs the call.
 pub mod morph;
-#[cfg(feature = "solidcore")]
 pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod ops;

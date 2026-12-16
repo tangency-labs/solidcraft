@@ -311,45 +311,8 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
-/// What an extrude To Next found ([`extrude_to_next`]). Bodies are named by their position in
-/// the bodies given.
-#[derive(Clone, Debug)]
-pub enum ToNextEnd {
-    /// Every part of the profile ends at the first face it meets: the kept solid, the bodies its
-    /// ends lie on, and whether it started inside their material (and ends where it leaves it).
-    Stopped {
-        /// The kept solid; its history is over `[prism, bodies…]`.
-        body: Box<Body>,
-        /// The bodies the ends lie on, least first.
-        hit: Vec<usize>,
-        /// The profile started inside the bodies' material.
-        inside: bool,
-    },
-    /// Part of the profile meets no body: `near` lies on the far end of that part.
-    Missed {
-        /// A point on the far end of the part that meets nothing.
-        near: Vec3,
-    },
-    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which
-    /// faces away from the start somewhere.
-    RunsOnPast {
-        /// The body.
-        body: usize,
-        /// Its face.
-        face: usize,
-    },
-    /// Whether face `face` of body `body` faces the start all over is not proved.
-    Unproved {
-        /// The body.
-        body: usize,
-        /// Its face.
-        face: usize,
-    },
-    /// Part of the profile starts inside a body and part outside.
-    Mixed,
-    /// No solid body lies in the prism's way.
-    NoBody,
-}
+/// What an extrude To Next found ([`extrude_to_next`]), over solidcore's body: kernel-api's value.
+pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 
 /// A solid extrude To Next, as solidcore-ops does it ([`solidcore_ops::stop::extrude_to_next`]):
 /// the straight prism `prism`, run along `along` from its start cap past every body, cut where

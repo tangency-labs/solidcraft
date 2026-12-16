@@ -309,6 +309,26 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
         .map_err(|e| crate::KernelError::Invalid(format!("how far the body runs past its end can't be measured: {e}")))
 }
 
+/// The turn (radians, in (-PI/2, PI/2]) about `axis` that makes a direction square to `axis`
+/// (with normal `face_normal`) parallel to `line`: solidcore's, its refusal as kernel-api's
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], case for case.
+///
+/// # Errors
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], see its variants.
+pub fn turn_to_parallel(
+    axis: [f64; 3],
+    face_normal: [f64; 3],
+    line: [f64; 3],
+) -> std::result::Result<f64, solidcraft_kernel_api::measure::ParallelTurnError> {
+    use solidcore_ops::measure::ParallelTurnError as Ops;
+    use solidcraft_kernel_api::measure::ParallelTurnError as Api;
+    solidcore_ops::measure::turn_to_parallel(axis, face_normal, line).map_err(|e| match e {
+        Ops::NotASide => Api::NotASide,
+        Ops::NotALine => Api::NotALine,
+        Ops::AlongAxis => Api::AlongAxis,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

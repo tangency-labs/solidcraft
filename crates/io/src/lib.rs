@@ -2236,7 +2236,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
         .map(|b| {
             let own = (b.body.clone(), b.body.size(), None);
             let (Some(name), key) = (b.source_name.as_ref(), b.source_key()) else { return own };
-            if key == 0 || b.body.is_mesh() || b.body.record().vertices.is_empty() {
+            if key == 0 || b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
                 return own;
             }
             match leaders.get(&(name.clone(), key)) {
@@ -2263,8 +2263,11 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 /// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
 /// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
 /// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too.
+/// A body with no record to compare (the stub build's) is no match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
-    let (a, b) = (original.record(), copy.record());
+    let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
+        return false;
+    };
     let eps = weld_distance(copy.size());
     let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
