@@ -445,8 +445,7 @@ pub fn create_faces_from_surface_within(
 
     with_editing(b, |b| {
         // find surface knots where continuity is less than or equal to the given one
-        let (u_knots, mut v_knots) =
-            surface.find_knots_by_max_continuity(k, continuity, false)?;
+        let (u_knots, mut v_knots) = surface.find_knots_by_max_continuity(k, continuity, false)?;
         if !vertices.is_empty() {
             let (_, corners) =
                 surface.find_knots_by_max_continuity_within(k, continuity, false, angle_deg)?;

@@ -1262,7 +1262,10 @@ impl PrimitiveCreation {
                 .filter(|(l, _)| *l == layer)
                 .zip(maps.iter().flatten())
                 .flat_map(|((_, spans), map)| {
-                    spans.breaks.iter().filter_map(move |&b| map.as_ref()?.get(b))
+                    spans
+                        .breaks
+                        .iter()
+                        .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
             a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
