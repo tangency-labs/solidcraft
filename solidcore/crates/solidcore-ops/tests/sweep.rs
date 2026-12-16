@@ -5712,3 +5712,89 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
 }
+
+/// Sweeping an open chain into a sheet must refuse when any leg of the chain lies along the
+/// sweep path (zero swept area), rather than silently dropping that leg (#33633).
+#[test]
+fn issue_33633_sheet_sweep_refuses_leg_along_path() {
+    let quad_path = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ],
+    }];
+    let line_path = vec![line([0.0, 0.0, 0.0], [0.0, 0.0, 10.0])];
+
+    for (label, leg2_end) in [
+        ("near-parallel -1e-10", [0.0, -1e-10, -1.0]),
+        ("exact antiparallel", [0.0, 0.0, -1.0]),
+        ("exact parallel", [0.0, 0.0, 1.0]),
+    ] {
+        let chain = vec![
+            line([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            line([0.0, 0.0, 0.0], leg2_end),
+        ];
+        assert!(
+            curve_sweep(
+                &chain,
+                &quad_path,
+                SweepFrame::Follow,
+                false,
+                Contract::Closed
+            )
+            .is_err(),
+            "{label}: curve_sweep should refuse a leg along the path"
+        );
+        assert!(
+            sweep_placed(&chain, &quad_path, SweepFrame::Follow, false).is_err(),
+            "{label}: sweep_placed (quad spline) should refuse a leg along the path"
+        );
+        assert!(
+            sweep_placed(&chain, &line_path, SweepFrame::Follow, false).is_err(),
+            "{label}: sweep_placed (line) should refuse a leg along the path"
+        );
+        assert!(
+            extrude(&chain, Z, 10.0, 0.0, DraftCorner::default(), false).is_err(),
+            "{label}: extrude should refuse a leg along the path"
+        );
+    }
+
+    // Positive control: second leg has genuine transverse extent (area = 10 + |(0,1,-1)×(0,0,10)| = 20).
+    let good_chain = vec![
+        line([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [0.0, 1.0, -1.0]),
+    ];
+    for (label, body) in [
+        (
+            "curve_sweep",
+            curve_sweep(
+                &good_chain,
+                &quad_path,
+                SweepFrame::Follow,
+                false,
+                Contract::Closed,
+            )
+            .unwrap()
+            .0,
+        ),
+        (
+            "sweep_placed",
+            sweep_placed(&good_chain, &quad_path, SweepFrame::Follow, false)
+                .unwrap()
+                .0,
+        ),
+        (
+            "extrude",
+            extrude(&good_chain, Z, 10.0, 0.0, DraftCorner::default(), false).unwrap(),
+        ),
+    ] {
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+        assert_eq!(body.counts().unwrap()[0], 2, "{label}: face count");
+        let area = body.area(1e-7).unwrap();
+        assert!((area - 20.0).abs() < 1e-6, "{label}: area={area}");
+    }
+}
