@@ -359,6 +359,12 @@ pub enum FilletRefusal {
     /// Every length of the weld's intermittent row is left out (6d).
     #[error("every length of the intermittent weld is skipped: untick one in Instances to skip")]
     AllSectionsSkipped,
+    /// None of the weld lies within [`MAX_TUBE_FILLET_DEGREES`]: no fillet weld runs there
+    /// (#24180 W20).
+    #[error(
+        "the weld lies wholly where its faces open past 135°, where a fillet weld ends: a groove weld is needed there (AWS D1.1:2025 Table 10.6 detail A)"
+    )]
+    PastFilletAngle,
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
@@ -558,6 +564,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     // face (#24180 W20); told where any length laid reaches the stop
     let spans: Vec<[f64; 2]> = groups.iter().flat_map(|(_, spans, _)| spans.iter().copied()).collect();
     let within = tube_stops(weld.part, &runs, &angles, face, &spans, &mut notices)?;
+    if only_past_fillet_angle(&within, &angles, &spans) {
+        return Err(FilletRefusal::PastFilletAngle);
+    }
     let length = runs.iter().map(|run| edge_length(weld.part, run.edge).ok()).sum();
     let chained = groups.iter().any(|(_, _, along)| !along.is_empty());
     let _span = solidcraft_profile::span("weld", "fillet_bead");
@@ -571,6 +580,18 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
     hole_notices(&[weld.part], &placed, &joints, face, &hole_spans(spans), &mut notices);
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, corners })
+}
+
+/// Whether none of the weld lies where a fillet runs: every run a tube on a tube opening past
+/// [`MAX_TUBE_FILLET_DEGREES`], and none of the stretches [`tube_stops`] gave it (`within`) meets
+/// the weld's `spans` (none: the whole edge). Built, the bead would hold nothing.
+// shortcut: a run cut short by a leg off its face as well counts as past the angle here; tell
+// the two apart if a weld is found that only the leg stops.
+fn only_past_fillet_angle(within: &[Option<Vec<[f64; 2]>>], angles: &[JointAngle], spans: &[[f64; 2]]) -> bool {
+    let meets = |&[from, to]: &[f64; 2]| spans.is_empty() || spans.iter().any(|&[a, b]| a < to && from < b);
+    !within.is_empty()
+        && angles.iter().all(|a| a.range[1].to_degrees() > MAX_TUBE_FILLET_DEGREES + ANGLE_SLACK)
+        && within.iter().all(|w| w.as_ref().is_some_and(|stretches| !stretches.iter().any(meets)))
 }
 
 /// Each edge's stretches `along` (#24180 W10) within its stretches `stops` (one per edge, or none;
@@ -2337,7 +2358,7 @@ mod tests {
     #[test]
     fn a_leaning_branch_tube_is_told_its_heel_and_toe() {
         let lean = 50.0_f64.to_radians();
-        let (part, [p, q]) = branch_on_main(5.0, Vec3::new(lean.sin(), 0.0, lean.cos()));
+        let (part, [p, q]) = branch_on_main(5.0, Vec3::new(lean.det_sin(), 0.0, lean.det_cos()));
         let reach = profiles::zone_tolerance().unwrap();
         let (f, g) = (part.face_within(p.into(), reach).unwrap().unwrap(), part.face_within(q.into(), reach).unwrap().unwrap());
         let beta = tube_beta(&part, f, &part, g);
@@ -2405,13 +2426,51 @@ mod tests {
         assert!(kept > 0, "{within:?}");
     }
 
+    /// A fillet weld none of which lies within the 135 a fillet runs to (AWS D1.1:2025 Table
+    /// A.1): on [`branch_on_main`]'s branch of the main's diameter, an edge of the joint that
+    /// opens past 135 towards where the tubes touch, picked by itself, its span only on the part
+    /// past 135. No fillet weld runs there: refused, naming the groove weld it needs (Table 10.6
+    /// detail A), not built with nothing in it (#24180 W20).
+    #[test]
+    fn a_fillet_weld_only_past_135_degrees_is_refused_naming_a_groove_weld() {
+        let (part, [p, q]) = branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0));
+        let reach = profiles::zone_tolerance().unwrap();
+        let (f, g) = (part.face_within(p.into(), reach).unwrap().unwrap(), part.face_within(q.into(), reach).unwrap().unwrap());
+        let lines = part.edge_polylines(1e-3).unwrap();
+        let mut refused = 0;
+        for edge in shared_edges(&part, f, g) {
+            let run = Run { edge, faces: Some([f, g]), size: Size::Throat(1.5) };
+            let angle = bead::angle(&part, edge, run.faces).unwrap();
+            let range = run_range(&part, &run, angle);
+            let a = JointAngle { angle, range, joint: 1, tee: false, beta: tube_beta(&part, f, &part, g) };
+            let within = tube_stops(&part, &[run], &[a], BeadFace::Arc(0.0), &[], &mut Vec::new()).unwrap();
+            // the edge's one stretch within 135, and the weld's span on the rest of it
+            let Some(Some([[from, to]])) = within.first().map(|w| w.as_deref().and_then(|w| <&[[f64; 2]; 1]>::try_from(w).ok().copied())) else {
+                continue;
+            };
+            let span = if from > 0.2 {
+                [0.0, from / 2.0]
+            } else if to < 0.8 {
+                [(to + 1.0) / 2.0, 1.0]
+            } else {
+                continue;
+            };
+            let at = lines[edge][lines[edge].len() / 2];
+            let mut w = weld(&part, vec![FilletPick::Edge([at.x, at.y, at.z])], FilletSize::Throat(1.5), FilletFace::Flat);
+            w.spans = vec![span];
+            let e = fillet_weld(&w).unwrap_err();
+            assert!(matches!(e, FilletRefusal::PastFilletAngle), "edge {edge} {range:?} {from}..{to}, span {span:?}: {e}");
+            assert!(e.to_string().contains("groove weld"), "{e}");
+            refused += 1;
+        }
+        assert!(refused > 0, "no edge has a part past 135 to span");
+    }
+
     /// [`a_fillet_weld_round_a_branch_of_the_mains_diameter_stops_at_135_degrees`] built: the bead
     /// between the stops, the tubes unchanged. The kernel builds it on the joint as two
-    /// half-ellipses (solidcore's `blend_bead_section` test of a tube on a tube of its diameter);
-    /// on this part's joint, split in five, the bead is not certified, and at 2 mm legs the beads
-    /// joined at the vertices between the stops are refused by the boolean (#24180 W80).
+    /// half-ellipses (solidcore's `blend_bead_section` test of a tube on a tube of its diameter),
+    /// and here on this part's joint, split in five (certified since #24180 W80's first fix).
     #[test]
-    #[ignore = "#24180 W80: the bead round a branch of the main's diameter is not certified, and its beads joined along a joint split in five are refused"]
     fn a_fillet_weld_round_a_branch_of_the_mains_diameter_builds_short_of_its_sides() {
         let (part, picks) = branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0));
         let before = part.record().clone();
@@ -2467,7 +2526,6 @@ mod tests {
 
     /// A 36 mm branch square on a 40 mm main (largest angle 154°, so stopped at 135°), throat 1.5.
     #[test]
-    #[ignore = "#24180 W80: the bead round a 36 mm branch on a 40 mm main is not certified"]
     fn a_fillet_weld_round_a_36_mm_branch_on_40_builds() {
         branch_builds(18.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
     }
@@ -2481,14 +2539,12 @@ mod tests {
 
     /// A 20 mm branch square on a 40 mm main at throat 3 (it builds at 1.5).
     #[test]
-    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at throat 3 is not certified"]
     fn a_fillet_weld_of_throat_3_round_a_20_mm_branch_on_40_builds() {
         branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(3.0));
     }
 
     /// A 20 mm branch square on a 40 mm main at legs of 4.
     #[test]
-    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at legs of 4 is not built"]
     fn a_fillet_weld_of_legs_4_round_a_20_mm_branch_on_40_builds() {
         branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Legs([4.0, 4.0]));
     }
@@ -2498,7 +2554,7 @@ mod tests {
     #[ignore = "#24180 W80: the bead round a 10 mm branch leaning 50 degrees on a 40 mm main is not certified"]
     fn a_fillet_weld_round_a_leaning_10_mm_branch_on_40_builds() {
         let lean = 50.0_f64.to_radians();
-        branch_builds(5.0, Vec3::new(lean.sin(), 0.0, lean.cos()), FilletSize::Throat(1.5));
+        branch_builds(5.0, Vec3::new(lean.det_sin(), 0.0, lean.det_cos()), FilletSize::Throat(1.5));
     }
 
     /// A branch rod of radius `r` along x from the axis of a main rod of radius 20 along z, as two
@@ -2551,7 +2607,6 @@ mod tests {
     /// sides, so the bead stops past 135, told once with the toe zone (solidcore-ops' test of a
     /// weld round a branch tube builds it on the kernel's own tubes).
     #[test]
-    #[ignore = "#24180 W80: the bead between a 38 mm branch and a 40 mm main is refused by the boolean that joins it"]
     fn a_fillet_weld_between_a_main_tube_and_a_38_mm_branch_stops_at_135_degrees() {
         let (near, same) = apart_weld(19.0, 60.0, FilletSize::Legs([2.0, 2.0]));
         assert!(same, "a part changed");
