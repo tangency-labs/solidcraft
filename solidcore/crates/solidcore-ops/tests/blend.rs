@@ -27265,42 +27265,39 @@ mod round_into_wall {
 
 /// A round too large for its face is refused naming the size a fillet's reduce-to-fit then
 /// builds (#27832's second part, pinned there on a ridge whose round now builds cut off by the
-/// ridge, tangency-labs/solidcore#3466; pinned here on a refusal that stays). An L of a plate
-/// 20 x 20 x 2 and a wall 2 x 20 x 10 standing on it: the round of their inner edge (2, y, 2)
-/// rolls on the wall up to its top at z = 2 + r, so 8 is the largest radius whose rail stays on
-/// the wall, and a round of 9 is refused as too large (`RailLeavesFace`). The size the refusal
-/// names builds, and a search for the largest size that builds, as `fit: reduce` runs it from
-/// the kernel's estimate, ends on that size.
+/// ridge, tangency-labs/solidcore#3466; pinned here on a refusal that stays). A block 80 x 15 x
+/// 20 whose narrow end's two upright edges are rounded together: their bands meet across the
+/// 15-wide end at a radius of 7.5, so a round of 7.6 is refused as too large (`BandsOverlap`).
+/// The size the refusal names builds, and a search for the largest size that builds, as
+/// `fit: reduce` runs it from the kernel's estimate, ends on that size.
 #[test]
 fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
-    use solidcore_ops::boolean::boolean;
     use solidcore_ops::{
-        largest_that_fits, with_estimated_sizes, BooleanOp, FitRefusal, RoomReason, FIT_CANDIDATES,
+        largest_that_fits, with_estimated_sizes, FitRefusal, RoomReason, FIT_CANDIDATES,
     };
     all_fixes();
-    let l_wall = || {
-        let plate = make_box([0.0; 3], [20.0, 20.0, 2.0]).unwrap();
-        let wall = make_box([0.0; 3], [2.0, 20.0, 10.0]).unwrap();
-        boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
-    };
+    let asked = 7.6;
     let round = |r: f64| {
-        let b = l_wall();
-        let e = nearest_edge(&b, [2.0, 10.0, 2.0]);
-        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| ())
+        let b = make_box([0.0; 3], [80.0, 15.0, 20.0]).unwrap();
+        let edges = [
+            nearest_edge(&b, [80.0, 0.0, 10.0]),
+            nearest_edge(&b, [80.0, 15.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).map(|_| ())
     };
-    let refused = round(9.0).unwrap_err();
+    let refused = round(asked).unwrap_err();
     let Error::TooLarge {
         size,
         builds: true,
-        why: Some(RoomReason::RailLeavesFace),
+        why: Some(RoomReason::BandsOverlap),
         ..
     } = refused
     else {
         panic!("{refused:?}")
     };
-    assert!(size > 7.9 && size <= 8.0, "{size}");
+    assert!(size > 7.4 && size < 7.5, "{size}");
     round(size).unwrap();
-    let estimated = with_estimated_sizes(|| round(9.0)).unwrap_err();
+    let estimated = with_estimated_sizes(|| round(asked)).unwrap_err();
     let Error::TooLarge {
         size: estimate,
         builds: false,
@@ -27310,7 +27307,7 @@ fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
         panic!("{estimated:?}")
     };
     let search = largest_that_fits(
-        9.0,
+        asked,
         Some(estimate),
         FIT_CANDIDATES,
         |r| with_estimated_sizes(|| round(r)),
