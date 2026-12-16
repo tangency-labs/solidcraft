@@ -23,6 +23,20 @@ use crate::topology::edgeuse::p1 as eu1;
 
 const OP: &str = "blend::fillet_executive::session::outline_rims";
 
+/// How many lone rounds have ended on the body's outline in this process
+/// ([`outline_ends_taken`]).
+static OUTLINE_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many lone rounds have ended on the body's outline (not upstream, #30466): a count that
+/// only grows, by one for each [`FilletSession::end_round_on_outline`] that put a round's ball on
+/// a support. A session asked to keep edges reads that choice there alone, so where the count
+/// stays the same across some blends, each ran step for step as it would roll past. The count
+/// is the process's: blends on other threads at the same time can move it, never hold it still.
+#[must_use]
+pub fn outline_ends_taken() -> u64 {
+    OUTLINE_ENDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl FilletSession<'_> {
     /// With the exact round classes it builds on, a lone constant round of circular section
     /// whose ball would take material past a rim of its face rolls on the surfaces that make
@@ -103,6 +117,9 @@ impl FilletSession<'_> {
         let Some(supports) = outline_supports(k, target, edge, faces, offsets, tangency)? else {
             return Ok(());
         };
+        if supports.iter().any(Option::is_some) {
+            OUTLINE_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for (rail, support) in supports.into_iter().enumerate() {
             let Some(support) = support else {
                 continue;

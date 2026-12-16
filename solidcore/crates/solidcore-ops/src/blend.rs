@@ -3170,6 +3170,22 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
 thread_local! {
     /// How many blends this thread has run keeping edges ([`edges_kept`]).
     static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of those ended a round on the body's outline ([`edges_kept_on_outline`]).
+    static OUTLINES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken whose sessions
+/// ended a round on the body's outline (not upstream, #30466; a count that only grows): where
+/// keeping the edges changed what the kernel built. Keeping edges is read in one place, where a
+/// lone round's ball is put on the surfaces tangent to it along the rims it would pass
+/// ([`solidcore::blend::fillet_executive::session::outline_ends_taken`]); a blend that never got
+/// there ran step for step as [`EdgeOverflow::RollPast`] runs it. So a caller that asked to keep
+/// edges and sees this count unchanged across its blends knows the same blends asked to roll past
+/// give the same answers, and need not build them again. [`edges_kept`] counts every blend that
+/// took the choice, whether or not it changed anything.
+#[must_use]
+pub fn edges_kept_on_outline() -> u64 {
+    OUTLINES_KEPT.with(std::cell::Cell::get)
 }
 
 /// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
@@ -4837,8 +4853,12 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
+    // the rounds ended on the outline so far, in any thread: one more after the sessions, and
+    // keeping the edges changed what they built (the count moved by blends elsewhere at the same
+    // time only says so where it changed nothing)
+    let outlines = solidcore::blend::fillet_executive::session::outline_ends_taken();
     let trim = ConcaveTrim::on().overflowing(overflow);
-    match run(crossing, &trim) {
+    let made = match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
         // trim on the untouched `body`, so it is refused as before the trim, never worse (a
@@ -4848,7 +4868,13 @@ fn blend_session(
             run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
         }
         other => other,
+    };
+    if overflow == EdgeOverflow::KeepEdges
+        && solidcore::blend::fillet_executive::session::outline_ends_taken() != outlines
+    {
+        OUTLINES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
+    made
 }
 
 /// [`blend_session`]'s run on the kernel's body, its sessions' concave-overflow trim `trim`.

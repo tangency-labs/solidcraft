@@ -124,6 +124,7 @@ mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
+pub use outline_rims::outline_ends_taken;
 
 const OP: &str = "blend::fillet_executive::session";
 
