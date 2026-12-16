@@ -84,6 +84,8 @@ impl Kind {
 pub struct Request {
     /// The file, or for a recovery the design's name.
     pub path: String,
+    /// Name of a web copy whose path is only a temporary download.
+    pub(crate) linked_name: Option<String>,
     pub kind: Kind,
     /// A control-channel caller waiting for the command's reply.
     pub reply: Option<Sender<ControlResponse>>,
@@ -166,6 +168,7 @@ impl Request {
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
             path: path.into(),
+            linked_name: None,
             kind,
             reply: None,
             scope: solidcraft_engine::io::vfs::current_scope(),
@@ -436,6 +439,7 @@ struct Staged {
     ran: Option<Value>,
     /// Bodies meshed so far, and their triangles.
     warmed: usize,
+    browser: Option<BrowserProgress>,
     triangles: usize,
     /// The overlay has been drawn once (the first frame does no work, so it shows at once).
     shown: bool,
@@ -550,6 +554,7 @@ fn update_running_summary(file_load: &FileLoad) {
 
 pub struct FileLoad {
     summary_id: u64,
+    cancelled_preview: Option<u64>,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
@@ -583,6 +588,7 @@ impl Default for FileLoad {
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
+            cancelled_preview: None,
             home_at_start: false,
             refusals: VecDeque::new(),
             queued: VecDeque::new(),
@@ -604,7 +610,61 @@ impl Drop for FileLoad {
     }
 }
 
+struct BrowserProgress {
+    done: usize,
+    total: usize,
+    cached: bool,
+    finished: bool,
+}
+
+impl BrowserProgress {
+    fn label(&self) -> String {
+        let done = self.done.to_string();
+        let total = self.total.to_string();
+        if self.cached {
+            tr!("file_load.mesh_cache", done = &done, total = &total)
+        } else {
+            tr!("file_load.mesh_generate", done = &done, total = &total)
+        }
+    }
+}
+
+fn browser_progress(r: &Running) -> Option<&BrowserProgress> {
+    r.staged.as_ref()?.browser.as_ref()
+}
+
 impl FileLoad {
+    /// The shell claims only the meshing phase of a staged design open. The
+    /// scratch session owns every mesh cell until the matching request lands.
+    pub fn browser_mesh_work(&mut self) -> Option<(u64, Arc<solidcraft_engine::doc::ModelState>)> {
+        let r = self.running.as_mut()?;
+        if r.cancelled() || r.request.kind != Kind::Open {
+            return None;
+        }
+        let stage = r.staged.as_mut()?;
+        stage.ran.as_ref()?;
+        if stage.command != "doc.open" || stage.browser.as_ref().is_some_and(|p| p.finished) {
+            return None;
+        }
+        let world = crate::open_meshing::session_world(stage.session.as_ref()?);
+        if world.bodies.len() < 16 {
+            return None;
+        }
+        stage.browser.get_or_insert(BrowserProgress { done: 0, total: world.bodies.len(), cached: false, finished: false });
+        Some((r.request.serial, world))
+    }
+
+    /// A failed or unavailable worker releases the normal sliced fallback. It
+    /// covers unsupported bodies too, skipping any sources already populated.
+    pub fn browser_mesh_progress(&mut self, serial: u64, done: usize, cached: bool, finished: bool) {
+        if let Some(p) = self.running.as_mut().filter(|r| r.request.serial == serial).and_then(|r| r.staged.as_mut()).and_then(|s| s.browser.as_mut())
+        {
+            p.done = done.min(p.total);
+            p.cached = cached;
+            p.finished = finished;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn current_request(&self) -> Option<&Request> {
         self.running.as_ref().map(|running| &running.request).or_else(|| self.queued.front())
@@ -690,6 +750,9 @@ impl FileLoad {
         if self.running.as_ref().is_some_and(|r| !r.request.kind.exports())
             && let Some(r) = self.running.take()
         {
+            if r.provisional.tab.is_some() {
+                self.cancelled_preview = r.provisional.tab;
+            }
             r.request.answer(Err("file operation cancelled".into()));
         }
     }
@@ -784,6 +847,9 @@ fn work(r: &Running) -> Option<(&'static str, usize, usize)> {
 }
 
 fn steps(r: &Running) -> Option<(usize, usize)> {
+    if let Some(p) = browser_progress(r) {
+        return Some((p.done, p.total));
+    }
     if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
@@ -808,6 +874,9 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
 /// how far it is through the STEP file it reads ([`crate::operations::overall_text`]). Exports,
 /// Update Links and the steps after the rebuild say theirs as before.
 fn open_text(r: &Running) -> Option<String> {
+    if let Some(p) = browser_progress(r) {
+        return Some(p.label());
+    }
     if r.cancelled() || r.request.kind.exports() || r.request.kind == Kind::UpdateLinks || r.phase.load(Ordering::Relaxed) != 0 {
         return None;
     }
@@ -1218,11 +1287,14 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
                 None
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
-            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
-            if s.read_only {
-                reply["read_only"] = json!(true);
-            }
+            let path = s.path.as_deref().unwrap_or(&request.path);
+            let mut reply = match crate::documents::reused_open_reply(s, path) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    request.answer(Err(e.clone()));
+                    return Some(Err(e));
+                }
+            };
             if let Some(joined) = drawing_file {
                 reply["drawing_file"] = joined;
             }
@@ -1318,6 +1390,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
+        linked_name: None,
         kind,
         reply: Some(req.reply.clone()),
         scope,
@@ -1781,6 +1854,7 @@ fn start_staged(app: &mut SolveApp) {
             held: None,
             ran: None,
             warmed: 0,
+            browser: None,
             triangles: 0,
             shown: false,
         }),
@@ -1820,15 +1894,24 @@ fn step_staged(running: &mut Running) {
     let began = web_time::Instant::now();
     let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < STAGED_FRAME_MS;
     if staged.ran.is_some() {
+        if staged.browser.as_ref().is_some_and(|p| !p.finished) {
+            return;
+        }
         let Some(session) = staged.session.as_ref() else { return };
         let world = crate::open_meshing::session_world(session);
         while staged.warmed < world.bodies.len() && in_budget() {
             if let Some(body) = world.bodies.get(staged.warmed) {
-                staged.triangles += body.mesh().triangles.len();
+                // A rigid placement has the same triangle count as its source. Warm the
+                // mesh the renderer shares without allocating transformed vertices per copy.
+                staged.triangles = staged.triangles.saturating_add(body.mesh_in_place().0.triangle_count());
             }
             staged.warmed += 1;
         }
         if staged.warmed < world.bodies.len() {
+            if let Some(progress) = &mut staged.browser {
+                progress.done = progress.done.max(staged.warmed);
+                progress.cached = false;
+            }
             return;
         }
         let (Some(session), Some(result)) = (staged.session.take(), staged.ran.take()) else { return };
@@ -2268,6 +2351,12 @@ fn sheet_progress_text(work: Option<(&str, usize, usize)>) -> String {
 }
 
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(tab) = app.file_load.cancelled_preview.take() {
+        close_provisional(app, Some(tab));
+    }
+    if app.file_load.running.as_ref().is_some_and(|r| browser_progress(r).is_some() && r.provisional.tab.is_some_and(|tab| !app.docs.tab_open(tab))) {
+        app.file_load.cancel_running();
+    }
     // Stop must release the waiting slot even if the worker has not reached its next check.
     let chat_cancelled = app.file_load.running.as_ref().is_some_and(|r| crate::control::chat_turn_cancelled(r.request.chat_turn.as_deref()));
     if chat_cancelled && let Some(running) = &app.file_load.running {
@@ -2301,12 +2390,22 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             running.preview = None;
         }
     }
+    preview_meshes(app);
     show_provisional(app);
     if let Some(r) = app.file_load.running.as_mut()
         && r.ready.is_none()
     {
         r.ready = match r.rx.try_recv() {
-            Ok(job) => Some(job),
+            Ok(mut job) => {
+                // Establish the loaded baseline on the incoming session, before either
+                // tab can release commands queued during its provisional preview.
+                if let Ok(made) = &mut job
+                    && let Some(name) = r.request.linked_name.take()
+                {
+                    adopt_linked_design(&mut made.session, name);
+                }
+                Some(job)
+            }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("the file operation stopped; the current design is unchanged".into())),
         };
@@ -2414,6 +2513,40 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     }
 }
 
+/// A design just opened from a link is a clean copy under the link's name: its saved state is
+/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
+/// design is dirty) records nothing until the first edit (#17519).
+fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+    session.path = None;
+    session.doc_mut().name = name;
+    session.mark_saved();
+}
+
+/// A linked open is answered only when complete. Until then its preview
+/// shares the evaluated world's immutable cells and accepts camera changes.
+fn preview_meshes(app: &mut SolveApp) {
+    let Some(r) = app.file_load.running.as_ref() else { return };
+    if app.preferences.file_operations_wait
+        || r.request.linked_name.is_none()
+        || r.provisional.tab.is_some()
+        || r.cancelled()
+        || !quiet(app, r)
+        || !browser_progress(r).is_some_and(|p| p.done > 0 && !p.finished)
+    {
+        return;
+    }
+    let Some(session) = r.staged.as_ref().and_then(|s| s.session.as_ref()) else { return };
+    let mut preview = session.scratch_as_shown();
+    preview.provisional = true;
+    preview.read_only = true;
+    adopt_preview(app, preview);
+}
+
+pub(crate) fn browser_preview(app: &SolveApp) -> bool {
+    app.session.provisional
+        && app.file_load.running.as_ref().is_some_and(|r| r.provisional.tab == Some(app.docs.current_tab()) && browser_progress(r).is_some())
+}
+
 /// The design as the file's model cache from another build has it, shown the moment the file is
 /// read, while the open rebuilds it ([`Session::provisional`]): what is asked of it meanwhile
 /// runs once the rebuilt design takes its tab ([`land_now`], [`run_after_rebuild`]). Only when it
@@ -2426,6 +2559,12 @@ fn show_provisional(app: &mut SolveApp) {
     if r.cancelled() || r.ready.is_some() || app.preferences.file_operations_wait || !quiet(app, r) || !session.provisional {
         return;
     }
+    adopt_preview(app, session);
+}
+
+fn adopt_preview(app: &mut SolveApp, session: Session) {
+    let Some(r) = app.file_load.running.as_ref() else { return };
+    let progressive = browser_progress(r).is_some();
     let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
     // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
     let scope = r.request.link_scope();
@@ -2438,14 +2577,17 @@ fn show_provisional(app: &mut SolveApp) {
         return;
     }
     app.home.open = false;
-    crate::open_meshing::start(app, None);
-    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
-    crate::documents::show_opened_home(app);
     let tab = app.docs.active_tab();
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
     }
-    app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
+    crate::open_meshing::start(app, None);
+    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
+    crate::documents::show_opened_home(app);
+    // The progressive open already has a live progress card.
+    if !progressive {
+        app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
+    }
 }
 
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish.
@@ -2742,6 +2884,7 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
     let Some(at) = app.file_load.waiting.iter().position(|r| r.request.serial == serial) else { return };
     let running = app.file_load.waiting.remove(at);
     app.file_load.drop_warm(serial);
+    close_provisional(app, running.provisional.tab);
     crate::operations::ended(app, &format!("file:{serial}"), Outcome::Cancelled);
     app.set_status(tr!("file_load.cancelled"), false);
     running.request.answer(Err("file operation cancelled".into()));
@@ -3083,6 +3226,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                    } else if interactive_import_prompt(request) {
+                        // Opening a launch file can fail behind the splash. Keep the refusal
+                        // visible until dismissed, as well as in the run's messages.
+                        app.set_status_sticky(e);
                     } else {
                         app.set_status(e, true);
                     }
@@ -3198,6 +3345,36 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `panel_drew` says whether it had room (true until the first frame: the default panel fits).
     let panel_shows = !app.home.open && app.preferences.operations_panel && app.operations.panel_drew;
     app.file_load.card_shown = app.preferences.file_operations_wait || !panel_shows;
+    if browser_preview(app) && !app.preferences.file_operations_wait {
+        app.file_load.card_shown = false;
+        if let Some(p) = app.file_load.running.as_ref().and_then(browser_progress) {
+            let label = p.label();
+            let mut stop = false;
+            Container::new(ctx, Surface::Toast)
+                .area(egui::Id::unique("mesh_progress"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, [0., -60.])
+                .show(ctx, |ui| {
+                    let frame = Container::popup_frame(ui.style());
+                    Container::show_backing(ui, frame, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.vertical(|ui| {
+                                ui.strong(tr!("file_load.mesh_preview"));
+                                ui.label(label);
+                            });
+                            if !panel_shows {
+                                stop = ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked();
+                            }
+                        });
+                    });
+                });
+            if stop {
+                app.file_load.cancel_running();
+            }
+        }
+        return;
+    }
     if !app.file_load.card_shown {
         return;
     }
@@ -3315,7 +3492,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     && (solidcraft_engine::io::is_step_path(&r.request.path) || solidcraft_engine::io::is_iges_path(&r.request.path));
                 let (labels, current, detail) = load_steps(cad, phase, r.progress.work(), (done, total));
                 let labels = labels.map(solidcraft_ui_text::tr_by_id);
-                ui_kit::steps(ui, "file_load", &labels, current, detail.as_deref());
+                let mesh = browser_progress(r).map(BrowserProgress::label);
+                ui_kit::steps(ui, "file_load", &labels, current, mesh.as_deref().or(detail.as_deref()));
             } else if !matches!(r.request.kind, Kind::ExportMesh | Kind::Export { .. }) || cancelled || work.is_some() {
                 let status = if cancelled && export {
                     solidcraft_ui_text::tr_label("dxf.cancel_wait").to_string()
@@ -3348,6 +3526,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Always there, so the card keeps its height as the phases change.
             let fraction = if cancelled {
                 0.0
+            } else if let Some(p) = browser_progress(r) {
+                p.done as f32 / p.total.max(1) as f32
             } else if let Some((d, t)) = (!export && r.request.kind != Kind::UpdateLinks && phase == 0)
                 .then(|| crate::operations::overall_steps((done, total), work))
                 .flatten()
@@ -3695,6 +3875,40 @@ mod tests {
         assert!(reply.try_recv().is_ok_and(|r| r["ok"] == json!(false)), "the caller hears it failed");
     }
 
+    #[test]
+    fn a_refused_launch_design_keeps_its_warning_after_the_splash() {
+        use std::io::Write;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["blobs/a.mesh", "blobs/b.mesh"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&[0]).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let headers: Vec<_> = bytes.windows(4).enumerate().filter_map(|(i, v)| (v == b"PK\x01\x02").then_some(i)).collect();
+        assert_eq!(headers.len(), 2);
+        for header in headers {
+            bytes[header + 24..header + 28].copy_from_slice(&(500_u32 * 1024 * 1024).to_le_bytes());
+        }
+        let path = h.dir.join("too-big-total.sc");
+        std::fs::write(&path, bytes).unwrap();
+        // The launch sequence calls this same entry point, without a programmatic reply.
+        h.app.open_chosen_file(path.to_str().unwrap());
+        h.settle();
+        let (text, at, error) = h.app.status.clone().expect("the refused open says why");
+        assert!(error);
+        assert!(text.contains("design container: expanded package too large"), "{text}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.doc.name, "Untitled");
+        let later = h.ctx.input(|i| i.time) + 15.0;
+        h.ctx.run_ui(egui::RawInput { time: Some(later), ..Default::default() }, |_| {}).drop_without_applying_deltas();
+        h.frames(1);
+        assert!(h.app.status_now_ms() >= at + 15_000.0);
+        assert_eq!(h.app.status_sticky_at, Some(at), "the warning survives the 15-second startup observation");
+        assert!(h.app.messages.iter().any(|message| message.text == text));
+    }
+
     /// Insert PCB inserts the board the picked file belongs to straight away, beside the window:
     /// each file's layer is found from what it says, and one undo removes the board (#12797).
     #[test]
@@ -3958,8 +4172,19 @@ M30
         assert_eq!(app.docs.count(), 1);
         assert!(Arc::ptr_eq(&dirty, &app.session.doc));
         assert!(app.session.is_dirty());
-        for rx in replies {
-            assert_eq!(rx.try_recv().unwrap()["ok"], true);
+        for (i, rx) in replies.into_iter().enumerate() {
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let result = &reply["result"];
+            if i == 0 {
+                assert!(result.get("already_open").is_none(), "{reply}");
+            } else {
+                // The first queued open runs before the edit. The others reuse the edited tab.
+                assert_eq!(result["already_open"], true, "{reply}");
+                assert_eq!(result["reloaded"], false, "{reply}");
+                assert_eq!(result["dirty"], i > 1, "{reply}");
+                assert_eq!(result["features"], usize::from(i > 1), "{reply}");
+            }
             assert!(rx.try_recv().is_err());
         }
     }
@@ -4196,6 +4421,9 @@ M30
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["result"]["read_only"], true, "{reply}");
+        assert_eq!(reply["result"]["already_open"], true, "{reply}");
+        assert_eq!(reply["result"]["reloaded"], false, "{reply}");
+        assert_eq!(reply["result"]["dirty"], false, "{reply}");
         assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse clean open tab without creating a duplicate");
         assert!(app.session.read_only, "reusing a clean open tab with read_only: true sets it read-only");
         assert!(app.run("file.save", json!({})).is_err());
@@ -4843,6 +5071,9 @@ M30
             assert_eq!(app.session.model.state().bodies.len(), 2, "the edit that waited ran on the rebuilt design");
             assert_eq!(app.session.path.as_deref(), Some("part.sc"));
             assert_eq!(app.cam, turned, "the view the person turned stays");
+            if !behind {
+                assert!(app.pending_fit.is_none(), "the next layout must keep the preview camera");
+            }
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
         }
     }
@@ -5245,6 +5476,119 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("junk.sc")), "{:?}", app.status);
         assert!(Arc::ptr_eq(&before, &app.session.doc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_design_opened_from_a_link_is_clean_until_edited() {
+        let mut session = solidcraft_engine::Session::default();
+        adopt_linked_design(&mut session, "arm".into());
+        assert_eq!(session.doc.name, "arm");
+        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
+        session.doc_mut().name = "arm 2".into();
+        assert!(session.is_dirty(), "an edit makes it unsaved");
+    }
+
+    fn linked_preview(app: &mut SolveApp, ctx: &egui::Context) -> (u64, Arc<solidcraft_engine::doc::ModelState>) {
+        let mut next = solidcraft_engine_app::session();
+        for i in 0..16 {
+            next.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*4,0,0],"operation":"new_body"})).unwrap();
+        }
+        next.path = Some("/linked/many.sc".into());
+        let mut request = Request::new("/linked/many.sc", Kind::Open);
+        request.linked_name = Some("many".into());
+        app.file_load.queued.push_back(request);
+        start_staged(app);
+        let stage = app.file_load.running.as_mut().unwrap().staged.as_mut().unwrap();
+        stage.session = Some(next);
+        stage.ran = Some(json!({}));
+        stage.shown = true;
+        let (serial, world) = app.file_load.browser_mesh_work().unwrap();
+        app.file_load.browser_mesh_progress(serial + 1, 16, true, true);
+        assert!(app.file_load.browser_mesh_work().is_some());
+        world.bodies[0].mesh_in_place();
+        let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
+        assert!(ready > 0 && ready < 16);
+        app.file_load.browser_mesh_progress(serial, ready, true, false);
+        crate::open_meshing::without_threads(|| tick(app, ctx));
+        assert!(browser_preview(app));
+        crate::open_meshing::refresh(app, 1.);
+        let shown = crate::open_meshing::shown_world(app);
+        assert_eq!(shown.bodies.len(), ready);
+        assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+        (serial, world)
+    }
+
+    #[test]
+    fn linked_preview_keeps_a_queued_edit_unsaved() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        let (serial, world) = linked_preview(&mut app, &ctx);
+        let waits = app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[100,0,0],"operation":"new_body"})).unwrap();
+        assert_eq!(waits["waiting_for_rebuild"], true);
+        for body in &world.bodies {
+            body.mesh_in_place();
+        }
+        app.file_load.browser_mesh_progress(serial, world.bodies.len(), false, true);
+        crate::open_meshing::without_threads(|| {
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+        });
+        assert!(!app.session.provisional);
+        assert_eq!(app.session.doc.name, "many");
+        assert!(app.session.path.is_none());
+        assert_eq!(crate::open_meshing::session_world(&app.session).bodies.len(), 17);
+        assert!(app.session.is_dirty());
+    }
+
+    #[test]
+    fn linked_preview_filters_unmeshed_parts_after_a_tab_round_trip() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let first = app.docs.active_tab();
+        let (_, world) = linked_preview(&mut app, &ctx);
+        let tab = app.docs.current_tab();
+        app.cam.yaw += 0.5;
+        let camera = app.cam;
+        let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
+        crate::open_meshing::without_threads(|| {
+            assert!(crate::documents::select_tab(&mut app, first));
+            crate::open_meshing::start(&mut app, None);
+            crate::open_meshing::refresh(&mut app, 2.);
+            crate::open_meshing::tick(&mut app, &ctx);
+            assert!(crate::open_meshing::progress(&app).is_none());
+            assert!(crate::documents::select_tab(&mut app, tab));
+            assert!(browser_preview(&app));
+            for missing in [false, true] {
+                if missing {
+                    app.open_meshing = None;
+                }
+                assert!(crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()));
+                crate::open_meshing::tick(&mut app, &ctx);
+                crate::open_meshing::refresh(&mut app, 3.);
+                let shown = crate::open_meshing::shown_world(&app);
+                assert_eq!(shown.bodies.len(), ready);
+                assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+                assert_eq!(app.cam, camera);
+            }
+        });
+    }
+
+    #[test]
+    fn linked_preview_shows_only_ready_parts_and_cancels_without_landing() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let before = app.session.doc.clone();
+        linked_preview(&mut app, &ctx);
+        app.file_load.cancel_running();
+        tick(&mut app, &ctx);
+        assert!(!app.session.provisional);
+        assert!(Arc::ptr_eq(&before, &app.session.doc));
+        assert!(app.file_load.browser_mesh_work().is_none());
     }
 
     /// #10198: while a design opens in stages, the card shows an import's progress only while
