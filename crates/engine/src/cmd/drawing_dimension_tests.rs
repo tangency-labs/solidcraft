@@ -1854,7 +1854,7 @@ fn an_outline_of_a_blend_traces_an_edge_and_a_whole_cylinders_none() {
         ("solid.fillet", json!({"edges": [[10, 0, 6]], "radius": 2, "tangent_chain": false})),
     ];
     let value = traced(&disc, "top", Vec2::new(190.0, 150.0), "radial").unwrap();
-    assert!((value - 10.0).abs() < 1e-6, "{value}");
+    assert!((value - 20.0).abs() < 1e-6, "Ø: {value}");
     // A rod seen side on: its outline lines run between its rims, along no edge.
     let rod = [("solid.cylinder", json!({"radius": 6, "height": 40, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))];
     assert_eq!(traced(&rod, "front", Vec2::new(200.0, 156.0), "length"), None);
