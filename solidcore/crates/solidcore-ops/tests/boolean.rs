@@ -15085,6 +15085,34 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
     };
     let want_union = 8000.0 + 2.0 * 25.0 * PI;
     let want_diff = 8000.0 - 20.0 * 25.0 * PI;
+    // Closed-form topology:
+    // - outer box (6 F, 12 E, 8 V) + inner box (6 F, 12 E, 8 V)
+    // - Union adds two protruding cylinder ends (+4 F, +6 E, +4 V) => [16, 30, 20]
+    // - Difference adds one through-hole cylinder wall (+1 F, +3 E, +2 V) => [13, 27, 18]
+    // Every vertex must lie on the outer box corners, the inner box corners, or the cylinder
+    // seam at z in {-1, 0, 20, 21} within 1e-9.
+    let assert_vertices_on_surfaces = |label: &str, body: &Body| {
+        let g = body.lock();
+        for (idx, &vid) in g.vertex_list().iter().enumerate() {
+            let p = g.vertex(vid).unwrap().point;
+            let (x, y, z) = (p.x, p.y, p.z);
+            let on_outer_corner = (x.abs() < 1e-9 || (x - 20.0).abs() < 1e-9)
+                && (y.abs() < 1e-9 || (y - 20.0).abs() < 1e-9)
+                && (z.abs() < 1e-9 || (z - 20.0).abs() < 1e-9);
+            let on_inner_corner = ((x - 5.0).abs() < 1e-9 || (x - 10.0).abs() < 1e-9)
+                && ((y - 5.0).abs() < 1e-9 || (y - 10.0).abs() < 1e-9)
+                && ((z - 5.0).abs() < 1e-9 || (z - 10.0).abs() < 1e-9);
+            let cyl_r2_err = ((x - 14.0) * (x - 14.0) + (y - 14.0) * (y - 14.0) - 25.0).abs();
+            let on_cyl_rim = cyl_r2_err < 1e-8
+                && [-1.0, 0.0, 20.0, 21.0]
+                    .iter()
+                    .any(|&zr| (z - zr).abs() < 1e-9);
+            assert!(
+                on_outer_corner || on_inner_corner || on_cyl_rim,
+                "{label}: vertex {idx} ({x}, {y}, {z}) off exact surfaces (cyl_r2_err={cyl_r2_err})"
+            );
+        }
+    };
 
     for (label, first_is_regions) in [("regions_first", true), ("regions_second", false)] {
         let regions = make_regions();
@@ -15098,6 +15126,9 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
         };
         let report = r.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: invalid: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 2, "{label}: result solid_count");
+        assert_eq!(r.counts().unwrap(), [16, 30, 20], "{label}: [F, E, V]");
+        assert_vertices_on_surfaces(label, &r);
         let got = volume(&r);
         assert!(
             near(got, want_union),
@@ -15119,6 +15150,9 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
         .unwrap();
     let report = diff.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "difference invalid: {}", report.text);
+    assert_eq!(diff.solid_count().unwrap(), 2, "difference solid_count");
+    assert_eq!(diff.counts().unwrap(), [13, 27, 18], "difference [F, E, V]");
+    assert_vertices_on_surfaces("difference", &diff);
     let got_diff = volume(&diff);
     assert!(
         near(got_diff, want_diff),
@@ -15140,6 +15174,17 @@ fn issue_33520_union_with_multi_region_body_keeps_all_material() {
     let hollow_union = boolean(hollow, tool, BooleanOp::Union).unwrap().unwrap();
     let report = hollow_union.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "hollow union invalid: {}", report.text);
+    assert_eq!(
+        hollow_union.solid_count().unwrap(),
+        1,
+        "hollow union solid_count"
+    );
+    assert_eq!(
+        hollow_union.counts().unwrap(),
+        [16, 30, 20],
+        "hollow union [F, E, V]"
+    );
+    assert_vertices_on_surfaces("hollow_union", &hollow_union);
     let want_hollow = 7875.0 + 2.0 * 25.0 * PI;
     let got_hollow = volume(&hollow_union);
     assert!(
