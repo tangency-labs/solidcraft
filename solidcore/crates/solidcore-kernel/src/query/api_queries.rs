@@ -1247,9 +1247,10 @@ pub fn closest_to_members(
     })
 }
 
-/// How finely [`face_point_clear_of_edges`] narrows the stretch between a point too near the
-/// face's edges and one clear of them: to this share of the margin, so the point it gives is
-/// clear of the edges by the margin and no more than this share past it along that stretch.
+/// How finely [`face_point_clear_of_edges`] narrows a stretch between a point too near the
+/// face's edges and one clear of them while it looks for the ways into the face: to this share
+/// of the margin. The way in it reads there is square to the edge however far past the margin
+/// the point lies, so only the answer itself is narrowed further, to a double's precision.
 const CLEAR_POINT_SHARE: f64 = 0.125;
 
 /// A point of face `face` of B-rep `brep` (known as `id`) near `near` that keeps clear of the
@@ -1267,13 +1268,13 @@ const CLEAR_POINT_SHARE: f64 = 0.125;
 /// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
 /// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
 /// edge point to `c` runs into the face square to that edge; the same search from the face's
-/// point nearest `near` toward twice that way in from it gives the point the margin in from the
-/// edge straight across from the pick (a straight or smoothly curved edge). When that far point
-/// is not clear (a corner between edges), the clear point on the way from it to `c` gives the
-/// second edge's way in, and the search runs from the pick along both ways in, each by twice
-/// the margin the pick still lacks from its edge; when that point is not clear either, `c` is
-/// the answer. `None` when no point of the face is clear of its
-/// edges.
+/// point nearest `near` toward twice that way in from it, to a double's precision, gives the
+/// point the margin in from the edge straight across from the pick (a straight or smoothly
+/// curved edge). When that far point is not clear (a corner between edges), the clear point on
+/// the way from it to `c` gives the second edge's way in, and the search runs from the pick
+/// along both ways in, each by twice the margin the pick still lacks from its edge; when that
+/// point is not clear either, the clear point on the way from the pick to `c` is the answer.
+/// `None` when no point of the face is clear of its edges.
 ///
 /// # Errors
 ///
@@ -1343,24 +1344,27 @@ pub fn face_point_clear_of_edges(
     else {
         return Ok(None);
     };
-    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), to within
-    // the share of the margin. Each halving halves the stretch on a flat face; on a curved one
-    // the drop onto the face may lengthen it again, so the halvings stop at a double's precision.
-    let narrow = |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3| {
-        for _ in 0..f64::MANTISSA_DIGITS {
-            if outside.distance(inside) <= CLEAR_POINT_SHARE * margin {
-                break;
+    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), the stretch
+    // halved till it is no longer than `to` (0 for a double's precision). Each halving halves the
+    // stretch on a flat face; on a curved one the drop onto the face may lengthen it again, so the
+    // halvings stop at a double's precision either way.
+    let narrow =
+        |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3, to: f64| {
+            for _ in 0..f64::MANTISSA_DIGITS {
+                if outside.distance(inside) <= to {
+                    break;
+                }
+                let mid = on_face(k, b, (outside + inside) * 0.5)?;
+                if clearance(k, b, mid)?.0 >= margin {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
             }
-            let mid = on_face(k, b, (outside + inside) * 0.5)?;
-            if clearance(k, b, mid)?.0 >= margin {
-                inside = mid;
-            } else {
-                outside = mid;
-            }
-        }
-        Ok::<_, SolidError>(inside)
-    };
-    let clear = narrow(k, brep, start, sample)?;
+            Ok::<_, SolidError>(inside)
+        };
+    let rough = CLEAR_POINT_SHARE * margin;
+    let clear = narrow(k, brep, start, sample, rough)?;
     // From `clear`'s nearest edge point to it is the way into the face, square to that edge; a
     // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
     // the stretch to it crosses the margin straight across from the pick.
@@ -1368,14 +1372,14 @@ pub fn face_point_clear_of_edges(
     let inward = (clear - foot) * 2.0;
     let across = on_face(k, brep, start + inward)?;
     if clearance(k, brep, across)?.0 >= margin {
-        return narrow(k, brep, start, across).map(Some);
+        return narrow(k, brep, start, across, 0.0).map(Some);
     }
     // A corner: the point straight across lies too near a second edge. The clear point on the
     // way from it to `clear` gives that edge's way in the same way. Past a square corner the
     // nearest clear point lies, from `start`, along each way in by the margin `start` still
     // lacks from that edge (none when it is that far in already); the stretch to twice that
     // crosses the margin of both edges at once, there.
-    let beside = narrow(k, brep, across, clear)?;
+    let beside = narrow(k, brep, across, clear, rough)?;
     let (_, foot_beside) = clearance(k, brep, beside)?;
     let lacking = |inside: Point3, edge: Point3| {
         (inside - edge)
@@ -1383,13 +1387,13 @@ pub fn face_point_clear_of_edges(
             .map(|(_, unit)| unit * (2.0 * (margin - start.distance_along(edge, unit)).max(0.0)))
     };
     let (Some(first), Some(second)) = (lacking(clear, foot), lacking(beside, foot_beside)) else {
-        return Ok(Some(clear));
+        return narrow(k, brep, start, clear, 0.0).map(Some);
     };
     let corner = on_face(k, brep, start + first + second)?;
     if clearance(k, brep, corner)?.0 >= margin {
-        return narrow(k, brep, start, corner).map(Some);
+        return narrow(k, brep, start, corner, 0.0).map(Some);
     }
-    Ok(Some(clear))
+    narrow(k, brep, start, clear, 0.0).map(Some)
 }
 
 /// The minimum distance between two sets of trimmed faces of one B-rep, including their
