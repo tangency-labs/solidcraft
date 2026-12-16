@@ -2175,17 +2175,24 @@ const SAMPLED_POINTS: usize = 9;
 
 /// "Certify geometry" off: [`decide`] from samples. At [`SAMPLED_POINTS`] even points of each
 /// piece between the pcurves' knots, the face use normals' angle: a point whose enclosed angle
-/// is past `max_angle` is a witness ([`Tangency::NotTangent`], as the proof finds one); where the
-/// angle seen at every point (the enclosures' middles) is within half of `max_angle`, the faces
-/// are taken as [`Tangency::Tangent`] (seen, not proved: a crease between the samples is not
-/// seen). `None` otherwise (an angle seen past half, or a normal not seen): the caller proves
-/// it.
+/// is past `max_angle` is a witness ([`Tangency::NotTangent`], as the proof finds one). Where
+/// both faces are `analytic` (a plane, cylinder, cone, sphere or torus: a normal that turns
+/// smoothly along the edge) and the angle seen at every point (the enclosures' middles) is within
+/// half of `max_angle`, the faces are taken as [`Tangency::Tangent`] (seen, not proved). A spline
+/// face's normal can turn at its own knot lines between the samples, so there a Tangent is
+/// always proved. `None` otherwise (an angle seen past half, a normal not seen, or a face not
+/// analytic): the caller proves it.
 ///
 /// # Errors
 ///
 /// Those of the evaluations; the kernel's cancelled status.
-fn sampled_tangency(k: &Kernel, pair: &mut Pair, max_angle: f64) -> Result<Option<Tangency>> {
-    let mut within = true;
+fn sampled_tangency(
+    k: &Kernel,
+    pair: &mut Pair,
+    max_angle: f64,
+    analytic: bool,
+) -> Result<Option<Tangency>> {
+    let mut within = analytic;
     for (r0, r1) in pieces(&pair.breaks) {
         k.check_cancelled(OP)?;
         for i in 0..SAMPLED_POINTS {
@@ -2273,7 +2280,25 @@ pub fn decide(
     // "Certify geometry" off (`Kernel::uncertified`), faces with no blend definition: sampled
     // first ([`sampled_tangency`]); where the samples do not decide it, proved as with it on.
     if k.uncertified() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
-        if let Some(t) = sampled_tangency(k, &mut pair, max_angle)? {
+        // (a sampled Tangent only between analytic faces: a spline face's normal can turn
+        // sharply between the pcurves' knots, at its own knot lines, which the samples step past)
+        let analytic = [pair.a.eu, pair.c.eu].into_iter().all(|eu| {
+            eu1::face(b, eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                    )
+                })
+        });
+        if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
             return Ok(Some(t));
         }
     }
