@@ -3632,11 +3632,10 @@ fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
     assert_eq!(after, before);
 }
 
-#[test]
-fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
-    // Closed unit cube where one bottom-front edge carries a short foldback hook near its end
-    // vertex (amplitude ~0.5 * solidcore edge_tol, shorter than edge_tol so splitting is invalid).
-    // Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13 initially.
+/// Closed unit cube where one bottom-front edge carries a short foldback hook near its end
+/// vertex (amplitude about half the edge tolerance: shorter than the tolerance, so splitting is
+/// invalid). Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13.
+fn cube_with_a_hooked_edge() -> Record {
     let tols = Tols {
         body: 1e-4,
         edge: 1e-2,
@@ -3651,7 +3650,7 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
                 if (start == [0.0, 0.0, 0.0] && end == [1.0, 0.0, 0.0])
                 || (start == [1.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
         })
-        .expect("bottom-front edge") as u32;
+        .unwrap() as u32;
     let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
         unreachable!()
     };
@@ -3709,7 +3708,12 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
             }
         }
     }
+    rec
+}
 
+#[test]
+fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
+    let rec = cube_with_a_hooked_edge();
     let (body, order) = Body::from_record(&rec, true).unwrap();
     let before_chk = body.check(CheckLevel::All).unwrap();
     assert!(
@@ -6065,5 +6069,75 @@ fn a_heal_whose_check_is_worked_out_beside_it_answers_as_without() {
                 alone.0.as_ref().map(|h| (&h.record, &h.face_source))
             );
         }
+    }
+}
+
+/// [`OnAThread`], counting the times a heal asks for it.
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl solidcore_ops::heal::Join for Counted {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OnAThread.join(here, there);
+    }
+}
+
+/// Work beside a heal would spend a fuel tank of its own, so under a fuel limit neither heal asks
+/// its caller for any: each answers as without a caller that runs it, and runs out of fuel at the
+/// same limit.
+#[test]
+fn a_heal_under_a_fuel_limit_asks_for_no_work_beside_it() {
+    use solidcore_ops::fuel::{within, Fuel};
+    use solidcore_ops::heal::{
+        heal_curve_cusps_beside, heal_tolerance_defects_beside, HealedBody, Join,
+    };
+    use solidcore_ops::Error;
+
+    type Told = Result<(bool, String), Error>;
+    fn told<R: std::fmt::Debug>(made: Result<(Option<HealedBody>, R), Error>) -> Told {
+        made.map(|(healed, report)| {
+            let healed = healed.map(|h| (h.record, h.face_source));
+            (healed.is_some(), format!("{healed:?} {report:?}"))
+        })
+    }
+    let (wide, wide_order) = Body::from_record(&hair_step_box(3e-4, TOLS), true).unwrap();
+    let (hooked, hooked_order) = Body::from_record(&cube_with_a_hooked_edge(), true).unwrap();
+    let tolerances =
+        |join: Option<&dyn Join>| told(heal_tolerance_defects_beside(&wide, &wide_order, join));
+    let cusps =
+        |join: Option<&dyn Join>| told(heal_curve_cusps_beside(&hooked, &hooked_order, join));
+
+    for heal in [&tolerances as &dyn Fn(Option<&dyn Join>) -> Told, &cusps] {
+        let beside = |fuel| {
+            let join = Counted::default();
+            let made = within(fuel, || heal(Some(&join)));
+            (made, join.0.into_inner())
+        };
+        let alone = |limit| within(Fuel::Limit(limit), || heal(None));
+        let runs_out = |limit| matches!(alone(limit), Err(Error::OutOfFuel { .. }));
+        // the least limit the heal fits in
+        let (mut short, mut fits) = (0, 1);
+        while runs_out(fits) {
+            (short, fits) = (fits, 2 * fits);
+        }
+        while fits - short > 1 {
+            let mid = (short + fits) / 2;
+            if runs_out(mid) {
+                short = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        let whole = alone(fits);
+        assert!(whole.as_ref().unwrap().0, "healed at the limit {fits}");
+        for limit in [1, short / 2, short, fits, 2 * fits] {
+            assert_eq!(
+                beside(Fuel::Limit(limit)),
+                (alone(limit), 0),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(beside(Fuel::Unlimited), (whole, 1));
     }
 }
