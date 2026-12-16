@@ -3468,6 +3468,7 @@ impl Dialog {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
         }
+        let picked_at = self.active;
         if !inp.multi && !inp.items.is_empty() && self.active + 1 < self.inputs.len() {
             self.advance();
         }
@@ -3486,7 +3487,7 @@ impl Dialog {
         self.sync_thread(s);
         self.sync_material(s);
         if let Kind::Primitive { cmd, at, .. } = &mut self.kind {
-            let picked = self.inputs.get(self.active).and_then(|i| i.items.first());
+            let picked = self.inputs.get(picked_at).and_then(|i| i.items.first());
             crate::primitive_placement::picked(s, cmd, at, &mut self.extra, picked);
         }
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);

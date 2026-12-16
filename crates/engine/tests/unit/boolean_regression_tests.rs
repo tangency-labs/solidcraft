@@ -4216,18 +4216,62 @@ fn feature_body_selection_works_across_multi_body_commands_and_targets() {
 
 #[test]
 fn feature_body_selection_preserves_material_saved_cache_and_guards() {
-    // 1. Feature-selected Move copy inherits source material.
+    // 1. Feature-selected Move copy inherits source material, including after partial failure
+    //    when an earlier static seed is suppressed or removed.
     let mut s = {
         let mut s = Session::default();
         s.param_check = crate::schema::ParamCheck::Strict;
         s
     };
-    let b = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
-    let b_id = b["feature"].as_u64().unwrap();
-    s.doc_mut().materials.insert("Block".into(), "Steel".into());
-    let mv = s.execute("solid.move", &json!({"body_features": [b_id], "translate": [30, 0, 0], "copy": true, "name": "CopyMove"})).unwrap();
-    let copied = mv["created_bodies"].as_array().unwrap()[0].as_str().unwrap().to_string();
-    assert_eq!(s.doc.body_material(&copied), "Steel", "feature-selected Move copy must inherit source material");
+    let ba = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BlockA"})).unwrap();
+    let ba_id = ba["feature"].as_u64().unwrap();
+    let bb = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "BlockB"})).unwrap();
+    let bb_id = bb["feature"].as_u64().unwrap();
+    s.doc_mut().materials.insert("BlockA".into(), "Aluminum".into());
+    s.doc_mut().materials.insert("BlockB".into(), "Steel".into());
+    let mv = s
+        .execute("solid.move", &json!({"bodies": ["BlockA"], "body_features": [bb_id], "translate": [0, 30, 0], "copy": true, "name": "CopyMove"}))
+        .unwrap();
+    let mv_id = mv["feature"].as_u64().unwrap();
+    let created: Vec<String> = mv["created_bodies"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(created.len(), 2);
+    assert_eq!(s.doc.body_material(&created[0]), "Aluminum");
+    assert_eq!(s.doc.body_material(&created[1]), "Steel", "feature-selected Move copy must inherit source material");
+
+    // Suppressing BlockA skips it during Move copy; the sole surviving copy of BlockB must still
+    // inherit Steel rather than misaligning to BlockA's Aluminum.
+    s.execute("timeline.suppress", &json!({"feature": ba_id, "suppressed": true})).unwrap();
+    let surviving: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mv_id).map(|b| b.name.clone()).collect();
+    assert_eq!(surviving.len(), 1, "only BlockB copy survives while BlockA is suppressed");
+    assert_eq!(s.doc.body_material(&surviving[0]), "Steel", "surviving copy of BlockB must inherit Steel, not Aluminum");
+
+    // Un-suppressing BlockA restores both copies with their respective materials.
+    s.execute("timeline.suppress", &json!({"feature": ba_id, "suppressed": false})).unwrap();
+    let restored: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mv_id).map(|b| b.name.clone()).collect();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(s.doc.body_material(&restored[0]), "Aluminum");
+    assert_eq!(s.doc.body_material(&restored[1]), "Steel");
+
+    // Removing BlockA before CopyMove also keeps BlockB's copy inheriting Steel.
+    let mut s_rem = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s_rem.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BlockA"})).unwrap();
+    let bb_rem = s_rem.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "BlockB"})).unwrap();
+    let bb_rem_id = bb_rem["feature"].as_u64().unwrap();
+    s_rem.doc_mut().materials.insert("BlockA".into(), "Aluminum".into());
+    s_rem.doc_mut().materials.insert("BlockB".into(), "Steel".into());
+    s_rem.execute("solid.remove", &json!({"bodies": ["BlockA"], "name": "RemA"})).unwrap();
+    let mv_rem = s_rem
+        .execute(
+            "solid.move",
+            &json!({"bodies": ["BlockA"], "body_features": [bb_rem_id], "translate": [0, 30, 0], "copy": true, "name": "CopyAfterRem"}),
+        )
+        .unwrap();
+    let copy_after_rem = mv_rem["created_bodies"].as_array().unwrap()[0].as_str().unwrap().to_string();
+    assert_eq!(s_rem.doc.body_material(&copy_after_rem), "Steel", "removed static seed must not steal BlockB copy's material");
 
     // 2. SavedModel persists `feature_bodies` for modifying features (Combine) across save/reopen.
     let mut s2 = {

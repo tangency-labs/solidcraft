@@ -4230,8 +4230,16 @@ pub(crate) fn feature_body_refs(s: &Session, p: &Value, key: &str, cmd: &str) ->
 /// deduplicating while preserving order.
 pub(crate) fn resolved_body_names(s: &Session, explicit: &[String], features: &[solidcraft_doc::FeatureId]) -> Vec<String> {
     let st = s.model.state();
+    let placed_names: Option<Vec<String>> = (!features.is_empty() && !s.doc.occurrences.is_empty() && explicit.iter().any(|n| st.body(n).is_none()))
+        .then(|| s.doc.body_frames_with_source(&st).into_iter().map(|(w, ..)| w).collect());
     let mut out = Vec::with_capacity(explicit.len() + features.len());
     for name in explicit {
+        if !features.is_empty() {
+            let exists = st.body(name).is_some() || placed_names.as_ref().is_some_and(|p| p.iter().any(|w| w == name));
+            if !exists {
+                continue;
+            }
+        }
         if !out.contains(name) {
             out.push(name.clone());
         }
@@ -4995,7 +5003,15 @@ pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &Featu
                 Some(solidcraft_doc::plain(bodies))
             } else {
                 let st = feature_id.map_or_else(|| s.model.state(), |id| s.model.state_before(id));
-                let mut out: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+                let placed_names: Option<Vec<String>> = (!s.doc.occurrences.is_empty() && bodies.iter().any(|b| st.body(&b.0).is_none()))
+                    .then(|| s.doc.body_frames_with_source(&st).into_iter().map(|(w, ..)| w).collect());
+                let mut out: Vec<String> = Vec::with_capacity(bodies.len() + body_features.len());
+                for b in bodies {
+                    let exists = st.body(&b.0).is_some() || placed_names.as_ref().is_some_and(|p| p.iter().any(|w| w == &b.0));
+                    if exists && !out.iter().any(|n| n == &b.0) {
+                        out.push(b.0.clone());
+                    }
+                }
                 for id in body_features {
                     if s.doc.feature(id.0).is_some_and(|f| !f.suppressed) {
                         for name in st.feature_body_names(id.0) {
