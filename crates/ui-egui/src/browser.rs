@@ -233,12 +233,18 @@ fn open_found_item_rows(app: &mut SolveApp, component: u64, path: &[u64], folder
     open_found_rows(app, rows);
 }
 
+/// Whether the Browser collapses pattern and same-component mirror copies under their source
+/// right now (active search reveals individual copies so hits remain visible).
+pub(crate) fn hide_pattern_copies(app: &SolveApp) -> bool {
+    app.preferences.browser_hide_pattern_copies && !app.tree.search.on()
+}
+
 /// Resolve an occurrence path to the visible Browser row representing it: when
 /// `browser_hide_pattern_copies` is enabled, each pattern or same-component mirror copy segment
 /// maps to its root source occurrence within the same parent. Falls back to `path` if the mapped
 /// path is not a valid placement.
 fn visible_occurrence_path(app: &SolveApp, path: &[u64]) -> Vec<u64> {
-    if !app.preferences.browser_hide_pattern_copies || path.is_empty() {
+    if !hide_pattern_copies(app) || path.is_empty() {
         return path.to_vec();
     }
     let cached = app.tree.model.as_ref().filter(|model| model.matches(&app.session)).map(|model| &model.copy_sources);
@@ -2713,8 +2719,9 @@ fn occurrence_rows_inner(
         let start = base.rfind(part.size.trim()).unwrap_or(base.len());
         Some((name, name.get(start..)?))
     });
-    let copy_count = (placement.hidden_copies > 0 && appearance.count.is_empty()).then(|| format!("×{}", placement.hidden_copies + 1));
-    let count = copy_count.as_deref().unwrap_or(&appearance.count);
+    let copies = (placement.hidden_copies > 0).then(|| format!("×{}", placement.hidden_copies + 1));
+    let joined = copies.map(|c| if appearance.count.is_empty() { c } else { format!("{c} · {}", appearance.count) });
+    let count = joined.as_deref().unwrap_or(&appearance.count);
     let row = Row {
         depth,
         fold: folds.then_some(open),

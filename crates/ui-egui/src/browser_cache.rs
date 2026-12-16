@@ -138,7 +138,7 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
-        let hide_pattern_copies = app.preferences.browser_hide_pattern_copies;
+        let hide_pattern_copies = crate::browser::hide_pattern_copies(app);
         if self.sketch == app.session.active_sketch
             && self.colors == colors
             && self.language == language
@@ -224,7 +224,7 @@ impl Cache {
         if path.len() >= 64 {
             return Vec::new();
         }
-        let hide_copies = app.preferences.browser_hide_pattern_copies;
+        let hide_copies = crate::browser::hide_pattern_copies(app);
         children
             .iter()
             .filter(|id| !path.contains(id) && (!hide_copies || !model.copy_sources.contains_key(id)))
@@ -268,7 +268,7 @@ impl Cache {
             tooltip.push('\n');
             tooltip.push_str(&solidcraft_ui_text::format("browser.kept_by_link", &[("name", &keeper.name)]));
         }
-        let hidden_copies = if app.preferences.browser_hide_pattern_copies {
+        let hidden_copies = if crate::browser::hide_pattern_copies(app) {
             app.tree.model.as_ref().and_then(|model| model.source_copy_counts.get(&occurrence.id).copied()).unwrap_or(0)
         } else {
             0

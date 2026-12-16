@@ -1472,3 +1472,47 @@ fn capture_browser_pattern_copies_evidence() {
         image.save(std::path::Path::new(&dir).join(filename)).unwrap();
     }
 }
+
+#[test]
+fn browser_search_reveals_hidden_pattern_copy_and_recollapses_when_cleared() {
+    let mut h = Harness::new();
+    let (_plate, _screw, screw_copies, _bracket, _bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    h.frames(4);
+
+    let copy_id = screw_copies[0];
+    let copy_name = h.app.session.doc.occurrences.iter().find(|o| o.id == copy_id).expect("pattern copy occurrence").name.clone();
+    let hidden: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(!hidden.contains(&vec![copy_id]), "copy {copy_id} starts hidden before search: {hidden:?}");
+    assert!(painted_texts(&h).iter().any(|t| t == "×6"));
+
+    // Filtering by an individual copy's name must reveal its row rather than showing 1 hit / 0 rows.
+    h.app.tree.search.show();
+    h.app.tree.search.text = copy_name;
+    h.frames(4);
+    let during_search: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(during_search.contains(&vec![copy_id]), "copy {copy_id} row must be drawn during search: {during_search:?}");
+
+    // Clearing the search re-collapses pattern copies under their source and restores ×6.
+    h.app.tree.search.clear();
+    h.frames(4);
+    let after_clear: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(!after_clear.contains(&vec![copy_id]), "copy {copy_id} collapses again after search clear: {after_clear:?}");
+    assert!(painted_texts(&h).iter().any(|t| t == "×6"), "×6 badge returns after search clear");
+}
+
+#[test]
+fn render_source_row_keeps_hidden_copy_count_alongside_face_appearance_count() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "en".into();
+    let (_plate, screw, _screw_copies, _bracket, _bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    crate::render_workspace::enter(&mut h.app, true).unwrap();
+
+    let screw_bodies = h.app.session.occurrence_bodies(&[screw], true).unwrap();
+    assert!(!screw_bodies.is_empty());
+    let point = cad_values::Vec3::new(35.0, 0.0, 24.0);
+    h.app.run("appearance.assign", json!({"body": screw_bodies[0], "faces": [[point.x, point.y, point.z]], "appearance": "ABS - Red"})).unwrap();
+    h.frames(4);
+
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == "×6 · 1 face"), "Render source row keeps ×6 alongside face count: {texts:?}");
+}
