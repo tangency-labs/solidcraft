@@ -828,6 +828,11 @@ impl Writer {
         if !st.modelled_threads.is_empty() {
             r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
         }
+        // Each Rebuild Surface's report, its faces' certified bounds with it: a reopened design
+        // reads them as they were proved, not proved again.
+        if !st.net_edits.is_empty() {
+            r["net_edits"] = serde_json::to_value(&st.net_edits).ok()?;
+        }
         // The in-place Moves so far, which carry later copies of earlier features (#32379). Kept
         // only when a copier reads them: a copier added later changes the Move's fingerprint, so
         // the Move is evaluated again and makes its record then.
@@ -1440,6 +1445,17 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
+                // Older saved models have none: no release made a Rebuild Surface.
+                net_edits: match s.get("net_edits") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, solidcraft_kernel::nets::NetEdited> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS || map.values().any(|r| r.faces.len() > MAX_ITEMS || r.edges.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: rebuild reports"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 origin_frames: origin_frames.clone(),
                 origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
@@ -2489,6 +2505,7 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // Meshes read and remade, and parts repaired: bodies built from records.
