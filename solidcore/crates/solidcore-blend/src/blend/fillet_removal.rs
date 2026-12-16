@@ -80,13 +80,15 @@
 //!   continued) instead of a fitted intersection of its faces. A curved side edge, a
 //!   corner of more than three edges, or a face other than a plane whose new corner lies
 //!   outside its surface's natural domain fails the removal before the B-rep changes.
-//!   The intersection that finds the new edge takes each tangent plane continued over
-//!   the domain it searches (its analytic domain grown), since the intersector keeps
-//!   to a surface's natural domain and a plane made at its face's size would stop the
-//!   trace at the old corner (#17414).
 //!   The fork installs the run-on curve with `SetCurve` and then sets its owner; the
 //!   port names it by the edit's identity first, which `SetCurve` then records (the same
 //!   owner).
+//! - **Tangent planes continued (not upstream).** The intersection that finds the new edge
+//!   takes each tangent plane continued over the domain it searches (its analytic domain
+//!   grown), in every mode: the intersector keeps to a surface's natural domain, and a plane
+//!   made at its face's size (an extruded side, or a plane imported from a STEP file) would
+//!   stop the trace at the old corner, a new edge of no length (WR-606 did it in exact-only
+//!   mode alone).
 //! - **Failures.** Where upstream returns `SM_ERR` because the face and its neighbours are
 //!   not a fillet it removes, or because the removal would continue a face or an edge past
 //!   its geometry, the port refuses with a typed cause
@@ -1326,12 +1328,12 @@ impl FilletRemoval {
         // Also expand the domains, for srf/srf/srf intersect.
         uv_domain1.expand_relative(2.0);
         uv_domain2.expand_relative(2.0);
-        // Not upstream (WR-606, exact only): planes continued over them, so the trace
-        // reaches the new corners past the faces' edges.
-        if self.exact_only {
-            continue_plane(&mut tan0, &uv_domain1);
-            continue_plane(&mut tan1, &uv_domain2);
-        }
+        // Not upstream: planes continued over them, so the trace reaches the new corners
+        // past the faces' edges (WR-606 did this in exact-only mode alone; every removal
+        // needs it: a plane imported at its face's size stopped the trace at the old
+        // corner, a curve of no length, and the new edge failed its check).
+        continue_plane(&mut tan0, &uv_domain1);
+        continue_plane(&mut tan1, &uv_domain2);
 
         let int = tan0
             .point_based_surface_intersect(
@@ -2076,7 +2078,7 @@ fn out_of_bounds_copy(b: &Brep, f: FaceId) -> Result<Surface> {
     Ok(s)
 }
 
-/// Not upstream (WR-606, exact only): the evaluation copy `s` of a face's surface, when it
+/// Not upstream: the evaluation copy `s` of a face's surface, when it
 /// is a plane, continued over `domain` (its analytic domain grown to it). The surface
 /// intersector works within each surface's natural domain, and a plane's is the face's
 /// own extent where the face was made at that size (an extruded profile's side): a new
