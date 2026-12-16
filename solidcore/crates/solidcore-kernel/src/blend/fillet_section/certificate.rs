@@ -1151,6 +1151,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     side: [f64; 2],
     n: usize,
     order_s: usize,
+    law: Option<&GnLaw<'_>>,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
@@ -1171,7 +1172,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, law, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -2757,6 +2758,25 @@ pub fn gn_row_terms_over(
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
 pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
 
+/// The displacement from the ball centre to the touch circle centre, along the ball's
+/// velocity. It is the projection of the first rail's radius onto the tangent.
+pub(super) fn touch_offset<S: TayScalar + GnScalar, const N: usize>(
+    radius: &[TayN<S, N>; 3],
+    tangent: &[TayN<S, N>; 3],
+) -> Option<[TayN<S, N>; 3]> {
+    let mut dd = TayN::<S, N>::zero();
+    let mut bd = TayN::<S, N>::zero();
+    for (&dq, &bq) in tangent.iter().zip(radius) {
+        dd = dd + dq * dq;
+        bd = bd + bq * dq;
+    }
+    if !dd.at(0).is_positive() {
+        return None;
+    }
+    let along = bd / dd;
+    Some(tangent.map(|dq| along * dq))
+}
+
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
 /// and weights `1, w, 1`, `w = cos(theta / 2)` (theta the angle between the radii
@@ -2926,18 +2946,13 @@ fn arc_terms_of<S: OverPiece>(
 ) -> ArcTerms {
     let [rho0, rho1] = rho;
     if let Some(dm) = dm {
-        let mut dd = Tay::<S>::zero();
-        let mut bd = Tay::<S>::zero();
-        for ((&dq, &mq), &r0q) in dm.iter().zip(&mc).zip(rho0) {
-            dd = dd + dq * dq;
-            bd = bd + (r0q - mq) * dq;
-        }
-        if !dd.at(0).is_positive() {
+        let [a, b, c] = *rho0;
+        let [x, y, z] = mc;
+        let Some(offset) = touch_offset(&[a - x, b - y, c - z], dm) else {
             return ArcTerms::UNPROVED;
-        }
-        let kk = bd / dd;
-        for (mq, &dq) in mc.iter_mut().zip(dm) {
-            *mq = *mq + kk * dq;
+        };
+        for (mq, dq) in mc.iter_mut().zip(offset) {
+            *mq = *mq + dq;
         }
     }
     let Some((h, w)) = arc_rows(rho0, rho1, &mc, o) else {
@@ -7742,6 +7757,7 @@ mod tests {
                 side,
                 0,
                 2,
+                None,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
             )
@@ -7779,6 +7795,7 @@ mod tests {
             side,
             0,
             2,
+            None,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
         );
@@ -7867,6 +7884,7 @@ mod tests {
             [-1.0, 1.0],
             0,
             2,
+            None,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],
         )

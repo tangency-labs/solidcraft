@@ -38,8 +38,8 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of constant radius between NURBS faces, its section the ball's circle or a G^n
-//! section of a fixed thumbweight ([`section_enclosable`]), whose map
+//! except a round between NURBS faces, its section circular with a constant or linear
+//! radius, or G^n with constant radius and fixed thumbweight ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
@@ -100,7 +100,7 @@ use crate::blend::fillet_section::definition_box::rows::{
 };
 use crate::blend::fillet_section::definition_box::{gn_section_face_of, section_enclosable};
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
+use crate::blend::fillet_section::series::{v_hull, V3, VZ};
 use crate::blend::fillet_section::station::{
     as_b_spline, ders_basis_into, knot, sided_span, span, Nurbs, Partials, MAX_STACK_DEG,
 };
@@ -195,11 +195,6 @@ fn default_refinement_budget(start: usize) -> usize {
 /// The most bisections from a starting cell to one of its cells: past it a cell is kept
 /// as it is (its parameters are then within a few roundings of each other).
 pub const MAX_DEPTH: u32 = 60;
-
-/// The highest remainder degree a cell on a face read by its definition is evaluated at
-/// ([`Work::order_cap`]): its box's partials are then of order `MAX_S`, the most the rows of
-/// the definition's arc hold over a leaf ([`rows_partials`]).
-const DEFINITION_ORDER: usize = MAX_S - 1;
 
 /// A cell's series are needed one order past `ORDER`: the integrand is built from `X_t` and
 /// `X_sigma`, each one order below `X`.
@@ -3501,6 +3496,11 @@ fn point_reads_refused() -> bool {
     }
 }
 
+struct DefinitionRows<'a> {
+    rows: core::cell::RefCell<RowFace<'a>>,
+    max_order: usize,
+}
+
 /// The enclosure under construction.
 pub struct Work<'a> {
     k: &'a Kernel,
@@ -3510,11 +3510,11 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of constant radius between NURBS faces, [`section_enclosable`], whose
+    /// encloses (a round between NURBS faces, [`section_enclosable`], whose
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
-    defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
-    /// Whether a face is a round of one radius between NURBS faces
+    defs: Vec<Option<DefinitionRows<'a>>>,
+    /// Whether a face is a round between NURBS faces
     /// ([`section_enclosable`]), which a reading by definitions may read on its definition.
     enclosable: bool,
     /// Where a face read by its definition is refused (not enclosed over a point's or a
@@ -3922,7 +3922,13 @@ impl<'a> Work<'a> {
                     let [on_u, on_v] = fg.trims_on_domain;
                     let along_s = if d.swapped { on_v } else { on_u };
                     let read = along_s && on_the_leader(&d, &fg.cn) && feet_on_supports(&d);
-                    Ok(read.then(|| core::cell::RefCell::new(RowFace::new(d))))
+                    Ok(read.then(|| {
+                        let rows = RowFace::new(d);
+                        DefinitionRows {
+                            max_order: rows.max_partials_order(),
+                            rows: core::cell::RefCell::new(rows),
+                        }
+                    }))
                 }
                 _ => Ok(None),
             })
@@ -4681,7 +4687,7 @@ impl<'a> Work<'a> {
     }
 
     /// Face `face_idx`'s definition, where it is read by one ([`Work::defs`]).
-    fn definition(&self, face_idx: usize) -> Option<&core::cell::RefCell<RowFace<'a>>> {
+    fn definition(&self, face_idx: usize) -> Option<&DefinitionRows<'a>> {
         self.defs.get(face_idx)?.as_ref()
     }
 
@@ -4698,13 +4704,9 @@ impl<'a> Work<'a> {
     }
 
     /// The highest remainder degree a cell on face `face_idx` is evaluated at: [`ORDER`] on
-    /// a net, [`DEFINITION_ORDER`] on a definition.
+    /// a net, one less than the available partials order on a definition.
     fn order_cap(&self, face_idx: usize) -> usize {
-        if self.definition(face_idx).is_some() {
-            DEFINITION_ORDER
-        } else {
-            ORDER
-        }
+        self.definition(face_idx).map_or(ORDER, |d| d.max_order - 1)
     }
 
     /// Face `face_idx`'s definition's partials to order `lk` over the box `u x v` of its
@@ -4727,7 +4729,7 @@ impl<'a> Work<'a> {
     #[allow(clippy::too_many_arguments)]
     fn definition_partials(
         &self,
-        def: &core::cell::RefCell<RowFace<'a>>,
+        def: &DefinitionRows<'a>,
         face_idx: usize,
         (ku, kv): (usize, usize),
         u: Ivl,
@@ -4738,6 +4740,7 @@ impl<'a> Work<'a> {
         let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
         let cn = &fg.cn;
         let mut d = def
+            .rows
             .try_borrow_mut()
             .map_err(|_| defect("a definition read while it is read"))?;
         let on_domain = |x: Ivl, knots: &[f64], p: usize, n: usize| {
