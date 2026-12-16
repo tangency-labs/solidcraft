@@ -1,7 +1,8 @@
-//! #17896 (WR-361): `MakeFaceuse` takes the other operand's UV trims over only on that
-//! operand's own edges, the ones `MergeEdge` copied. An edge the intersection made keeps
-//! the trim `MakeFace` drops from the edge curve. The other face's UV curve on such an
-//! edge is the intersector's approximation, and it can be the coarser of the two.
+//! #17896 (WR-361): `MakeFaceuse` takes the other operand's UV trims over on that operand's own
+//! edges, the ones `MergeEdge` copied, and on a pole-free curved analytic surface also on an
+//! edge the intersection made (dropping the edge curve again cost a third of a weld bead's
+//! cut). There the other face's UV curve is the intersector's approximation, which may lie a
+//! little farther from the exact curve than a fresh drop, within the edge's tolerance.
 //!
 //! The case is the `boolean.api_brep` fixture `issue383_seed4_box_difference_tangent_torus`:
 //! a 7.5 x 7.5 x 27.5 box at (22.5, 25, 22.5), less the z-axis torus at (20, 22.5, 25)
@@ -31,12 +32,16 @@ use solidcore::Kernel;
 /// analytic, and doubling the pieces leaves 24.322249641618495 unchanged to 1e-15.
 const EXACT: f64 = 24.322_249_641_618_5;
 
-/// The face's area on the pinned main (280783a7e), where every trim of the face is the
-/// one `MakeFace` drops, at the same accuracy.
-const MAIN: f64 = 24.322_247_256_570_044;
+/// How far the face's area may lie from [`EXACT`]: a trim within `d` of its curve moves the
+/// face's boundary by at most `d`, so the area by at most `d` times the boundary's length. The
+/// carried intersector curves lie within 1e-6 of the exact curve (#17896 measured 9.6e-7 off
+/// the box's plane), and the face's boundary is under 60 long (two box sides of 7.5 and two
+/// arcs, each at most a quarter of the torus's outer circle of radius 12.5, 19.7: 54.3). So
+/// 6e-5. The face's dropped trims gave 2.39e-6 and the carried ones 2.69e-6.
+const AREA_BOUND: f64 = 1e-6 * 60.0;
 
 #[test]
-fn intersection_edges_keep_the_dropped_trim_on_a_tangent_torus() {
+fn intersection_edges_carry_trims_within_tolerance_on_a_tangent_torus() {
     let mut k = Kernel::default();
     let a = create_box(&mut k, Point3::new(22.5, 25.0, 22.5), 7.5, 7.5, 27.5).unwrap();
     let b = create_torus(&mut k, Point3::new(20.0, 22.5, 25.0), 10.0, 2.5).unwrap();
@@ -53,10 +58,8 @@ fn intersection_edges_keep_the_dropped_trim_on_a_tangent_torus() {
             area = a;
         }
     }
-    // the copied intersector pcurves gave 24.322246954 (2.69e-6 short); the dropped
-    // trims give main's 24.322247257 (2.39e-6 short)
     assert!(
-        best <= (MAIN - EXACT).abs() * (1.0 + 1e-6),
-        "the torus face's area {area} is {best:e} from the exact {EXACT}, farther than main's {MAIN}"
+        best <= AREA_BOUND,
+        "the torus face's area {area} is {best:e} from the exact {EXACT}, past {AREA_BOUND:e}"
     );
 }

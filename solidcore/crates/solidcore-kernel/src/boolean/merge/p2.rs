@@ -1061,6 +1061,61 @@ pub fn make_faceuse_attempt_with(
 /// be bounded as they stand.
 const CARRY_PIECES: usize = crate::query::curve_surface_gap::MAX_PIECES;
 
+/// Whether an end of edge `e` of `b` lies at a pole of a face of it (a pole point of the
+/// face's surface within the vertex's and the edge's tolerances), or a face's poles cannot be
+/// found (then it is taken to).
+fn ends_at_a_pole(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let reach = b.edge(e)?.tolerance;
+    let mut ends = Vec::new();
+    let (v0, v1) = edge::start_end_vertices(b, e)?;
+    for v in [v0, v1].into_iter().flatten() {
+        ends.push((
+            crate::topology::vertex::point(b, v)?,
+            crate::topology::vertex::tolerance(b, v)? + reach,
+        ));
+    }
+    for eu_id in edge::edgeuses(b, e, None, None)? {
+        let Some(f) = eu::face(b, eu_id)? else {
+            continue;
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let found = match surface.get_singularities(k, true, false) {
+            Ok(s) => s,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(true),
+        };
+        if found.singular == 0 {
+            continue;
+        }
+        let Some(poles) = found.pole_points else {
+            return Ok(true);
+        };
+        for (bit, pole) in [1_u32, 2, 4, 8].into_iter().zip(poles) {
+            if found.singular & bit != 0
+                && ends.iter().any(|&(p, within)| {
+                    let d = p.distance(pole);
+                    d <= within || d.is_nan()
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `surface` has a singular side (a pole: a side the surface maps to one point, as a
+/// sphere's or a cone's apex), or its singular sides cannot be found (then it is taken to).
+fn has_singular_side(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.get_singularities(k, false, false) {
+        Ok(s) => Ok(s.singular != 0),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Not upstream (tangency-labs/solidcore#488, the fork's
 /// `sm_CopyUVTrimCurvesOfOtherFace`; WR-361): gives the
 /// edge uses of `new_face`, just made in `brep` from the other operand's face use
@@ -1149,33 +1204,42 @@ fn copy_uv_trim_curves_of_other_face(
                 )?;
             }
         }
-        // On an analytic surface, only the other operand's own edges, which MergeEdge
-        // copied: an edge the intersection made or related has the intersector's UV curve
-        // on the other face, an approximation that can lie farther from the exact curve
-        // than the trim MakeFace drops from the edge through the surface's analytic
-        // parameterisation (#17896: a torus cut by a box's planes, 9.6e-7 off the plane
-        // against 7.1e-8), so it keeps MakeFace's trim. On a free-form surface the
-        // intersector's UV curve is its own trace on that surface, the curve the edge was
-        // fitted from, and the drop is a second fit of it (an iterative inversion onto the
-        // surface, refitted), which comes out with near-cusps where the trace has none
-        // (solidcraft#2992: the blades lofted onto a disk, nine trims with radii of
-        // curvature under SMLib's check's bound), so the edge takes the trace. Also on an
-        // analytic surface where that UV curve ends at a singularity (a sphere's pole):
-        // there the surface maps a whole side of its domain to one point, so the edge's
-        // end gives no parameter to drop to, and the drop's trim comes out with coincident
-        // control points and a cusp, where the intersector's trace took the parameter the
-        // curve runs into the singularity at (#17896: a ball cut with its poles on a roll's
-        // face)
+        // The edge takes the other face's trim (the intersector's UV curve, or the imprint's
+        // drop of this very edge curve onto this surface) on a free-form surface and on an
+        // analytic one without a pole and other than a plane (a cylinder, a torus). Left
+        // without it, the first reader that evaluates the edge in UV (`is_topological` in the
+        // post process, a vertex's sectors) dropped the curve onto the surface again: a third
+        // of a cut of a weld bead by a tube. There the carried trim may lie a little farther
+        // from the exact curve than a fresh drop through the analytic parameterisation
+        // (#17896: 9.6e-7 against 7.1e-8 off a box's plane), well within the edge's
+        // tolerance, which the gates below require. A plane's drop is its exact projection,
+        // as cheap as the copy, and the mesher's crescents rely on it. On a surface with a
+        // pole (a sphere, a cone) the two trims differ in how the face's loops pass the pole,
+        // which decides the face's pole vertex: there the edge keeps the drop, unless the
+        // curve ends at the pole (#17896: a ball cut with its poles on a roll's face), where
+        // the drop has no parameter to end at and the trace's is the one to keep.
         let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
             continue;
         };
-        if surface.is_analytic()? && !relations.copied_edges.contains(&new_edge) {
+        let made = !relations.copied_edges.contains(&new_edge);
+        // (an edge ending at a pole of a face of either operand passes where the faces' loops
+        // decide their pole vertices: it keeps the drop, as before; the near-tangent band of
+        // a cylinder through a ball's poles left a ball's face without its pole vertex)
+        if made
+            && surface.is_analytic()?
+            && !plane
+            && !has_singular_side(k, surface)?
+            && (ends_at_a_pole(k, brep, new_edge)? || ends_at_a_pole(k, other, other_edge)?)
+        {
+            continue;
+        }
+        if surface.is_analytic()? && made && (plane || has_singular_side(k, surface)?) {
             let interval = other.edge(other_edge)?.interval;
             let mut singular_end = false;
             for (t, from_left) in [(interval.min(), false), (interval.max(), true)] {
                 // An end the trim or the surface cannot evaluate (an error, or a failed
                 // status, which reads singular in no direction) is not a singular end: the
-                // edge keeps MakeFace's trim, as it did before this exception
+                // edge keeps MakeFace's trim
                 let Some(p) = trim
                     .evaluate(k, t, 0, from_left, false)
                     .ok()
