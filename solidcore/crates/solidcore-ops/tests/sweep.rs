@@ -5712,3 +5712,24 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
 }
+
+/// A loft sheet between two opposite-running coplanar lines forms a self-crossing
+/// bowtie ruled surface (`S(u, v) = (1 - v) * L0(u) + v * L1(u)` with `S_u × S_v = 0`
+/// along `v = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
+#[test]
+fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
+    let a = vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
+    let b_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert!(
+        loft_sheet(&[a.clone(), b_opposite], 1).is_err(),
+        "degree-1 loft_sheet between opposite coplanar lines must be refused"
+    );
+
+    // Positive control: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
+    let b_same = vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])];
+    let (rect, _) = loft_sheet(&[a, b_same], 1).expect("parallel lines should loft");
+    let chk = rect.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "parallel sheet invalid:\n{}", chk.text);
+    let area = rect.area(1e-9).unwrap();
+    assert!((area - 50.0).abs() < 1e-6, "expected area 50.0, got {area}");
+}
