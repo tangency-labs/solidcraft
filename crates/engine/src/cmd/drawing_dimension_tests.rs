@@ -1997,7 +1997,7 @@ fn two_cylinders_read_between_the_silhouettes_given() {
 /// An outline line of the cylinder or cone `face` lies on, the one on `side` of the line as the view
 /// reads it: travelling along the line toward the view's right (up, for a vertical one), `left` is
 /// on the left hand.
-fn outline(face: Value, side: &str) -> Value {
+fn outline_line(face: Value, side: &str) -> Value {
     json!({"outline": {"face": face, "side": side}})
 }
 
@@ -2060,7 +2060,7 @@ fn an_outline_and_a_parallel_edge_or_a_centre_read_the_distance_across_in_either
     for (to, values) in [(json!([0, -10, 20]), [14.0, 26.0]), (centre, [19.0, 31.0])] {
         for (side, value, facing) in [("left", values[0], 1.0), ("right", values[1], -1.0)] {
             for outline_first in [true, false] {
-                let line = outline(json!(ROD), side);
+                let line = outline_line(json!(ROD), side);
                 let (a, b) = if outline_first { (line, to.clone()) } else { (to.clone(), line) };
                 let added = add(&mut s, view, json!({"linear": {"a": a, "b": b, "direction": "vertical"}}));
                 reads(&added, value, &format!("{value:.2}"));
@@ -2100,7 +2100,7 @@ fn an_outline_and_an_angled_edge_read_the_angle_between_them_in_either_order() {
     let rod = json!([0, 46, -24]);
     for side in ["left", "right"] {
         for outline_first in [true, false] {
-            let line = outline(rod.clone(), side);
+            let line = outline_line(rod.clone(), side);
             let (a, b) = if outline_first { (line, edge.clone()) } else { (edge.clone(), line) };
             let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
             assert_eq!(added["status"], "ok", "{added}");
@@ -2124,7 +2124,7 @@ fn two_outlines_at_an_angle_read_the_angle_between_them() {
     let (flat, tilted) = (json!([0, 6, -40]), json!([0, 4, 0]));
     for (a_side, b_side) in [("left", "left"), ("right", "left"), ("left", "right"), ("right", "right")] {
         for flat_first in [true, false] {
-            let (f, t) = (outline(flat.clone(), a_side), outline(tilted.clone(), b_side));
+            let (f, t) = (outline_line(flat.clone(), a_side), outline_line(tilted.clone(), b_side));
             let (a, b) = if flat_first { (f, t) } else { (t, f) };
             let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
             assert!((added["value"].as_f64().unwrap() - 60.0).abs() < 1e-6, "{a_side} {b_side}, flat first {flat_first}: {added}");
@@ -2159,9 +2159,9 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
             (json!([0, 45, -30]), alpha, "the rod's outline"),
         ];
         for (other, value, what) in cases {
-            let other = if what == "the rod's outline" { outline(other, "left") } else { other };
+            let other = if what == "the rod's outline" { outline_line(other, "left") } else { other };
             for cone_first in [true, false] {
-                let line = outline(face.clone(), side);
+                let line = outline_line(face.clone(), side);
                 let (a, b) = if cone_first { (line, other.clone()) } else { (other.clone(), line) };
                 let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
                 assert_eq!(added["status"], "ok", "{side} against {what}: {added}");
@@ -2179,7 +2179,7 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
 fn an_outline_keeps_its_side_when_the_cylinder_is_resized_or_pointed_the_other_way() {
     let (mut s, view) = rod_and_bar();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let to_edge = |side| json!({"linear": {"a": outline(json!(ROD), side), "b": [0, -10, 20], "direction": "vertical"}});
+    let to_edge = |side| json!({"linear": {"a": outline_line(json!(ROD), side), "b": [0, -10, 20], "direction": "vertical"}});
     let (left, right) = (add(&mut s, view, to_edge("left"))["dimension"].clone(), add(&mut s, view, to_edge("right"))["dimension"].clone());
     let read = |s: &mut Session, id: &Value| run(s, INSPECT, json!({"dimension": id}));
     let edit_rod = |s: &mut Session, set: Value| {
@@ -2207,7 +2207,7 @@ fn an_outline_follows_a_part_that_is_moved_and_turned() {
     run(&mut s, "component.activate", json!({"component": 0}));
     let (mut s, view) = drawn_from_the_front(s);
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline(json!({"point": ROD, "path": [part]}), "left");
+    let line = outline_line(json!({"point": ROD, "path": [part]}), "left");
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": {"point": [0, -10, 20], "path": [part]}, "direction": "vertical"}}));
     reads(&added, 14.0, "14.00");
     assert_eq!(added["record"]["kind"]["linear"]["a"]["outline"]["face"]["path"], json!([part]), "{added}");
@@ -2226,7 +2226,7 @@ fn an_outline_follows_a_part_that_is_moved_and_turned() {
 #[test]
 fn an_outline_dimension_reads_the_same_on_a_view_turned_on_the_sheet() {
     let (mut s, view) = rod_and_bar();
-    let line = outline(json!(ROD), "left");
+    let line = outline_line(json!(ROD), "left");
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
     for turn in [37.0, 90.0, 180.0] {
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turn}}));
@@ -2255,7 +2255,7 @@ fn aimed_from(s: &mut Session, named: NamedView) {
 #[test]
 fn an_outline_follows_the_view_aimed_from_the_other_side_and_says_why_when_it_cannot() {
     let (mut s, view) = rod_and_bar();
-    let line = outline(json!(ROD), "left");
+    let line = outline_line(json!(ROD), "left");
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
     let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": added["dimension"]}));
     aimed_from(&mut s, NamedView::Back);
@@ -2279,7 +2279,7 @@ fn an_outline_follows_the_view_aimed_from_the_other_side_and_says_why_when_it_ca
 fn an_outline_of_a_cylinder_turned_to_stand_upright_is_unmeasurable_not_guessed() {
     let (mut s, view) = rod_and_bar();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline(json!(ROD), "left");
+    let line = outline_line(json!(ROD), "left");
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "RodFeature", "set": {"axis": [0, 0, 1]}}));
@@ -2298,7 +2298,7 @@ fn an_outline_of_a_cylinder_turned_to_stand_upright_is_unmeasurable_not_guessed(
 fn a_lost_outline_is_repaired_onto_another_face_and_keeps_its_side() {
     let (mut s, view) = rod_and_bar();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline(json!(ROD), "left");
+    let line = outline_line(json!(ROD), "left");
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "timeline.delete", json!({"feature": "RodFeature"}));
@@ -2320,7 +2320,7 @@ fn a_lost_outline_is_repaired_onto_another_face_and_keeps_its_side() {
 fn outline_dimensions_save_and_reopen_and_edge_angles_save_as_before() {
     let (mut s, view) = rod_and_bar();
     let drawing = s.drawing("test").unwrap().id;
-    let linear = json!({"linear": {"a": outline(json!(ROD), "right"), "b": [0, -10, 20], "direction": "vertical"}});
+    let linear = json!({"linear": {"a": outline_line(json!(ROD), "right"), "b": [0, -10, 20], "direction": "vertical"}});
     let on_view = add(&mut s, view, linear);
     let mut opened = reopened(&mut s, drawing, "outline.json");
     let read = run(&mut opened, INSPECT, json!({"dimension": on_view["dimension"]}));
