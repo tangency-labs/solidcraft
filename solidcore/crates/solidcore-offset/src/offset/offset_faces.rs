@@ -4257,10 +4257,14 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
+        // (not in the fork) the cylinders as their faces hold them now, before the take-off
+        // continues them to meet at the sharp edges, and as it leaves them (a move grows
+        // those, keeping their parameters)
+        let mut rounds = curved_rounds(k, b)?;
         // 3. Each taken off, its faces met at the sharp edge.
         self.take_off(k, b, &mut blends)?;
+        rounds.extend(curved_rounds(k, b)?);
         // 4. The faces moved.
-        let rounds = curved_rounds(k, b)?;
         match how {
             Move::By { distance, tol } => self.move_faces(k, b, distance, tol)?,
             Move::Onto(surfaces) => Self::move_marked_onto(k, b, surfaces)?,
@@ -4354,6 +4358,26 @@ fn regrow_on_their_cylinders(k: &mut Kernel, b: &mut Brep, rounds: &[Surface]) -
         let Some(surface) = crate::topology::face::p2::surface(b, f)?.cloned() else {
             continue;
         };
+        if let SurfaceKind::Cone(_) = surface.kind() {
+            // a cylinder the move continued itself, as the same cylinder over a longer box
+            for round in rounds {
+                if !same_cylinder(&surface, round, tol)
+                    || !outgrows(k, &surface, round, tol)?
+                    || !same_arc(k, &surface, round)?
+                {
+                    continue;
+                }
+                match b.with_rollback(
+                    |b| shorten_one(k, b, f, round, &surface, tol),
+                    |r| matches!(r, Ok(true)),
+                ) {
+                    Ok(true) => break,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
             continue;
         }
@@ -4403,6 +4427,138 @@ fn same_parameters(k: &Kernel, spline: &Surface, round: &Surface, tol: f64) -> R
         }
     }
     Ok(true)
+}
+
+/// Where along `ends`' axis (from its origin) the two ends of `s`'s box lie, lower first;
+/// `None` for no cylinder or no two ends.
+///
+/// # Errors
+///
+/// Those of [`axial_ends`].
+fn axial_range_in(k: &Kernel, s: &Surface, ends: &AxialEnds) -> Result<Option<(f64, f64)>> {
+    let Some(own) = axial_ends(k, s)? else {
+        return Ok(None);
+    };
+    let shift = (own.origin - ends.origin).dot(ends.axis);
+    Ok(Some((own.lower.1 + shift, own.upper.1 + shift)))
+}
+
+/// Whether `a` and `b` are one cylinder (a cone of semi-angle 0 included): the same
+/// radius and axis line, within `tol`, wherever along the axis each is placed (a take-off
+/// continuing a cylinder may place it again further along).
+fn same_cylinder(a: &Surface, b: &Surface, tol: f64) -> bool {
+    let read = |s: &Surface| match AnalyticSupport::of(s)? {
+        AnalyticSupport::Cone {
+            placement,
+            base_radius,
+            semi_angle_deg: 0.0,
+        } => {
+            let axis = placement.z_axis().unitize().ok()?;
+            Some((placement.origin(), axis, base_radius))
+        }
+        AnalyticSupport::Cylinder { placement, radius } => {
+            let axis = placement.z_axis().unitize().ok()?;
+            Some((placement.origin(), axis, radius))
+        }
+        _ => None,
+    };
+    let (Some((oa, xa, ra)), Some((ob, xb, rb))) = (read(a), read(b)) else {
+        return false;
+    };
+    let d = ob - oa;
+    (ra - rb).abs() <= tol && xa.cross(xb).length() <= 1e-9 && (d - xa * d.dot(xa)).length() <= tol
+}
+
+/// Whether the cylinder `surface` runs past `round` (the same cylinder before a move)
+/// along the axis at either end by more than `tol`.
+///
+/// # Errors
+///
+/// Those of [`axial_ends`].
+fn outgrows(k: &Kernel, surface: &Surface, round: &Surface, tol: f64) -> Result<bool> {
+    let Some(ends) = axial_ends(k, round)? else {
+        return Ok(false);
+    };
+    let Some((lo, hi)) = axial_range_in(k, surface, &ends)? else {
+        return Ok(false);
+    };
+    Ok(lo < ends.lower.1 - tol || hi > ends.upper.1 + tol)
+}
+
+/// Whether the cylinders `a` and `b` (one support) cover the same arc round the axis: the
+/// direction from the axis to the middle of each one's box is the same. Continued along the
+/// axis, a cylinder keeps its arc; the two halves of a hole do not share one.
+///
+/// # Errors
+///
+/// Those of [`axial_ends`], the domain queries and the evaluations.
+fn same_arc(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
+    let Some(ends) = axial_ends(k, b)? else {
+        return Ok(false);
+    };
+    let radial = |s: &Surface| -> Result<Option<crate::math::Vec3>> {
+        let dom = s.natural_uv_domain_with_nurb(k)?;
+        let p = s.evaluate_point(k, dom.evaluate(0.5, 0.5))? - ends.origin;
+        Ok((p - ends.axis * p.dot(ends.axis)).unitize().ok())
+    };
+    Ok(match (radial(a)?, radial(b)?) {
+        (Some(x), Some(y)) => x.dot(y) > 1.0 - 1e-9,
+        _ => false,
+    })
+}
+
+/// [`regrow_on_their_cylinders`] for a face `f` a move left on `surface`, its cylinder
+/// `round` continued over a box longer than the face: `round` continued only as far as
+/// the face's trims (made again on `surface`) reach, and no shorter than `round` was, put
+/// on `f`, and `f`'s trims made on it. `Ok(false)` where nothing would get shorter by more
+/// than `tol`, a continuation is refused or a trim does not come out.
+///
+/// # Errors
+///
+/// Those of the face and trim queries; an unported or cancelled continuation or trim.
+fn shorten_one(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    round: &Surface,
+    surface: &Surface,
+    tol: f64,
+) -> Result<bool> {
+    let Some(ends) = axial_ends(k, round)? else {
+        return Ok(false);
+    };
+    let Some(own) = axial_ends(k, surface)? else {
+        return Ok(false);
+    };
+    let owner = surface.owner().unwrap_or_else(|| {
+        let entity = EntityRef::Face(f);
+        crate::topology::owner_identity_of(
+            b.naming(),
+            b.geometry_owner_keys().get(&entity).copied(),
+            entity,
+        )
+    });
+    // the face's own box, from trims made again on the surface it is on
+    if !put_on(k, b, f, surface.clone(), owner)? {
+        return Ok(false);
+    }
+    let held = b.face(f)?.uv_domain;
+    let Some((lo, hi)) = axial_ends_over(k, surface, &held, &own)? else {
+        return Ok(false);
+    };
+    let shift = (own.origin - ends.origin).dot(ends.axis);
+    let (lo, hi) = (
+        (lo + shift).min(ends.lower.1),
+        (hi + shift).max(ends.upper.1),
+    );
+    let (now_lo, now_hi) = (own.lower.1 + shift, own.upper.1 + shift);
+    if now_lo >= lo - tol && now_hi <= hi + tol {
+        return Ok(false);
+    }
+    let Some(tight) = continued_axially(k, round, &ends, lo, hi)? else {
+        return Ok(false);
+    };
+    put_on(k, b, f, tight, owner)
 }
 
 /// [`regrow_on_their_cylinders`] for one face `f`: `round` continued along its axis just
@@ -6230,58 +6386,163 @@ mod tests {
     }
 
     /// Not in the fork: a 20 x 20 x 30 block, its vertical edges rounded R6 and its top and
-    /// bottom rims R4 (torus corners), its top turned 20 degrees about the x axis through
-    /// its middle, then moved out 2 by Offset Face. The bottom, rounded all round, meets its
-    /// rounds tangentially as a round does; the stretch took it, then the walls, for part of
-    /// the cap, and moved the whole block by 2 along the turned normal: a valid solid of the
-    /// same volume, reported as the move. The bottom stays where it is, whether the move
-    /// builds or is refused; where it builds, the top moving 2 along its normal lifts each
-    /// vertical column under it by 2 / cos 20, so V = V0 + 2 A / cos 20, A = 400 - (4 - pi)
-    /// 36 the block's rounded-square section.
+    /// bottom rims R4 (torus corners), its top turned `deg` about the x axis through its
+    /// middle, then moved out 2 by Offset Face and by Transform Face's move. The bottom,
+    /// rounded all round, meets its rounds tangentially as a round does; the stretch took
+    /// it, then the walls, for part of the cap, and moved the whole block by 2 along the
+    /// turned normal: a valid solid of the same volume, reported as the move. And the
+    /// take-off continues the vertical rounds up to the top: the turn left them over that
+    /// box, so the top could not come off again. The bottom stays where it is, and the top
+    /// moving 2 along its normal lifts each vertical column under it by 2 / cos(deg): V =
+    /// V0 + 2 A / cos(deg), A = 400 - (4 - pi) 36 the block's rounded-square section.
     #[test]
     fn a_turned_top_moving_never_carries_off_a_bottom_rounded_all_round() {
         use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
-        let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
-        let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
-        let th = f64::to_radians(20.0);
-        let turn = FaceMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::X, th).unwrap();
-        let surface = transformed_face_surface(&k, &b, top, &turn)
-            .unwrap()
-            .unwrap();
-        OffsetFacesExecutive::new()
-            .transform_following(&mut k, &mut b, top, &turn, surface)
-            .unwrap();
-        let v0 = volume(&k, &mut b);
-        let top = *b
-            .face_list()
-            .iter()
-            .find(|&&f| {
-                matches!(
-                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
-                    Some(SurfaceKind::Plane(p)) if {
-                        let n = p.evaluate_normal();
-                        (n.z.abs() - det::cos(th)).abs() < 1e-9
-                    }
-                )
-            })
-            .unwrap();
-        let moved = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[top], 2.0);
-        let lowest = b
-            .vertices()
-            .ids()
-            .map(|v| vertex::point(&b, v).unwrap().z)
-            .fold(f64::INFINITY, f64::min);
-        assert!(
-            lowest.abs() < 1e-9,
-            "the bottom moved to {lowest}: {moved:?}"
-        );
-        if moved.is_ok() {
-            let area = 400.0 - (4.0 - crate::math::PI) * 36.0;
-            let expected = v0 + 2.0 * area / det::cos(th);
+        let area = 400.0 - (4.0 - crate::math::PI) * 36.0;
+        for deg in [15.0, 20.0, 30.0] {
+            for transform in [false, true] {
+                let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+                let faces = b.face_list().len();
+                let top = face_where(&b, |p| (p.z - 30.0).abs() < 1e-6);
+                let th = f64::to_radians(deg);
+                let turn =
+                    FaceMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::X, th).unwrap();
+                let surface = transformed_face_surface(&k, &b, top, &turn)
+                    .unwrap()
+                    .unwrap();
+                OffsetFacesExecutive::new()
+                    .transform_following(&mut k, &mut b, top, &turn, surface)
+                    .unwrap();
+                let v0 = volume(&k, &mut b);
+                let top = *b
+                    .face_list()
+                    .iter()
+                    .find(|&&f| {
+                        matches!(
+                            crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
+                            Some(SurfaceKind::Plane(p)) if {
+                                let n = p.evaluate_normal();
+                                (n.z.abs() - det::cos(th)).abs() < 1e-9
+                            }
+                        )
+                    })
+                    .unwrap();
+                let mut ex = OffsetFacesExecutive::new();
+                let moved = if transform {
+                    let n = Vec3::new(0.0, -det::sin(th), det::cos(th));
+                    let motion = FaceMotion::new(n * 2.0, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                    let surface = transformed_face_surface(&k, &b, top, &motion)
+                        .unwrap()
+                        .unwrap();
+                    ex.transform_following(&mut k, &mut b, top, &motion, surface)
+                } else {
+                    ex.offset_faces(&mut k, &mut b, &[top], 2.0)
+                };
+                let lowest = b
+                    .vertices()
+                    .ids()
+                    .map(|v| vertex::point(&b, v).unwrap().z)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    lowest.abs() < 1e-9,
+                    "{deg} deg: the bottom moved to {lowest}: {moved:?}"
+                );
+                assert!(moved.is_ok(), "{deg} deg, transform {transform}: {moved:?}");
+                assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+                assert_eq!(b.face_list().len(), faces, "{deg} deg");
+                let expected = v0 + 2.0 * area / det::cos(th);
+                let v = volume(&k, &mut b);
+                assert!(
+                    ((v - expected) / expected).abs() < 1e-9,
+                    "{deg} deg, transform {transform}: {v} against {expected}"
+                );
+            }
+        }
+    }
+
+    /// Not in the fork: the block of
+    /// [`a_turned_top_moving_never_carries_off_a_bottom_rounded_all_round`], one face moved
+    /// out 2, then a face moved out 2 again. A move the rounds cannot follow (they end on
+    /// the corners) moves the face with its rounds and corners as one piece, the faces
+    /// round it grown along the move; the rounds so grown stay cylinders, so a second move
+    /// can take them off again (refused before: a round grown as a B-spline cannot be
+    /// continued exactly). Each move grows the block by 2 times its section across the
+    /// move: across z the rounded square, A = 400 - (4 - pi) 36; across x the 20 x 30 side
+    /// less its four corners rounded R4, 600 - 4 (1 - pi/4) 16; across y after the top
+    /// went up 2, the 20 x 32 side less the same corners.
+    #[test]
+    fn a_face_moves_again_after_it_moved_with_its_rounds() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let corners = 4.0 * (1.0 - crate::math::PI / 4.0) * 16.0;
+        let across_z = 400.0 - (4.0 - crate::math::PI) * 36.0;
+        // (first face's middle, its normal, by Transform Face, second face's middle, its
+        // normal, the second move's section)
+        let cases = [
+            (
+                Vec3::new(10.0, 0.0, 15.0),
+                Vec3::X,
+                false,
+                Vec3::new(12.0, 0.0, 15.0),
+                Vec3::X,
+                600.0 - corners,
+            ),
+            (
+                Vec3::new(10.0, 0.0, 15.0),
+                Vec3::X,
+                true,
+                Vec3::new(12.0, 0.0, 15.0),
+                Vec3::X,
+                600.0 - corners,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 30.0),
+                Vec3::Z,
+                true,
+                Vec3::new(0.0, 0.0, 32.0),
+                Vec3::Z,
+                across_z,
+            ),
+            (
+                Vec3::ZERO,
+                -Vec3::Z,
+                false,
+                Vec3::new(0.0, 0.0, 30.0),
+                Vec3::Z,
+                across_z,
+            ),
+            (
+                Vec3::new(0.0, 0.0, 30.0),
+                Vec3::Z,
+                true,
+                Vec3::new(0.0, 10.0, 15.0),
+                Vec3::Y,
+                640.0 - corners,
+            ),
+        ];
+        for (c1, n1, transform, c2, n2, section) in cases {
+            let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+            let first = face_where(&b, |p| (p - c1).dot(n1).abs() < 1e-6);
+            let moved = if transform {
+                let motion = FaceMotion::new(n1 * 2.0, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                let surface = transformed_face_surface(&k, &b, first, &motion)
+                    .unwrap()
+                    .unwrap();
+                OffsetFacesExecutive::new()
+                    .transform_following(&mut k, &mut b, first, &motion, surface)
+            } else {
+                OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[first], 2.0)
+            };
+            assert!(moved.is_ok(), "{c1:?} first: {moved:?}");
+            let v1 = volume(&k, &mut b);
+            let second = face_where(&b, |p| (p - c2).dot(n2).abs() < 1e-6);
+            let moved = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[second], 2.0);
+            assert!(moved.is_ok(), "{c1:?} then {c2:?}: {moved:?}");
+            assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+            let expected = v1 + 2.0 * section;
             let v = volume(&k, &mut b);
             assert!(
                 ((v - expected) / expected).abs() < 1e-9,
-                "{v} against {expected}"
+                "{c1:?} then {c2:?}: {v} against {expected}"
             );
         }
     }

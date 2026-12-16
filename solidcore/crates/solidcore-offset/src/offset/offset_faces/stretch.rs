@@ -316,6 +316,47 @@ fn hangs_on(
     Ok(tangent >= 2)
 }
 
+/// A cylinder (a cone of semi-angle 0 too) about `along`, `surface`, continued `reach` past
+/// each end of the face box `dom` along its axis ([`crate::surface::surface::Surface::continued`]):
+/// the same cylinder over a longer box, where a B-spline extension would keep its points
+/// but not its kind, and a later move of a face it rounds could not continue it exactly.
+/// `None` for another surface, or a cylinder about another axis.
+///
+/// # Errors
+///
+/// Those of the domain query; an unported or cancelled continuation; another refusal of
+/// it, as the continuation's error.
+fn along_its_axis(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    dom: &crate::geom::extent2d::Extent2d,
+    along: Vec3,
+    reach: f64,
+) -> Result<Option<crate::surface::surface::Surface>> {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    if !(cone.cylinder || cone.semi_angle_deg == 0.0) {
+        return Ok(None);
+    }
+    let Ok(axis) = cone.rev.position.z_axis().unitize() else {
+        return Ok(None);
+    };
+    if axis.cross(along).length() > 1e-9 {
+        return Ok(None);
+    }
+    let mut grown = surface.clone();
+    let mut box_now = *dom;
+    for side in BoxSide::ALL {
+        if crate::surface::extend::round_the_axis(&grown, side) != Some(false) {
+            continue;
+        }
+        grown = grown.continued(k, &box_now, side, reach)?;
+        box_now = grown.natural_uv_domain_with_nurb(k)?;
+    }
+    Ok(Some(grown))
+}
+
 /// `stretch` applied to `b`: the ring faces that grow extended along `t`, the cap moved, the
 /// runners grown or cut back, the trims of the cap and the ring made again, and the result
 /// checked a valid closed solid. Returns whether it was; on `false` or an error the B-rep is
@@ -425,8 +466,14 @@ fn grow_along(k: &Kernel, b: &mut Brep, f: FaceId, stretch: &Stretch) -> Result<
         return Ok(true);
     }
     let reach = stretch.t.length() * 1.01 + 10.0 * stretch.tol;
-    let mut grown = match surface.extended_sides(k, &sides, Continuity::Ruled, reach) {
-        Ok(grown) => grown.surface,
+    let grown = match along_its_axis(k, &surface, &dom, along, reach)? {
+        Some(cylinder) => Ok(cylinder),
+        None => surface
+            .extended_sides(k, &sides, Continuity::Ruled, reach)
+            .map(|grown| grown.surface),
+    };
+    let mut grown = match grown {
+        Ok(grown) => grown,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(false),
     };
