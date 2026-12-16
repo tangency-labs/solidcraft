@@ -541,7 +541,12 @@ pub fn canal_clear(
     // is a knot of one curve)
     let mut roots: Vec<Cell> = Vec::new();
     for (curve, interval) in path {
-        roots.extend(cells(curve, *interval)?);
+        let cs = cells(curve, *interval)?;
+        // a piece with no cells over its interval (an interval off its curve) is no path
+        if cs.is_empty() {
+            return Err(Refusal::Kind);
+        }
+        roots.extend(cs);
     }
     for pair in roots.windows(2) {
         let [last, first] = pair else {
@@ -636,15 +641,28 @@ fn pairs(leaves: &[(Cell, Bounds)], near: f64, r: f64, tolerance: f64) -> Result
     };
     let mut tests = 0usize;
     let mut work: Vec<(Cell, Bounds, Cell, Bounds, f64)> = Vec::new();
+    // the length from leaf i's start to leaf j's end only grows with j, and shrinks as i
+    // moves on: the pairs within `near` along the path are a run from i + 2, whose end only
+    // moves forward, skipped in one step (so the scan does no work the budget does not count)
+    let within = |i: usize, j: usize| -> bool {
+        match (leaves.get(i), leaves.get(j)) {
+            (Some((_, ab)), Some((_, bb))) => {
+                (ivl(ab.length) + ivl(between(i, j)) + ivl(bb.length)).hi <= near
+            }
+            _ => false,
+        }
+    };
+    let mut first = 0usize;
     for i in 0..n {
-        for j in i + 2..n {
+        first = first.max(i + 2);
+        while first < n && within(i, first) {
+            first += 1;
+        }
+        for j in first..n {
             let gap = between(i, j);
             let (Some((a, ab)), Some((b, bb))) = (leaves.get(i), leaves.get(j)) else {
                 return Err(Refusal::Unproved);
             };
-            if (ivl(ab.length) + ivl(gap) + ivl(bb.length)).hi <= near {
-                continue;
-            }
             work.push((a.clone(), *ab, b.clone(), *bb, gap));
             while let Some((a, ab, b, bb, gap)) = work.pop() {
                 tests += 1;
@@ -872,6 +890,21 @@ mod tests {
             ),
         ];
         assert_eq!(canal_clear(&split, 1.0, 1e-7), Err(Refusal::Corner));
+    }
+
+    /// A spline asked for over an interval off its own (no cells there) is no path: refused,
+    /// never certified as nothing.
+    #[test]
+    fn a_piece_with_no_cells_is_refused() {
+        let curve = Curve::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        };
+        assert_eq!(
+            canal_clear(&[(curve.clone(), [2.0, 3.0])], 1.0, 1e-7),
+            Err(Refusal::Kind)
+        );
+        assert!(canal_clear(&[(curve, [0.0, 1.0])], 1.0, 1e-7).is_ok());
     }
 
     /// A tolerance that is not a number, or below 0, is refused before any join is judged by it

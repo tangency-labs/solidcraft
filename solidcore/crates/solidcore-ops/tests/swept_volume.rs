@@ -838,7 +838,10 @@ fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
         end: PI,
     };
     let r = swept_volume_along_curve(&ball, &[tight]);
-    assert!(r.is_err(), "a ball along a bend tighter than it: {r:?}");
+    assert!(
+        matches!(&r, Err(Error::Unsupported(why)) if why.contains("bends tighter")),
+        "a ball along a bend tighter than it: {r:?}"
+    );
 }
 
 /// swept/box-screwed-inside-a-rod: a box screwed two turns wholly inside a rod, a sealed
@@ -1329,7 +1332,35 @@ fn a_ball_along_a_coil_tighter_than_the_ball_is_refused() {
 /// refused by the path's certificate, never built through itself.
 #[test]
 fn a_mill_along_a_looping_path_is_refused_by_name() {
-    let mill = make_cylinder([0.0, 0.0, -1.5], 2.0, 6.5).unwrap();
+    // the bench's bull nose: radius 2, its corner rounded to 0.5, from 1.5 below to 5 above
+    let (big, round, tip) = (2.0, 0.5, 1.5);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, -tip],
+            end: [big - round, 0.0, -tip],
+        },
+        Curve::Arc {
+            center: [big - round, 0.0, round - tip],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: round,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [big, 0.0, round - tip],
+            end: [big, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [big, 0.0, 5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -tip],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
     let path = Curve::Nurbs {
         degree: 3,
         points: vec![

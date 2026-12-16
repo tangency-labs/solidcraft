@@ -306,8 +306,17 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
+    // a panic in `work` is the item's Error::Internal here as on the workers
+    let guarded = |item: T| {
+        catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
+            Err(Error::Internal(format!(
+                "map_parallel: {}",
+                message(p.as_ref())
+            )))
+        })
+    };
     if cfg!(target_arch = "wasm32") || workers <= 1 || force_serial {
-        return items.into_iter().map(work).collect();
+        return items.into_iter().map(guarded).collect();
     }
     let inputs: Vec<Mutex<Option<T>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
     let outputs: Vec<Mutex<Option<Result<R>>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -326,12 +335,7 @@ where
         let Some(item) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             continue;
         };
-        let res = catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
-            Err(Error::Internal(format!(
-                "map_parallel: {}",
-                message(p.as_ref())
-            )))
-        });
+        let res = guarded(item);
         if res.is_err() {
             stop.store(true, Ordering::Release);
         }
@@ -354,7 +358,9 @@ where
             // a thread the system refuses leaves its share to the others and this one
             let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
         }
-        as_caller();
+        // this thread already runs under its own fixes, fuel and stop token: it takes its share
+        // as it is (joining its token again would count each poll of a counted token twice)
+        run_loop();
     });
     outputs
         .into_iter()

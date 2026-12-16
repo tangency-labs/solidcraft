@@ -1169,7 +1169,8 @@ fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[C
     }
 }
 
-/// `surface`, with a cone of no half angle (an offset makes a box's rounded edges so) read as
+/// `surface`, with a cone of no half angle at all (zero, as an offset makes a box's rounded
+/// edges; a cone of any slope stays a cone) read as
 /// the cylinder it is, the same points on the same parameters; every other surface as it is.
 /// A cone's characteristic and apex divide by the tangent of its half angle, so a cylinder held
 /// as a cone would be refused, wrongly, as a motion that moves nothing.
@@ -1180,7 +1181,7 @@ pub fn as_cylinder(surface: Surface) -> Surface {
             frame,
             radius_at_origin,
             half_angle,
-        } if half_angle.abs() <= SMALL && radius_at_origin > 0.0 => Surface::Cylinder {
+        } if half_angle.abs() < f64::MIN_POSITIVE && radius_at_origin > 0.0 => Surface::Cylinder {
             frame,
             radius: radius_at_origin,
         },
@@ -1215,10 +1216,15 @@ pub fn square_to_axis(axis: V, points: &[V], arc_axes: &[V]) -> bool {
     let Some(first) = points.first() else {
         return false;
     };
-    let h = dot(*first, a);
+    // heights from the path's own first point, within 1e-9 of the path's extent: the same
+    // answer wherever the path is placed
+    let extent = points
+        .iter()
+        .map(|p| norm(sub(*p, *first)))
+        .fold(0.0, f64::max);
     points
         .iter()
-        .all(|p| (dot(*p, a) - h).abs() <= 1e-9 * (1.0 + norm(*p)))
+        .all(|p| dot(sub(*p, *first), a).abs() <= 1e-9 * (1.0 + extent))
         && arc_axes
             .iter()
             .all(|n| unit(*n).is_some_and(|n| norm(cross(n, a)) <= 1e-9))
