@@ -33,7 +33,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ExportSdfParams>(),
         &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
@@ -68,6 +68,7 @@ fn schemas_and_the_key_check_agree() {
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
             "writer",
         ],
