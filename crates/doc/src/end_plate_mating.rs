@@ -1001,8 +1001,14 @@ fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> Option<(f64, Wal
 
 /// A copy of `body` that no other probe holds: its record and the faces it holds unchecked
 /// (built with "Certify geometry" off), which the kernel takes as built; `None` when the kernel
-/// won't take the record back.
+/// won't take the record back, and for a body another kernel holds, which is never copied out
+/// as a record.
 fn copy_of(body: &kernel::Body) -> Option<kernel::Body> {
+    // A body another kernel holds is probed by that kernel on its own form, never copied out
+    // as a solidcore record: its scans wait for each other instead.
+    if body.held_body().is_some() {
+        return None;
+    }
     kernel::Body::from_record(body.record().clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
 }
 
