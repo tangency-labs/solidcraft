@@ -1035,6 +1035,13 @@ fn metric_listed(size: &str) -> Option<String> {
 fn canonical_size(family: &str, size: &str) -> String {
     let listed = match family {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
+        "parallel_pin_unhardened" => size
+            .trim()
+            .trim_start_matches(['d', 'D', 'Ø'])
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
         _ => metric_listed(size),
     };
     listed.unwrap_or_else(|| size.trim().to_string())

@@ -108,3 +108,18 @@ fn iso_thin_nuts_and_unhardened_parallel_pins_follow_their_tables() {
         assert!(crate::session().execute("parts.insert", &json!({"family": family, "size": size})).is_err(), "{family} {size}");
     }
 }
+
+#[test]
+fn unhardened_parallel_pin_canonicalizes_size_aliases_on_insert_and_resize() {
+    for raw_size in ["2.0", "Ø2", " 2 ", " Ø2"] {
+        let mut s = crate::session();
+        let inserted = run(&mut s, "parts.insert", json!({"family": "parallel_pin_unhardened", "size": raw_size, "length": 10}));
+        assert_eq!(inserted["name"], "Dowel Pin 2x10", "raw_size={raw_size}: {inserted}");
+        assert_eq!(part_number(&s, &inserted["component"]).as_deref(), Some("ISO 2338 2x10"));
+        run(&mut s, "parts.resize", json!({"component": inserted["component"], "size": "2"}));
+        let listed = run(&mut s, "component.list", json!({}));
+        let renamed = listed["components"].as_array().unwrap().iter().find(|c| c["id"] == inserted["component"]).unwrap();
+        assert_eq!(renamed["name"], "Dowel Pin 2x10", "resize from {raw_size} to 2 must preserve length 10");
+        assert_eq!(part_number(&s, &inserted["component"]).as_deref(), Some("ISO 2338 2x10"));
+    }
+}
