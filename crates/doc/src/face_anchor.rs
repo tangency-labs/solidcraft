@@ -669,7 +669,7 @@ impl Document {
         ) {
             return None;
         }
-        if anchor.path != anchor.author_path || anchor.placement.is_some() {
+        if anchor.component != author || anchor.path != anchor.author_path || anchor.placement.is_some() {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
@@ -680,11 +680,10 @@ impl Document {
         if self.model_body_component(body) != anchor.component {
             return None;
         }
-        // Same-occurrence attachments use definition coordinates too. Resolve both paths
-        // to reject deleted or reparented occurrences before comparing saved geometry.
-        if anchor.source_to_author(self, author, body).ok()? != crate::IDENTITY {
-            return None;
-        }
+        // Resolve both paths to reject deleted or reparented occurrences. The equal
+        // component and paths above establish the same definition frame without requiring
+        // inverse(frame) * frame to round to exact identity for rotated occurrences.
+        anchor.source_to_author(self, author, body).ok()?;
         // The feature the certificate names is still of the kind that makes such a face.
         let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
             crate::config::FaceCertificate::Box { .. } => {
