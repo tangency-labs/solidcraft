@@ -75,6 +75,8 @@ struct AxisLines {
 struct AxisGroup {
     axis: [f64; 3],
     step: (f64, f64),
+    /// Worst cancellation/projection error bound across the stored feet.
+    max_err: f64,
     /// Each axis's foot on screen and its fixed point, by x.
     feet: Vec<(f64, f64, usize)>,
 }
@@ -86,12 +88,18 @@ impl AxisLines {
         for (j, f) in fixed.iter().enumerate() {
             let Some(u) = f.axis.and_then(|b| unit(b.into())) else { continue };
             let g = *by_axis.entry(u.map(f64::to_bits)).or_insert_with(|| {
-                groups.push(AxisGroup { axis: u, step: screen.along(u), feet: Vec::new() });
+                groups.push(AxisGroup { axis: u, step: screen.along(u), max_err: 0.0, feet: Vec::new() });
                 groups.len() - 1
             });
             let Some(group) = groups.get_mut(g) else { continue };
             let along = dot(f.at.into(), u);
             let (x, y) = screen.at(f.at.into());
+            let err = (x.abs() + y.abs() + (along * group.step.0).abs() + (along * group.step.1).abs()) * 1e-11;
+            if err.is_finite() {
+                group.max_err = group.max_err.max(err);
+            } else {
+                group.max_err = f64::INFINITY;
+            }
             group.feet.push((x - along * group.step.0, y - along * group.step.1, j));
         }
         for g in &mut groups {
@@ -102,7 +110,9 @@ impl AxisLines {
 
     /// The fixed points (ascending) whose axes, parallel to the unit `axis`, a centre at `moved`
     /// (on screen at `screen`) may slide onto within `reach`: every one it can, with a few more.
-    fn near(&self, axis: [f64; 3], moved: Vec3, screen: (f32, f32), reach: f32, out: &mut Vec<usize>) {
+    /// Returns `false` if the pre-cancellation rounding bound is unsafe so the caller can fall back
+    /// to scanning all fixed axes.
+    fn near(&self, axis: [f64; 3], moved: Vec3, screen: (f32, f32), reach: f32, out: &mut Vec<usize>) -> bool {
         out.clear();
         for g in &self.groups {
             // The same test the measure makes: a group that fails it has no axis to take.
@@ -110,8 +120,16 @@ impl AxisLines {
                 continue;
             }
             let along = dot(moved.into(), g.axis);
-            let (qx, qy) = (f64::from(screen.0) - along * g.step.0, f64::from(screen.1) - along * g.step.1);
-            let r = f64::from(reach) + SKIP_MARGIN + (qx.abs() + qy.abs()) * 1e-6;
+            let (sx, sy) = (f64::from(screen.0), f64::from(screen.1));
+            let (ax, ay) = (along * g.step.0, along * g.step.1);
+            let (qx, qy) = (sx - ax, sy - ay);
+            // Bound `f32` `screen` rounding and cancellation error from the pre-subtraction terms,
+            // plus the group's stored foot error, rather than only the cancelled residual `qx`/`qy`.
+            let pre_err = (sx.abs() + sy.abs() + ax.abs() + ay.abs()) * 1e-6;
+            let r = f64::from(reach) + SKIP_MARGIN + pre_err + g.max_err;
+            if !qx.is_finite() || !qy.is_finite() || !r.is_finite() {
+                return false;
+            }
             let from = g.feet.partition_point(|p| p.0 < qx - r);
             for &(x, y, j) in g.feet.get(from..).unwrap_or_default().iter().take_while(|p| p.0 <= qx + r) {
                 let (dx, dy) = (x - qx, y - qy);
@@ -121,6 +139,7 @@ impl AxisLines {
             }
         }
         out.sort_unstable();
+        true
     }
 }
 
@@ -201,15 +220,14 @@ pub fn snap_points_in(
             keep(d + depth(on) + reach, SnapFound { delta: on - m.at, at: on, from: i, to: j, on_axis: true });
         };
         match &lines {
-            Some(lines) => {
-                lines.near(axis, moved, screen, reach, &mut near);
+            Some(lines) if lines.near(axis, moved, screen, reach, &mut near) => {
                 for &j in &near {
                     if let Some(f) = fixed.get(j) {
                         measure(j, f);
                     }
                 }
             }
-            None => {
+            _ => {
                 for (j, f) in fixed.iter().enumerate() {
                     measure(j, f);
                 }
@@ -406,5 +424,20 @@ mod tests {
             assert!(found > 0, "view {view:?}: some steps snap");
             assert!(few * 8 < all, "view {view:?}: {few} axes measured of {all}");
         }
+    }
+
+    #[test]
+    fn an_affine_view_keeps_a_large_coordinate_axis_cancelled_near_zero_on_screen() {
+        let screen = AffineScreen { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0] };
+        let moving = [SnapPoint { at: Vec3::new(1_000_000_032.0, 0.0, 0.0), point: false, axis: Some(Vec3::new(1.0, 0.0, 0.0)) }];
+        let fixed = [SnapPoint { at: Vec3::ZERO, point: false, axis: Some(Vec3::new(1.0, 0.0, 0.0)) }];
+        let to_screen = |p: Vec3| {
+            let (x, y) = screen.at(p.into());
+            Some((x as f32, y as f32))
+        };
+        let full = snap_points_in(&moving, &fixed, Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 10.0, to_screen, None);
+        let pruned = snap_points_in(&moving, &fixed, Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 10.0, to_screen, Some(&screen));
+        assert!(full.is_some(), "full scan finds the zero-distance axis");
+        assert_eq!(pruned, full, "affine pruning must retain the axis across f32 coordinate rounding");
     }
 }

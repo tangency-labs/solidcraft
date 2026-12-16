@@ -10096,7 +10096,14 @@ struct EdgeHighlights {
 impl EdgeHighlights {
     /// Add `b`'s edges in styles `a` and `b2` ([`crate::gpu::lit_line_style`]); `false` when the
     /// model does not draw its edges from shared edges (the caller copies them).
-    fn add(&mut self, app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, a: u32, b2: u32) -> bool {
+    fn add(
+        &mut self,
+        app: &SolveApp,
+        b: &solidcraft_engine::doc::ModelBody,
+        body_slots: &crate::scene_palette::PaletteArena,
+        a: u32,
+        b2: u32,
+    ) -> bool {
         if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
             return false;
         }
@@ -10118,9 +10125,10 @@ impl EdgeHighlights {
                 self.meshes.len() - 1
             }
         };
+        let slot = body_slots.slots(&b.name).map_or(crate::gpu::UNMOVED_SLOT, |s| s.motion);
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let Some(inst) = self.meshes.get_mut(at) else { return false };
-        inst.place_edged(rows, crate::gpu::PaletteIndex(0), crate::gpu::PaletteIndex(a), crate::gpu::PaletteIndex(b2));
+        inst.place_moved(rows, crate::gpu::PaletteIndex(0), crate::gpu::PaletteIndex(a), crate::gpu::PaletteIndex(b2), slot);
         true
     }
 }
@@ -10951,7 +10959,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                                 Some(hidden) if !m.display_only_edges => feedback.lit_edges.push(hidden),
                                 None if gpu_lit(b)
                                     && !m.display_only_edges
-                                    && shared_style.is_some_and(|style| lit_shared_hidden.add(app, gpu_body(b), style, 0)) => {}
+                                    && shared_style.is_some_and(|style| lit_shared_hidden.add(app, gpu_body(b), &body_slots, style, 0)) => {}
                                 _ => {
                                     for (_, e) in m.edges.iter().enumerate().filter(|(ei, _)| m.edge_pickable(*ei)) {
                                         hidden_edge_lines(&mut feedback, e, selected_edge, 2.0);
@@ -11240,7 +11248,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             && lit_here
             && crate::gpu::lit_line_style(hover_edge.halo, 1.5 + 3.0, true)
                 .zip(crate::gpu::lit_line_style(hover_edge.core, 1.5, true))
-                .is_some_and(|(halo, core)| lit_shared.add(app, gpu_body(b), halo, core));
+                .is_some_and(|(halo, core)| lit_shared.add(app, gpu_body(b), &body_slots, halo, core));
         if block_lit.is_some() || shared_lit {
             if let Some(lit) = block_lit {
                 feedback.lit_edges.push(lit);
@@ -11321,9 +11329,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && b.body.is_mesh()
                     && carry(b).is_none()
                     && gpu_lit(b)
-                    && own.is_some_and(|slots| hover_face_instances.add(app, b, slots.face(*index)));
+                    && own.is_some_and(|slots| hover_face_instances.add(app, gpu_body(b), slots.face(*index)));
                 if draw_fill && !reused {
-                    let lit = shown(b);
+                    // `own` hands `hover_face_tri` the body's palette slot, which already applies
+                    // its drag motion on the GPU: pair it with the source-placement mesh (`gpu_body`).
+                    let lit = if own.is_some() { shown(gpu_body(b)) } else { shown(b) };
                     // Otherwise it is lit in the colour the model draws it in: its own look, else the
                     // component's colour when colouring by component, else the body's.
                     let preview_doc = crate::dialogs_motion::preview_doc(app);

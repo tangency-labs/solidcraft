@@ -1308,7 +1308,7 @@ fn drag_case(jointed: &str, tess: bool, copy: bool, oit: bool) {
             let c = h.app.session.doc.occurrences.last().unwrap().id;
             h.app.run("occurrence.move", json!({"occurrence": c, "translate": [0, 120, 0]})).unwrap();
             if jointed == "third" {
-                h.app.run("joint.create", json!({"type": "revolute", "a": at(fixed, 0.0), "b": at(c, 0.0), "flip": true})).unwrap();
+                h.app.run("joint.create", json!({"type": "revolute", "a": at(free, 0.0), "b": at(c, 0.0), "flip": true})).unwrap();
             }
         }
         if jointed == "held" {

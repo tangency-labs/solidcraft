@@ -921,3 +921,114 @@ fn a_free_drag_moves_its_part_on_the_gpu_and_builds_no_scene() {
     assert_eq!(gpu.hovers, world.hovers, "the same picks");
     assert_eq!(gpu.design, world.design, "the same design once let go");
 }
+
+#[test]
+fn oit_free_drag_applies_motion_once_to_hovered_faces_and_shared_edge_highlights() {
+    // Part 1: hovering a face in Faces selection mode during an OIT free drag must not shift it twice.
+    {
+        let (mut h, _, _) = two_parts();
+        crate::selection_mode::set(&mut h.app, solidcraft_engine::PickMode::Faces);
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: true,
+            oit: true,
+            edges: true,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        for k in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        }
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert!(!motions.is_empty(), "free drag is moving the dragged part on the GPU");
+        let world = h.app.session.world_state().expect("world state");
+        let free_body = world.bodies.iter().find(|body| body.mesh_bounds().min.y > 10.0).expect("moved body");
+        let exact = free_body.mesh_bounds();
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: free_body.name.clone(), index: 0, point: Vec3::ZERO });
+        let hl = crate::viewport::build_highlight(&h.app);
+        assert!(!hl.hover_faces.is_empty(), "hovered face vertices are emitted");
+        let color_at = solidcraft_viewport_gpu::view::TRI_COLOR_AT;
+        for v in hl.hover_faces.chunks_exact(crate::gpu::TRI_SIZE) {
+            let p = [0, 4, 8].map(|o| f32::from_le_bytes(v[o..o + 4].try_into().unwrap()));
+            let idx = u32::from_le_bytes(v[color_at..color_at + 4].try_into().unwrap());
+            let slot = hl.palette.motion(crate::gpu::PaletteIndex(idx));
+            let row = motions.of(slot);
+            let wx = f64::from(p[0] + row[0][0] * p[0] + row[0][1] * p[1] + row[0][2] * p[2] + row[0][3]);
+            let wy = f64::from(p[1] + row[1][0] * p[0] + row[1][1] * p[1] + row[1][2] * p[2] + row[1][3]);
+            let wz = f64::from(p[2] + row[2][0] * p[0] + row[2][1] * p[1] + row[2][2] * p[2] + row[2][3]);
+            assert!(
+                wx >= exact.min.x - 0.1
+                    && wx <= exact.max.x + 0.1
+                    && wy >= exact.min.y - 0.1
+                    && wy <= exact.max.y + 0.1
+                    && wz >= exact.min.z - 0.1
+                    && wz <= exact.max.z + 0.1,
+                "hovered face landed at ({wx:.2}, {wy:.2}, {wz:.2}) outside moved body bounds {exact:?} (slot={slot})"
+            );
+        }
+        release(&mut h, b);
+    }
+
+    // Part 2: shared-edge highlights (selected hidden edges and hovered whole-body edges) carry the body's motion slot.
+    {
+        let (mut h, _, free) = two_parts();
+        h.app.run("occurrence.copy", json!({"occurrence": free, "in_place": true})).unwrap();
+        let copy = h.app.session.doc.occurrences.last().unwrap().id;
+        h.app.run("occurrence.move", json!({"occurrence": copy, "translate": [0, 120, 0]})).unwrap();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: true,
+            edges: true,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        for k in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        }
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert!(!motions.is_empty(), "copied free drag is moving on the GPU");
+        let world = h.app.session.world_state().expect("world state");
+        let free_body = world.bodies.iter().find(|body| body.mesh_bounds().min.y > 10.0 && body.mesh_bounds().min.y < 100.0).expect("moved body");
+        let slot_at = solidcraft_viewport_gpu::view::INSTANCE_SIZE - 4;
+        h.app.preferences.show_selected_hidden_edges = true;
+        h.app.session.selection = vec![Sel::Body { name: free_body.name.clone() }];
+        let sel_hl = crate::viewport::build_highlight(&h.app);
+        let hidden_slots: Vec<u32> = sel_hl
+            .lit_instanced_hidden
+            .iter()
+            .flat_map(|m| m.instances.chunks_exact(crate::gpu::INSTANCE_SIZE))
+            .map(|inst| u32::from_le_bytes(inst[slot_at..slot_at + 4].try_into().unwrap()))
+            .collect();
+        assert!(
+            !hidden_slots.is_empty() && hidden_slots.iter().all(|&s| s != crate::gpu::UNMOVED_SLOT && motions.of(s) != [[0.0; 4]; 3]),
+            "selected shared hidden edges must carry motion slot: {hidden_slots:?}"
+        );
+
+        h.app.session.selection.clear();
+        crate::selection_mode::set(&mut h.app, solidcraft_engine::PickMode::Bodies);
+        h.app.viewport.hover = Some(crate::viewport::Hit::Body { name: free_body.name.clone(), face: 0, point: Vec3::ZERO });
+        let hover_hl = crate::viewport::build_highlight(&h.app);
+        let hover_slots: Vec<u32> = hover_hl
+            .lit_instanced_edges
+            .iter()
+            .flat_map(|m| m.instances.chunks_exact(crate::gpu::INSTANCE_SIZE))
+            .map(|inst| u32::from_le_bytes(inst[slot_at..slot_at + 4].try_into().unwrap()))
+            .collect();
+        assert!(
+            !hover_slots.is_empty() && hover_slots.iter().all(|&s| s != crate::gpu::UNMOVED_SLOT && motions.of(s) != [[0.0; 4]; 3]),
+            "hovered shared edges must carry motion slot: {hover_slots:?}"
+        );
+        release(&mut h, b);
+    }
+}
