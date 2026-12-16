@@ -491,7 +491,7 @@ Add required capability `tools@0.1` and one optional `runtime.ribbon_tab`:
     "module": "plugin.wasm",
     "commands": [],
     "ribbon_tab": {"name": "Joinery", "after": "Weldments"},
-    "entries": [{"name": "mortise", "label": "Mortise", "slots": [{"kind": "ribbon", "name": "Joinery"}]}]
+    "entries": [{"name": "mortise", "slots": [{"kind": "ribbon", "name": "Joinery", "label": "Mortise"}]}]
   }
 }
 ```

@@ -28,7 +28,6 @@
     "entries": [
       {
         "name": "mortise",
-        "label": "Mortise",
         "effect": "edit",
         "input_schema": {
           "type": "object",
@@ -53,13 +52,13 @@
         "slots": [
           {
             "kind": "ribbon",
-            "name": "Joinery"
+            "name": "Joinery",
+            "label": "Mortise"
           }
         ]
       },
       {
         "name": "tenon",
-        "label": "Tenon",
         "effect": "edit",
         "input_schema": {
           "type": "object",
@@ -84,13 +83,13 @@
         "slots": [
           {
             "kind": "ribbon",
-            "name": "Joinery"
+            "name": "Joinery",
+            "label": "Tenon"
           }
         ]
       },
       {
         "name": "dovetail",
-        "label": "Dovetail",
         "effect": "edit",
         "input_schema": {
           "type": "object",
@@ -115,7 +114,8 @@
         "slots": [
           {
             "kind": "ribbon",
-            "name": "Joinery"
+            "name": "Joinery",
+            "label": "Dovetail"
           }
         ]
       }
