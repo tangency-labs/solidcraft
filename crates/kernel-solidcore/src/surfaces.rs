@@ -3550,6 +3550,27 @@ mod tests {
         (a - b).abs() / b.abs().max(1e-9)
     }
 
+    /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
+    /// field, a 1e-2 mm tolerance, scale 1, no flips, normal projection, normal-to-normal map, the
+    /// whole body) is the one solidcore-ops defaults to, so a Morph saved without options runs the
+    /// same call it did when the app named solidcore's type.
+    #[test]
+    fn morph_options_default_is_solidcores() {
+        let api = MorphOptions::default();
+        assert_eq!(ops_morph(&api), solidcore_ops::morph::MorphOptions::default());
+        let pinned = MorphOptions {
+            projection: MorphProjection::Normal,
+            map_mode: MorphMapMode::NormalToNormal,
+            scale: 1.0,
+            flip_u: false,
+            flip_v: false,
+            swap_uv: false,
+            tolerance: 1e-2,
+            faces: None,
+        };
+        assert_eq!(api, pinned);
+    }
+
     /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
     /// and no proof is made. A block morphed from a square sheet on z = 0 onto the same square at
     /// z = 5 is the body the proved contract gives, record for record.
