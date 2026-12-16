@@ -1098,52 +1098,63 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
     };
     for face in 0..b.face_count() {
         // cheap first: only a cone about this axis is read further
-        let Some(crate::FaceSurface::Cone { apex, axis: cone_axis, .. }) = crate::face_surface(b, face) else { continue };
+        let Some(crate::FaceSurface::Cone { apex, axis: cone_axis, half_angle }) = crate::face_surface(b, face) else { continue };
         if !parallel(*cone_axis) || !on_axis(apex) {
             continue;
         }
         let Some((cone, half)) = crate::cone_face(b, face) else { continue };
         let rim = |s: f64| (along(cone.axis_point + *cone.axis * s), s * half.det_tan());
         let rims = [rim(cone.start), rim(cone.end)];
-        let edges = crate::face_edge_indices(b, face);
         for (here, far) in [(rims[0], rims[1]), (rims[1], rims[0])] {
             let opens = if bore { far.1 > here.1 + tol } else { far.1 < here.1 - tol };
             if here.0.abs() > tol || (here.1 - radius).abs() > tol || far.0 <= tol || !opens {
                 continue;
             }
+            // the faces of this one cone (a cone may be held as several faces, split along its
+            // seam), and their edges
+            let same: Vec<usize> = (0..b.face_count())
+                .filter(|&g| {
+                    matches!(crate::face_surface(b, g), Some(crate::FaceSurface::Cone { apex: a, axis: x, half_angle: h })
+                        if parallel(*x) && on_axis(a) && (h - half_angle).abs() < 1e-9 && (along(a) - along(apex)).abs() <= tol)
+                })
+                .collect();
+            let mut edges: Vec<usize> = same.iter().flat_map(|&g| crate::face_edge_indices(b, g)).collect();
+            edges.sort_unstable();
+            edges.dedup();
             // the whole way round the crest's circle
             if circle_at(&edges, here.0, here.1).0 < TAU - 1e-6 {
                 continue;
             }
             let (rise, rim_radius) = far;
             let slope = (far.1 - here.1).abs() / rise;
-            // the outer rim's edges, and the one face other than the cone along them
+            // the outer rim's edges, and the faces other than the cone's along them
             let flat_to = (|| {
                 let (spans, outer) = circle_at(&edges, rise, rim_radius);
                 if spans < TAU - 1e-6 {
                     return None;
                 }
-                let mut flat: Option<usize> = None;
+                let mut flats: Vec<usize> = Vec::new();
                 for &edge in &outer {
-                    let mut beside = (0..b.face_count()).filter(|&g| g != face && crate::face_edge_indices(b, g).contains(&edge));
+                    let mut beside = (0..b.face_count()).filter(|&g| !same.contains(&g) && crate::face_edge_indices(b, g).contains(&edge));
                     let g = beside.next().filter(|_| beside.next().is_none())?;
-                    if *flat.get_or_insert(g) != g {
+                    if !flats.contains(&g) {
+                        flats.push(g);
+                    }
+                }
+                // out to the coaxial circle bounding them further out, if any
+                let mut reach = f64::INFINITY;
+                for &flat in &flats {
+                    let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
+                    if !(parallel(*normal) && (*normal).dot(*k) > 0.0 && (along(point) - rise).abs() <= tol) {
                         return None;
                     }
-                }
-                let flat = flat?;
-                let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
-                if !(parallel(*normal) && (*normal).dot(*k) > 0.0 && (along(point) - rise).abs() <= tol) {
-                    return None;
-                }
-                // out to the coaxial circle bounding it further out, if any
-                let mut reach = f64::INFINITY;
-                for other in crate::face_edge_indices(b, flat) {
-                    if let Some((_, r, _)) = ring(other).filter(|&(u, r, _)| (u - rise).abs() <= tol && r > rim_radius + tol) {
-                        reach = reach.min(r);
+                    for other in crate::face_edge_indices(b, flat) {
+                        if let Some((_, r, _)) = ring(other).filter(|&(u, r, _)| (u - rise).abs() <= tol && r > rim_radius + tol) {
+                            reach = reach.min(r);
+                        }
                     }
                 }
-                Some(reach)
+                (!flats.is_empty()).then_some(reach)
             })();
             return Some(solidcraft_kernel_api::EndOpening { rise, rim_radius, slope, flat_to });
         }
