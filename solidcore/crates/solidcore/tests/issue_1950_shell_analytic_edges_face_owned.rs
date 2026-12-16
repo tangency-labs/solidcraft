@@ -136,10 +136,7 @@ fn shelled_plate_with_solidcraft_fixes() {
     // (its shell measures 10400.213233570486, +8.6e-4 against the closed form, 8.3e-8
     // relative, within the volume's 1e-6).
     fixes.linear_sweep_arc_is_cylinder = false;
-    check(
-        shelled_volume(fixes, 10400.212799756418),
-        10400.21237384647,
-    );
+    check(shelled_volume(fixes, 10400.212799756418), 10400.21237384647);
 }
 
 /// With the kernel's defaults ("with the flag" is the only path now, as above). Pinned

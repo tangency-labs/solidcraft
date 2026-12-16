@@ -350,15 +350,8 @@ fn trim_or_extend_step_rail(
     sheet: Option<&PreparedSheet>,
     rail_tol: f64,
 ) -> Result<(Curve, Extent1d, f64)> {
-    let (trimmed, trimmed_ivl) = trim_curve_between_points(
-        k,
-        curve,
-        ivl,
-        p_start,
-        p_end,
-        Some(expected_mid),
-        rail_tol,
-    )?;
+    let (trimmed, trimmed_ivl) =
+        trim_curve_between_points(k, curve, ivl, p_start, p_end, Some(expected_mid), rail_tol)?;
     let c0 = trimmed.evaluate_point(k, trimmed_ivl.min())?;
     let c1 = trimmed.evaluate_point(k, trimmed_ivl.max())?;
     let need_start = c0.distance(p_start) > rail_tol;
@@ -823,12 +816,13 @@ fn contract_spine_faces(
                     .get(&(face_b, side))
                     .and_then(|sid| plan.sheets.get(sid.0));
                 match (sh_a, sh_b) {
-                    (Some(sa), Some(sb)) => match (sheets::sheet_plane(sa), sheets::sheet_plane(sb))
-                    {
-                        // `sheet_plane` already returns the outward-oriented normal (`source_fu_opposite` applied).
-                        (Some((_, na)), Some((_, nb))) => na.dot(nb) < -0.999,
-                        _ => false,
-                    },
+                    (Some(sa), Some(sb)) => {
+                        match (sheets::sheet_plane(sa), sheets::sheet_plane(sb)) {
+                            // `sheet_plane` already returns the outward-oriented normal (`source_fu_opposite` applied).
+                            (Some((_, na)), Some((_, nb))) => na.dot(nb) < -0.999,
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 }
             } else {
@@ -1076,8 +1070,7 @@ pub fn build_raw_offset_surface(
 
     if let OffsetSpec::Thicken { d1, d2 } = *spec {
         for &(spine_face, side) in &plan.spine_faces {
-            if plan.sheets.iter().all(|s| s.side != side)
-                || face_has_lamina_edge(brep, spine_face)?
+            if plan.sheets.iter().all(|s| s.side != side) || face_has_lamina_edge(brep, spine_face)?
             {
                 let side_d = match side {
                     SheetSide::Forward => d1.max(d2),
@@ -1097,8 +1090,7 @@ pub fn build_raw_offset_surface(
             }
         }
         for sheet in &plan.sheets {
-            if sheet.class == SheetClass::Inverted
-                && face_has_lamina_edge(brep, sheet.source_face)?
+            if sheet.class == SheetClass::Inverted && face_has_lamina_edge(brep, sheet.source_face)?
             {
                 if let Some(radius) = analytic_collapse_radius(brep, sheet.source_face) {
                     return Err(Failure::new(
@@ -1493,8 +1485,7 @@ pub fn build_raw_offset_surface(
                     let pa1 = brep.vertex(ve)?.point;
                     let pb0 = brep.vertex(vs_b)?.point;
                     let pb1 = brep.vertex(ve_b)?.point;
-                    pa0.distance(pb1) + pa1.distance(pb0)
-                        <= pa0.distance(pb0) + pa1.distance(pb1)
+                    pa0.distance(pb1) + pa1.distance(pb0) <= pa0.distance(pb0) + pa1.distance(pb1)
                 } else {
                     true
                 };
@@ -1820,11 +1811,7 @@ pub fn build_raw_offset_surface(
                         && matches!(off.curve.kind(), CurveKind::Line(_))
                     {
                         sheet_a.extension_margin.max(sheet_b.extension_margin)
-                            + sheet_a
-                                .displacement
-                                .abs()
-                                .max(sheet_b.displacement.abs())
-                                * 2.0
+                            + sheet_a.displacement.abs().max(sheet_b.displacement.abs()) * 2.0
                             + 1.0
                     } else {
                         sheet_a
@@ -2073,9 +2060,7 @@ pub fn build_raw_offset_surface(
         }
 
         let empty_pair_conv = BTreeMap::new();
-        let pair_conv = vertex_pair_convexity
-            .get(ckey)
-            .unwrap_or(&empty_pair_conv);
+        let pair_conv = vertex_pair_convexity.get(ckey).unwrap_or(&empty_pair_conv);
         let sol = solve_vertex_mitre_with_convexity(
             k,
             orig_pt,
@@ -2375,10 +2360,7 @@ pub fn build_raw_offset_surface(
                         *slot = (*slot).max(move_dist);
                     }
                     if let Some(rep) = new_vertices.get_mut(nid.0) {
-                        rep.tolerance = rep
-                            .tolerance
-                            .max(member.tolerance)
-                            .max(move_dist);
+                        rep.tolerance = rep.tolerance.max(member.tolerance).max(move_dist);
                     }
                 }
             }
@@ -2467,7 +2449,8 @@ pub fn build_raw_offset_surface(
         };
         let mut edge_tol = se.edge_tol.max(shift_s).max(shift_e).max(v_excess);
         let sel_tol = tol.max(edge_tol);
-        if se.v_start_key != se.v_end_key && (v_start == v_end || p_start.distance(p_end) <= sel_tol)
+        if se.v_start_key != se.v_end_key
+            && (v_start == v_end || p_start.distance(p_end) <= sel_tol)
         {
             collapsed_edges.insert(se.mitre_id);
             continue;
@@ -2496,20 +2479,14 @@ pub fn build_raw_offset_surface(
         )? {
             Some(c) => Some((c.0.clone(), c.1)),
             None if se.kind == MitreKind::Sharp => {
-                if let (Some(sa), Some(sb)) = (
-                    plan.sheets.get(se.sheet_a.0),
-                    plan.sheets.get(se.sheet_b.0),
-                ) {
+                if let (Some(sa), Some(sb)) =
+                    (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
+                {
                     if let Some(circle) = edges::cone_plane_perpendicular_circle(k, sa, sb, tol)? {
                         let ivl = circle.natural_interval();
                         let fallback = vec![(circle, ivl)];
                         select_curve_for_endpoints(
-                            k,
-                            &fallback,
-                            p_start,
-                            p_end,
-                            anchor_mid,
-                            sel_tol,
+                            k, &fallback, p_start, p_end, anchor_mid, sel_tol,
                         )?
                         .map(|c| (c.0.clone(), c.1))
                     } else {
@@ -3108,9 +3085,7 @@ pub fn build_raw_offset_surface(
                 };
                 if curr_end == next_start {
                     for (cap_idx, &(v_tan, cap_oe)) in sheet_caps.iter().enumerate() {
-                        if curr_end == v_tan
-                            && inserted_caps.get(cap_idx).copied() == Some(false)
-                        {
+                        if curr_end == v_tan && inserted_caps.get(cap_idx).copied() == Some(false) {
                             if let Some(slot) = inserted_caps.get_mut(cap_idx) {
                                 *slot = true;
                             }
@@ -3181,10 +3156,9 @@ pub fn build_raw_offset_surface(
             }
         }
     }
-    let has_unused_vg = out_edges
-        .iter()
-        .enumerate()
-        .any(|(i, e)| e.kind == MitreKind::VertexGraph && edge_use_counts.get(i).copied() == Some(0));
+    let has_unused_vg = out_edges.iter().enumerate().any(|(i, e)| {
+        e.kind == MitreKind::VertexGraph && edge_use_counts.get(i).copied() == Some(0)
+    });
     if has_unused_vg {
         let mut compacted_edges: Vec<MitreEdge> = Vec::new();
         let mut remap: Vec<Option<MitreEdgeId>> = vec![None; out_edges.len()];

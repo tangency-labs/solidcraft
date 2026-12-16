@@ -537,8 +537,7 @@ fn solve_rank2_vertex(
                 continue;
             }
             k.check_cancelled(OP)?;
-            let (_, pt, d) =
-                super::edges::closest_param_on_curve(k, curve, ivl, orig_point, tol)?;
+            let (_, pt, d) = super::edges::closest_param_on_curve(k, curve, ivl, orig_point, tol)?;
             if best_guess.is_none_or(|(bd, _)| d < bd) {
                 best_guess = Some((d, pt));
             }
@@ -766,8 +765,7 @@ fn solve_rank2_vertex(
                 }
                 let mut off_seam = false;
                 for &(_, seam_curve, seam_ivl) in &seam_curves {
-                    if super::edges::closest_param_on_curve(k, seam_curve, seam_ivl, cand, tol)?
-                        .2
+                    if super::edges::closest_param_on_curve(k, seam_curve, seam_ivl, cand, tol)?.2
                         > seam_tol
                     {
                         off_seam = true;
@@ -1064,8 +1062,16 @@ fn try_solve_paw_graph(
         let ivl = line.natural_interval();
         let bridge_tol = sh
             .tolerance
-            .max(if v0.tolerance > tol { v0.tolerance } else { 0.0 })
-            .max(if v1.tolerance > tol { v1.tolerance } else { 0.0 });
+            .max(if v0.tolerance > tol {
+                v0.tolerance
+            } else {
+                0.0
+            })
+            .max(if v1.tolerance > tol {
+                v1.tolerance
+            } else {
+                0.0
+            });
         if !curve_on_surfaces(k, &line, ivl, [&proof_h, &proof_h], bridge_tol.max(tol))? {
             return Err(failed(OffsetFailure::NotCertified {
                 face: sh.source_face,
@@ -1349,13 +1355,8 @@ pub(super) fn solve_vertex_mitre_with_convexity(
     let (first_x, seeded_from_curves) = if let Some(pt) = plane_triple_pt {
         (pt, false)
     } else {
-        let Some(seeded) = seed_corner_from_incident_curves(
-            k,
-            orig_point,
-            incident_sheets,
-            incident_curves,
-            tol,
-        )?
+        let Some(seeded) =
+            seed_corner_from_incident_curves(k, orig_point, incident_sheets, incident_curves, tol)?
         else {
             return Err(failed(OffsetFailure::FacesApart {
                 face: first_sheet.source_face,
@@ -1674,14 +1675,7 @@ pub(super) fn solve_vertex_mitre_with_convexity(
     // Refine any split vertex touching curved sheets onto those sheets.
     for v in &mut kept_vertices {
         k.check_cancelled(OP)?;
-        refine_corner_vertex(
-            k,
-            v,
-            incident_sheets,
-            incident_curves,
-            first_sheet,
-            tol,
-        )?;
+        refine_corner_vertex(k, v, incident_sheets, incident_curves, first_sheet, tol)?;
     }
 
     // Mint certified connecting edges for every non-adjacent pair of sheets sharing two distinct

@@ -653,11 +653,7 @@ fn offset_ball_patch(
         }
         SheetClass::Inverted => {
             let pos = Axis2Placement::new(ball.centre(), Vec3::X, Vec3::Y);
-            let sph = Surface::from(Sphere::create_canonical(
-                k,
-                &pos,
-                side * r_after.abs(),
-            )?);
+            let sph = Surface::from(Sphere::create_canonical(k, &pos, side * r_after.abs())?);
             Ok(Some((sph.clone(), sph, SheetClass::Inverted)))
         }
     }
@@ -800,7 +796,11 @@ fn certify_general_offset(
 /// Promotes a `SurfOfExtrusion` or bare `BSpline` carrying no kept definition onto its exact
 /// analytic carrier (`Plane`, `Cone`, `Sphere`, `Torus`) when `lies_on` proves exact Bézier
 /// membership across all patches. Returns `Some((analytic, normal_flipped))`.
-fn try_promote_analytic(k: &Kernel, surface: &Surface, tol: f64) -> Result<Option<(Surface, bool)>> {
+fn try_promote_analytic(
+    k: &Kernel,
+    surface: &Surface,
+    tol: f64,
+) -> Result<Option<(Surface, bool)>> {
     if !matches!(
         surface.kind(),
         SurfaceKind::SurfOfExtrusion(_)
@@ -1049,7 +1049,12 @@ fn extend_cone_full_turn(
 /// Partial cones/cylinders (`turn < 360°`) are promoted to full-360° canonical surfaces with
 /// axial slack (`reach_dist + 1.0`) because `Surface::continued` caps each angular side at a
 /// quarter of the remaining turn, which would chop closed curve-surface intersections open.
-fn extend_analytic_surface(k: &Kernel, base: &Surface, reach_dist: f64, tol: f64) -> Result<Surface> {
+fn extend_analytic_surface(
+    k: &Kernel,
+    base: &Surface,
+    reach_dist: f64,
+    tol: f64,
+) -> Result<Surface> {
     if let SurfaceKind::Cone(cone) = base.kind() {
         if cone.rev().anal_uv_domain.u_interval().length() < 360.0 - 1e-6 {
             return extend_cone_full_turn(k, base, cone, reach_dist.max(0.0), tol);
@@ -1181,122 +1186,110 @@ pub fn build_offset_sheets(
             )?;
             (r, r)
         } else {
-            let r = reach::extension_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?
-                .unwrap_or(0.0);
+            let r =
+                reach::extension_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?
+                    .unwrap_or(0.0);
             let open_curve_r =
                 tangent_open_curved_reach(k, brep, fu, side, d, &plan.displacements)?;
             (r, (r + d.abs()).max(open_curve_r + d.abs()))
         };
 
         let mut promoted_normal_flipped = false;
-        let (base_surface, extended_surface, class, sheet_tol) =
-            if let SurfaceKind::BallPatch(ball) = surface.kind() {
-                let Some((base, mut extended, class)) =
-                    offset_ball_patch(k, ball, signed_surf_d, tol)?
-                else {
-                    plan.spine_faces.insert((face, side));
-                    continue;
-                };
-                if class == SheetClass::Regular && reach_dist > 0.0 {
-                    match extend_analytic_surface(k, &base, reach_dist, tol) {
-                        Ok(ext) if matches!(ext.kind(), SurfaceKind::BallPatch(_)) => {
-                            extended = ext;
-                        }
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        Ok(_) | Err(_) => {}
+        let (base_surface, extended_surface, class, sheet_tol) = if let SurfaceKind::BallPatch(
+            ball,
+        ) = surface.kind()
+        {
+            let Some((base, mut extended, class)) = offset_ball_patch(k, ball, signed_surf_d, tol)?
+            else {
+                plan.spine_faces.insert((face, side));
+                continue;
+            };
+            if class == SheetClass::Regular && reach_dist > 0.0 {
+                match extend_analytic_surface(k, &base, reach_dist, tol) {
+                    Ok(ext) if matches!(ext.kind(), SurfaceKind::BallPatch(_)) => {
+                        extended = ext;
                     }
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(_) | Err(_) => {}
                 }
-                (base, extended, class, 0.0)
-            } else {
-                enum BlendSheetResult {
-                    Spine,
-                    Ready(Box<Surface>, Box<Surface>, SheetClass, f64),
-                    FallThrough,
-                }
-                let blend_result = match surface.procedural_blend() {
-                    Some(BlendRef::Procedural(p)) => {
-                        if signed_surf_d == 0.0 {
-                            BlendSheetResult::Ready(
-                                Box::new(surface.clone()),
-                                Box::new(surface.clone()),
-                                SheetClass::Regular,
-                                0.0,
-                            )
-                        } else {
-                            match procedural_offset(k, &surface, p, signed_surf_d, tol)? {
-                                Some(BlendOffset::Collapsed) => BlendSheetResult::Spine,
-                                Some(BlendOffset::Round(s)) => {
-                                    let base = *s;
-                                    let extended = if reach_dist > 0.0 {
-                                        match reach::extended_by_margin(k, &base, reach_dist) {
-                                            Ok(ext) => ext,
-                                            Err(SolidError::ExtendRefused { .. }) => base.clone(),
-                                            Err(e) => return Err(e),
-                                        }
-                                    } else {
-                                        base.clone()
-                                    };
-                                    BlendSheetResult::Ready(
-                                        Box::new(base),
-                                        Box::new(extended),
-                                        SheetClass::Regular,
-                                        tol,
-                                    )
-                                }
-                                None => BlendSheetResult::FallThrough,
+            }
+            (base, extended, class, 0.0)
+        } else {
+            enum BlendSheetResult {
+                Spine,
+                Ready(Box<Surface>, Box<Surface>, SheetClass, f64),
+                FallThrough,
+            }
+            let blend_result = match surface.procedural_blend() {
+                Some(BlendRef::Procedural(p)) => {
+                    if signed_surf_d == 0.0 {
+                        BlendSheetResult::Ready(
+                            Box::new(surface.clone()),
+                            Box::new(surface.clone()),
+                            SheetClass::Regular,
+                            0.0,
+                        )
+                    } else {
+                        match procedural_offset(k, &surface, p, signed_surf_d, tol)? {
+                            Some(BlendOffset::Collapsed) => BlendSheetResult::Spine,
+                            Some(BlendOffset::Round(s)) => {
+                                let base = *s;
+                                let extended = if reach_dist > 0.0 {
+                                    match reach::extended_by_margin(k, &base, reach_dist) {
+                                        Ok(ext) => ext,
+                                        Err(SolidError::ExtendRefused { .. }) => base.clone(),
+                                        Err(e) => return Err(e),
+                                    }
+                                } else {
+                                    base.clone()
+                                };
+                                BlendSheetResult::Ready(
+                                    Box::new(base),
+                                    Box::new(extended),
+                                    SheetClass::Regular,
+                                    tol,
+                                )
                             }
+                            None => BlendSheetResult::FallThrough,
                         }
                     }
-                    Some(BlendRef::Exact { round, .. }) if round.class() != ExactClass::Chord => {
-                        if signed_surf_d == 0.0 {
-                            BlendSheetResult::Ready(
-                                Box::new(surface.clone()),
-                                Box::new(surface.clone()),
-                                SheetClass::Regular,
-                                0.0,
-                            )
-                        } else {
-                            let mut kind_only = surface.clone();
-                            kind_only.set_exact_round(None);
-                            let kind_analytic = matches!(
-                                kind_only.kind(),
-                                SurfaceKind::Plane(_)
-                                    | SurfaceKind::Cone(_)
-                                    | SurfaceKind::Sphere(_)
-                                    | SurfaceKind::Torus(_)
-                            );
-                            let kind_res = if kind_analytic {
-                                offset_analytic_surface(k, &kind_only, signed_surf_d, tol)?
-                            } else if let SurfaceKind::SurfOfRevolution(rev) = kind_only.kind() {
-                                match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
-                                    RevolvedOffset::Spine => None,
-                                    RevolvedOffset::Exact {
-                                        class: SheetClass::Regular,
-                                        ..
-                                    } => {
-                                        let rev_off = Surface::from(rev.create_offset_surface(
-                                            k,
-                                            signed_surf_d,
-                                            tol,
-                                        )?);
-                                        Some((rev_off, SheetClass::Regular))
-                                    }
-                                    RevolvedOffset::Exact { surface, class } => {
-                                        Some((*surface, class))
-                                    }
-                                    RevolvedOffset::NonCircular => Some((
-                                        Surface::from(OffsetSurface::new(
-                                            k,
-                                            signed_surf_d,
-                                            kind_only.clone(),
-                                            true,
-                                            SS_UNKNOWN,
-                                        )?),
-                                        SheetClass::Regular,
-                                    )),
+                }
+                Some(BlendRef::Exact { round, .. }) if round.class() != ExactClass::Chord => {
+                    if signed_surf_d == 0.0 {
+                        BlendSheetResult::Ready(
+                            Box::new(surface.clone()),
+                            Box::new(surface.clone()),
+                            SheetClass::Regular,
+                            0.0,
+                        )
+                    } else {
+                        let mut kind_only = surface.clone();
+                        kind_only.set_exact_round(None);
+                        let kind_analytic = matches!(
+                            kind_only.kind(),
+                            SurfaceKind::Plane(_)
+                                | SurfaceKind::Cone(_)
+                                | SurfaceKind::Sphere(_)
+                                | SurfaceKind::Torus(_)
+                        );
+                        let kind_res = if kind_analytic {
+                            offset_analytic_surface(k, &kind_only, signed_surf_d, tol)?
+                        } else if let SurfaceKind::SurfOfRevolution(rev) = kind_only.kind() {
+                            match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
+                                RevolvedOffset::Spine => None,
+                                RevolvedOffset::Exact {
+                                    class: SheetClass::Regular,
+                                    ..
+                                } => {
+                                    let rev_off = Surface::from(rev.create_offset_surface(
+                                        k,
+                                        signed_surf_d,
+                                        tol,
+                                    )?);
+                                    Some((rev_off, SheetClass::Regular))
                                 }
-                            } else {
-                                Some((
+                                RevolvedOffset::Exact { surface, class } => Some((*surface, class)),
+                                RevolvedOffset::NonCircular => Some((
                                     Surface::from(OffsetSurface::new(
                                         k,
                                         signed_surf_d,
@@ -1305,73 +1298,131 @@ pub fn build_offset_sheets(
                                         SS_UNKNOWN,
                                     )?),
                                     SheetClass::Regular,
-                                ))
-                            };
-                            match kind_res {
-                                None | Some((_, SheetClass::Spine)) => BlendSheetResult::Spine,
-                                Some((base, SheetClass::Inverted)) => {
-                                    let extended = extend_analytic_surface(k, &base, reach_dist, tol)?;
-                                    BlendSheetResult::Ready(
-                                        Box::new(base),
-                                        Box::new(extended),
-                                        SheetClass::Inverted,
-                                        0.0,
-                                    )
-                                }
-                                Some((base, SheetClass::Regular)) => {
-                                    match exact_offset(
-                                        k,
-                                        &surface,
-                                        round,
-                                        Some(base),
-                                        signed_surf_d,
-                                        tol,
-                                    )? {
-                                        BlendOffset::Collapsed => BlendSheetResult::Spine,
-                                        BlendOffset::Round(s) => {
-                                            let base = *s;
-                                            let st = base.offset_definition().map_or(
+                                )),
+                            }
+                        } else {
+                            Some((
+                                Surface::from(OffsetSurface::new(
+                                    k,
+                                    signed_surf_d,
+                                    kind_only.clone(),
+                                    true,
+                                    SS_UNKNOWN,
+                                )?),
+                                SheetClass::Regular,
+                            ))
+                        };
+                        match kind_res {
+                            None | Some((_, SheetClass::Spine)) => BlendSheetResult::Spine,
+                            Some((base, SheetClass::Inverted)) => {
+                                let extended = extend_analytic_surface(k, &base, reach_dist, tol)?;
+                                BlendSheetResult::Ready(
+                                    Box::new(base),
+                                    Box::new(extended),
+                                    SheetClass::Inverted,
+                                    0.0,
+                                )
+                            }
+                            Some((base, SheetClass::Regular)) => {
+                                match exact_offset(
+                                    k,
+                                    &surface,
+                                    round,
+                                    Some(base),
+                                    signed_surf_d,
+                                    tol,
+                                )? {
+                                    BlendOffset::Collapsed => BlendSheetResult::Spine,
+                                    BlendOffset::Round(s) => {
+                                        let base = *s;
+                                        let st = base.offset_definition().map_or(
                                                 0.0,
                                                 solidcore_kernel::surface::offset_definition::OffsetDefinition::bound,
                                             );
-                                            let extended =
-                                                extend_analytic_surface(k, &base, reach_dist, tol)
-                                                    .unwrap_or_else(|_| base.clone());
-                                            BlendSheetResult::Ready(
-                                                Box::new(base),
-                                                Box::new(extended),
-                                                SheetClass::Regular,
-                                                st,
-                                            )
-                                        }
+                                        let extended =
+                                            extend_analytic_surface(k, &base, reach_dist, tol)
+                                                .unwrap_or_else(|_| base.clone());
+                                        BlendSheetResult::Ready(
+                                            Box::new(base),
+                                            Box::new(extended),
+                                            SheetClass::Regular,
+                                            st,
+                                        )
                                     }
                                 }
                             }
                         }
                     }
-                    _ => BlendSheetResult::FallThrough,
-                };
+                }
+                _ => BlendSheetResult::FallThrough,
+            };
 
-                match blend_result {
-                    BlendSheetResult::Spine => {
-                        plan.spine_faces.insert((face, side));
-                        continue;
-                    }
-                    BlendSheetResult::Ready(base, extended, class, st) => {
-                        (*base, *extended, class, st)
-                    }
-                    BlendSheetResult::FallThrough => {
-                        let is_pure_analytic = matches!(
-                            surface.kind(),
-                            SurfaceKind::Plane(_)
-                                | SurfaceKind::Cone(_)
-                                | SurfaceKind::Sphere(_)
-                                | SurfaceKind::Torus(_)
-                        );
+            match blend_result {
+                BlendSheetResult::Spine => {
+                    plan.spine_faces.insert((face, side));
+                    continue;
+                }
+                BlendSheetResult::Ready(base, extended, class, st) => (*base, *extended, class, st),
+                BlendSheetResult::FallThrough => {
+                    let is_pure_analytic = matches!(
+                        surface.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                    );
 
-                        if is_pure_analytic {
+                    if is_pure_analytic {
+                        let Some((base, class)) =
+                            offset_analytic_surface(k, &surface, signed_surf_d, tol)?
+                        else {
+                            plan.spine_faces.insert((face, side));
+                            continue;
+                        };
+                        let ext_reach = if matches!(base.kind(), SurfaceKind::Cone(_)) {
+                            reach_dist.max(tol.max(1e-3) * 10.0)
+                        } else {
+                            reach_dist
+                        };
+                        let extended = extend_analytic_surface(k, &base, ext_reach, tol)?;
+                        (base, extended, class, 0.0)
+                    } else {
+                        let revolved_exact = match surface.kind() {
+                            SurfaceKind::SurfOfRevolution(rev) => {
+                                match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
+                                    RevolvedOffset::Spine => {
+                                        plan.spine_faces.insert((face, side));
+                                        continue;
+                                    }
+                                    RevolvedOffset::Exact { surface, class } => {
+                                        let base = *surface;
+                                        let ext_reach =
+                                            if matches!(base.kind(), SurfaceKind::Cone(_)) {
+                                                reach_dist.max(tol.max(1e-3) * 10.0)
+                                            } else {
+                                                reach_dist
+                                            };
+                                        let extended =
+                                            extend_analytic_surface(k, &base, ext_reach, tol)?;
+                                        Some((base, extended, class, 0.0))
+                                    }
+                                    RevolvedOffset::NonCircular => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(exact) = revolved_exact {
+                            exact
+                        } else if let Some((analytic, normal_flipped)) =
+                            try_promote_analytic(k, &surface, tol)?
+                        {
+                            let an_d = if normal_flipped {
+                                -signed_surf_d
+                            } else {
+                                signed_surf_d
+                            };
                             let Some((base, class)) =
-                                offset_analytic_surface(k, &surface, signed_surf_d, tol)?
+                                offset_analytic_surface(k, &analytic, an_d, tol)?
                             else {
                                 plan.spine_faces.insert((face, side));
                                 continue;
@@ -1382,116 +1433,66 @@ pub fn build_offset_sheets(
                                 reach_dist
                             };
                             let extended = extend_analytic_surface(k, &base, ext_reach, tol)?;
+                            promoted_normal_flipped = normal_flipped;
                             (base, extended, class, 0.0)
                         } else {
-                            let revolved_exact = match surface.kind() {
-                                SurfaceKind::SurfOfRevolution(rev) => {
-                                    match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
-                                        RevolvedOffset::Spine => {
-                                            plan.spine_faces.insert((face, side));
-                                            continue;
-                                        }
-                                        RevolvedOffset::Exact { surface, class } => {
-                                            let base = *surface;
-                                            let ext_reach =
-                                                if matches!(base.kind(), SurfaceKind::Cone(_)) {
-                                                    reach_dist.max(tol.max(1e-3) * 10.0)
-                                                } else {
-                                                    reach_dist
-                                                };
-                                            let extended =
-                                                extend_analytic_surface(k, &base, ext_reach, tol)?;
-                                            Some((base, extended, class, 0.0))
-                                        }
-                                        RevolvedOffset::NonCircular => None,
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(exact) = revolved_exact {
-                                exact
-                            } else if let Some((analytic, normal_flipped)) =
-                                try_promote_analytic(k, &surface, tol)?
-                            {
-                                let an_d = if normal_flipped {
-                                    -signed_surf_d
-                                } else {
-                                    signed_surf_d
-                                };
-                                let Some((base, class)) =
-                                    offset_analytic_surface(k, &analytic, an_d, tol)?
-                                else {
-                                    plan.spine_faces.insert((face, side));
-                                    continue;
-                                };
-                                let ext_reach = if matches!(base.kind(), SurfaceKind::Cone(_)) {
-                                    reach_dist.max(tol.max(1e-3) * 10.0)
-                                } else {
-                                    reach_dist
-                                };
-                                let extended = extend_analytic_surface(k, &base, ext_reach, tol)?;
-                                promoted_normal_flipped = normal_flipped;
-                                (base, extended, class, 0.0)
-                            } else {
-                                let (def_base, total_d) =
-                                    resolve_general_base(&surface, signed_surf_d)?;
-                                let (base, base_bound) = certify_general_offset(
-                                    k, brep, face, &def_base, total_d, tol, true,
-                                )?;
-                                // Extend the base surface BEFORE certifying so `extended_surface` preserves a
-                                // proved `OffsetDefinition` rather than stripping its certificate.
-                                // When `raw_reach <= tol` (e.g. a tangent-only fillet whose neighbours
-                                // require zero sharp-mitre extrapolation), skip unnecessary extension.
-                                let (extended, final_tol) = if raw_reach > tol {
-                                    let mut built: Option<(Surface, f64)> = None;
-                                    for margin in [reach_dist, raw_reach] {
-                                        k.check_cancelled(OP)?;
-                                        match reach::extended_by_margin(k, &def_base, margin) {
-                                            Ok(ext_base) => {
-                                                match certify_general_offset(
-                                                    k, brep, face, &ext_base, total_d, tol, false,
-                                                ) {
-                                                    Ok((ext_off, ext_bound)) => {
-                                                        built = Some((
-                                                            ext_off,
-                                                            base_bound.max(ext_bound),
-                                                        ));
-                                                        break;
-                                                    }
-                                                    Err(e) if e.is_cancelled() => return Err(e),
-                                                    Err(_) => {}
-                                                }
-                                            }
-                                            Err(SolidError::ExtendRefused { .. }) => {}
-                                            Err(e) => return Err(e),
-                                        }
-                                    }
-                                    if let Some(pair) = built {
-                                        pair
-                                    } else {
-                                        let mut fallback: Option<(Surface, f64)> = None;
-                                        for margin in [reach_dist, raw_reach] {
-                                            k.check_cancelled(OP)?;
-                                            match reach::extended_by_margin(k, &base, margin) {
-                                                Ok(ext_off) => {
-                                                    fallback = Some((ext_off, base_bound));
+                            let (def_base, total_d) =
+                                resolve_general_base(&surface, signed_surf_d)?;
+                            let (base, base_bound) = certify_general_offset(
+                                k, brep, face, &def_base, total_d, tol, true,
+                            )?;
+                            // Extend the base surface BEFORE certifying so `extended_surface` preserves a
+                            // proved `OffsetDefinition` rather than stripping its certificate.
+                            // When `raw_reach <= tol` (e.g. a tangent-only fillet whose neighbours
+                            // require zero sharp-mitre extrapolation), skip unnecessary extension.
+                            let (extended, final_tol) = if raw_reach > tol {
+                                let mut built: Option<(Surface, f64)> = None;
+                                for margin in [reach_dist, raw_reach] {
+                                    k.check_cancelled(OP)?;
+                                    match reach::extended_by_margin(k, &def_base, margin) {
+                                        Ok(ext_base) => {
+                                            match certify_general_offset(
+                                                k, brep, face, &ext_base, total_d, tol, false,
+                                            ) {
+                                                Ok((ext_off, ext_bound)) => {
+                                                    built =
+                                                        Some((ext_off, base_bound.max(ext_bound)));
                                                     break;
                                                 }
-                                                Err(SolidError::ExtendRefused { .. }) => {}
-                                                Err(ext_err) => return Err(ext_err),
+                                                Err(e) if e.is_cancelled() => return Err(e),
+                                                Err(_) => {}
                                             }
                                         }
-                                        fallback.unwrap_or_else(|| (base.clone(), base_bound))
+                                        Err(SolidError::ExtendRefused { .. }) => {}
+                                        Err(e) => return Err(e),
                                     }
+                                }
+                                if let Some(pair) = built {
+                                    pair
                                 } else {
-                                    (base.clone(), base_bound)
-                                };
-                                (base, extended, SheetClass::Regular, final_tol)
-                            }
+                                    let mut fallback: Option<(Surface, f64)> = None;
+                                    for margin in [reach_dist, raw_reach] {
+                                        k.check_cancelled(OP)?;
+                                        match reach::extended_by_margin(k, &base, margin) {
+                                            Ok(ext_off) => {
+                                                fallback = Some((ext_off, base_bound));
+                                                break;
+                                            }
+                                            Err(SolidError::ExtendRefused { .. }) => {}
+                                            Err(ext_err) => return Err(ext_err),
+                                        }
+                                    }
+                                    fallback.unwrap_or_else(|| (base.clone(), base_bound))
+                                }
+                            } else {
+                                (base.clone(), base_bound)
+                            };
+                            (base, extended, SheetClass::Regular, final_tol)
                         }
                     }
                 }
-            };
+            }
+        };
 
         let flip_for_side = side == SheetSide::Reversed;
         let flip_for_class = class == SheetClass::Inverted;
@@ -1562,18 +1563,16 @@ pub fn sheet_displacement_normal_at(
         return Ok(if sheet.source_fu_opposite { -n } else { n });
     }
     let dom = sheet.source_surface.natural_uv_domain_with_nurb(k)?;
-    let sols = sheet
-        .source_surface
-        .global_point_solve::<NoObject>(
-            k,
-            None,
-            &dom,
-            SolverOperation::Minimize,
-            orig_point,
-            tol,
-            None,
-            SolutionRequested::Single,
-        )?;
+    let sols = sheet.source_surface.global_point_solve::<NoObject>(
+        k,
+        None,
+        &dom,
+        SolverOperation::Minimize,
+        orig_point,
+        tol,
+        None,
+        SolutionRequested::Single,
+    )?;
     let sol = sols.as_slice().first().ok_or_else(|| {
         Failure::new(
             OP,

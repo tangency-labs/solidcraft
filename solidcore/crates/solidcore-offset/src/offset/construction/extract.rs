@@ -312,26 +312,27 @@ fn copy_provenance(
 
     seed_missing_live_records(brep, notifications.result_key_of, notifications.records);
     let brep_entity = EntityRef::Brep(BrepId::from_index(0));
-    let mut copy_attr = |k: &mut Kernel, entity_from: EntityRef, entity_to: EntityRef| -> Result<()> {
-        let from = (notifications.original_key_of)(entity_from);
-        let to = (notifications.result_key_of)(entity_to);
-        if !notifications.records.contains_key(&from.key) {
-            notifications.records.insert(from.key, Topology::new());
-        }
-        if !notifications.records.contains_key(&to.key) {
-            notifications.records.insert(to.key, Topology::new());
-        }
-        notify_topology(
-            notifications.records,
-            notifications.attributes,
-            Some(&mut k.context),
-            NotifyOperation::Copy,
-            from,
-            Some(to),
-            None,
-            None,
-        )
-    };
+    let mut copy_attr =
+        |k: &mut Kernel, entity_from: EntityRef, entity_to: EntityRef| -> Result<()> {
+            let from = (notifications.original_key_of)(entity_from);
+            let to = (notifications.result_key_of)(entity_to);
+            if !notifications.records.contains_key(&from.key) {
+                notifications.records.insert(from.key, Topology::new());
+            }
+            if !notifications.records.contains_key(&to.key) {
+                notifications.records.insert(to.key, Topology::new());
+            }
+            notify_topology(
+                notifications.records,
+                notifications.attributes,
+                Some(&mut k.context),
+                NotifyOperation::Copy,
+                from,
+                Some(to),
+                None,
+                None,
+            )
+        };
 
     let mut orig_edges_by_face_pair: BTreeMap<(FaceId, FaceId), Vec<EdgeId>> = BTreeMap::new();
     if let Some(src) = source_brep {
@@ -342,7 +343,10 @@ fn copy_provenance(
                 for &fb in faces.iter().skip(i + 1) {
                     if fa != fb {
                         let key = if fa < fb { (fa, fb) } else { (fb, fa) };
-                        orig_edges_by_face_pair.entry(key).or_default().push(src_edge);
+                        orig_edges_by_face_pair
+                            .entry(key)
+                            .or_default()
+                            .push(src_edge);
                     }
                 }
             }
@@ -472,8 +476,7 @@ fn collect_face_provenance(
     }
     let mut prov: FaceProvenanceMap = BTreeMap::new();
     for copy_f in bp1::faces(brep, None)? {
-        let Some(EntityRef::Face(orig_f)) = copy_map.get_at(Some(EntityRef::Face(copy_f)))?
-        else {
+        let Some(EntityRef::Face(orig_f)) = copy_map.get_at(Some(EntityRef::Face(copy_f)))? else {
             continue;
         };
         let Some(&piece_idx) = piece_by_face.get(&orig_f) else {
@@ -680,8 +683,7 @@ fn join_same_source_seam_splits(
                 Ok(_) => {}
             }
             trial.refresh_cached_topology();
-            if bp1::faces(&trial, None)?.len() >= before_faces || !brep_is_manifold_solid(&trial)?
-            {
+            if bp1::faces(&trial, None)?.len() >= before_faces || !brep_is_manifold_solid(&trial)? {
                 continue;
             }
 
@@ -716,112 +718,106 @@ fn run_post_extract_pass(
     face_prov: &FaceProvenanceMap,
     notifications: Option<&mut OffsetNotifications<'_>>,
 ) -> Result<()> {
-    let run_with_stores =
-        |k: &mut Kernel, brep: &mut Brep, stores: &mut NotificationStores<'_>| -> Result<()> {
-            if options.canonicalize_planes {
-                let prev_edit = brep.editing_enabled();
-                brep.set_editing_enabled(true);
-                let canon_res = (|| -> Result<()> {
-                    let faces = bp1::faces(brep, None)?;
-                    for f in faces {
-                        k.check_cancelled(OP)?;
-                        canonicalize_planar_face(k, brep, f, stores)?;
-                    }
-                    Ok(())
-                })();
-                brep.set_editing_enabled(prev_edit);
-                canon_res?;
-            }
-
-            if options.merge_redundant_splits {
-                let restrict_step_walls =
-                    options.merge_step_walls_only && !step_wall_faces.is_empty();
-                if !restrict_step_walls {
-                    join_same_source_seam_splits(k, brep, face_prov)?;
+    let run_with_stores = |k: &mut Kernel,
+                           brep: &mut Brep,
+                           stores: &mut NotificationStores<'_>|
+     -> Result<()> {
+        if options.canonicalize_planes {
+            let prev_edit = brep.editing_enabled();
+            brep.set_editing_enabled(true);
+            let canon_res = (|| -> Result<()> {
+                let faces = bp1::faces(brep, None)?;
+                for f in faces {
+                    k.check_cancelled(OP)?;
+                    canonicalize_planar_face(k, brep, f, stores)?;
                 }
-                let mut keep_edges = Vec::new();
-                let mut keep_vertices = Vec::new();
-                let mut keep_distinct_edges = Vec::new();
-                let mut keep_distinct_verts = Vec::new();
-                let mut has_same_source_edge = false;
+                Ok(())
+            })();
+            brep.set_editing_enabled(prev_edit);
+            canon_res?;
+        }
+
+        if options.merge_redundant_splits {
+            let restrict_step_walls = options.merge_step_walls_only && !step_wall_faces.is_empty();
+            if !restrict_step_walls {
+                join_same_source_seam_splits(k, brep, face_prov)?;
+            }
+            let mut keep_edges = Vec::new();
+            let mut keep_vertices = Vec::new();
+            let mut keep_distinct_edges = Vec::new();
+            let mut keep_distinct_verts = Vec::new();
+            let mut has_same_source_edge = false;
+            if restrict_step_walls {
+                for e in bp1::edges(brep, None)? {
+                    let edge_faces = edge::faces(brep, e, None)?;
+                    let between_walls = edge_faces.len() == 2
+                        && edge_faces.iter().all(|f| step_wall_faces.contains(f));
+                    if !between_walls {
+                        keep_edges.push(e);
+                    }
+                }
+                keep_vertices = bp1::topological_vertices(k, brep)?;
+            } else {
+                let mut same_source_verts: BTreeSet<VertexId> = BTreeSet::new();
+                for e in bp1::edges(brep, None)? {
+                    let edge_faces = edge::faces(brep, e, None)?;
+                    let same_source = edge_faces.len() == 2
+                        && match (
+                            edge_faces.first().and_then(|f| face_prov.get(f)),
+                            edge_faces.get(1).and_then(|f| face_prov.get(f)),
+                        ) {
+                            (Some(p0), Some(p1)) => p0 == p1,
+                            _ => false,
+                        };
+                    if same_source {
+                        has_same_source_edge = true;
+                        for v in brep.edge(e)?.vertices {
+                            same_source_verts.insert(v);
+                        }
+                    } else {
+                        keep_distinct_edges.push(e);
+                    }
+                }
+                if has_same_source_edge {
+                    keep_distinct_verts = bp1::vertices(brep, None)?
+                        .into_iter()
+                        .filter(|v| !same_source_verts.contains(v))
+                        .collect();
+                }
+            }
+            let prev_edit = brep.editing_enabled();
+            brep.set_editing_enabled(true);
+            let merge_res = NotifyState::from_kernel_stores(stores).with_kernel_env(k, |k, env| {
                 if restrict_step_walls {
-                    for e in bp1::edges(brep, None)? {
-                        let edge_faces = edge::faces(brep, e, None)?;
-                        let between_walls = edge_faces.len() == 2
-                            && edge_faces.iter().all(|f| step_wall_faces.contains(f));
-                        if !between_walls {
-                            keep_edges.push(e);
-                        }
-                    }
-                    keep_vertices = bp1::topological_vertices(k, brep)?;
+                    bp5::remove_topological_with_notifications(
+                        k,
+                        brep,
+                        Some(keep_edges.as_slice()),
+                        Some(keep_vertices.as_slice()),
+                        Some(env),
+                    )
                 } else {
-                    let mut same_source_verts: BTreeSet<VertexId> = BTreeSet::new();
-                    for e in bp1::edges(brep, None)? {
-                        let edge_faces = edge::faces(brep, e, None)?;
-                        let same_source = edge_faces.len() == 2
-                            && match (
-                                edge_faces.first().and_then(|f| face_prov.get(f)),
-                                edge_faces.get(1).and_then(|f| face_prov.get(f)),
-                            ) {
-                                (Some(p0), Some(p1)) => p0 == p1,
-                                _ => false,
-                            };
-                        if same_source {
-                            has_same_source_edge = true;
-                            for v in brep.edge(e)?.vertices {
-                                same_source_verts.insert(v);
-                            }
-                        } else {
-                            keep_distinct_edges.push(e);
-                        }
-                    }
                     if has_same_source_edge {
-                        keep_distinct_verts = bp1::vertices(brep, None)?
-                            .into_iter()
-                            .filter(|v| !same_source_verts.contains(v))
-                            .collect();
+                        bp5::remove_splits_of_one_sweep_with_notifications(
+                            k,
+                            brep,
+                            Some(keep_distinct_edges.as_slice()),
+                            Some(keep_distinct_verts.as_slice()),
+                            Some(env),
+                        )?;
                     }
+                    bp5::remove_topological_with_notifications(k, brep, None, None, Some(env))
                 }
-                let prev_edit = brep.editing_enabled();
-                brep.set_editing_enabled(true);
-                let merge_res =
-                    NotifyState::from_kernel_stores(stores).with_kernel_env(k, |k, env| {
-                        if restrict_step_walls {
-                            bp5::remove_topological_with_notifications(
-                                k,
-                                brep,
-                                Some(keep_edges.as_slice()),
-                                Some(keep_vertices.as_slice()),
-                                Some(env),
-                            )
-                        } else {
-                            if has_same_source_edge {
-                                bp5::remove_splits_of_one_sweep_with_notifications(
-                                    k,
-                                    brep,
-                                    Some(keep_distinct_edges.as_slice()),
-                                    Some(keep_distinct_verts.as_slice()),
-                                    Some(env),
-                                )?;
-                            }
-                            bp5::remove_topological_with_notifications(
-                                k,
-                                brep,
-                                None,
-                                None,
-                                Some(env),
-                            )
-                        }
-                    });
-                brep.set_editing_enabled(prev_edit);
-                merge_res?;
-            }
+            });
+            brep.set_editing_enabled(prev_edit);
+            merge_res?;
+        }
 
-            if options.make_analytic_edges_exact {
-                make_edges_on_analytics_exact(k, brep, stores)?;
-            }
-            Ok(())
-        };
+        if options.make_analytic_edges_exact {
+            make_edges_on_analytics_exact(k, brep, stores)?;
+        }
+        Ok(())
+    };
 
     match notifications {
         Some(n) => {
@@ -832,9 +828,9 @@ fn run_post_extract_pass(
             };
             run_with_stores(k, brep, &mut stores)
         }
-        None => with_simple_notification_stores(brep, |brep, stores| {
-            run_with_stores(k, brep, stores)
-        }),
+        None => {
+            with_simple_notification_stores(brep, |brep, stores| run_with_stores(k, brep, stores))
+        }
     }
 }
 
@@ -1017,15 +1013,7 @@ fn extract_solid_inner(
     order_regions_from_infinite(k, &mut brep)?;
 
     if let (Some(raw), Some(ref mut notif)) = (raw, notifications.as_deref_mut()) {
-        copy_provenance(
-            k,
-            &brep,
-            raw,
-            arrangement,
-            &copy_map,
-            source_brep,
-            notif,
-        )?;
+        copy_provenance(k, &brep, raw, arrangement, &copy_map, source_brep, notif)?;
     }
 
     let step_wall_faces = if options.merge_step_walls_only {
@@ -1056,8 +1044,11 @@ fn extract_solid_inner(
     bp2::create_missing_uv_trim_curves(k, &mut brep)?;
     super::arrangement::repair_periodic_seam_uv_trims(k, &mut brep)?;
     for e in bp1::edges(&brep, None)? {
-        if let Some(solidcore_kernel::curve::curve::CurveKind::Line(l)) =
-            brep.edge_mut(e)?.curve.as_mut().map(solidcore_kernel::curve::curve::Curve::kind_mut)
+        if let Some(solidcore_kernel::curve::curve::CurveKind::Line(l)) = brep
+            .edge_mut(e)?
+            .curve
+            .as_mut()
+            .map(solidcore_kernel::curve::curve::Curve::kind_mut)
         {
             if l.base().gw_nurb().is_none() {
                 let _ = l.make_nurb();

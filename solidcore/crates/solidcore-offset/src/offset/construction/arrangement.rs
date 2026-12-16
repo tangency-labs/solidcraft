@@ -399,8 +399,12 @@ fn cone_single_loop_orientation(
         return Ok(ConeLoopOrient::Unknown);
     }
     let v_mid = dom.v_interval().mid();
-    let p_u0 = sheet.surface.evaluate_point(k, Point2::new(dom.u_min(), v_mid))?;
-    let p_u1 = sheet.surface.evaluate_point(k, Point2::new(dom.u_max(), v_mid))?;
+    let p_u0 = sheet
+        .surface
+        .evaluate_point(k, Point2::new(dom.u_min(), v_mid))?;
+    let p_u1 = sheet
+        .surface
+        .evaluate_point(k, Point2::new(dom.u_max(), v_mid))?;
     let u_periodic = p_u0.distance(p_u1) <= raw.tolerance * 10.0;
     let solve_tol = raw.tolerance.max(EFF_ZERO);
 
@@ -445,7 +449,9 @@ fn cone_single_loop_orientation(
         for step in 0..6_u32 {
             let s = f64::from(step) / 6.0;
             let frac = if reversed { 1.0 - s } else { s };
-            let pt = edge.curve_3d.evaluate_point(k, edge.interval.evaluate(frac))?;
+            let pt = edge
+                .curve_3d
+                .evaluate_point(k, edge.interval.evaluate(frac))?;
             let Some(uv) = project_uv(pt, uv_pts.last().copied())? else {
                 return Ok(ConeLoopOrient::Unknown);
             };
@@ -612,7 +618,11 @@ fn emit_sheet_into_brep(
     let mut curves_3d = Vec::new();
     let mut orientations = Vec::new();
     for want_outer in [true, false] {
-        for lp in kept_loops.iter().copied().filter(|l| l.is_outer == want_outer) {
+        for lp in kept_loops
+            .iter()
+            .copied()
+            .filter(|l| l.is_outer == want_outer)
+        {
             loop_counts.push(lp.edges.len());
             collect_loop_curves(k, raw, lp, &mut curves_3d, &mut orientations)?;
         }
@@ -828,12 +838,13 @@ pub fn raw_offset_surface_to_brep(
 ) -> Result<(Brep, Vec<SigmaFaceRecord>)> {
     k.check_cancelled(OP)?;
     let empty_drops = BTreeSet::new();
-    let (brep, recs) = build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
-        for sheet in &raw.sheets {
-            emit_sheet_into_brep(k, brep, region, raw, sheet, &empty_drops, fenv, records)?;
-        }
-        Ok(())
-    })?;
+    let (brep, recs) =
+        build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
+            for sheet in &raw.sheets {
+                emit_sheet_into_brep(k, brep, region, raw, sheet, &empty_drops, fenv, records)?;
+            }
+            Ok(())
+        })?;
     let flat = recs
         .into_iter()
         .map(|r| (r.sheet_id, r.face_id, r.outward_reversed))
@@ -865,7 +876,10 @@ fn loop_axis_winding(
                 EdgeDirection::Forward => s,
                 EdgeDirection::Reversed => 1.0 - s,
             };
-            pts.push(edge.curve_3d.evaluate_point(k, edge.interval.evaluate(frac))?);
+            pts.push(
+                edge.curve_3d
+                    .evaluate_point(k, edge.interval.evaluate(frac))?,
+            );
         }
     }
     let Some(first_pt) = pts.first().copied() else {
@@ -947,9 +961,7 @@ fn detect_breakout_cylinders(k: &Kernel, raw: &RawOffsetSurface) -> Result<Break
         let SurfaceKind::Cone(cone) = sheet.surface.kind() else {
             continue;
         };
-        if !cone.is_cylinder()
-            || cone.rev().anal_uv_domain.u_interval().length() < 360.0 - 1e-6
-        {
+        if !cone.is_cylinder() || cone.rev().anal_uv_domain.u_interval().length() < 360.0 - 1e-6 {
             continue;
         }
         let Some(lp) = sheet.loops.first() else {
@@ -1027,7 +1039,8 @@ fn detect_breakout_cylinders(k: &Kernel, raw: &RawOffsetSurface) -> Result<Break
             }
             for (lp_idx, p_lp) in partner.loops.iter().enumerate() {
                 if p_lp.edges.len() == break_ids.len() {
-                    let p_ids: BTreeSet<MitreEdgeId> = p_lp.edges.iter().map(|oe| oe.edge).collect();
+                    let p_ids: BTreeSet<MitreEdgeId> =
+                        p_lp.edges.iter().map(|oe| oe.edge).collect();
                     if p_ids == break_ids {
                         matched_partner = Some((partner.id, lp_idx));
                         break;
@@ -1101,7 +1114,11 @@ fn emit_breakout_cylinder_groups(
     let n_nat = cyl_surf
         .evaluate_normal(k, uv_mid, Side::Right, Side::Right)?
         .unitize()?;
-    let n_cyl_out = if sheet.outward_reversed { -n_nat } else { n_nat };
+    let n_cyl_out = if sheet.outward_reversed {
+        -n_nat
+    } else {
+        n_nat
+    };
     let rel_mid = pt_mid - origin;
     let radial_out = (rel_mid - z_axis * rel_mid.dot(z_axis)).unitize()?;
     let cap_outward_n = if n_cyl_out.dot(radial_out) >= 0.0 {
@@ -1456,12 +1473,7 @@ fn bounds_overlap_3d(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
         && a.1[2] >= b.0[2]
 }
 
-fn trim_subinterval(
-    k: &Kernel,
-    curve: &Curve,
-    t0: f64,
-    t1: f64,
-) -> Result<(Curve, Extent1d)> {
+fn trim_subinterval(k: &Kernel, curve: &Curve, t0: f64, t1: f64) -> Result<(Curve, Extent1d)> {
     if matches!(curve.kind(), CurveKind::Line(_)) {
         let p0 = curve.evaluate_point(k, t0)?;
         let p1 = curve.evaluate_point(k, t1)?;
@@ -1954,7 +1966,11 @@ fn maybe_emit_overshoot_extension_prism(
         return Ok(());
     }
 
-    let n_out = if sheet.outward_reversed { -n_nat } else { n_nat };
+    let n_out = if sheet.outward_reversed {
+        -n_nat
+    } else {
+        n_nat
+    };
     let ref_vec = if n_out.dot(Vec3::X).abs() < 0.9 {
         Vec3::X
     } else {
@@ -2200,26 +2216,27 @@ fn maybe_emit_overshoot_extension_prism(
             Some(Curve::from(Line::from_points(ti, tj, 3))),
             Some(Curve::from(Line::from_points(tj, cj, 3))),
         ];
-        let w_group = build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
-            emit_face_curves_with_build_orient(
-                k,
-                brep,
-                region,
-                sheet.id,
-                &w_plane,
-                &w_dom,
-                vec![4],
-                w_curves,
-                vec![OrientType::Same; 4],
-                OrientType::Same,
-                false,
-                true,
-                "make_faces_with_curves produced no outer wall for overshoot extension prism",
-                fenv,
-                records,
-            )?;
-            Ok(())
-        })?;
+        let w_group =
+            build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
+                emit_face_curves_with_build_orient(
+                    k,
+                    brep,
+                    region,
+                    sheet.id,
+                    &w_plane,
+                    &w_dom,
+                    vec![4],
+                    w_curves,
+                    vec![OrientType::Same; 4],
+                    OrientType::Same,
+                    false,
+                    true,
+                    "make_faces_with_curves produced no outer wall for overshoot extension prism",
+                    fenv,
+                    records,
+                )?;
+                Ok(())
+            })?;
         groups.push(w_group);
     }
 
@@ -2297,8 +2314,10 @@ fn maybe_emit_overshoot_extension_prism(
                 Some(Curve::from(Line::from_points(q1, q0, 3))),
                 Some(Curve::from(Line::from_points(q0, seg.p0, 3))),
             ];
-            let w_group =
-                build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
+            let w_group = build_sigma_group_brep(
+                k,
+                raw.tolerance,
+                |k, brep, region, fenv, records| {
                     emit_face_curves_with_build_orient(
                         k,
                         brep,
@@ -2317,7 +2336,8 @@ fn maybe_emit_overshoot_extension_prism(
                         records,
                     )?;
                     Ok(())
-                })?;
+                },
+            )?;
             groups.push(w_group);
         } else {
             let ruled = build_step_wall_surface(
@@ -2333,9 +2353,7 @@ fn maybe_emit_overshoot_extension_prism(
             let pt_mid = ruled.evaluate_point(k, r_mid)?;
             let r_nat =
                 surface_natural_normal_at(k, &ruled, pt_mid, Some(r_mid), raw.tolerance.max(1e-7))?;
-            let t_mid = seg
-                .c_bot
-                .evaluate_point(k, seg.ivl_bot.evaluate(0.55))?
+            let t_mid = seg.c_bot.evaluate_point(k, seg.ivl_bot.evaluate(0.55))?
                 - seg.c_bot.evaluate_point(k, seg.ivl_bot.evaluate(0.45))?;
             let desired_n = t_mid.cross(n_out);
             let wall_out_rev = r_nat.dot(desired_n) < 0.0;
@@ -2350,8 +2368,10 @@ fn maybe_emit_overshoot_extension_prism(
                 Some(c_top_rev),
                 Some(Curve::from(Line::from_points(q0, seg.p0, 3))),
             ];
-            let w_group =
-                build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
+            let w_group = build_sigma_group_brep(
+                k,
+                raw.tolerance,
+                |k, brep, region, fenv, records| {
                     emit_face_curves_with_build_orient(
                         k,
                         brep,
@@ -2370,7 +2390,8 @@ fn maybe_emit_overshoot_extension_prism(
                         records,
                     )?;
                     Ok(())
-                })?;
+                },
+            )?;
             groups.push(w_group);
         }
     }
@@ -2404,8 +2425,7 @@ fn emit_planar_sheet_groups(
             EdgeDirection::Reversed => first_edge.interval.max(),
         },
     )?;
-    let n_nat =
-        surface_natural_normal_at(k, &sheet.surface, p_ref, None, raw.tolerance.max(1e-7))?;
+    let n_nat = surface_natural_normal_at(k, &sheet.surface, p_ref, None, raw.tolerance.max(1e-7))?;
     let ref_vec = if n_nat.dot(Vec3::X).abs() < 0.9 {
         Vec3::X
     } else {
@@ -2469,8 +2489,7 @@ fn emit_planar_sheet_groups(
                 };
                 poly.push(project_to_plane(p3));
             }
-            let cycles =
-                split_self_intersecting_polygon_2d(k, poly, p_ref, px, py, raw.tolerance)?;
+            let cycles = split_self_intersecting_polygon_2d(k, poly, p_ref, px, py, raw.tolerance)?;
             for cyc in cycles {
                 k.check_cancelled(OP)?;
                 let pts_2d: Vec<Point2> = cyc.iter().map(|&(uv, _)| uv).collect();
@@ -2497,10 +2516,8 @@ fn emit_planar_sheet_groups(
                     continue;
                 }
                 let edge_count = curves_3d.len();
-                let group = build_sigma_group_brep(
-                    k,
-                    raw.tolerance,
-                    |k, brep, region, fenv, records| {
+                let group =
+                    build_sigma_group_brep(k, raw.tolerance, |k, brep, region, fenv, records| {
                         emit_face_curves_into_brep(
                             k,
                             brep,
@@ -2518,8 +2535,7 @@ fn emit_planar_sheet_groups(
                             records,
                         )?;
                         Ok(())
-                    },
-                )?;
+                    })?;
                 groups.push(group);
             }
         } else {
@@ -2639,15 +2655,7 @@ fn raw_offset_surface_to_face_breps(
         if let (Some(&(z_full, z_break_avg)), Some(sbox)) =
             (detection.breakout_cyls.get(&sheet.id), source_bbox)
         {
-            emit_breakout_cylinder_groups(
-                k,
-                raw,
-                sheet,
-                z_full,
-                z_break_avg,
-                sbox,
-                &mut groups,
-            )?;
+            emit_breakout_cylinder_groups(k, raw, sheet, z_full, z_break_avg, sbox, &mut groups)?;
             continue;
         }
 
@@ -2867,8 +2875,7 @@ fn check_ref_face_coincidence(
         if planar.is_planar {
             if let Ok(pl_n) = planar.normal.unitize() {
                 let plane_dist = pl_n.dot(x_p - planar.point).abs();
-                if plane_dist > coin_tol + planar.deviation || pl_n.dot(n_p).abs() < cos_angle_tol
-                {
+                if plane_dist > coin_tol + planar.deviation || pl_n.dot(n_p).abs() < cos_angle_tol {
                     return Ok(CoincidenceHit::NoMatch);
                 }
             }
@@ -3335,10 +3342,7 @@ fn face_internal_point(
             for i in 0..pair_limit {
                 for j in (i + 1)..pair_limit {
                     if let (Some(&ua), Some(&ub)) = (edge_mid_uvs.get(i), edge_mid_uvs.get(j)) {
-                        uv_candidates.push(Point2::new(
-                            0.5 * (ua.x + ub.x),
-                            0.5 * (ua.y + ub.y),
-                        ));
+                        uv_candidates.push(Point2::new(0.5 * (ua.x + ub.x), 0.5 * (ua.y + ub.y)));
                     }
                 }
             }
@@ -3624,8 +3628,7 @@ fn finalize_arrangement_from_complex(
             for (x_alt, uv_alt) in
                 perturbed_interior_points(k, &mut complex, pf, &p_surf, x_p, &p_box, coin_tol)?
             {
-                let n_alt =
-                    surface_natural_normal_at(k, &p_surf, x_alt, Some(uv_alt), coin_tol)?;
+                let n_alt = surface_natural_normal_at(k, &p_surf, x_alt, Some(uv_alt), coin_tol)?;
                 let (alt_sb, alt_mb, alt_ss, alt_ms, alt_holes, alt_bh) = classify_piece_at_point(
                     k,
                     &p_surf,
@@ -3808,17 +3811,12 @@ pub fn build_arrangement(
                     )?;
 
                     sigma_brep.set_editing_enabled(false);
-                    let stitch_ok = match bp4::stitch_faces(
-                        k,
-                        &mut sigma_brep,
-                        raw.tolerance,
-                        None,
-                        false,
-                    ) {
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        Ok(_) => true,
-                        Err(_) => false,
-                    };
+                    let stitch_ok =
+                        match bp4::stitch_faces(k, &mut sigma_brep, raw.tolerance, None, false) {
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Ok(_) => true,
+                            Err(_) => false,
+                        };
                     if stitch_ok {
                         sigma_brep.refresh_cached_topology();
                         if brep_is_manifold_solid(&sigma_brep)? {

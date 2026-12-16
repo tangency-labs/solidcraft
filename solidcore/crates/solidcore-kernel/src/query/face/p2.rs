@@ -524,7 +524,9 @@ fn sync_stored_cache_owner(
 ) -> Result<()> {
     cache.base_mut().surface_mut().adopt_owner_of(owner_surface);
     if let Some(key) = owner_surface.face()? {
-        cache.base_mut().bind_trimmed_face(key, EntityRef::Face(f))?;
+        cache
+            .base_mut()
+            .bind_trimmed_face(key, EntityRef::Face(f))?;
     } else {
         cache.base_mut().clear_trimmed_face();
     }

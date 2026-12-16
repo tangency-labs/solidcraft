@@ -4945,12 +4945,7 @@ pub fn sheet_has_non_manifold_edge(k: &Kernel, b: &Brep) -> Result<bool> {
 ///
 /// Refuses unresolved thickness (`ShellWallUnresolved`), construction failures (`Folds`,
 /// `Collapses`, `ShellLeavesNoCavity`, `WallsTouch`, `NotCertified`), or cancellation.
-pub fn thicken_brep_simple(
-    kernel: &mut Kernel,
-    original: &Brep,
-    d1: f64,
-    d2: f64,
-) -> Result<Brep> {
+pub fn thicken_brep_simple(kernel: &mut Kernel, original: &Brep, d1: f64, d2: f64) -> Result<Brep> {
     crate::profile::profile_scope!(kernel, "offset::thicken");
     kernel.check_cancelled(OP_API_SHELL)?;
     check_shell_radius((d2 - d1).abs(), original.tolerance())?;
@@ -4986,13 +4981,14 @@ pub fn thicken_brep_simple(
     )?;
 
     let spec = crate::offset::construction::mitres::OffsetSpec::Thicken { d1, d2 };
-    let mut result = crate::offset::construction::extract::construct_offset_solid_with_notifications(
-        kernel,
-        &mut source,
-        &spec,
-        &crate::offset::construction::extract::ConstructionOptions::default(),
-        &mut notifications,
-    )?;
+    let mut result =
+        crate::offset::construction::extract::construct_offset_solid_with_notifications(
+            kernel,
+            &mut source,
+            &spec,
+            &crate::offset::construction::extract::ConstructionOptions::default(),
+            &mut notifications,
+        )?;
     attributes::finish_attributes(&mut result, source_key, &notifications)?;
     result.refresh_cached_topology();
     update_result_tolerances(kernel, &mut result)?;

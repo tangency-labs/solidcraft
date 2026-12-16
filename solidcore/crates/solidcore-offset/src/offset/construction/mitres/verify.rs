@@ -386,10 +386,30 @@ pub(crate) fn curve_on_bspline_boundary_iso(
     };
 
     let mut boundaries = vec![
-        (SurfParamType::U, u0, Point2::new(u0, v0), Point2::new(u0, v1)),
-        (SurfParamType::U, u1, Point2::new(u1, v0), Point2::new(u1, v1)),
-        (SurfParamType::V, v0, Point2::new(u0, v0), Point2::new(u1, v0)),
-        (SurfParamType::V, v1, Point2::new(u0, v1), Point2::new(u1, v1)),
+        (
+            SurfParamType::U,
+            u0,
+            Point2::new(u0, v0),
+            Point2::new(u0, v1),
+        ),
+        (
+            SurfParamType::U,
+            u1,
+            Point2::new(u1, v0),
+            Point2::new(u1, v1),
+        ),
+        (
+            SurfParamType::V,
+            v0,
+            Point2::new(u0, v0),
+            Point2::new(u1, v0),
+        ),
+        (
+            SurfParamType::V,
+            v1,
+            Point2::new(u0, v1),
+            Point2::new(u1, v1),
+        ),
     ];
     if let Some(nurb) = bsp_surf.gw_nurb() {
         let (p_raw, q_raw) = nurb.degrees();
@@ -760,8 +780,9 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
                     return Ok(None);
                 };
                 if matches!(sheet.surface.kind(), SurfaceKind::Cone(_)) {
-                    return Ok(with_nurb(k, &sheet.surface)?
-                        .map(|cow| Surface::from(cow.into_owned())));
+                    return Ok(
+                        with_nurb(k, &sheet.surface)?.map(|cow| Surface::from(cow.into_owned()))
+                    );
                 }
                 Ok(None)
             };

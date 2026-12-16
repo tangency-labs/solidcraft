@@ -173,8 +173,12 @@ fn assert_sound(k: &mut Kernel, mut wall: Brep, label: &str) {
                                 solidcore::surface::surface::p2::SurfaceKind::Cone(_) => "Cone",
                                 solidcore::surface::surface::p2::SurfaceKind::Sphere(_) => "Sphere",
                                 solidcore::surface::surface::p2::SurfaceKind::Torus(_) => "Torus",
-                                solidcore::surface::surface::p2::SurfaceKind::BSpline(_) => "BSpline",
-                                solidcore::surface::surface::p2::SurfaceKind::OffsetSurface(_) => "OffsetSurface",
+                                solidcore::surface::surface::p2::SurfaceKind::BSpline(_) => {
+                                    "BSpline"
+                                }
+                                solidcore::surface::surface::p2::SurfaceKind::OffsetSurface(_) => {
+                                    "OffsetSurface"
+                                }
                                 _ => "Other",
                             };
                             let c3_kind = e_rec.curve.as_ref().map(|c| match c.kind() {
@@ -190,13 +194,16 @@ fn assert_sound(k: &mut Kernel, mut wall: Brep, label: &str) {
                                 let uv_start = uv_trim.evaluate_point(k, uv_ivl.min()).unwrap();
                                 let uv_end = uv_trim.evaluate_point(k, uv_ivl.max()).unwrap();
                                 let p3_at = if f.owner_param.x.is_finite() {
-                                    uv_trim.evaluate_point(k, f.owner_param.x).ok().and_then(|pt| {
-                                        surf.evaluate_point(
-                                            k,
-                                            solidcore::geom::vector2d::Point2::new(pt.x, pt.y),
-                                        )
+                                    uv_trim
+                                        .evaluate_point(k, f.owner_param.x)
                                         .ok()
-                                    })
+                                        .and_then(|pt| {
+                                            surf.evaluate_point(
+                                                k,
+                                                solidcore::geom::vector2d::Point2::new(pt.x, pt.y),
+                                            )
+                                            .ok()
+                                        })
                                 } else {
                                     None
                                 };

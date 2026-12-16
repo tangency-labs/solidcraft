@@ -77,7 +77,9 @@ use solidcore_kernel::topology::{vertexuse, Brep, EdgeId, EdgeuseId, VertexId};
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
-use super::sheets::{inward_pointed_cone_apex, offset_analytic_surface, sheet_plane, PreparedSheet};
+use super::sheets::{
+    inward_pointed_cone_apex, offset_analytic_surface, sheet_plane, PreparedSheet,
+};
 use super::verify::surface_for_incidence_proof;
 use super::{MitreKind, MitreOptions};
 
@@ -221,12 +223,9 @@ fn proof_surface_at_displacement(
     }
     let face_sign = if sheet.source_fu_opposite { -1.0 } else { 1.0 };
     let signed_surf_d = face_sign * displacement;
-    if let Some((surf, _)) = offset_analytic_surface(
-        k,
-        &sheet.source_surface,
-        signed_surf_d,
-        displacement,
-    )? {
+    if let Some((surf, _)) =
+        offset_analytic_surface(k, &sheet.source_surface, signed_surf_d, displacement)?
+    {
         return surface_for_incidence_proof(k, &surf);
     }
     if let Some(def) = sheet.source_surface.offset_definition() {
@@ -380,10 +379,8 @@ pub fn classify_edge_pair(
 
     if equal_disp {
         Ok(MitreKind::TangentSame)
-    } else if tangent_curved_open_mitre_curves(
-        k, brep, eu_a, eu_b, sheet_a, sheet_b, tol, options,
-    )?
-    .is_some()
+    } else if tangent_curved_open_mitre_curves(k, brep, eu_a, eu_b, sheet_a, sheet_b, tol, options)?
+        .is_some()
     {
         Ok(MitreKind::Sharp)
     } else {
@@ -859,7 +856,9 @@ fn chain_open_ellipses(
                 let j_ivl = j_curve.natural_interval();
                 let jp0 = j_curve.evaluate_point(k, j_ivl.min())?;
                 let jp1 = j_curve.evaluate_point(k, j_ivl.max())?;
-                if a_ell.anal_domain.length() >= 360.0 - EFF_ZERO_SQRT || jp0.distance(jp1) <= join_tol {
+                if a_ell.anal_domain.length() >= 360.0 - EFF_ZERO_SQRT
+                    || jp0.distance(jp1) <= join_tol
+                {
                     ready.push(j_curve);
                 } else {
                     next_open.push(a_ell);
@@ -974,11 +973,7 @@ fn chain_open_lines(
 /// whose endpoints meet within `tol * 10.0` (e.g. closed or partial cylinder/plane SSI loops
 /// split at a periodic surface seam) into maximal/closed curves while preserving already-closed
 /// and non-joinable branches.
-fn chain_open_ssi_branches(
-    k: &Kernel,
-    curves: Vec<Curve>,
-    tol: f64,
-) -> Result<Vec<Curve>> {
+fn chain_open_ssi_branches(k: &Kernel, curves: Vec<Curve>, tol: f64) -> Result<Vec<Curve>> {
     let join_tol = tol * 10.0;
     let mut ready: Vec<Curve> = Vec::new();
     let mut open: Vec<BSplineCurve> = Vec::new();
@@ -1011,8 +1006,7 @@ fn chain_open_ssi_branches(
                 let e_ivl = e_curve.natural_interval();
                 let p0 = e_curve.evaluate_point(k, e_ivl.min())?;
                 let p1 = e_curve.evaluate_point(k, e_ivl.max())?;
-                if ell.anal_domain.length() < 360.0 - EFF_ZERO_SQRT && p0.distance(p1) > join_tol
-                {
+                if ell.anal_domain.length() < 360.0 - EFF_ZERO_SQRT && p0.distance(p1) > join_tol {
                     open_ellipses.push(ell);
                 } else {
                     ready.push(e_curve);
@@ -1046,10 +1040,7 @@ fn chain_open_ssi_branches(
                 (false, a.evaluate_point(a_ivl.min())?),
                 (true, a.evaluate_point(a_ivl.max())?),
             ];
-            let a_tans = [
-                bspline_end_tangent(a, false),
-                bspline_end_tangent(a, true),
-            ];
+            let a_tans = [bspline_end_tangent(a, false), bspline_end_tangent(a, true)];
             for (j, b) in open.iter().enumerate().skip(i + 1) {
                 if failed_pairs.contains(&(i, j)) {
                     continue;
@@ -1059,20 +1050,25 @@ fn chain_open_ssi_branches(
                     (false, b.evaluate_point(b_ivl.min())?),
                     (true, b.evaluate_point(b_ivl.max())?),
                 ];
-                let b_tans = [
-                    bspline_end_tangent(b, false),
-                    bspline_end_tangent(b, true),
-                ];
+                let b_tans = [bspline_end_tangent(b, false), bspline_end_tangent(b, true)];
                 for &(this_at_end, pa) in &a_pts {
-                    let ta_opt = if this_at_end { a_tans.get(1) } else { a_tans.first() }
-                        .and_then(|t| *t);
+                    let ta_opt = if this_at_end {
+                        a_tans.get(1)
+                    } else {
+                        a_tans.first()
+                    }
+                    .and_then(|t| *t);
                     for &(other_at_end, pb) in &b_pts {
                         let gap = pa.distance(pb);
                         if gap > join_tol {
                             continue;
                         }
-                        let tb_opt = if other_at_end { b_tans.get(1) } else { b_tans.first() }
-                            .and_then(|t| *t);
+                        let tb_opt = if other_at_end {
+                            b_tans.get(1)
+                        } else {
+                            b_tans.first()
+                        }
+                        .and_then(|t| *t);
                         let non_smooth = match (ta_opt, tb_opt) {
                             (Some(ta), Some(tb)) => {
                                 let dir_a = if this_at_end { ta } else { -ta };
@@ -1098,7 +1094,9 @@ fn chain_open_ssi_branches(
         let Some((_, _, best_i, best_j, this_at_end, other_at_end)) = best else {
             break;
         };
-        let (Some(mut a_bsp), Some(mut b_bsp)) = (open.get(best_i).cloned(), open.get(best_j).cloned()) else {
+        let (Some(mut a_bsp), Some(mut b_bsp)) =
+            (open.get(best_i).cloned(), open.get(best_j).cloned())
+        else {
             break;
         };
         match a_bsp.join_with(k, this_at_end, &mut b_bsp, other_at_end, Some(join_tol)) {
@@ -1145,8 +1143,12 @@ pub(super) fn cone_plane_perpendicular_circle(
         (&sheet_a.extended_surface.kind(), sheet_plane(sheet_b)),
         (&sheet_b.extended_surface.kind(), sheet_plane(sheet_a)),
     ) {
-        ((SurfaceKind::Cone(cone), Some((p_pl, n_pl))), _) => Some((cone, sheet_a, sheet_b, p_pl, n_pl)),
-        (_, (SurfaceKind::Cone(cone), Some((p_pl, n_pl)))) => Some((cone, sheet_b, sheet_a, p_pl, n_pl)),
+        ((SurfaceKind::Cone(cone), Some((p_pl, n_pl))), _) => {
+            Some((cone, sheet_a, sheet_b, p_pl, n_pl))
+        }
+        (_, (SurfaceKind::Cone(cone), Some((p_pl, n_pl)))) => {
+            Some((cone, sheet_b, sheet_a, p_pl, n_pl))
+        }
         _ => None,
     };
     let Some((cone, cone_sheet, plane_sheet, p_pl, n_pl)) = pair else {
@@ -1784,8 +1786,13 @@ fn try_exact_affine_analytic_offset_curve(
             return Ok(None);
         }
     }
-    let curve_tol =
-        exact_or_inherited_tol(k, &curve, ivl, proof_surf, input_edge_tol.max(sheet.tolerance))?;
+    let curve_tol = exact_or_inherited_tol(
+        k,
+        &curve,
+        ivl,
+        proof_surf,
+        input_edge_tol.max(sheet.tolerance),
+    )?;
     Ok(Some(OffsetEdgeCurve {
         curve,
         interval: ivl,
@@ -2646,7 +2653,10 @@ fn fit_and_certify_offset_curve(
         raw_params.sort_by(f64::total_cmp);
         let mut params: Vec<f64> = Vec::new();
         for t in raw_params {
-            if params.last().is_none_or(|&prev| (t - prev).abs() > knot_tol) {
+            if params
+                .last()
+                .is_none_or(|&prev| (t - prev).abs() > knot_tol)
+            {
                 params.push(t);
             }
         }
@@ -2684,7 +2694,8 @@ fn fit_and_certify_offset_curve(
             None => true,
         };
         let gap_ok = if same_disp {
-            let ends_match = first.distance(p_start) <= cert_tol && last.distance(p_end) <= cert_tol
+            let ends_match = first.distance(p_start) <= cert_tol
+                && last.distance(p_end) <= cert_tol
                 || first.distance(p_end) <= cert_tol && last.distance(p_start) <= cert_tol;
             let gap_lo = t_min.max(ivl.min()).max(p_gap_ivl.min());
             let gap_hi = t_max.min(ivl.max()).min(p_gap_ivl.max());
