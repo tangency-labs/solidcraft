@@ -19513,9 +19513,9 @@ fn a_drive_builds_the_root_parts_features_on_the_turned_part_as_a_fresh_evaluati
     }
 }
 
-/// A body the features were made beside changing (the pad flush on the plate gets taller, so its
-/// faces and the plate's coincide differently) builds them again, as a fresh evaluation does; so
-/// does a body that comes to stand in their boxes.
+/// A body the thread was made beside changing (the pad flush on the plate gets taller) builds it
+/// again, as a fresh evaluation does; so does a body that comes to stand in its box. The round
+/// and the hole name their faces from their own history, and keep their results.
 #[test]
 fn a_body_beside_a_feature_changing_or_arriving_builds_it_again_as_a_fresh_evaluation_does() {
     let Beside { doc, .. } = beside_design(false);
@@ -19529,7 +19529,7 @@ fn a_body_beside_a_feature_changing_or_arriving_builds_it_again_as_a_fresh_evalu
     }
     let work = counted(|| model.evaluate(&taller));
     assert!(model.results.iter().all(|r| r.error.is_none()));
-    assert!(work.thread_cuts >= 1 && work.blends >= 1, "a changed neighbour builds them again: {work:?}");
+    assert!(work.thread_cuts >= 1, "a changed neighbour builds the thread again: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&taller)));
     // A body arriving in the plate's box, before the round.
     let mut crowded = taller.clone();
@@ -19553,6 +19553,6 @@ fn a_body_beside_a_feature_changing_or_arriving_builds_it_again_as_a_fresh_evalu
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
-    assert!(work.blends >= 1, "a body arriving beside the round builds it again: {work:?}");
+    assert!(work.thread_cuts >= 1, "a body arriving in the thread's box builds it again: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&crowded)));
 }
