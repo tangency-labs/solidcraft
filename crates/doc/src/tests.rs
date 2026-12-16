@@ -9,6 +9,12 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// solidcraft-feature-weld checks saved welds against its own copies of these two limits.
+    #[test]
+    fn weld_limits_match_the_documents() {
+        assert_eq!(crate::weld::MAX_FEATURE_ID, crate::MAX_FEATURE_ID);
+        assert_eq!(crate::weld::MAX_NAME_LEN, crate::persistent_name::MAX_NAME_LEN);
+    }
     fn record() -> crate::weld::WeldRecord {
         crate::weld::WeldRecord {
             id: 42,
@@ -4043,6 +4049,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     let built = PlaneRef::from_one_line(
         construct::GeoRef::SketchPlane { sketch: 7 },
@@ -4062,6 +4069,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
     assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");

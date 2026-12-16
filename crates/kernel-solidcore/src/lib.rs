@@ -144,6 +144,8 @@ mod issue_29879_tests;
 #[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
+mod issue_32240_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
@@ -302,6 +304,7 @@ pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
 pub use blend::scale_fit_note;
+pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
@@ -589,7 +592,7 @@ pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::{
-    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
     plane_section_regions, region_place, region_reach_lower, regions_overlap,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
@@ -852,7 +855,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
