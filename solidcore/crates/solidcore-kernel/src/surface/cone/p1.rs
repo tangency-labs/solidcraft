@@ -1365,7 +1365,7 @@ impl Cone {
         let (px, py, dx, dy) = (p.dot(x), p.dot(y), direction.dot(x), direction.dot(y));
         // the square of the sine of the angle to the axis
         let a = dx * dx + dy * dy;
-        if !(a >= 0.003) {
+        if a.is_nan() || a < 0.003 {
             return None;
         }
         // the line's nearest distance from the axis, and where along it
