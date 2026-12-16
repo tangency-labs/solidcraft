@@ -92,8 +92,8 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
-/// The angle (10°, radians) below which the stepped sector classifier increases its
-/// distance from the edge. The at-edge classifier uses the angular precision instead.
+/// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
+/// for the sector test to decide at the edge, without stepping off it.
 pub(crate) const SECTOR_CLEAR_ANGLE: f64 = 10.0 * PI / 180.0;
 const OP_BBOX: &str = "query::edge::calculate_bounding_box";
 const OP_TIGHT: &str = "query::edge::calculate_tight_bounding_box";
@@ -742,9 +742,9 @@ pub fn radial_sector_classify_between(
 }
 
 /// [`radial_sector_classify_between`] where the binormals at the edge decide (not
-/// upstream): the class when the three faces have distinct first-order directions at the
-/// edge, `None` where directions are parallel within `EFF_ZERO_SQRT` and require steps.
-/// A point of an edge where the faces meet at a clear angle decides there; one where
+/// upstream): the class when the three faces leave the edge at least 10 degrees apart from
+/// each other, `None` where they leave it closer and the faces would be stepped off the
+/// edge. A point of an edge where the faces meet at a clear angle decides there; one where
 /// they are near tangent is read from where they part off the edge, which a stretch of face
 /// within the tolerance of the other can mislead ([`crate::topology::edge::find_radial_sector_between`]).
 ///
@@ -1327,17 +1327,9 @@ fn sector_classify(
         ang2 = vec_status(s1.binormal.angle_between(bin3), OP_RADIAL)?;
         ang3 = vec_status(s2.binormal.angle_between(bin3), OP_RADIAL)?;
 
-        // A transverse intersection has a first-order sector even below the stepper's
-        // 10 degree threshold. Read it at the edge: growing a step until the faces part
-        // by their positional tolerance can cross the next intersection of a thin lens
-        // before they ever part that far (#29892). Only parallel directions need the
-        // higher-order reading. Use the same angular precision as the zero-sector test.
-        let clear_angle = if step {
-            SECTOR_CLEAR_ANGLE
-        } else {
-            EFF_ZERO_SQRT
-        };
-        if ang1 < clear_angle || ang2 < clear_angle || ang3 < clear_angle {
+        // when any of the binormal angles are less than 10 degrees then classify the
+        // surfaces at an increased step off distance from the edge
+        if ang1 < SECTOR_CLEAR_ANGLE || ang2 < SECTOR_CLEAR_ANGLE || ang3 < SECTOR_CLEAR_ANGLE {
             if lamina_edge && ang2 > SECTOR_CLEAR_ANGLE {
                 return Ok(Some(RadialSectorClass::Inside));
             }
