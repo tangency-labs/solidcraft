@@ -1100,6 +1100,45 @@ impl SurfaceIntersector<'_> {
                 }
             }
 
+            // Not upstream (#31571): a trace that ends where a smooth knot line passes ends in
+            // the point before the step across the line, the departing point (a corner) and the
+            // end. The span from the departing point to the end is a very short end segment, in
+            // the worst case none at all, which the test of the curve's control points refuses
+            // ("Bad Repeated CPts"): merge it, as above, into the span that arrived at the line
+            if let [departure, fin] = rest.as_slice() {
+                let t_delta = curr.curve_parameter - prev.curve_parameter;
+                let t_delta_final = fin.curve_parameter - departure.curve_parameter;
+                if departure.corner
+                    && !fin.corner
+                    && !curr.corner
+                    && t_delta_final / t_delta < 0.1
+                    && self.span_keeps_accuracy(k, prev, fin)?
+                {
+                    curr = fin;
+                    rest.next();
+                    rest.next();
+                }
+            }
+
+            // Not upstream (#31571): a trace that starts where a smooth knot line passes
+            // begins with its start, the point before the step across the line and the
+            // departing point (a corner). The span from the start to the point before the
+            // step is a very short start segment, which the test of the curve's control
+            // points refuses ("Bad Repeated CPts"): leave it out, as the end segment is
+            // merged above, and go on from the departing point. The curve still starts at
+            // the trace's start
+            if knots.len() == 1 && !curr.corner {
+                if let [departure, after, ..] = rest.as_slice() {
+                    let t_delta = curr.curve_parameter - prev.curve_parameter;
+                    let t_delta_next = after.curve_parameter - departure.curve_parameter;
+                    if departure.corner && t_delta / t_delta_next < 0.1 {
+                        if let Some(departure) = rest.next() {
+                            curr = departure;
+                        }
+                    }
+                }
+            }
+
             // Not upstream (#18488): the two points of a corner on a C0 knot line share
             // their curve parameter; the span after it starts at the second, with the
             // tangents of the line's other side
