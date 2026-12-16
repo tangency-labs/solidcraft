@@ -3206,16 +3206,33 @@ fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
     assert_eq!(h.app.viewport.edit_feature, None, "a component's face does not");
 }
 
-/// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
-/// arrowhead to drag, which would replace the parameter with a number.
+/// A Distance that reads a parameter by its bare name drags that parameter: the Distance keeps
+/// reading it, and the parameter takes the dragged value. A Distance set by another expression
+/// has no handle to drag, which would replace the expression with a number; its box still takes
+/// a new one.
 #[test]
-fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
+fn an_extrude_distance_from_a_parameter_drags_the_parameter() {
     let (mut h, distance) = plate_values_shown();
     h.app.run("parameters.add", json!({"name":"depth","expression":"6 mm"})).unwrap();
     h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
     h.settle();
     assert_eq!(plate_height(&h), 6.0);
-    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for an expression");
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("a bare parameter name has a handle");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 7.0, "the drag raises the plate: {raised}");
+    let extrude = h.app.viewport.edit_feature.expect("the values stay shown");
+    let read = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.name == distance).unwrap().expression;
+    assert_eq!(read, "depth", "the Distance still reads the parameter");
+    let depth = h.app.session.doc.param("depth").unwrap().expr.clone();
+    assert!(depth.starts_with(&format!("{raised}")), "the parameter took the dragged value: {depth}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth - 1"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for another expression");
     let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the value still shows");
     h.step(&json!({"click": [text.x, text.y]})).unwrap();
     h.frames(2);
@@ -3223,7 +3240,102 @@ fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
     crate::feature_dims::set_text("depth + 1");
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
-    assert_eq!(plate_height(&h), 7.0, "an expression is kept as typed");
+    assert_eq!(plate_height(&h), raised + 1.0, "an expression is kept as typed");
+}
+
+/// The top face picked carries a 3D arrow square to it (#6642): pulling the arrow up raises the
+/// plate, as the Distance's arrowhead does, one undo step. A drag on the face itself still starts
+/// an Extrude.
+#[test]
+fn a_picked_end_face_has_an_arrow_that_pulls_its_distance() {
+    let (mut h, distance) = plate_values_shown();
+    let arrow = crate::scenario::handle_at(&format!("feature_pull:{distance}")).expect("the top face has an arrow");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [arrow.x, arrow.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 6.0, "pulling the arrow raises the plate: {raised}");
+    assert_eq!(raised, raised.round(), "in whole steps of the 1 mm dimension step");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(h.app.dialog.is_none(), "no Extrude window opens");
+}
+
+/// The dimensions of the sketch a picked face shows drag by their arrowheads (#6642): the
+/// plate's width grows when its arrowhead moves out, and its parameter takes the value, one undo
+/// step.
+#[test]
+fn a_shown_sketch_dimension_drags_by_its_arrowhead() {
+    let (mut h, _) = plate_values_shown();
+    let grips = crate::dim_view::model_grips();
+    assert!(!grips.is_empty(), "the sketch's dimensions have arrowheads to drag");
+    let g = grips.iter().find(|g| g.name == "d1").expect("d1 has an arrowhead").clone();
+    let before = plate_max(&h);
+    let crate::feature_dims::Way::Along { base, dir, .. } = g.way else { panic!("a length drags along a line") };
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let out = proj.to_screen(base + dir * 10.0).unwrap() - proj.to_screen(base).unwrap();
+    let to = g.tip + out.normalized() * 60.0;
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[g.tip.x, g.tip.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let after = plate_max(&h);
+    assert!(after[0] > before[0] + 1.0, "the width grew: {before:?} to {after:?}");
+    assert_eq!(after[1], before[1], "the other dimension stays");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
+/// A picked side face, made by a line of the sketch, carries an arrow that drags the sketch
+/// dimension square to it (#6642), but only when changing that dimension moves the face. The
+/// plate's front face lies on the origin, which holds it: it has no arrow. Its right face moves
+/// with the width: pulling its arrow out widens the plate, through the `width` parameter the
+/// width dimension reads, one undo step.
+#[test]
+fn only_a_side_face_the_sketch_moves_has_an_arrow() {
+    let (mut h, _) = plate_values_shown();
+    h.step(&json!({"click":{"world":[10.0, 0.0, 2.5]}})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at("feature_pull:d2").is_none(), "the front face stays where it is: no arrow");
+
+    h.step(&json!({"click":{"world":[20.0, 5.0, 2.5]}})).unwrap();
+    h.settle();
+    let arrow = crate::scenario::handle_at("feature_pull:d1").expect("the right face has an arrow for the width");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = cad_values::Vec3::new(20.0, 5.0, 2.5);
+    let out = proj.to_screen(at + cad_values::Vec3::new(10.0, 0.0, 0.0)).unwrap() - proj.to_screen(at).unwrap();
+    let to = arrow + out.normalized() * 60.0;
+    let before = plate_max(&h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let after = plate_max(&h);
+    assert!(after[0] > before[0] + 1.0, "pulling the right face out widens the plate: {before:?} to {after:?}");
+    assert_eq!(after[1], before[1], "the depth stays");
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "width", "the width dimension still reads the parameter");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
+/// A hole's depth is a dimension line along the hole: dragging its arrowhead deeper deepens the
+/// hole, and a face of the hole carries an arrow at its bottom that does the same.
+#[test]
+fn a_holes_depth_drags_along_the_hole() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 30, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = h.app.run("solid.hole", json!({"position": [30, 20, 30], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"front"}));
+    h.settle();
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: hole }), None);
+    h.settle();
+    let depth = crate::feature_dims::inputs(&h.app, hole).into_iter().find(|v| v.label == "Depth").unwrap().name;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{depth}")).expect("the depth has an arrowhead");
+    let read = |h: &Harness| crate::feature_dims::inputs(&h.app, hole).into_iter().find(|v| v.label == "Depth").unwrap().value;
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y + 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let deeper = read(&h);
+    assert!(deeper > 11.0, "dragging down the hole deepens it: {deeper}");
+    assert_eq!(deeper, deeper.round(), "in whole steps of the 1 mm dimension step");
 }
 
 /// A fillet has no sketch, but Edit Dimensions on it lists its radius by the edge it rounds, and

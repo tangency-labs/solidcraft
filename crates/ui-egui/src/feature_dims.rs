@@ -10,8 +10,19 @@
 //! values (a fillet's radius, a chamfer's distance, a taper angle) are listed by the feature's
 //! face or edge. A click on a value or an arrowhead opens a box that takes a number, a unit, an
 //! expression or a parameter name: Enter changes the value through `parameters.change`, one undo
-//! step, and Escape leaves it as it was. A value that is an expression has no arrowhead to drag,
-//! so a drag never replaces the parameter it reads.
+//! step, and Escape leaves it as it was.
+//!
+//! A value that reads a parameter by its bare name (`depth`, or `depth` reading `base` that is a
+//! number) drags that parameter: every feature that reads it follows. A value that is any other
+//! expression has no handle to drag, so a drag never replaces what it reads.
+//!
+//! A hole's depth is a dimension line along the hole too. A picked face that a value moves (an
+//! extrude's end face, a face of a hole) carries a 3D arrow square to it: pulling the arrow drags
+//! that value, as its dimension's arrowhead does. The arrow, not the face, is the handle: a drag on
+//! the face itself still starts an Extrude (`crate::drag_extrude`). The dimensions of the
+//! feature's sketch that Edit Dimensions shows (`crate::browser::sketch_dims`) drag by their
+//! arrowheads the same way ([`Grip`]): a length along what it measures, a radius or diameter
+//! straight out, an angle about its vertex.
 
 use std::cell::RefCell;
 
@@ -35,6 +46,12 @@ const ARROW_PX: f32 = 9.0;
 const STANDOFF_PX: f32 = 26.0;
 /// The least a handle stands off where its distance starts, so a short one still has one to grab.
 const STUB_PX: f32 = 30.0;
+/// A face's 3D arrow: its shaft and head lengths and its head's radius (screen points).
+const SHAFT_PX: f64 = 34.0;
+const HEAD_PX: f64 = 16.0;
+const HEAD_RADIUS_PX: f64 = 6.5;
+/// How many sides the 3D arrow's head is drawn with.
+const HEAD_SIDES: usize = 16;
 /// The values without a dimension line: how far left of their face or edge the list ends (the
 /// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
@@ -65,6 +82,50 @@ struct Line {
     per: f64,
     /// How far the line stands off the profile.
     off: Vec3,
+    /// It spans both sides of `base` (a symmetric extrude): its far end moves too.
+    both: bool,
+}
+
+/// How a dragged value follows the pointer.
+#[derive(Clone, Debug)]
+pub(crate) enum Way {
+    /// Along the line through `base` in the unit direction `dir`; the value grows `per` times the
+    /// millimetres the pointer moves.
+    Along { base: Vec3, dir: Vec3, per: f64 },
+    /// About the unit `axis` through `center`, in degrees; `sign` is 1 when a counter-clockwise
+    /// turn (seen from the tip of `axis`) grows the value, -1 when it shrinks it.
+    Turn { center: Vec3, axis: Vec3, sign: f64 },
+}
+
+/// An arrowhead of a sketch dimension shown over the model that drags its value
+/// (`crate::browser::sketch_dims` makes them; `crate::dim_view::model_grips` keeps them).
+#[derive(Clone, Debug)]
+pub(crate) struct Grip {
+    /// The dimension's parameter, and its expression.
+    pub name: String,
+    pub expression: String,
+    /// Millimetres for a length, degrees for an angle.
+    pub value: f64,
+    pub kind: Kind,
+    pub way: Way,
+    /// The arrowhead's tip on the screen and which way it points.
+    pub tip: Pos2,
+    pub toward: egui::Vec2,
+}
+
+/// A face's 3D arrow, square to a face the value moves: pulling it drags the value.
+#[derive(Clone, Debug)]
+struct Pull {
+    input: Input,
+    /// The arrow's foot on the face and the unit direction that grows the value.
+    at: Vec3,
+    dir: Vec3,
+    per: f64,
+    /// Its foot and tip on the screen.
+    foot: Pos2,
+    tip: Pos2,
+    /// It drags one of the sketch's dimensions (a side face): a click on it opens no box.
+    sketch: bool,
 }
 
 /// A value as drawn this frame.
@@ -80,12 +141,17 @@ struct Shown {
 
 #[derive(Clone, Debug)]
 struct Drag {
-    feature: u64,
-    name: String,
-    line: Line,
+    /// The value shown moving (a feature's or a sketch dimension's parameter), and the parameter
+    /// the drag changes: the same one, or the parameter it reads by name.
+    shown: String,
+    target: String,
+    kind: Kind,
+    way: Way,
     start: f64,
-    /// Where along the line the pointer took the arrowhead (mm from `base`).
+    /// Where the pointer took the handle: along the line (mm from its base) for [`Way::Along`];
+    /// for [`Way::Turn`] the unit direction from the centre.
     press: f64,
+    from: Option<Vec3>,
     step: f64,
     live: f64,
     /// The last move was free of the step (Ctrl/Cmd), so the value keeps its full precision.
@@ -113,22 +179,54 @@ struct Drawn {
     /// The frame it was drawn in; older drawings (a view closed since) are dropped.
     frame: u64,
     shown: Vec<Shown>,
+    pulls: Vec<Pull>,
+}
+
+/// What lies under the pointer.
+#[derive(Clone, Debug)]
+enum Hit {
+    /// A feature value, and whether on its arrowhead.
+    Value(Shown, bool),
+    /// A face's 3D arrow.
+    Pull(Pull),
+    /// A sketch dimension's arrowhead.
+    Sketch(Grip),
+}
+
+impl Hit {
+    /// The parameter of the value under the pointer, and whether it is a handle to drag.
+    fn name(&self) -> (String, bool) {
+        match self {
+            Hit::Value(s, arrow) => (s.input.name.clone(), *arrow),
+            Hit::Pull(p) => (p.input.name.clone(), true),
+            Hit::Sketch(g) => (g.name.clone(), true),
+        }
+    }
 }
 
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// The value whose handle the pointer is over, lit in the accent colour.
+    static HOVER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Where each hole enters the model ([`hole_entry`]), for the model it was found in.
+    /// Which points of a sketch a dimension moves ([`moving_points`]), by sketch and parameter,
+    /// for the model they were found in.
+    static MOVES: RefCell<(std::sync::Weak<solidcraft_engine::doc::ModelState>, std::collections::BTreeMap<(u64, String), Option<Vec<bool>>>)> =
+        const { RefCell::new((std::sync::Weak::new(), std::collections::BTreeMap::new())) };
+    static ENTRIES: RefCell<(std::sync::Weak<solidcraft_engine::doc::ModelState>, std::collections::BTreeMap<u64, Option<f64>>)> =
+        const { RefCell::new((std::sync::Weak::new(), std::collections::BTreeMap::new())) };
 }
 
 /// Keep what the view `view` drew in `frame` (none: it drew nothing), dropping drawings older
 /// than the frame before.
-fn remember(view: Rect, frame: u64, shown: Vec<Shown>) {
+fn remember(view: Rect, frame: u64, shown: Vec<Shown>, pulls: Vec<Pull>) {
     DRAWN.with(|d| {
         let mut d = d.borrow_mut();
         d.retain(|x| x.view != view && x.frame.saturating_add(1) >= frame);
-        if !shown.is_empty() {
-            d.push(Drawn { view, frame, shown });
+        if !shown.is_empty() || !pulls.is_empty() {
+            d.push(Drawn { view, frame, shown, pulls });
         }
     });
 }
@@ -157,10 +255,58 @@ fn snapped(value: f64, step: f64, free: bool) -> f64 {
     if free || !step.is_finite() || step <= 0.0 { value } else { (value / step).round() * step }
 }
 
+/// How many parameters a bare name may pass through before a drag gives up on finding a number.
+const NAME_CHAIN: usize = 8;
+
+/// The parameter a drag on value `own`, written `expression`, changes: `own` when it is a number;
+/// else, when it is a bare parameter name, that parameter (or the one it names in turn) once one
+/// is a number. `None` for any other expression: a drag never replaces what it reads.
+pub(crate) fn drag_target(doc: &solidcraft_engine::doc::Document, own: &str, expression: &str) -> Option<String> {
+    if solidcraft_engine::doc::expr::is_literal(expression) {
+        return Some(own.to_string());
+    }
+    let mut name = expression.trim();
+    for _ in 0..NAME_CHAIN {
+        let p = doc.param(name)?;
+        if solidcraft_engine::doc::expr::is_literal(&p.expr) {
+            return Some(p.name.clone());
+        }
+        name = p.expr.trim();
+    }
+    None
+}
+
+/// Is a window, a tool or a sketch open, so no value shows or drags?
+fn busy(app: &SolveApp) -> bool {
+    app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some()
+}
+
+/// The value of parameter `name` while a drag moves it, for the dimension that shows it.
+pub(crate) fn live(name: &str) -> Option<f64> {
+    DRAG.with(|d| d.borrow().as_ref().filter(|d| d.shown == name).map(|d| d.live))
+}
+
+/// Is the value of parameter `name` dragged, or its handle under the pointer? It is drawn lit.
+pub(crate) fn lit(name: &str) -> bool {
+    DRAG.with(|d| d.borrow().as_ref().map(|d| d.shown == name)).unwrap_or_else(|| HOVER.with(|h| h.borrow().as_deref() == Some(name)))
+}
+
+/// Millimetres a screen point at model point `at`, for marks of a fixed size on the screen.
+fn mm_per_px(proj: &Proj, at: Vec3, dir: Vec3) -> Option<f64> {
+    let [_, y, z] = cad_geom::vector::unit_ortho_vectors(arr(dir), None).ok()?;
+    let a = proj.to_screen(at)?;
+    let longest = [y, z]
+        .into_iter()
+        .filter_map(|v| proj.to_screen(at + Vec3::new(v[0], v[1], v[2])))
+        .map(|b| cad_geom::dimension::screen_distance(scr(a.to_vec2()), scr(b.to_vec2())))
+        .fold(0.0_f64, f64::max);
+    (longest > 1e-6).then(|| 1.0 / longest).filter(|v| v.is_finite())
+}
+
 /// The feature whose values Edit Dimensions shows: none while a dialog, a tool or a sketch is
 /// open, or when it is suppressed or gone.
 fn target(app: &SolveApp) -> Option<u64> {
-    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+    if busy(app) {
         return None;
     }
     let id = app.viewport.edit_feature?;
@@ -231,19 +377,277 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
         // The whole distance across both sides, or one side's (older designs): the line spans
         // both sides and its arrowhead moves on the positive one.
         let per = 1.0 / extent.convention.symmetric_half_distance(1.0);
-        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, off }));
+        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, off, both: true }));
     } else {
-        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, off }));
+        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, off, both: false }));
         // The second side's side, as the model puts it (`eval::second_side`): Direction fixes it,
         // and only older designs (`second_follows_first`) turn it over with the first's sign.
         if value("Distance 2").is_some() && extent.to2.is_none() && !extent.through_all2 {
             let negative = extent.direction == Direction::Negative;
             let along = if extent.second_follows_first { side * d1 < 0.0 } else { negative };
             let second = if along { 1.0 } else { -1.0 };
-            lines.push(("Distance 2", Line { from: base, base, dir: n * second, per: 1.0, off }));
+            lines.push(("Distance 2", Line { from: base, base, dir: n * second, per: 1.0, off, both: false }));
         }
     }
     lines
+}
+
+/// How far along the axis through `p` in direction `dir` hole `id` enters the model, from `p`:
+/// of the circular edges of the faces the hole made, the one furthest against `dir`. A hole's
+/// position is where it was placed, and the hole starts on the face its axis enters, which a
+/// later change (a taller extrude under it) moves; the built model shows where. Found once per
+/// built model.
+fn hole_entry(app: &SolveApp, id: u64, p: Vec3, dir: Vec3) -> Option<f64> {
+    let st = crate::open_meshing::still_world(app);
+    let known = ENTRIES.with(|c| {
+        let c = c.borrow();
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&id).copied() } else { None }
+    });
+    if let Some(found) = known {
+        return found;
+    }
+    let mut entry: Option<f64> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        for face in 0..b.body.face_count() {
+            if crate::context_menu::face_feature(app, b, face) != Some(id) {
+                continue;
+            }
+            for edge in solidcraft_engine::kernel::face_edge_indices(&b.body, face) {
+                let Some(circle) = solidcraft_engine::kernel::edge_circle(&b.body, edge) else { continue };
+                let at = cad_geom::vector::distance_along(arr(circle.center), arr(p), arr(dir));
+                entry = Some(entry.map_or(at, |e| e.min(at)));
+            }
+        }
+    }
+    ENTRIES.with(|c| {
+        let mut c = c.borrow_mut();
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::BTreeMap::new());
+        }
+        c.1.insert(id, entry);
+    });
+    entry
+}
+
+/// A hole's depth as a dimension line along it, from where it starts down to its depth, standing
+/// off to the side of the hole as the screen sees it. Only a hole drilled at one position of the
+/// design's own bodies (not at sketch points, not in a component's frame, not through all).
+fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(&'static str, Line)> {
+    let doc = &app.session.doc;
+    let f = doc.feature(id)?;
+    let FeatureKind::Hole { position, at, direction, points: None, position_in_component: false, diameter, depth: Some(_), .. } = &f.kind else {
+        return None;
+    };
+    if solidcraft_engine::doc::drawing::template::is_assembly(doc) {
+        return None;
+    }
+    values.iter().find(|v| v.label == "Depth")?;
+    let placed = match at {
+        Some(at) => doc.eval_point(at).ok()?,
+        None => position.0,
+    };
+    let dir = cad_geom::vector::unit(arr(doc.eval_point(direction).ok()?))?;
+    let dir = Vec3::new(dir[0], dir[1], dir[2]);
+    let start = placed + dir * hole_entry(app, id, placed, dir)?;
+    let px = mm_per_px(proj, start, dir)?;
+    // The side square to the hole that runs most across the screen, to the right.
+    let [_, y, z] = cad_geom::vector::unit_ortho_vectors(arr(dir), None).ok()?;
+    let a = proj.to_screen(start)?;
+    let side = [y, z]
+        .into_iter()
+        .map(|v| Vec3::new(v[0], v[1], v[2]))
+        .filter_map(|v| proj.to_screen(start + v).map(|b| (v, (b - a).x)))
+        .max_by(|p, q| p.1.abs().total_cmp(&q.1.abs()))
+        .map(|(v, dx)| if dx < 0.0 { -v } else { v })?;
+    let radius = solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), diameter.as_str(), Kind::Length).ok()? * 0.5;
+    let off = side * (radius.abs() + f64::from(STANDOFF_PX) * px);
+    Some(("Depth", Line { from: start, base: start, dir, per: 1.0, off, both: false }))
+}
+
+/// The dimension lines of feature `id`'s values that have one: an extrude's distances, a
+/// hole's depth.
+fn value_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<(&'static str, Line)> {
+    let mut lines = extrude_lines(app, proj, id, values);
+    lines.extend(hole_line(app, proj, id, values));
+    lines
+}
+
+/// The 3D arrows on the picked faces of feature `id` that a value moves: an extrude's end face
+/// (its Distance, or Distance 2 for the start face of a two-sided one) and, for a hole, its depth
+/// at the bottom of the hole. Each stands where the face was picked (a hole's at its bottom),
+/// square to the face, pointing the way that grows the value. `values` hold the dragged value
+/// where the drag has it; the model still has the value it had when the drag started.
+fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'static str, Line)], model: &[Input]) -> Vec<Pull> {
+    let st = crate::open_meshing::still_world(app);
+    let doc = &app.session.doc;
+    let hole = doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Hole { .. }));
+    let mut out = Vec::new();
+    for s in &app.session.selection {
+        let solidcraft_engine::Sel::Face { body, index, point } = s else { continue };
+        let Some(b) = st.body(body) else { continue };
+        if crate::context_menu::face_feature(app, b, *index) != Some(id) {
+            continue;
+        }
+        let found = if hole {
+            // Any face of the hole: the arrow stands at the bottom, on the hole's axis.
+            lines.iter().find(|(label, _)| *label == "Depth").map(|(label, line)| (*label, line.base, line.dir, line.per))
+        } else {
+            // An end face: flat, square to the extrude, where the distance puts it now.
+            let Some(plane) = b.body.planar_face(*index) else { continue };
+            let normal = arr(plane.normal());
+            lines.iter().find_map(|(label, line)| {
+                let v = model.iter().find(|v| v.label == *label)?;
+                let square = cad_geom::vector::directions_aligned(normal, arr(line.dir), 0.9999, true);
+                let reach = cad_geom::vector::distance_along(arr(plane.origin), arr(line.base), arr(line.dir));
+                let tol = 1e-6 * (1.0 + v.value.abs());
+                // A symmetric extrude's other end face is as far the other way.
+                let ends = if line.both { [v.value / line.per, -v.value / line.per] } else { [v.value, v.value] };
+                let end = ends.iter().position(|e| (reach - e).abs() <= tol.max(1e-4))?;
+                let dir = if end == 1 { -line.dir } else { line.dir };
+                square.then_some((*label, *point, dir, line.per))
+            })
+        };
+        let Some((label, at, dir, per)) = found else { continue };
+        let (Some(v), Some(m)) = (values.iter().find(|v| v.label == label), model.iter().find(|v| v.label == label)) else { continue };
+        // A hole's bottom is its depth along the axis; an end face moves on with the drag.
+        let at = if hole { at + dir * v.value } else { at + dir * ((v.value - m.value) / per) };
+        let Some(px) = mm_per_px(proj, at, dir) else { continue };
+        let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * ((SHAFT_PX + HEAD_PX) * px))) else { continue };
+        if out.iter().any(|p: &Pull| p.input.name == v.name) {
+            continue;
+        }
+        out.push(Pull { input: v.clone(), at, dir, per, foot, tip, sketch: false });
+    }
+    if !hole {
+        out.extend(side_pulls(app, proj, id, &out));
+    }
+    out
+}
+
+/// Which points of sketch `sketch` move when its dimension of parameter `name` grows: the sketch
+/// solved again with the value nudged, as a new value is solved (`solve_after_value_edit`). A
+/// face whose points stay (the side a fixed point or the origin holds) does not move when the
+/// value changes, so it carries no arrow. `None` when the sketch or the dimension is not found,
+/// or the nudged sketch does not solve. Found once per built model and dimension.
+fn moving_points(app: &SolveApp, sketch: u64, name: &str) -> Option<Vec<bool>> {
+    let st = crate::open_meshing::still_world(app);
+    let key = (sketch, name.to_string());
+    let known = MOVES.with(|c| {
+        let c = c.borrow();
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).cloned() } else { None }
+    });
+    if let Some(found) = known {
+        return found;
+    }
+    let found = (|| {
+        let ss = st.sketch(sketch)?;
+        let mut sk = ss.sketch.clone();
+        let old = sk.driving_values();
+        let c = sk.constraints.iter_mut().find(|c| c.param.as_deref() == Some(name))?;
+        let value = c.kind.value()?;
+        // A nudge the solver resolves but no face could miss: a thousandth of the value.
+        c.kind.set_value(value + 1e-3 * (1.0 + value.abs()));
+        let report = solidcraft_engine::sketch::solve_after_value_edit(&mut sk, &old);
+        if !report.failing.is_empty() {
+            return None;
+        }
+        let tol = 1e-7 * (1.0 + value.abs());
+        Some(
+            ss.sketch
+                .points
+                .iter()
+                .zip(sk.points.iter())
+                .map(|(a, b)| cad_geom::dimension::screen_distance([a.pos.x, a.pos.y], [b.pos.x, b.pos.y]) > tol)
+                .collect(),
+        )
+    })();
+    MOVES.with(|c| {
+        let mut c = c.borrow_mut();
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::BTreeMap::new());
+        }
+        c.1.insert(key, found.clone());
+    });
+    found
+}
+
+/// Does flat face (`origin`, unit `normal`) move when sketch `sketch`'s dimension of parameter
+/// `name` changes? Yes when a point of the sketch on the face's plane moves ([`moving_points`]);
+/// yes too when that cannot be told, so the arrow shows as it did.
+fn face_moves(app: &SolveApp, sketch: u64, name: &str, origin: [f64; 3], normal: [f64; 3]) -> bool {
+    let Some(moved) = moving_points(app, sketch, name) else { return true };
+    let st = crate::open_meshing::still_world(app);
+    let Some(ss) = st.sketch(sketch) else { return true };
+    ss.sketch
+        .points
+        .iter()
+        .zip(moved)
+        .any(|(p, m)| m && cad_geom::vector::distance_along(arr(ss.plane.to_world(p.pos)), origin, normal).abs() <= 1e-5)
+}
+
+/// The 3D arrows on the picked side faces of extrude `id`, the faces its sketch's curves made:
+/// each drags the sketch dimension that fixes where the face is, as that dimension's arrowhead
+/// does ([`Grip`], last drawn by `crate::browser::sketch_dims`). A flat face takes the length
+/// dimension that measures square to it, from an arrowhead on the face; a round face the radius
+/// or diameter of its circle. `taken` are the arrows already found, which a face does not repeat.
+fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull> {
+    let grips = crate::dim_view::model_grips();
+    if grips.is_empty() {
+        return Vec::new();
+    }
+    let st = crate::open_meshing::still_world(app);
+    let mut out: Vec<Pull> = Vec::new();
+    for s in &app.session.selection {
+        let solidcraft_engine::Sel::Face { body, index, point } = s else { continue };
+        let Some(b) = st.body(body) else { continue };
+        if crate::context_menu::face_feature(app, b, *index) != Some(id) {
+            continue;
+        }
+        let along = |g: &Grip| match g.way {
+            Way::Along { base, dir, per } => Some((base, dir, per)),
+            Way::Turn { .. } => None,
+        };
+        let found = if let Some(plane) = b.body.planar_face(*index) {
+            // A flat face: an arrowhead on its plane that grows the dimension square to it.
+            let normal = arr(plane.normal());
+            grips.iter().find_map(|g| {
+                let (base, dir, per) = along(g)?;
+                let square = cad_geom::vector::directions_aligned(normal, arr(dir), 0.9999, true);
+                let on = cad_geom::vector::distance_along(arr(base), arr(plane.origin), normal).abs() <= 1e-4 * (1.0 + g.value.abs());
+                // Only the face the value moves: the side held in place has no arrow.
+                let moves = || app.viewport.edit_dimensions.is_none_or(|sk| face_moves(app, sk, &g.name, arr(plane.origin), normal));
+                (square && on && moves()).then_some((g, dir, per))
+            })
+        } else if let Some(solidcraft_engine::kernel::FaceSurface::Cylinder { origin, axis, radius }) =
+            solidcraft_engine::kernel::face_surface(&b.body, *index)
+        {
+            // A round face: an arrowhead on its circle that grows the radius, straight out.
+            let (origin, axis) = (arr(origin), arr(*axis));
+            let out_at = cad_geom::dimension::outward(origin, arr(*point), axis);
+            out_at.and_then(|out_at| {
+                grips.iter().find_map(|g| {
+                    let (base, dir, per) = along(g)?;
+                    let out = cad_geom::dimension::outward(origin, arr(base), axis)?;
+                    let reach = cad_geom::vector::distance_along(arr(base), origin, out);
+                    let round = (reach - radius).abs() <= 1e-4 * (1.0 + radius) && cad_geom::vector::directions_aligned(out, arr(dir), 0.9999, false);
+                    round.then(|| (g, Vec3::new(out_at[0], out_at[1], out_at[2]), per))
+                })
+            })
+        } else {
+            None
+        };
+        let Some((g, dir, per)) = found else { continue };
+        if taken.iter().chain(out.iter()).any(|p| p.input.name == g.name) {
+            continue;
+        }
+        // The face moves on with the drag.
+        let at = *point + dir * ((live(&g.name).unwrap_or(g.value) - g.value) / per);
+        let Some(px) = mm_per_px(proj, at, dir) else { continue };
+        let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * ((SHAFT_PX + HEAD_PX) * px))) else { continue };
+        let input = Input { name: g.name.clone(), label: "", expression: g.expression.clone(), value: g.value, kind: g.kind };
+        out.push(Pull { input, at, dir, per, foot, tip, sketch: true });
+    }
+    out
 }
 
 /// Where the values without a line are listed: a face of the feature that is picked, else the
@@ -306,6 +710,12 @@ fn shown_text(app: &SolveApp, input: &Input, value: f64) -> String {
     }
 }
 
+/// [`shown_text`] marked `fx:` when an expression sets the value, as a sketch dimension's is.
+fn marked_text(app: &SolveApp, input: &Input, value: f64) -> String {
+    let text = shown_text(app, input, value);
+    if solidcraft_engine::doc::expr::is_literal(&input.expression) { text } else { format!("fx: {text}") }
+}
+
 fn trimmed(v: f64, decimals: u8) -> String {
     let text = format!("{:.*}", usize::from(decimals.min(8)), v);
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
@@ -313,19 +723,20 @@ fn trimmed(v: f64, decimals: u8) -> String {
 }
 
 /// The feature's values as they are drawn, a dragged one where the drag has it.
-fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Shown>)> {
+fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Shown>, Vec<Pull>)> {
     let id = target(app)?;
-    let mut values = inputs(app, id);
-    if values.is_empty() {
-        return Some((id, Vec::new()));
+    let model = inputs(app, id);
+    if model.is_empty() {
+        return Some((id, Vec::new(), Vec::new()));
     }
-    let live = DRAG.with(|d| d.borrow().as_ref().filter(|d| d.feature == id).map(|d| (d.name.clone(), d.live)));
+    let mut values = model.clone();
     for v in &mut values {
-        if let Some((_, l)) = live.as_ref().filter(|(n, _)| *n == v.name) {
-            v.value = *l;
+        if let Some(l) = live(&v.name) {
+            v.value = l;
         }
     }
-    let lines = extrude_lines(app, proj, id, &values);
+    let lines = value_lines(app, proj, id, &values);
+    let pulls = pulls(app, proj, id, &values, &lines, &model);
     let font = crate::dim_view::model_value_font(app);
     let mut out = Vec::new();
     let mut listed = Vec::new();
@@ -344,7 +755,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let sign = if v.value < 0.0 { -1.0 } else { 1.0 };
         let toward = toward * sign;
         let tip = pos(cad_geom::dimension::handle_end(scr(a.to_vec2()), scr(b.to_vec2()), scr(toward), f64::from(STUB_PX)));
-        let galley = painter.layout_no_wrap(shown_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
+        let galley = painter.layout_no_wrap(marked_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
         let mid = a + (tip - a) * 0.5;
         let across = vec2(-toward.y, toward.x);
         let across = if across.x < 0.0 { -across } else { across };
@@ -355,13 +766,13 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         && let Some(at) = list_anchor(app, id).and_then(|p| proj.to_screen(p))
     {
         for (row, v) in listed.into_iter().enumerate() {
-            let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
+            let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), marked_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
             let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), crate::dim_view::model_value_size(&galley));
             out.push(Shown { input: v, line: None, tip: None, text });
         }
     }
-    Some((id, out))
+    Some((id, out, pulls))
 }
 
 /// The middle of an arrowhead: where it is grabbed.
@@ -369,47 +780,79 @@ fn grip(tip: Pos2, toward: egui::Vec2) -> Pos2 {
     pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX * 0.5)))
 }
 
-/// The value drawn last frame under `pos`, and whether it was its arrowhead.
-fn hit(pos: Pos2) -> Option<(Shown, bool)> {
-    DRAWN.with(|d| {
+/// What was drawn last frame under `pos`: a feature value (and whether its arrowhead), a face's
+/// 3D arrow, or a shown sketch dimension's arrowhead.
+fn hit(pos: Pos2) -> Option<Hit> {
+    let own = DRAWN.with(|d| {
         let d = d.borrow();
         // The values of the view under the pointer, the newest drawing if two overlap.
-        let d = &d.iter().filter(|x| x.view.contains(pos)).max_by_key(|x| x.frame)?.shown;
+        let d = d.iter().filter(|x| x.view.contains(pos)).max_by_key(|x| x.frame)?;
         // Each arrowhead is grabbed at its middle or its tip, whichever the pointer is nearer.
-        let arrows: Vec<&Shown> = d.iter().filter(|s| s.tip.is_some()).collect();
+        let arrows: Vec<&Shown> = d.shown.iter().filter(|s| s.tip.is_some()).collect();
         let grips = arrows.iter().filter_map(|s| s.tip).flat_map(|(tip, toward)| [scr(grip(tip, toward).to_vec2()), scr(tip.to_vec2())]);
         let arrow = cad_geom::dimension::nearest_within(grips, scr(pos.to_vec2()), f64::from(GRAB_PX))
             .and_then(|i| arrows.get(i / 2))
-            .map(|s| ((*s).clone(), true));
-        arrow.or_else(|| d.iter().rev().find(|s| s.text.expand(2.0).contains(pos)).map(|s| (s.clone(), false)))
+            .map(|s| Hit::Value((*s).clone(), true));
+        // A face's arrow is grabbed anywhere along it.
+        let pull = || {
+            d.pulls
+                .iter()
+                .find(|p| {
+                    cad_geom::dimension::segment_distance(scr(pos.to_vec2()), scr(p.foot.to_vec2()), scr(p.tip.to_vec2())) <= f64::from(GRAB_PX)
+                })
+                .map(|p| Hit::Pull(p.clone()))
+        };
+        arrow.or_else(pull).or_else(|| d.shown.iter().rev().find(|s| s.text.expand(2.0).contains(pos)).map(|s| Hit::Value(s.clone(), false)))
+    });
+    own.or_else(|| {
+        let grips = crate::dim_view::model_grips();
+        let at = grips.iter().flat_map(|g| [scr(grip(g.tip, g.toward).to_vec2()), scr(g.tip.to_vec2())]);
+        cad_geom::dimension::nearest_within(at, scr(pos.to_vec2()), f64::from(GRAB_PX)).and_then(|i| grips.get(i / 2)).map(|g| Hit::Sketch(g.clone()))
     })
 }
 
-/// The feature value under `pos` (its parameter) and whether it is its arrowhead: what lights
-/// up there, which a pointer move must redraw when it changes.
+/// The value under `pos` (its parameter) and whether it is a handle to drag: what lights up
+/// there, which a pointer move must redraw when it changes.
 pub(crate) fn under(pos: Pos2) -> Option<(String, bool)> {
-    hit(pos).map(|(s, arrow)| (s.input.name, arrow))
+    hit(pos).map(|h| h.name())
 }
 
-/// Is a feature value or its arrowhead under `pos`?
+/// Is a feature value, a handle or a shown sketch dimension's handle under `pos`?
 pub(crate) fn at(pos: Pos2) -> bool {
     hit(pos).is_some()
 }
 
-/// A drag starting on an arrowhead (true: it took the drag). A value that is an expression has
-/// no arrowhead to drag.
+/// A drag starting on a handle (true: it took the drag): a feature value's arrowhead, a face's
+/// 3D arrow or a shown sketch dimension's arrowhead. A value that is an expression, other than a
+/// bare parameter name, has no handle to drag ([`drag_target`]).
 pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
-    let Some(feature) = target(app) else { return false };
-    let Some((s, true)) = hit(press) else { return false };
-    let Some(line) = s.line.filter(|_| solidcraft_engine::doc::expr::is_literal(&s.input.expression)) else { return false };
+    if busy(app) || (target(app).is_none() && app.viewport.edit_dimensions.is_none()) {
+        return false;
+    }
+    let (shown, expression, value, kind, way) = match hit(press) {
+        Some(Hit::Value(s, true)) => {
+            let Some(line) = s.line else { return false };
+            (s.input.name, s.input.expression, s.input.value, s.input.kind, Way::Along { base: line.base + line.off, dir: line.dir, per: line.per })
+        }
+        Some(Hit::Pull(p)) => (p.input.name, p.input.expression, p.input.value, p.input.kind, Way::Along { base: p.at, dir: p.dir, per: p.per }),
+        Some(Hit::Sketch(g)) => (g.name, g.expression, g.value, g.kind, g.way),
+        _ => return false,
+    };
+    let Some(target) = drag_target(&app.session.doc, &shown, &expression) else { return false };
     let (o, d) = proj.ray(press);
-    let Some(t) = along(o, d, line.base + line.off, line.dir) else { return false };
+    let (press, from) = match &way {
+        Way::Along { base, dir, .. } => match along(o, d, *base, *dir) {
+            Some(t) => (t, None),
+            None => return false,
+        },
+        Way::Turn { center, axis, .. } => match cad_geom::dimension::turn_direction(arr(o), arr(d), arr(*center), arr(*axis)) {
+            Some(v) => (0.0, Some(Vec3::new(v[0], v[1], v[2]))),
+            None => return false,
+        },
+    };
+    let step = if matches!(kind, Kind::Angle) { app.preferences.dimension_step_deg } else { app.preferences.dimension_step_mm };
     EDIT.with(|e| *e.borrow_mut() = None);
-    let start = s.input.value;
-    DRAG.with(|d| {
-        *d.borrow_mut() =
-            Some(Drag { feature, name: s.input.name, line, start, press: t, step: app.preferences.dimension_step_mm, live: start, free: false })
-    });
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { shown, target, kind, way, start: value, press, from, step, live: value, free: false }));
     true
 }
 
@@ -417,15 +860,22 @@ pub(crate) fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
 }
 
-/// Follow the pointer along the dimension line (shown at once; kept when the drag ends). Ctrl/Cmd
-/// drags free of the dimension step.
+/// Follow the pointer along the dimension line, or round its vertex (shown at once; kept when the
+/// drag ends). Ctrl/Cmd drags free of the dimension step.
 pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
     DRAG.with(|d| {
         let mut d = d.borrow_mut();
         let Some(d) = d.as_mut() else { return };
         let (o, dir) = proj.ray(pos);
-        if let Some(t) = along(o, dir, d.line.base + d.line.off, d.line.dir) {
-            let v = snapped(d.start + (t - d.press) * d.line.per, d.step, free);
+        let moved = match &d.way {
+            Way::Along { base, dir: along_dir, per } => along(o, dir, *base, *along_dir).map(|t| (t - d.press) * per),
+            Way::Turn { center, axis, sign } => d.from.and_then(|from| {
+                let now = cad_geom::dimension::turn_direction(arr(o), arr(dir), arr(*center), arr(*axis))?;
+                cad_geom::dimension::turn_between(arr(*axis), arr(from), now).map(|t| t.to_degrees() * sign)
+            }),
+        };
+        if let Some(moved) = moved {
+            let v = snapped(d.start + moved, d.step, free);
             if v.is_finite() {
                 d.live = v;
                 d.free = free;
@@ -434,21 +884,27 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
     });
 }
 
-/// The drag is over: the feature takes the dragged value, as one undo step.
+/// The drag is over: the parameter takes the dragged value, as one undo step.
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     if d.live != d.start {
         // A snapped value is written to the step's decimals; a free (Ctrl/Cmd) one in full, so letting
         // go never moves the model from where the drag showed it.
-        let text = if d.free {
-            crate::length_input::model(&app.session.doc, d.live)
-        } else {
-            crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals)
+        let text = match d.kind {
+            Kind::Angle => format!("{} deg", trimmed(d.live, if d.free { 8 } else { app.preferences.angle_decimals.max(step_decimals(d.step)) })),
+            _ if d.free => crate::length_input::model(&app.session.doc, d.live),
+            _ => crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals),
         };
-        if let Err(e) = app.run("parameters.change", json!({"name": d.name, "expression": text})) {
+        if let Err(e) = app.run("parameters.change", json!({"name": d.target, "expression": text})) {
             app.set_status(e.to_string(), true);
         }
     }
+}
+
+/// The decimals a step needs to be written exactly (0.5 needs one), at most 6.
+fn step_decimals(step: f64) -> u8 {
+    let text = trimmed(step, 6);
+    text.split_once('.').map_or(0, |(_, fraction)| u8::try_from(fraction.len()).unwrap_or(6))
 }
 
 /// A drag given up: the value stays as it was.
@@ -566,20 +1022,27 @@ fn edge_feature(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody, index:
 /// its arrowhead it opens the box to type the value in; on one of the sketch's dimensions it
 /// opens that dimension's value, as a double-click does.
 pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
-    if let Some(feature) = target(app)
-        && let Some((s, _)) = hit(pos)
-    {
-        let at = s.text.left_center();
-        // A bare stored length is millimetres: it opens with its unit, so it still reads as
-        // millimetres when the design's unit is another (`length_input::stored`).
-        let text = match s.input.kind {
-            Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
-            _ => s.input.expression.clone(),
-        };
-        EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false }));
-        return true;
-    }
-    app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos)
+    let (input, at) = match hit(pos) {
+        Some(Hit::Value(s, _)) => (s.input, s.text.left_center()),
+        // A side face's arrow drags a sketch dimension: its own value box opens on a click there.
+        Some(Hit::Pull(p)) if p.sketch => return true,
+        Some(Hit::Pull(p)) => (p.input, p.tip),
+        // A shown sketch dimension's arrowhead is for dragging: a click there leaves the
+        // selection as it is.
+        Some(Hit::Sketch(_)) => return true,
+        None => {
+            return app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos);
+        }
+    };
+    let Some(feature) = target(app) else { return false };
+    // A bare stored length is millimetres: it opens with its unit, so it still reads as
+    // millimetres when the design's unit is another (`length_input::stored`).
+    let text = match input.kind {
+        Kind::Length => crate::length_input::stored(&app.session.doc, &input.expression),
+        _ => input.expression.clone(),
+    };
+    EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input, at, focused: false }));
+    true
 }
 
 /// What a typed value is sent as: a bare number is in the design's unit for a length and in
@@ -604,24 +1067,31 @@ pub(crate) fn set_text(text: &str) {
     });
 }
 
-/// The feature's values, their dimension lines and arrowheads, and the box a click opened.
+/// The feature's values, their dimension lines and arrowheads, the 3D arrows on its picked
+/// faces, and the box a click opened.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
     let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
-    let Some((feature, shown)) = layout(app, painter, proj) else {
-        cancel();
-        remember(view, frame, Vec::new());
+    let under = hover.and_then(hit);
+    HOVER.with(|h| *h.borrow_mut() = under.as_ref().filter(|u| u.name().1).map(|u| u.name().0));
+    // A shown sketch dimension's handle takes the pointer even with no feature picked.
+    let handle = under.as_ref().is_some_and(|u| u.name().1);
+    let Some((feature, shown, pulls)) = layout(app, painter, proj) else {
+        if !dragging() || busy(app) || app.viewport.edit_dimensions.is_none() {
+            DRAG.with(|d| *d.borrow_mut() = None);
+            EDIT.with(|e| *e.borrow_mut() = None);
+        }
+        remember(view, frame, Vec::new(), Vec::new());
+        if dragging() || handle {
+            ui.ctx().set_cursor_icon(if dragging() { CursorIcon::Grabbing } else { CursorIcon::Grab });
+        }
         return;
     };
-    remember(view, frame, shown.clone());
-    let tk = Tokens::get();
-    let drag = DRAG.with(|d| d.borrow().as_ref().map(|d| d.name.clone()));
-    let under = hover.and_then(hit);
+    remember(view, frame, shown.clone(), pulls.clone());
+    let doc = &app.session.doc;
     for s in &shown {
-        let lit =
-            drag.as_deref() == Some(s.input.name.as_str()) || (drag.is_none() && under.as_ref().is_some_and(|(u, _)| u.input.name == s.input.name));
         // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
         // while hovered or dragged; no rim round the lines and marks.
-        let colour = if lit { tk.accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
+        let colour = if lit(&s.input.name) { Tokens::get().accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
         if let (Some(line), Some((tip, toward))) = (&s.line, s.tip) {
             let end = line.base + line.dir * (s.input.value / line.per);
             // Thin extension lines from the profile out to the dimension line, at both ends.
@@ -639,26 +1109,73 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             }
             let back = pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX)));
             crate::icons::markers::dimension_arrow(painter, tip, back, colour);
-            // An expression's value has no handle to drag: its arrow only marks its end.
-            let handle = solidcraft_engine::doc::expr::is_literal(&s.input.expression);
-            if handle {
+            // A value that is another expression has no handle to drag: its arrow only marks its end.
+            if drag_target(doc, &s.input.name, &s.input.expression).is_some() {
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
         }
         // The value in the box every dimension has over the model (`dim_view::paint_model_value`).
         let words = if s.line.is_some() {
-            shown_text(app, &s.input, s.input.value)
+            marked_text(app, &s.input, s.input.value)
         } else {
-            format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
+            format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), marked_text(app, &s.input, s.input.value))
         };
         let galley = painter.layout_no_wrap(words, crate::dim_view::model_value_font(app), colour);
         crate::dim_view::paint_model_value(painter, s.text, galley, colour, 1.0);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
-    if drag.is_some() || under.as_ref().is_some_and(|(s, arrow)| *arrow && s.line.is_some()) {
-        ui.ctx().set_cursor_icon(if drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab });
+    for p in &pulls {
+        if drag_target(doc, &p.input.name, &p.input.expression).is_none() {
+            continue;
+        }
+        let colour = if lit(&p.input.name) { Tokens::get().accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
+        pull_arrow(painter, proj, p, colour);
+        solidcraft_ui_registry::publish_handle(&format!("feature_pull:{}", p.input.name), p.foot + (p.tip - p.foot) * 0.5);
+    }
+    if dragging() || handle {
+        ui.ctx().set_cursor_icon(if dragging() { CursorIcon::Grabbing } else { CursorIcon::Grab });
     }
     edit_box(app, ui, feature);
+}
+
+/// A face's 3D arrow: a shaft from the face and a cone for its head, the cone's sides shaded by
+/// how squarely they face the viewer, its hidden sides left out.
+fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
+    let Some(px) = mm_per_px(proj, p.at, p.dir) else { return };
+    let tip = p.at + p.dir * ((SHAFT_PX + HEAD_PX) * px);
+    let Some((base, ring)) = cad_geom::dimension::cone(arr(tip), arr(p.dir), HEAD_PX * px, HEAD_RADIUS_PX * px, HEAD_SIDES) else { return };
+    let base = Vec3::new(base[0], base[1], base[2]);
+    if let (Some(a), Some(b)) = (proj.to_screen(p.at), proj.to_screen(base)) {
+        painter.line_segment([a, b], Stroke::new(2.5, colour));
+    }
+    let view = proj.ray(p.tip).1;
+    // Inside the cone, for which way each side faces.
+    let inside = arr(base + (tip - base) * 0.25);
+    let shade = |cos: f64| {
+        let light = (0.55 + 0.45 * cos.clamp(0.0, 1.0)) as f32;
+        Color32::from_rgba_unmultiplied(
+            (f32::from(colour.r()) * light) as u8,
+            (f32::from(colour.g()) * light) as u8,
+            (f32::from(colour.b()) * light) as u8,
+            colour.a(),
+        )
+    };
+    // The base, when it faces the viewer: the ring as one flat polygon.
+    if let (Some(r0), Some(r1), Some(r2)) = (ring.first(), ring.get(1), ring.get(2))
+        && let Some(cos) = cad_geom::dimension::facing(*r0, *r1, *r2, inside, arr(view)).filter(|c| *c > 0.0)
+    {
+        let points: Vec<Pos2> = ring.iter().filter_map(|q| proj.on_screen_at(*q)).collect();
+        if points.len() == ring.len() {
+            painter.add(egui::Shape::convex_polygon(points, shade(cos), Stroke::NONE));
+        }
+    }
+    let Some(apex) = proj.to_screen(tip) else { return };
+    for i in 0..ring.len() {
+        let (Some(r0), Some(r1)) = (ring.get(i), ring.get((i + 1) % ring.len())) else { continue };
+        let Some(cos) = cad_geom::dimension::facing(arr(tip), *r0, *r1, inside, arr(view)).filter(|c| *c > 0.0) else { continue };
+        let (Some(a), Some(b)) = (proj.on_screen_at(*r0), proj.on_screen_at(*r1)) else { continue };
+        painter.add(egui::Shape::convex_polygon(vec![apex, a, b], shade(cos), Stroke::NONE));
+    }
 }
 
 /// The box a click opened: Enter changes the value, Escape or a click elsewhere closes it.

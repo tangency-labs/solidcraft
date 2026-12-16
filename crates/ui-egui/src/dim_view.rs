@@ -1214,11 +1214,18 @@ pub(crate) struct ModelDim {
     /// An annotation plane's dimension (RFC 0025): its plane, and where its text's centre is on
     /// it. A drag moves that text.
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
+    /// Its arrowheads that drag its value: only for the sketch Edit Dimensions shows (#6642).
+    pub grips: Vec<crate::feature_dims::Grip>,
 }
 
 /// Remember the finished sketches' dimensions the model view drew this frame.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
+}
+
+/// The arrowheads of the shown sketch dimensions that drag their values, drawn last frame.
+pub(crate) fn model_grips() -> Vec<crate::feature_dims::Grip> {
+    MODEL.with(|m| m.borrow().iter().flat_map(|x| x.grips.iter().cloned()).collect())
 }
 
 /// The finished sketch's shown dimension whose value text is under a screen position.
