@@ -227,6 +227,7 @@ const ANSWERING: &[&str] = &[
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_at_requested_tolerance",
     "stitch_uncovered",
     "offset_sheet",
     "classify_point",
@@ -416,6 +417,7 @@ fn every_entry_point_answers() {
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));

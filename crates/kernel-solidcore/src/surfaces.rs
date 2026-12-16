@@ -1310,6 +1310,15 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, imp::stitched)
+}
+
+/// Sew for the explicit Sew command, using its requested gap limit.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, imp::stitched_requested)
+}
+
+fn stitch_using(bodies: &[&Body], tol: f64, sew: impl FnOnce(&Brep, f64) -> Result<(Body, Option<History>)>) -> Result<Body> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1319,7 +1328,7 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    let (body, h) = imp::stitched(&c.brep, tol)?;
+    let (body, h) = sew(&c.brep, tol)?;
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
 }
@@ -2945,13 +2954,18 @@ mod imp {
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does.
     pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+        stitched_with(r, tol, true, false, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+    }
+
+    /// Explicit Sew uses its requested gap limit in both sewing passes.
+    pub(super) fn stitched_requested(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
+        stitched_with(r, tol, true, true, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _| Ok(())) } else { stitched(r, tol) }
+        if crate::validation::skipped() { stitched_with(r, tol, true, false, |_, _| Ok(())) } else { stitched(r, tol) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -2965,7 +2979,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after| {
+        let (body, h) = stitched_with(r, tol, false, false, |before, after| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -3038,13 +3052,26 @@ mod imp {
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
     /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        requested: bool,
+        mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
+        let (sewn, _closed) = if requested {
+            tagged.stitch_at_requested_tolerance(tol)
+        } else if cover {
+            tagged.stitch(tol)
+        } else {
+            tagged.stitch_uncovered(tol)
+        }
+        .map_err(sm("stitch"))?;
         accept(&brep, &sewn)?;
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
