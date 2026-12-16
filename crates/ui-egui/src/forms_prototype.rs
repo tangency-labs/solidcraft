@@ -1439,13 +1439,18 @@ fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     }
 }
 /// The bodies the open Form stands in for in the main view, hidden there while it is edited:
-/// what the edited Form feature made (as later features left them, drawn as ghosts instead),
+/// every body holding a face the edited Form made ([`made_by`]; as later features left them,
+/// drawn as ghosts instead),
 /// the features it consumes, and what a combined preview replaces.
 fn replaced_bodies(app: &SolveApp) -> Vec<String> {
     let Some(form) = &app.session.forms_prototype else { return Vec::new() };
     let state = app.session.model.state();
-    let mut names: Vec<String> =
-        state.bodies.iter().filter(|b| Some(b.feature) == form.editing_feature || form.consumes(b.feature)).map(|b| b.name.clone()).collect();
+    let mut names: Vec<String> = state
+        .bodies
+        .iter()
+        .filter(|b| form.editing_feature.is_some_and(|id| made_by(b, id)) || form.consumes(b.feature))
+        .map(|b| b.name.clone())
+        .collect();
     if let Some(preview) = combine_preview::ready(app) {
         names.extend(preview.replaced.iter().cloned());
     }
