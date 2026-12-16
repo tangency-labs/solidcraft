@@ -406,6 +406,14 @@ const FILE_COMMANDS: &[&str] = &[
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "drawing.export",
+    "drawing.image.add",
+    "drawing.open_file",
+    "drawing.print",
+    "drawing.save_file",
+    "drawing.template.import",
+    "drawing.template.save",
+    "drawing.title_block.logo",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
@@ -463,6 +471,12 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "drawing.create"
+            | "drawing.image.add"
+            | "drawing.open_file"
+            | "drawing.template.apply"
+            | "drawing.template.import"
+            | "drawing.title_block.logo"
             | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
@@ -471,6 +485,15 @@ fn input_only_command(id: &str) -> bool {
             | "sketch.insert_dxf"
             | "sketch.insert_svg"
     )
+}
+
+/// Whether `drawing.create` or `drawing.template.apply` is reading an external template or source
+/// file rather than a built-in template, so it needs the `file` group and granted-folder scope
+/// without forcing plugins that create blank or built-in drawings to request `file` (#33495).
+fn drawing_file_read(name: &str, params: &Value) -> bool {
+    let file_template = params.get("template").and_then(Value::as_str).is_some_and(|t| solidcraft_doc::drawing::template::built_in(t).is_none());
+    let file_source = name == "drawing.create" && params.get("source").and_then(Value::as_str).is_some();
+    matches!(name, "drawing.create" | "drawing.template.apply") && (file_template || file_source)
 }
 
 /// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
@@ -1289,7 +1312,7 @@ impl PluginHost for SolidCraftHost {
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-        let group = command_group(name);
+        let group = command_group(name).or_else(|| drawing_file_read(name, params).then_some("file"));
         if let Some(group) = group
             && !self.groups.contains(group)
         {
