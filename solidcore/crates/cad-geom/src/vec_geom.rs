@@ -364,7 +364,7 @@ pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 
 /// line along `dir` meets it nowhere. None when `dir` has no length or a number is not finite.
 #[must_use]
 pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]> {
-    let length = dir.x.hypot(dir.y);
+    let length = det::hypot(dir.x, dir.y);
     if !(length > 0.0 && length.is_finite() && p.x.is_finite() && p.y.is_finite()) {
         return None;
     }
@@ -373,7 +373,7 @@ pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]
     for [a, b] in lines {
         let (ex, ey) = (b.x - a.x, b.y - a.y);
         let across = ux * ey - uy * ex;
-        if across.abs() <= 1e-12 * ex.hypot(ey) {
+        if across.abs() <= 1e-12 * det::hypot(ex, ey) {
             continue;
         }
         let (wx, wy) = (a.x - p.x, a.y - p.y);
@@ -396,7 +396,7 @@ pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]
 /// finite.
 #[must_use]
 pub fn reach_from_middle(points: &[Vec2], a: Vec2, b: Vec2, dir: Vec2) -> Option<[f64; 2]> {
-    let length = dir.x.hypot(dir.y);
+    let length = det::hypot(dir.x, dir.y);
     if !(length > 0.0 && length.is_finite()) {
         return None;
     }
