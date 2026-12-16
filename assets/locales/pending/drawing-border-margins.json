@@ -24,8 +24,8 @@
     "ui.drawing_settings.invalid_margin": "יש להזין ערך בין 0 ל־5000 מ״מ."
   },
   "ja": {
-    "ui.drawing_settings.border_margins_mm": "枠線の余白 (mm)",
-    "ui.drawing_settings.edit_margins": "枠線の余白を編集",
+    "ui.drawing_settings.border_margins_mm": "図枠の余白 (mm)",
+    "ui.drawing_settings.edit_margins": "図枠の余白を編集",
     "ui.drawing_settings.filing_margin": "左に 20 mm のとじ代を設ける (ISO)",
     "ui.drawing_settings.invalid_margin": "0～5000 mm の値を入力してください。"
   },
