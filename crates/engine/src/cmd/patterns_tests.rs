@@ -11864,7 +11864,7 @@ fn elliptical_arc_reference_points_are_not_automatic_hole_sites() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let sid = s.active_sketch.unwrap();
-    let sk = s.doc.sketch_mut(sid).unwrap();
+    let sk = std::sync::Arc::make_mut(&mut s.doc).sketch_mut(sid).unwrap();
     let c = sk.add_point(Vec2::ZERO, None).unwrap();
     let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
     let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();

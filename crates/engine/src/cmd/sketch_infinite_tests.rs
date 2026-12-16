@@ -730,8 +730,8 @@ fn elliptical_arc_endpoint_has_a_construction_tangent() {
     let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
     let arc = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
     // The CCW quarter leaves its start downwards and its end to the left.
-    let start = super::sketch_create::leaving_dir(&sk, arc, a).unwrap();
-    let end = super::sketch_create::leaving_dir(&sk, arc, b).unwrap();
+    let start = crate::cmd::sketch_create::leaving_dir(&sk, arc, a).unwrap();
+    let end = crate::cmd::sketch_create::leaving_dir(&sk, arc, b).unwrap();
     assert!((start - Vec2::new(0.0, -1.0)).len() < 1e-12);
     assert!((end - Vec2::new(-1.0, 0.0)).len() < 1e-12);
 }
