@@ -1269,10 +1269,19 @@ impl EdgeRow<'_> {
             } else if row.flip == Some(!flip) {
                 row.flip = None;
             }
-            row.relief = (i + 1 < count && fields.relief.0 != 0).then(|| {
+            // A saved "notch" (it cuts nothing, so the dialog no longer offers it) shows as None
+            // and is kept as saved while the choice stays None, so editing the flange keeps its input.
+            let saved_notch = row.relief.as_ref().is_some_and(|(shape, _, _)| *shape == 1);
+            row.relief = if i + 1 >= count {
+                None
+            } else if fields.relief.0 != 0 {
                 let (shape, width, depth) = fields.relief.clone();
-                (shape + 1, width, depth)
-            });
+                Some((shape + 1, width, depth))
+            } else if saved_notch {
+                row.relief.take()
+            } else {
+                None
+            };
             if fields.remove {
                 remove = Some(i);
             }

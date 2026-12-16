@@ -4151,6 +4151,28 @@ fn segment_relief_choices_offer_only_cuts_and_none() {
 }
 
 #[test]
+fn a_saved_notch_relief_survives_editing_the_flange() {
+    let picks = [Sel::Edge { body: "Sheet".into(), index: 0, point: Vec3::ZERO }];
+    let keys = ["edge".to_string()];
+    let mut own = Vec::new();
+    let mut segments = Vec::new();
+    let mut rows = edge_rows(&picks, &keys, &mut own, &mut segments, false);
+    let edge = &mut rows[0];
+    add_segment(&mut edge.list);
+    edge.list[0].relief = Some((1, "2 mm".into(), "1 mm".into()));
+    edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
+    // The dialog shows the notch as None; finishing unchanged keeps the saved input as it was.
+    assert_eq!(edge.stretches[0].relief.0, 0);
+    edge.finish(false);
+    assert_eq!(edge.list[0].relief, Some((1, "2 mm".into(), "1 mm".into())));
+    // Choosing a cut replaces it.
+    edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
+    edge.stretches[0].relief.0 = 2;
+    edge.finish(false);
+    assert_eq!(edge.list[0].relief.as_ref().map(|r| r.0), Some(3));
+}
+
+#[test]
 fn the_last_stretch_cannot_save_a_junction_relief() {
     let picks = [Sel::Edge { body: "Sheet".into(), index: 0, point: Vec3::ZERO }];
     let keys = ["edge".to_string()];
