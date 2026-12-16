@@ -4312,6 +4312,72 @@ mod tests {
         trace_from_a_start_beside_a_smooth_surface_knot(0.249_998_687_5, 0.75);
     }
 
+    /// A trim whose parameter runs three trillion times as fast as the curve's: the tangent
+    /// handle of its UV span is a third of three trillion, which the vector type's division
+    /// leaves undivided, so a span that is proved with the handle divided is not the one that is
+    /// emitted. The short start span beside the corner stays, and the trim keeps its place.
+    #[test]
+    fn a_trim_running_a_trillion_times_the_curve_keeps_its_place_across_a_corner() {
+        let k = Kernel::default();
+        let fast = 3.125e12;
+        let a = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Point2::new(1.0 / fast, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, fast, 1.0),
+        ));
+        let b = plane([0.0, 0.5, -0.5], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (da, db) = (
+            Extent2d::from_bounds(0.0, 0.0, fast, 1.0),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        let mut si = SurfaceIntersector::new(&k, &a, &da, &b, &db, false).expect("intersector");
+        si.this_approx_tol_3d = 1e-5;
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 0.0, 0.0);
+        let point_at = |si: &SurfaceIntersector<'_>, t: f64| {
+            let mut p = TsectPnt::new();
+            si.compute_point_values(
+                &k,
+                [Point2::new(fast * t, 0.5), Point2::new(t, 0.5)],
+                &mut p,
+                Some(&direction),
+                None,
+            )
+            .expect("point");
+            p.curve_parameter = t;
+            // the tangents a trace of this line has (the point solve leaves them zero at this scale)
+            *p.uv_deriv_mut(SrfIndex::First) = Vec2::new(fast, 0.0);
+            *p.uv_deriv_mut(SrfIndex::Second) = Vec2::new(1.0, 0.0);
+            p
+        };
+        let start = point_at(&si, 0.0);
+        let arrival = point_at(&si, 1.0 / 16.0);
+        let mut departure = arrival.clone();
+        departure.corner = true;
+        let end = point_at(&si, 1.0);
+        for p in [start, arrival, departure, end] {
+            let id = si.alloc_point(p);
+            si.add_point_to_curve(id).expect("add");
+        }
+        let mut curves = TsectCurves::default();
+        si.flush_curve(&k, &mut curves).expect("flush the trace");
+        assert_eq!(curves.curves_3d.len(), 1);
+        for step in 1..32 {
+            let t = f64::from(step) / 32.0;
+            let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
+            for (support, trims) in [&a, &b].into_iter().zip(&curves.uv_curves) {
+                let trim = trims[0].evaluate_point(&k, t).unwrap();
+                let image = support
+                    .evaluate_point(&k, Point2::new(trim.x, trim.y))
+                    .unwrap();
+                let error = image.distance(spatial);
+                assert!(error <= si.this_approx_tol_3d, "trim error {error} at {t}");
+            }
+        }
+    }
+
     #[test]
     fn next_point_from_a_tangent_point_type_is_not_refined() {
         let k = &Kernel::default();

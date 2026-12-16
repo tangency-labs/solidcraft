@@ -1064,7 +1064,7 @@ impl SurfaceIntersector<'_> {
         // that result are proved as they stand (the first span's 3D and UV controls, after the
         // fit): when they are not, the controls are built again with the span kept
         let mut allow_start_skip = true;
-        let (knots, ctrl_3d, ctrl_uv, max_deviation, max_angle, mut curve_type) = loop {
+        let (knots, ctrl_3d, ctrl_uv, max_deviation, max_angle, mut curve_type) = 'build: loop {
             let mut skipped_start = false;
             // knot and control point arrays
             let mut knots = vec![first.curve_parameter];
@@ -1230,6 +1230,12 @@ impl SurfaceIntersector<'_> {
                     // the refitted trim's certified distance from the 3D curve joins the
                     // published deviation
                     Ok(fit) => max_deviation = max_deviation.max(fit.bound),
+                    // a refit refused with the start span left out is built again with it
+                    // kept, as for a proof that fails, before the trace is refused
+                    Err(_) if skipped_start => {
+                        allow_start_skip = false;
+                        continue 'build;
+                    }
                     Err(why) => {
                         return Err(SolidError::intersect(
                             OP_FLUSH,
