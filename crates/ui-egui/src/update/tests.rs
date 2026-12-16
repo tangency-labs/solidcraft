@@ -2215,24 +2215,29 @@ fn a_switch_that_never_ran_offers_the_newest_again_at_the_next_start() {
 }
 
 /// A session confined to folders (`allow_paths`, an MCP `--allow-path`) hears only of its own
-/// designs from `app.switch_version`; the window still names every design it checked.
+/// designs from `app.switch_version`, including the open design with unsaved changes, which is
+/// named without being read; an unconfined call names it.
 #[test]
 fn a_confined_session_hears_only_of_its_own_designs() {
     let (mut h, dir, _target) = versions_window(b"x");
-    let outside = dir.0.join("outside.sc");
-    std::fs::write(&outside, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("o")).unwrap()).unwrap();
     let inside_dir = dir.0.join("agent");
     std::fs::create_dir_all(&inside_dir).unwrap();
     let inside = inside_dir.join("inside.sc");
     std::fs::write(&inside, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("i")).unwrap()).unwrap();
-    h.app.home.recent = vec![outside.to_string_lossy().to_string(), inside.to_string_lossy().to_string()];
+    h.app.home.recent = vec![inside.to_string_lossy().to_string()];
+    // The open design: saved outside the agent's folder, with unsaved changes.
+    let outside = dir.0.join("outside.sc").to_string_lossy().to_string();
+    h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+    h.app.session.path = Some(outside.clone());
+    assert!(h.app.session.is_dirty());
     h.call("ui.help", json!({"item": "versions"}));
     h.frames(2);
-    let plan = h.call("app.switch_version", json!({"version": "0.59.0", "allow_paths": [inside_dir.to_string_lossy()]}))["result"].clone();
-    let named: Vec<&str> = plan["designs"].as_array().unwrap().iter().map(|d| d["path"].as_str().unwrap()).collect();
-    assert_eq!(named, [inside.to_string_lossy().as_ref()], "only the design inside its folder");
-    let shown: Vec<String> = h.app.updater.versions.plan.as_ref().unwrap().designs.iter().map(|d| d.path.clone()).collect();
-    assert_eq!(shown.len(), 2, "the window names both: {shown:?}");
+    let named =
+        |plan: &Value| -> Vec<String> { plan["designs"].as_array().unwrap().iter().map(|d| d["path"].as_str().unwrap().to_string()).collect() };
+    let open = h.call("app.switch_version", json!({"version": "0.59.0"}))["result"].clone();
+    assert!(named(&open).contains(&outside), "unconfined, the open design is named: {open}");
+    let confined = h.call("app.switch_version", json!({"version": "0.59.0", "allow_paths": [inside_dir.to_string_lossy()]}))["result"].clone();
+    assert_eq!(named(&confined), [inside.to_string_lossy().to_string()], "confined, only the design inside its folder: {confined}");
 }
 
 /// Cancel keeps the switch busy until its worker has stopped, so a second Switch can't start
