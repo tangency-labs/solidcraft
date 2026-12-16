@@ -2986,8 +2986,14 @@ fn dimension_tool_enter_without_a_dimension_changes_nothing() {
 
 /// Paper millimetres (`x`, `y`) of the A3 sheet on screen.
 fn on_screen(x: f64, y: f64) -> [f32; 2] {
+    on_sheet(Vec2::new(420.0, 297.0), x, y)
+}
+
+/// Paper millimetres (`x`, `y`) on screen, for a sheet `size` millimetres across and high. Reads only
+/// the paper's last rectangle, so it runs no frame and can be called in the middle of a drag.
+fn on_sheet(size: Vec2, x: f64, y: f64) -> [f32; 2] {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
-    [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
+    [paper.left() + paper.width() * (x / size.x) as f32, paper.bottom() - paper.height() * (y / size.y) as f32]
 }
 
 /// The text centre of drawing dimension `id`, as inspect lays it out, and the whole answer.
@@ -5695,14 +5701,17 @@ fn assembly_sheet() -> Harness {
     h
 }
 
+/// The open sheet's size in millimetres, as the page shows it.
+fn sheet_size(h: &mut Harness) -> Vec2 {
+    let shown = page(h);
+    Vec2::new(number(&shown["size_mm"][0]), number(&shown["size_mm"][1]))
+}
+
 /// Where the open sheet's paper point `mm` is on screen, and one screen point in millimetres.
 fn paper_point(h: &mut Harness, mm: Vec2) -> ([f32; 2], f64) {
-    let shown = page(h);
-    let size = Vec2::new(number(&shown["size_mm"][0]), number(&shown["size_mm"][1]));
+    let size = sheet_size(h);
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
-    let x = paper.left() + paper.width() * (mm.x / size.x) as f32;
-    let y = paper.bottom() - paper.height() * (mm.y / size.y) as f32;
-    ([x, y], size.x / f64::from(paper.width()))
+    (on_sheet(size, mm.x, mm.y), size.x / f64::from(paper.width()))
 }
 
 /// The open drawing's table `id`.
@@ -5845,17 +5854,19 @@ fn a_table_held_on_a_border_line_rebuilds_nothing_while_the_pointer_moves() {
     let before = outline_of(&mut h, &table);
     let grab = Vec2::new((before[0] + before[2]) * 0.5, (before[1] + before[3]) * 0.5);
     let (_, per_point) = paper_point(&mut h, grab);
+    // The assembly sheet is not A3, so points go on screen by its own size.
+    let size = sheet_size(&mut h);
     // Toward the border's left or right side, whichever the panels leave free, to 4 points short.
     let short = 4.0 * per_point;
     let (by, side, line) = [(border.min.x + short - before[0], 0, border.min.x), (border.max.x - short - before[2], 2, border.max.x)]
         .into_iter()
         .find(|(by, ..)| {
-            let release = on_screen(grab.x + by, grab.y);
+            let release = on_sheet(size, grab.x + by, grab.y);
             !crate::shell::covered(&h.app, pos2(release[0], release[1]))
         })
         .unwrap();
     let screen = |x: f64| {
-        let [x, y] = on_screen(x, grab.y);
+        let [x, y] = on_sheet(size, x, grab.y);
         pos2(x, y)
     };
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
@@ -5926,10 +5937,12 @@ fn a_table_snap_step_measures_four_distances_per_target_box() {
 fn a_dragged_table_snaps_into_the_drawing_borders_corner() {
     for kind in ["parts_list", "revision"] {
         let (mut h, table, border) = table_in_the_middle(kind);
+        // The assembly sheet is not A3, so points go on screen by its own size.
+        let size = sheet_size(&mut h);
         let outline = |h: &mut Harness| outline_of(h, &table);
         let drag = |h: &mut Harness, grab: Vec2, by: Vec2| {
             let undo = h.app.session.undo.len();
-            h.step(&json!({"drag": [on_screen(grab.x, grab.y), on_screen(grab.x + by.x, grab.y + by.y)], "steps": 6})).unwrap();
+            h.step(&json!({"drag": [on_sheet(size, grab.x, grab.y), on_sheet(size, grab.x + by.x, grab.y + by.y)], "steps": 6})).unwrap();
             h.frames(2);
             assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: one undo step for the drag");
         };
@@ -5955,7 +5968,7 @@ fn a_dragged_table_snaps_into_the_drawing_borders_corner() {
             .into_iter()
             .map(|(by, sides, at)| (Vec2::new(by[0], by[1]), sides, at))
             .find(|(by, ..)| {
-                let release = on_screen(grab.x + by.x, grab.y + by.y);
+                let release = on_sheet(size, grab.x + by.x, grab.y + by.y);
                 !crate::shell::covered(&h.app, pos2(release[0], release[1]))
             })
             .unwrap();
