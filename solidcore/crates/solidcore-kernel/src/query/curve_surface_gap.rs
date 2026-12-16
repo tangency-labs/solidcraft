@@ -7471,6 +7471,10 @@ impl TrimPair {
     /// within its slack of its data and the surface within `residual` of the net, so the moved
     /// pair's bisection, which adds its slack `2 g >= δc + δs + slack` and `residual`, bounds
     /// this pair's gap. This is [`moved_pair_data`]'s argument, with the move a translation.
+    /// For a fitted pair the bisection bounds `|c'(t) - n'(w(ψ(t)))|` over a correspondence `ψ`
+    /// it fits on the moved data; the inequality holds at `w(ψ(t))` as at `w(t)` (the trim
+    /// and its basis are this pair's), and the gap as sets is at most the distance under any
+    /// correspondence, so the moved pair's bound bounds this pair's gap as sets too.
     ///
     /// The grid makes the moved pair's data the same, bit for bit, for each translated copy of
     /// one pair: a translation rounds each control point by an ulp, far below `g`, so the
@@ -8390,8 +8394,12 @@ fn bound_trim_pair(
     // proof back from the moved pair's key. A Join of a moved copy proves each trim the copy
     // carries, and each copy's exact bits are new. The moved pair's bound is taken where it
     // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
-    // only on this pair's data.)
-    if !fitted && enough.is_finite() {
+    // only on this pair's data. A fitted pair is moved the same way: the moved pair's
+    // bisection bounds `|c'(t) - n'(w(ψ(t)))|` for the correspondence `ψ` it fits, and any
+    // correspondence bounds the gap as sets, so the same `ψ` with [`TrimPair::on_grid`]'s
+    // pointwise argument bounds this pair's. A screw sweep's turns are translated copies whose
+    // flank trims the stitch fits, and each turn bisected its own: a fine thread's 21 turns.)
+    if enough.is_finite() {
         if let Some(moved) = pair.on_grid(enough, to_surface) {
             let outcome = bound_trim_pair(
                 k,
@@ -13629,6 +13637,98 @@ mod tests {
             );
         }
         // (a rail a hundredth above the row: as far at equal parameters on every copy)
+        for t in [[0.0; 3], [0.1, 46.3, -7.7]] {
+            let (s, rail) = pair(t, 1e-2);
+            assert!(gate(&k, &s, &rail) > 1e-5, "{t:?}");
+        }
+    }
+
+    /// A translated copy of a fitted trim pair (a trim that runs along its edge on a
+    /// correspondence of its own, as the stitch fits one) reads back the bound proved for the
+    /// pair, with no bisection of its own, as a same-parameter pair's copy does (#29348). The
+    /// pair is the one above, bounded as a fitted pair: its copies moved by `(0.1, 46.3, -7.7)`
+    /// and by `(0, 46, 0)` are bounded at the first bound bit for bit, on a fresh kernel and on
+    /// one that keeps no memo alike, and a rail a hundredth off the row is still turned away.
+    #[test]
+    fn a_translated_copy_of_a_fitted_trim_reads_back_its_proof_without_bisecting() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (_, _, row, u) = loft_wall([0.25, 0.625]);
+        let pair = |t: [f64; 3], lift: f64| {
+            let net: Vec<Vec<CPoint>> = row
+                .iter()
+                .map(|p| {
+                    (0..3)
+                        .map(|j| {
+                            let (dy, dz) = (f64::from(j), f64::from(j * j));
+                            CPoint::new(p.x + t[0], p.y + dy + t[1], p.z + dz + t[2], 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let s =
+                NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(s, false));
+            let top: Vec<CPoint> = row
+                .iter()
+                .map(|p| CPoint::new(p.x + t[0], p.y + 2.0 + t[1], p.z + 4.0 + lift + t[2], 1.0))
+                .collect();
+            (s, cubic(top, u.clone()))
+        };
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let gate = |k: &Kernel, s: &Surface, rail: &Curve| {
+            trim_image_gap_bound_within(
+                k,
+                s,
+                rail,
+                &drifting,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let k = Kernel::default();
+        let (s, rail) = pair([0.0; 3], 0.0);
+        let before = k.work_counters.fitted_trim_bisections();
+        let first = gate(&k, &s, &rail);
+        assert!(
+            k.work_counters.fitted_trim_bisections() > before,
+            "the pair was proved without a bisection ({first:e}): the test proves nothing"
+        );
+        assert!(first <= 1e-5, "{first:e}");
+        for t in [[0.1, 46.3, -7.7], [0.0, 46.0, 0.0]] {
+            let (s, rail) = pair(t, 0.0);
+            let before = k.work_counters.fitted_trim_bisections();
+            let copy = gate(&k, &s, &rail);
+            assert_eq!(
+                k.work_counters.fitted_trim_bisections(),
+                before,
+                "the copy moved by {t:?} was bisected ({copy:e})"
+            );
+            assert_eq!(
+                copy.to_bits(),
+                first.to_bits(),
+                "{t:?}: {copy:e} against {first:e}"
+            );
+            assert_eq!(
+                gate(&Kernel::default(), &s, &rail).to_bits(),
+                copy.to_bits()
+            );
+            // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
+            let unkept = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            assert_eq!(
+                gate(&unkept, &s, &rail).to_bits(),
+                copy.to_bits(),
+                "{t:?} with no memo"
+            );
+        }
+        // (a rail a hundredth above the row is that far from the surface on every copy)
         for t in [[0.0; 3], [0.1, 46.3, -7.7]] {
             let (s, rail) = pair(t, 1e-2);
             assert!(gate(&k, &s, &rail) > 1e-5, "{t:?}");
