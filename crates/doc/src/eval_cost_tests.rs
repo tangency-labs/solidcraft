@@ -18770,3 +18770,42 @@ fn cam_profile_uses_retained_curves() {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }
+
+/// A live preview (unchecked, [`kernel::Validation::Off`]) of a design the window has built,
+/// checked, takes the window's results rather than building them again: opening a round's
+/// window rebuilt the round, and every feature before it, unchecked. Never the other way round:
+/// a checked evaluation sharing the cache of an unchecked one builds every feature itself.
+#[test]
+fn a_preview_takes_checked_builds_and_a_checked_evaluation_never_takes_unchecked_ones() {
+    let mut block = Document::new("rounded block");
+    block
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+            )
+            .unwrap(),
+            Some("Block"),
+        )
+        .unwrap();
+    let (rounded, round) = with_feature(&block, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+    for checked in [kernel::Validation::EachFeature, kernel::Validation::EachStep] {
+        let mut window = Model::new();
+        window.set_validation(checked);
+        window.evaluate(&rounded);
+        assert!(window.result(round).unwrap().error.is_none());
+        let mut preview = None;
+        let work = counted(|| preview = Some(previewed(&window, &rounded)));
+        let preview = preview.unwrap();
+        assert_eq!((work.blends, preview.last_recomputed), (0, 0), "{checked:?}: the preview built again what the window built");
+        assert_eq!(preview.state().digest(), window.state().digest(), "{checked:?}");
+
+        // The other way round: unchecked first, then checked on the same cache.
+        let mut unchecked = Model::new();
+        unchecked.set_validation(kernel::Validation::Off);
+        unchecked.evaluate(&rounded);
+        let mut later = unchecked.clone();
+        later.set_validation(checked);
+        let work = counted(|| later.evaluate(&rounded));
+        assert_eq!((work.blends, later.last_recomputed), (1, 2), "{checked:?}: a checked evaluation took an unchecked build");
+    }
+}
