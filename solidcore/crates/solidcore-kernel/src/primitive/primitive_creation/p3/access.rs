@@ -31,7 +31,8 @@ use crate::topology::{Brep, BrepId, EdgeId, FaceId};
 /// The turn (degrees) of a skin's section curves across a knot below which the walls on either
 /// side are one: the kernel's own first-derivative tolerance ([`crate::math::EFF_ZERO_SQRT`], as
 /// an angle), rounding between spans of one curve and no more.
-pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 = crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
+pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 =
+    crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
 
 /// Topology adapters used by primitive construction. Contexts, record ids and
 /// resolver identities are shared with `SweepAccess`; construction tails never

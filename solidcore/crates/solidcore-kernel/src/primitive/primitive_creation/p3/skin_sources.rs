@@ -32,8 +32,8 @@
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::CurveKind;
 use crate::nurbs::crv_tool::p2::KnotMap;
-use crate::Result;
 use crate::topology::{EdgeId, FaceId};
+use crate::Result;
 
 /// Why a skin's side faces were not traced to their profile curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
