@@ -28446,6 +28446,37 @@ struct ReplayCutBatch<'a> {
     entries: Vec<ReplayCutEntry<'a>>,
 }
 
+/// For Delete Face on `mb` (in `st`): per face of it, the timeline position of the feature that
+/// made the face and the body as it was just before that feature, where a feature in the
+/// timeline before this one made it (`None` otherwise): what a round made later is undone by when
+/// a face it ends against goes (its corner patch included, whatever its name says it is). `None`
+/// too where a Move moved `mb` in place after that feature: the body before it lies where the
+/// body was then, not where it is now.
+fn earlier_bodies(history: &ReplayHistory<'_>, st: &ModelState, mb: &ModelBody) -> Vec<Option<(usize, Body)>> {
+    let names = crate::naming::face_names(mb);
+    let position = |id: u64| history.results.iter().position(|r| r.id == id);
+    // the timeline positions of the Moves that moved `mb` in place
+    let moves: Vec<usize> = st.moved.iter().filter(|(_, m)| m.bodies.contains(&mb.name)).filter_map(|(&id, _)| position(id)).collect();
+    let mut by_feature: BTreeMap<u64, Option<(usize, Body)>> = BTreeMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let id = crate::persistent_name::made_by(name)?;
+            by_feature
+                .entry(id)
+                .or_insert_with(|| {
+                    let at = position(id)?;
+                    if moves.iter().any(|&m| m > at) {
+                        return None;
+                    }
+                    let state = history.results.get(..at)?.iter().rev().find(|r| !r.skipped).map_or(history.empty, |r| &*r.state);
+                    state.body(&mb.name).map(|b| (at, b.body.clone()))
+                })
+                .clone()
+        })
+        .collect()
+}
+
 /// The evaluated prefix of the timeline, not the scratch state a copy will modify.
 struct ReplayHistory<'a> {
     doc: &'a Document,
@@ -29712,7 +29743,7 @@ fn replay_planned(
                     };
                     let (_m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &picked, body, instance_body)?;
                     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                    let (left, _) = deleted_faces(&mb, &moved, *heal, *grow)?;
+                    let (left, _) = deleted_faces(&mb, &moved, *heal, *grow, Vec::new())?;
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(Traced::step(left, &[&mb.traced()]));
                     }
@@ -34893,7 +34924,7 @@ fn eval_feature_kind(
         FeatureKind::DeleteFace { faces, body, heal, grow } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (left, grown) = deleted_faces(&mb, &crate::plain(faces), *heal, *grow)?;
+            let (left, grown) = deleted_faces(&mb, &crate::plain(faces), *heal, *grow, earlier_bodies(history, st, &mb))?;
             st.grown_pick.remove(&f.id);
             if let Some(grown) = grown {
                 st.grown_pick.insert(f.id, grown);
@@ -35562,8 +35593,9 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
 /// What Delete Face leaves of `mb` once the faces at `at` go, with every face on the same surface
 /// joined to them: the gap healed (by deleting more faces where the picked ones alone do not heal
 /// and `grow` allows it) or, without `heal`, left open. With the faces it deleted beyond the pick,
-/// when it grew any.
-fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool) -> Result<(Body, Option<GrownFaces>)> {
+/// when it grew any. `before`: per face of `mb`, the feature that made it and the body before it
+/// ([`kernel::knowing_earlier_bodies`]), so a later feature in the way can be undone and done again.
+fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Vec<Option<(usize, Body)>>) -> Result<(Body, Option<GrownFaces>)> {
     let mut picked: Vec<usize> = Vec::new();
     for p in at {
         let fi = crate::appearance::face_index_at(mb, *p).ok_or_else(|| DocError::Invalid(format!("Delete Face: no face of {} at {p}", mb.name)))?;
@@ -35576,12 +35608,12 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool) -> Result<
     let named = |e| name_faces_taken_along(e, &took);
     Ok(match (heal, grow) {
         (true, true) => {
-            let grown = kernel::delete_faces_grown(&mb.body, &all).map_err(named)?;
+            let grown = kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map_err(named)?;
             let beyond =
                 grown.growth.filter(|_| !grown.added.is_empty()).map(|growth| GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
             (grown.body, beyond)
         }
-        (true, false) => (kernel::delete_faces(&mb.body, &all).map_err(named)?, None),
+        (true, false) => (kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map_err(named)?, None),
         (false, _) => (kernel::remove_faces(&mb.body, &all).map_err(named)?, None),
     })
 }
