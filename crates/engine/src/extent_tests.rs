@@ -3748,3 +3748,32 @@ fn new_profile_one_body_keeps_all_terminals_through_history_and_reload() {
         assert_eq!(reopened.doc.appearances, s.doc.appearances);
     }
 }
+
+/// Two 1 × 0.5 × 0.2 mm pads made as one body are copied as one body each time, 0.2 mm³, named
+/// after the source, by a rectangular pattern whose copies stay apart. Named apart, each pad is
+/// copied as a body of its own.
+#[test]
+fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
+    for (touching, pieces) in [("one_body", 2), ("separate", 1)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pads"}));
+        for x in [0.0, 2.0] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 1.0, 0.5]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 0.2, "operation": "new", "body_name": "Pad", "name": "Pads up", "touching": touching}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pads up"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "join": false}));
+        let check = |s: &Session| {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 3 * 2 / pieces, "{touching}");
+            for b in bodies {
+                assert!(b.name.starts_with("Pad"), "{touching}: {}", b.name);
+                assert_eq!(b.body.lumps().unwrap().len(), pieces, "{touching}: {}", b.name);
+                let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
+                assert!((volume - 0.1 * pieces as f64).abs() < 1e-9, "{touching}: {} is {volume}", b.name);
+            }
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+}
