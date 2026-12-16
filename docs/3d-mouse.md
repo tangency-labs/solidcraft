@@ -236,6 +236,33 @@ under that name. A 3D mouse read through HID, spacenavd or smed waits until the 
 disconnects or the bridge is switched off. No calibration is offered for the device app's device,
 since the app sends calibrated motion; **Calibrate** still works on it.
 
+### What SolidCraft tells a device app
+
+A device app with a display can show a different screen for each place in SolidCraft (a sketch,
+a ribbon tab, a workspace) and grey the keys whose command would do nothing now. It asks for this
+with `"state":1` in its `hello`, for example
+`{"t":"hello","server":"MAKMOUSE","device":"MAKMOUSE","state":1}`. Without it SolidCraft sends
+nothing after its own hello. With it, SolidCraft sends these lines after the hellos, and again
+whenever they change:
+
+| Message | Meaning |
+|---|---|
+| `{"t":"context","ids":["sketch","sheetmetal","design"]}` | Where the user is, most specific first: `sketch` while a sketch is being edited; then the ribbon tab shown (`model`, `surface`, `sheetmetal`, `inspect`, …; in a plugin workspace, the tab of its own ribbon), then the tab a sketch or Assemble mode goes back to; then the workspace (`design`, `drawing`, `render`, or a plugin workspace's id such as `plugin.maker.cam`). Show the screen of the first id you have one for. |
+| `{"t":"unavailable","commands":["sketch.arc","sketch.line"]}` | The command ids that would not start now, as the toolbar greys them (for example the sketch tools while no sketch is open). It replaces the list sent before; an empty list means all of them can start. |
+
+Each id is lowercase and matches `^[a-z][a-z0-9.-]{0,39}$`, made from the name SolidCraft keeps
+for the place: spaces are dropped (Sheet Metal is `sheetmetal`), `:` and `/` become `.`, and `_`
+becomes `-`. A `context` line names at most 8 places.
+
+The `unavailable` list covers the commands on the ribbons (a ribbon tab of their own, or a place
+the ribbon gives them), except planned ones; it is sorted and names each command once. A command
+outside it, such as one only scripts use, is never listed, whether it can start or not.
+
+Each kind of line goes at most ten times a second, and the last state always goes. Every line is
+shorter than 4096 bytes, newline included: an `unavailable` list that does not fit keeps the first
+commands in sorted order that fit and adds `"more":true`. When a line waits two seconds for a
+device app that does not read, SolidCraft closes the connection, and connects again a second later.
+
 ## Rotatrix
 
 SolidCraft supports OpenAxis input from Rotatrix. Rotatrix's desktop app reads the ball and serves
