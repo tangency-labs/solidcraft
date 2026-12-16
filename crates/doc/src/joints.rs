@@ -5438,7 +5438,6 @@ pub fn keep_in_place_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
@@ -5454,7 +5453,8 @@ mod tests {
         let pick = Vec3::new(6.0, 8.0, 0.0);
         let (i, distance) = edge::nearest_edge(&b, pick).unwrap();
         assert!(distance.abs() < 1e-10, "{distance}");
-        let st = ModelState { bodies: vec![b], ..ModelState::default() };
+        let mut st = ModelState::default();
+        st.bodies.push(b);
         let snap = edge_snap(&doc, &st, 0, pick, Some(Vec3::ZERO), None).unwrap();
         let m = edge::edge_frame(&doc, &st, 0, &snap).unwrap();
         let curve = st.bodies[0].body.edge_curve(i).unwrap();
@@ -5470,7 +5470,8 @@ mod tests {
         // At the box's bottom corner, the outgoing tangents are +x and +y,
         // and z=-z. Right-handedness therefore chooses frame x=+y, y=+x.
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
-        let st = ModelState { bodies: vec![crate::ModelBody::new("Box".into(), body, 0)], ..ModelState::default() };
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Box".into(), body, 0));
         let snap = edge_snap(&doc, &st, 0, Vec3::new(5.0, 0.0, 0.0), Some(Vec3::new(5.0, 5.0, 0.0)), Some(Vec3::ZERO)).unwrap();
         let m = edge::edge_frame(&doc, &st, 0, &snap).unwrap();
         assert_eq!(m, [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);

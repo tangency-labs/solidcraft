@@ -76,21 +76,6 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
     chosen.map(|(f, n, c, _)| (f, n, c)).ok_or_else(|| DocError::Invalid("joint origin: no planar face beside that edge".into()))
 }
 
-/// Edge `i`'s middle (along its polyline) and the direction it runs there.
-pub(crate) fn middle(e: &[Vec3]) -> Option<(Vec3, Vec3)> {
-    let total: f64 = e.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let mut acc = 0.0;
-    for w in e.windows(2) {
-        let l = w[0].dist(w[1]);
-        if l > 0.0 && acc + l >= total / 2.0 {
-            let t = (total / 2.0 - acc) / l;
-            return Some((w[0] + (w[1] - w[0]) * t, (w[1] - w[0]) / l));
-        }
-        acc += l;
-    }
-    None
-}
-
 /// An edge's end at `p` (within `tol`) and the direction it leaves the end in.
 fn leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
     let curve = b.body.edge_curve(i)?;
