@@ -26,44 +26,8 @@ pub fn fetch_pinned(url: &str, sha256: &str, max_bytes: usize) -> Result<Vec<u8>
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "60",
-                "--max-redirs",
-                "5",
-                "--url",
-                url,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        let read = child
-            .stdout
-            .take()
-            .ok_or_else(|| "download pipe unavailable".to_string())
-            .and_then(|out| out.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string()));
-        if read.is_err() || bytes.len() > max_bytes {
-            let _ = child.kill();
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        read?;
-        verify(&bytes, sha256, max_bytes)?;
-        if !status.success() {
-            return Err("managed download failed".into());
-        }
-        Ok(bytes)
+        finish(solidcraft_engine::plugin::github_http::get_bounded(url, max_bytes)
+            .map_err(|e| format!("managed download failed: {e}")), sha256, max_bytes)
     }
 }
 
@@ -83,4 +47,10 @@ pub fn cache_path(kind: &str, sha256: &str) -> Option<PathBuf> {
 
 pub fn notify_managed_failure(app: &mut crate::SolveApp, reason: impl AsRef<str>) {
     app.set_status(crate::tr!("managed.update_failed", reason = reason.as_ref()), true);
+}
+
+pub(crate) fn finish(transfer: Result<Vec<u8>, String>, hash: &str, max: usize) -> Result<Vec<u8>, String> {
+    let bytes = transfer?;
+    verify(&bytes, hash, max)?;
+    Ok(bytes)
 }

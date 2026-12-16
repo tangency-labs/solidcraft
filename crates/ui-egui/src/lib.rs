@@ -2089,7 +2089,7 @@ impl SolveApp {
             "recent_colors": self.ui.recent_colors,
             "personal_materials": self.personal_materials,
             "preferences": self.preferences,
-            "view_gizmo": self.view_gizmo.stored(),
+            "view_gizmo": managed_navigator::stored(self),
             "gpu_path_setup_seconds": self.render_workspace.setup_seconds,
         });
         if let Some(layout) = panel_layout
@@ -2109,6 +2109,7 @@ impl SolveApp {
             }
         }
         // A setting the organization's policy sets is saved with the person's own value.
+        managed_navigator::keep_own(self, &mut v);
         policy::keep_own(self, &mut v);
         v.to_string()
     }

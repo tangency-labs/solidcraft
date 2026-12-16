@@ -401,6 +401,7 @@ fn set_body(app: &mut SolveApp, name: Option<&str>) -> Result<(), String> {
         None => None,
         Some(name) => Some(snapshot_of(&app.session, name).map_err(|reason| solidcraft_ui_text::tr_by_id(reason).to_string())?),
     };
+    crate::managed_navigator::clear(app);
     app.view_gizmo.set(shape);
     Ok(())
 }
@@ -429,6 +430,9 @@ pub(crate) fn command(app: &mut SolveApp, v: &Value) -> Result<Value, String> {
         Some(Value::Null) => set_body(app, None)?,
         Some(Value::String(name)) => set_body(app, Some(name))?,
         Some(_) => return Err("`body` must be a body name or null".into()),
+    }
+    if style.is_some() || texture.is_some() {
+        crate::managed_navigator::clear(app);
     }
     let p = &mut app.preferences;
     if let Some(style) = style {
@@ -995,13 +999,14 @@ mod managed_asset_tests {
         crate::managed_fetch::verify(&bytes, &hash, crate::policy::document::MAX_DOCUMENT_BYTES).unwrap();
         let snapshot = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
         let mut h = crate::scenario::Harness::new();
+        h.app.managed_navigator.lock_for_test();
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.managed_navigator.pending_for_test(rx);
         tx.send(Ok((snapshot.clone(), NavigatorTexture::Modeled, None))).unwrap();
         crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
         assert_eq!(h.app.view_gizmo.stored(), snapshot);
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
-        assert!(h.app.policy.locks("navigator_style"));
+        assert!(crate::managed_navigator::locked(&h.app));
         assert!(command(&mut h.app, &json!({"body":null})).is_err());
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.managed_navigator.pending_for_test(rx);
@@ -1009,6 +1014,67 @@ mod managed_asset_tests {
         crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
         assert_eq!(h.app.view_gizmo.stored(), snapshot);
         assert!(h.app.status.is_some());
+    }
+
+    #[test]
+    fn managed_defaults_allow_changes_and_preserve_own_snapshot_on_disk() {
+        let (bytes, name) = design();
+        let mut own = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
+        own["name"] = json!("Own navigator");
+        let managed = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.view_gizmo.load(Some(&own));
+        h.app.preferences.navigator_style = NavigatorStyle::Custom;
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.managed_navigator.pending_for_test(rx);
+        tx.send(Ok((managed.clone(), NavigatorTexture::Modeled, None))).unwrap();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+        assert!(!crate::managed_navigator::locked(&h.app));
+        assert!(!h.app.policy.locks("navigator_style"));
+        assert_eq!(h.app.view_gizmo.stored(), managed);
+        let mut restarted = crate::scenario::Harness::new();
+        restarted.app.load_prefs(&h.app.prefs());
+        assert_eq!(restarted.app.view_gizmo.stored(), own);
+        crate::managed_navigator::clear(&mut h.app);
+        assert_eq!(h.app.view_gizmo.stored(), own);
+        assert!(command(&mut h.app, &json!({"body":null})).is_ok());
+    }
+
+    #[test]
+    fn managed_failure_text_never_claims_a_cached_copy() {
+        let entries: Value = serde_json::from_str(include_str!("../../../assets/locales/pending/managed-navigator.json")).unwrap();
+        for locale in entries.as_object().unwrap().values() {
+            assert_eq!(locale["managed.update_failed"], "Managed configuration could not be updated: {reason}");
+        }
+        let mut h = crate::scenario::Harness::new();
+        crate::managed_fetch::notify_managed_failure(&mut h.app, "unavailable");
+        assert!(h.app.status.is_some());
+        assert!(h.app.view_gizmo.shape.is_none());
+    }
+
+    #[test]
+    fn managed_transfer_errors_precede_digest_checks() {
+        assert_eq!(crate::managed_fetch::finish(Err("managed download failed".into()), &"0".repeat(64), 20).unwrap_err(), "managed download failed");
+        assert_eq!(crate::managed_fetch::finish(Ok(vec![]), &"0".repeat(64), 20).unwrap_err(), "SHA-256 mismatch");
+        assert_eq!(crate::managed_fetch::finish(Ok(vec![0; 21]), &"0".repeat(64), 20).unwrap_err(), "managed download is too large");
+    }
+
+    #[test]
+    fn verified_cache_is_used_without_rewriting_it() {
+        let (bytes, name) = design();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.lane"));
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("navigator-cache-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let prepared = crate::managed_navigator::prepare_cached(&path, &hash, &name, NavigatorTexture::Modeled, Err("offline".into())).unwrap();
+        assert_eq!(prepared.0, crate::managed_navigator::snapshot(&bytes, &name).unwrap());
+        assert_eq!(prepared.2.as_deref(), Some("offline"));
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
     }
 
     #[test]
