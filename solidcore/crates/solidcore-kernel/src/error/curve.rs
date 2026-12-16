@@ -1288,6 +1288,15 @@ mod tests {
     /// recorded with (#21871).
     #[test]
     fn curve_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            CurveFailure::PieceOutsideSpan {
+                a: 0.0,
+                b: 2.0,
+                span_start: 0.0,
+                span_end: 1.0,
+            },
+            ErrorKind::StageFailed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (CurveFailure::Failed("x"), ErrorKind::Failed),
             (CurveFailure::InfiniteTangent { t: 0.25 }, ErrorKind::Failed),
@@ -1446,6 +1455,19 @@ mod tests {
             assert_eq!(e.to_string(), text);
             assert_eq!(e.curve_failure(), Some(&refusal));
         }
+        // solidcore-side port failure, and it replaced no status either
+        let piece = CurveFailure::PieceOutsideSpan {
+            a: 0.0,
+            b: 2.0,
+            span_start: 0.0,
+            span_end: 1.0,
+        };
+        let e = Failure::new("curve::length_bound", piece).into_error();
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::StageFailed);
+        assert!(!piece.replaces_upstream_status());
+        assert!(e.is_defect() && !e.is_refusal());
+        assert!(!e.is_port_failure());
     }
 
     /// The named causes keep the status of the phrase they replace, and `upstream_status`
