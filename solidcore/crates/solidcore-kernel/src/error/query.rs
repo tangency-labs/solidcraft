@@ -277,7 +277,8 @@ impl QueryFailure {
             | Self::RegionWithoutShells
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
-            | Self::TangentAlongEdge => ErrorKind::Failed,
+            | Self::TangentAlongEdge
+            | Self::NoTrimmedCache => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EdgeWithoutCurve
             | Self::EdgeuseOrientationUnset
@@ -303,7 +304,6 @@ impl QueryFailure {
             | Self::VertexuseWithoutVertex
             | Self::ZeroLengthVector => ErrorKind::InvalidInput,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::NoTrimmedCache => ErrorKind::Failed,
             Self::SurfaceWithoutNurbs | Self::UnsupportedObjectKind => ErrorKind::Unsupported,
         }
     }

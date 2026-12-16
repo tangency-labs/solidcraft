@@ -1432,6 +1432,7 @@ impl TopologyFailure {
             | Self::TouchPointNotClassified
             | Self::TrimBoundaryNotBuilt
             | Self::UvTrimCurvesNotMade
+            | Self::UvTrimCurveNotMade
             | Self::ZeroSurfaceTangent => ErrorKind::Failed,
             Self::AttributeSlotEmpty
             | Self::BrepSideNotOneOrTwo { .. }
@@ -1572,7 +1573,6 @@ impl TopologyFailure {
             | Self::MatrixNotDecomposed { class }
             | Self::NoPlaneThroughCurves { class } => *class,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::UvTrimCurveNotMade => ErrorKind::Failed,
         }
     }
 }

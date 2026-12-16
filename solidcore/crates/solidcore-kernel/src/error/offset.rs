@@ -1464,7 +1464,8 @@ impl OffsetFailure {
             | Self::VertexArcMissesPlane { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
-            | Self::VertexCurveNotArc => ErrorKind::Unsupported,
+            | Self::VertexCurveNotArc
+            | Self::NotCertified { .. } => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
@@ -1475,7 +1476,8 @@ impl OffsetFailure {
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::SplitAtEdgeEnd { .. }
-            | Self::StageFailed => ErrorKind::StageFailed,
+            | Self::StageFailed
+            | Self::LocalFaceNotListed => ErrorKind::StageFailed,
             Self::BrepNotGiven
             | Self::DistanceUnresolved { .. }
             | Self::EdgeHasNoCurve { .. }
@@ -1501,7 +1503,6 @@ impl OffsetFailure {
             | Self::ToleranceUnresolved { .. }
             | Self::UnnamedFaceHasNoSurface
             | Self::VertexNotGiven => ErrorKind::InvalidInput,
-            Self::LocalFaceNotListed => ErrorKind::StageFailed,
             Self::EdgeVanishes { .. } => ErrorKind::OffsetEdgeVanishes,
             // neither a defect nor a refusal: the failure keeps the error of the step that
             // failed, which decides (`SolidError::is_defect`, `is_refusal`); the phrase causes
@@ -1514,7 +1515,6 @@ impl OffsetFailure {
             Self::Folds { .. }
             | Self::TubeFolds { .. }
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
-            Self::NotCertified { .. } => ErrorKind::Unsupported,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
             Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,

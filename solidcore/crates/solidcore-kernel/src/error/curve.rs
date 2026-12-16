@@ -886,8 +886,9 @@ impl CurveFailure {
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::PieceOutsideSpan { .. } => ErrorKind::StageFailed,
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::PieceOutsideSpan { .. } | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::TargetDidNotDrop => ErrorKind::NotFound,
         }
     }

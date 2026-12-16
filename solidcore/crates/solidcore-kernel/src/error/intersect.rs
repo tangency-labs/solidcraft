@@ -636,15 +636,18 @@ impl IntersectFailure {
             | Self::Tangent
             | Self::ThroughPointNotEvaluated
             | Self::TouchesUnpaired { .. }
-            | Self::UvPolygonNotInDomain => ErrorKind::Failed,
+            | Self::UvPolygonNotInDomain
+            | Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
             | Self::NoSurfaceNormal
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
-            Self::NoEndSector | Self::NoSectorEdgeuse => ErrorKind::StageFailed,
+            Self::NoEndSector
+            | Self::NoSectorEdgeuse
+            | Self::StageFailed
+            | Self::Defect { .. } => ErrorKind::StageFailed,
             Self::OutsideDomain(_)
             | Self::ParameterOffClassifiedCurve { .. }
             | Self::PointOutsideDomain { .. }
@@ -652,7 +655,6 @@ impl IntersectFailure {
             Self::PointsWhereAPlaneCrosses { .. } | Self::MoveNotProved { .. } => {
                 ErrorKind::NotWithinTolerance
             }
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
         }
     }
 }

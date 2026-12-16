@@ -856,8 +856,11 @@ impl NurbsFailure {
             Self::Singular | Self::ZeroDerivative => ErrorKind::Degenerate,
             Self::NotConverged => ErrorKind::NotConverged,
             Self::Parameter | Self::ParameterOutside { .. } => ErrorKind::OutsideDomain,
-            Self::CallFailed | Self::Geometry | Self::Memory | Self::Numerical => ErrorKind::Failed,
-            Self::LinearSolve(_) => ErrorKind::Failed,
+            Self::CallFailed
+            | Self::Geometry
+            | Self::Memory
+            | Self::Numerical
+            | Self::LinearSolve(_) => ErrorKind::Failed,
         }
     }
 }
