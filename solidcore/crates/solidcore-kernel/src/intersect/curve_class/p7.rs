@@ -1881,7 +1881,7 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         // its lower end. Choosing the opposite representative trims the
         // complementary arc even though both endpoints still agree.
         // A perpendicular tie follows the non-positive reversal convention below; it does not prove opposite traversal.
-        let start_guess = if start_start_close && start_end_close {
+        let start_guess = if false && start_start_close && start_end_close {
             Some(if this_start[1].dot(other_start[1]) <= 0.0 {
                 other_end_guess
             } else {
@@ -1905,7 +1905,7 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         );
 
         // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_start_close && end_end_close {
+        let end_guess = if false && end_start_close && end_end_close {
             Some(if this_end[1].dot(other_end[1]) <= 0.0 {
                 other_start_guess
             } else {
