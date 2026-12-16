@@ -7272,7 +7272,10 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
         use crate::blend::blend_corner::BlendCornerEvent;
         let corner = session_corner_of_vertex(self.executive, vertex)?;
         match self.corners.get(corner.0 as usize)?.blend?.event {
-            BlendCornerEvent::CliffJoin { rim, cliff } if rim.contains(&edge) => Some(cliff),
+            BlendCornerEvent::CliffJoin { rim, cliff } => rim
+                .iter()
+                .position(|r| *r == edge)
+                .and_then(|i| cliff.get(i).copied()),
             _ => None,
         }
     }
