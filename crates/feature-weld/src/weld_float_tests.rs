@@ -657,8 +657,9 @@ fn time_a_weld_along_a_long_3d_spline() {
     let [t, n] = affine::orthonormal_axes(along.into(), UP).unwrap();
     let plane = Plane { origin: start, x: left_of(t.into(), n.into()).unwrap(), y: n.into() };
     let display = |body: &Body| {
-        let shown = crate::ModelBody::new("W1 preview 1".into(), Body::from_record(body.record().clone()).unwrap(), 0);
-        shown.mesh_in_place().0.triangles.len()
+        // (a new body each time, so no mesh kept on it is counted)
+        let shown = Body::from_record(body.record().clone()).unwrap();
+        shown.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap().triangles.len()
     };
 
     let fit = median(&|| drop(exact_path(&path).unwrap()));
