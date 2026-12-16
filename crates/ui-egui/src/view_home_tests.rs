@@ -541,6 +541,20 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
     assert!(crate::browser::panel_open(&h.app), "the tree is open again");
 }
 
+/// The shared navigation menu retains manufacturing visibility after the menu migration.
+#[test]
+fn navigation_bar_display_menu_toggles_manufacturing_intent() {
+    let mut h = Harness::new();
+    moved_block(&mut h);
+    let before = serde_json::to_value(&h.app.session.doc).unwrap();
+    for visible in [true, false] {
+        h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+        h.step(&json!({"widget":"Show manufacturing intent"})).unwrap();
+        assert_eq!(h.app.intent_shown.get(), visible);
+        assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before, "visibility must not change the design");
+    }
+}
+
 /// The Design ribbon's Manufacturing group, the View menu and the Browser's eye are one setting:
 /// `intent.show` sets and toggles it, and Setups... opens Document Settings, Manufacturing, while a
 /// programmatic `intent.setups` opens nothing.

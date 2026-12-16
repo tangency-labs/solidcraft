@@ -42,12 +42,8 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
-<<<<<<< HEAD
 pub mod intent;
-||||||| 21fcb5c0bd
-=======
 pub mod kernel_case;
->>>>>>> origin/main
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
