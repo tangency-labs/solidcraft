@@ -8334,9 +8334,8 @@ mod tests {
             }
             for s in [-2.0, -0.5, 0.0, 1.0, 3.0] {
                 let parameter = Di::constant(s);
-                let actual = ((polynomial.a * parameter + polynomial.b) * parameter
-                    + polynomial.c)
-                    .v;
+                let actual =
+                    ((polynomial.a * parameter + polynomial.b) * parameter + polynomial.c).v;
                 let point = [1.0 + s, 2.0 + 2.0 * s, 3.0 - s].map(Ivl::from);
                 let (evaluated, _) = quadric::value_and_gradient(cone, point).unwrap();
                 let expected = (4.9375 * s + expected_b) * s + expected_c;
