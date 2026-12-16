@@ -2397,7 +2397,9 @@ fn skinned_loft(
         );
         match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
-            Err(SolidError::InvalidInput { reason, .. }) => Ok(Err(Error::Refused(reason.into()))),
+            Err(SolidError::InvalidInput { operation, reason }) => {
+                Ok(Err(Error::Refused { operation, reason }))
+            }
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
@@ -4378,12 +4380,20 @@ mod tests {
                 line(-68.0, top - r, -68.0, -60.0),
             ]
         }
-        let sections = [section(70.0, 97.6, 43.0), section(120.0, 182.6, 67.0), section(200.0, 357.6, 67.0)];
+        let sections = [
+            section(70.0, 97.6, 43.0),
+            section(120.0, 182.6, 67.0),
+            section(200.0, 357.6, 67.0),
+        ];
         let error = loft(&sections, 2, true).expect_err("the top wall reverses");
         let message = error.to_string();
         assert!(message.contains("walls cross"), "{message}");
         assert!(message.contains("widen"), "{message}");
-        let valid = [section(70.0, 97.6, 43.0), section(120.0, 182.6, 43.0), section(200.0, 357.6, 43.0)];
+        let valid = [
+            section(70.0, 97.6, 43.0),
+            section(120.0, 182.6, 43.0),
+            section(200.0, 357.6, 43.0),
+        ];
         assert!(loft(&valid, 2, true).is_ok());
     }
 

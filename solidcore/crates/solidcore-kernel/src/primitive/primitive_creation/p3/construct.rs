@@ -81,6 +81,8 @@ use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
+use crate::nurbs::nurbs_srf::split_srf;
+use crate::nurbs::srf_basic::Direction;
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
@@ -734,18 +736,21 @@ fn refuse_reversed_straight_wall(k: &crate::kernel::Kernel, s: &BSplineSurface) 
         // move a straight span sideways as its profile parameter changes.
         let Some(net) = s.gw_nurb() else { continue };
         let mut piece = net.clone();
-        use crate::nurbs::nurbs_srf::split_srf;
-        use crate::nurbs::srf_basic::Direction;
         if v0 > lo.y {
-            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else { continue };
+            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else {
+                continue;
+            };
             piece = right;
         }
         if v1 < hi.y {
-            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else { continue };
+            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else {
+                continue;
+            };
             piece = left;
         }
         if !piece.rows().all(|row| {
-            row.first().is_some_and(|first| row.iter().all(|p| p.w == first.w))
+            row.first()
+                .is_some_and(|first| row.iter().all(|p| p.w == first.w))
         }) {
             continue;
         }
@@ -780,7 +785,9 @@ fn refuse_reversed_straight_wall(k: &crate::kernel::Kernel, s: &BSplineSurface) 
                     continue;
                 };
                 let Some(row) = at.first() else { continue };
-                let Some((first, last)) = row.first().zip(row.last()) else { continue };
+                let Some((first, last)) = row.first().zip(row.last()) else {
+                    continue;
+                };
                 let width = coordinates(last).0 - coordinates(first).0;
                 positive |= width > 4.0 * slack;
                 negative |= width < -4.0 * slack;
