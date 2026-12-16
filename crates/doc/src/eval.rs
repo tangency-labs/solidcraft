@@ -25284,6 +25284,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     }
     // Active occurrences (seeds + generated) belonging to each reconciled pattern feature.
     let mut pattern_all_occurrences: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    let mut errors = Vec::new();
     for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
         if inactive {
             continue;
@@ -25297,8 +25298,12 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         };
         let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
             Ok(mats) => mats,
-            // An invalid pattern must not prevent unrelated component patterns updating.
-            Err(_) => continue,
+            // Keep updating unrelated patterns, but preserve the reason for the caller
+            // to report rather than silently retaining the failed pattern's placements.
+            Err(e) => {
+                errors.push(format!("component pattern {feature_id}: {e}"));
+                continue;
+            }
         };
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
@@ -25466,7 +25471,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         }
         pattern_all_occurrences.insert(feature_id, full);
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(DocError::Invalid(errors.join("; "))) }
 }
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered

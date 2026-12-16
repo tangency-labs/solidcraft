@@ -11952,7 +11952,32 @@ fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
         *distance1 = solidcraft_doc::PatternDistance::CountTotal;
         *extent1 = Some("59.74 mm".into());
     }
-    solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap();
+    let error = solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap_err();
+    assert!(error.to_string().contains("total length requires body or feature seeds"), "{error}");
     let boxes = body_boxes(&mut s);
     assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 70.0).abs() < 1e-6, "{boxes:?}");
+}
+
+/// Failed transforms must reach the command reply, including for the pre-existing
+/// Quantity and Extent mode. The zero extent is invalid independently of seed size.
+#[test]
+fn invalid_component_pattern_reports_transform_reason() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Part");
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    let id = pattern["feature"].as_u64().unwrap();
+    let feature = Arc::make_mut(&mut s.doc).features.iter_mut().find(|f| f.id == id).unwrap();
+    if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } = &mut feature.kind {
+        *distance1 = solidcraft_doc::PatternDistance::CountExtent;
+        *extent1 = Some("0 mm".into());
+    } else {
+        panic!("expected rectangular pattern");
+    }
+    // A one-instance pattern places no copies, so the command asks reconciliation
+    // for the reason and includes the failed pattern's diagnostic in its reply.
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[0,1,0],"count1":1,"spacing1":30}));
+    let warning = reply["warning"].as_str().expect("placement warning");
+    assert!(warning.contains("no copy was placed:"), "{reply}");
+    assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
+    assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
 }
