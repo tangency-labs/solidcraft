@@ -1805,7 +1805,7 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
 
 #[test]
 fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
-    use solidcore::curve::curve::Curve;
+    use solidcore::curve::curve::{Curve, CurveKind};
     use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
@@ -2187,6 +2187,42 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
             < 1e-6,
         "re-anchored full circle midpoint must be opposite requested vertex"
     );
+
+    // 8. Two distinct points 3 tol apart on a closed curve, inside its seam's 10 tol, get the
+    //    short arc between them, not the whole loop (a lamina corner's free segment between
+    //    two crossings on a closed mitre, CodeRabbit on #32958): on the circle, and on its
+    //    closed NURB, where the span is under the parameter bound that alone refused it.
+    let closed_nurb = {
+        let mut c = full_circle.clone();
+        let CurveKind::Ellipse(ell) = c.kind_mut() else {
+            panic!("the full circle is an ellipse");
+        };
+        if ell.base.gw_nurb().is_none() {
+            ell.make_nurb(&k).unwrap();
+        }
+        Curve::from(ell.base.clone())
+    };
+    let half_angle = 1.5 * tol / r;
+    let near = Point3::new(-r * half_angle.sin(), r * half_angle.cos(), 0.0);
+    let far = Point3::new(r * half_angle.sin(), r * half_angle.cos(), 0.0);
+    assert!((near.distance(far) - 3.0 * tol).abs() < 1e-9);
+    let nurb_ivl = closed_nurb.natural_interval();
+    let (t_near, _, _) = closest_param_on_curve(&k, &closed_nurb, nurb_ivl, near, tol).unwrap();
+    let (t_far, _, _) = closest_param_on_curve(&k, &closed_nurb, nurb_ivl, far, tol).unwrap();
+    assert!((t_far - t_near).abs() <= 1e-6 * (1.0 + nurb_ivl.length()));
+    for closed in [&full_circle, &closed_nurb] {
+        let (arc, arc_ivl) =
+            trim_curve_between_points(&k, closed, closed.natural_interval(), near, far, None, tol)
+                .unwrap();
+        let at = |s: f64| arc.evaluate_point(&k, arc_ivl.evaluate(s)).unwrap();
+        assert!(at(0.0).distance(near) < 1e-9, "{:?}", closed.kind());
+        assert!(at(1.0).distance(far) < 1e-9, "{:?}", closed.kind());
+        assert!(
+            at(0.5).distance(top_v) < 1e-9,
+            "the arc between two crossings 3 tol apart is the short one, not the loop: {:?}",
+            closed.kind()
+        );
+    }
 }
 
 #[test]

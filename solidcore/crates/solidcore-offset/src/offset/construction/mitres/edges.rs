@@ -1876,6 +1876,15 @@ fn reanchor_closed_curve(
 /// so arcs longer than 180° keep their source traversal, and full-loop requests re-anchor the
 /// seam when `p_start` does not sit on the existing seam.
 ///
+/// A full loop is asked for by one point: `p_start` and `p_end` within `tol` of each other.
+/// Two distinct points (further apart) get the arc between them however near they are, even
+/// on a closed curve whose seam joins within `10 tol`: a lamina corner's free segment between
+/// two crossings 2 to 10 `tol` apart on a closed mitre is that short arc, not the loop
+/// (CodeRabbit on tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
+/// are within `tol` of each other in model units, as for a line; the parameter bound alone
+/// would scale with the parametrisation (on a closed circle's NURB 10 in radius it refused a
+/// span 3 `tol` long at `tol` 1e-5).
+///
 /// # Errors
 ///
 /// Propagates [`closest_param_on_curve`], `Curve::trim`, and reversal errors (never silently
@@ -1910,9 +1919,10 @@ pub fn trim_curve_between_points(
     let seam_tol = tol * 10.0;
     let is_closed = c0.distance(c1) <= seam_tol;
 
-    // Closed curve whose start and end coincide at the same seam vertex: return unchanged when
-    // already anchored at `p_start`, or re-anchor the loop at `p_start`.
-    if is_closed && p_start.distance(p_end) <= seam_tol {
+    // Closed curve asked for whole (one point for both ends): return unchanged when already
+    // anchored at `p_start`, or re-anchor the loop at `p_start`. Two points further apart than
+    // `tol` are distinct and get the arc between them.
+    if is_closed && p_start.distance(p_end) <= tol {
         if p_start.distance(c0) <= seam_tol {
             return Ok((curve.clone(), ivl));
         }
@@ -1920,8 +1930,8 @@ pub fn trim_curve_between_points(
         return reanchor_closed_curve(k, curve, ivl, t0, tol);
     }
 
-    let (t0, _, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
-    let (t1, _, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
+    let (t0, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
+    let (t1, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
 
     if is_closed {
         if let CurveKind::Ellipse(ell) = curve.kind() {
@@ -1957,7 +1967,7 @@ pub fn trim_curve_between_points(
     }
 
     let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-    if (t1 - t0).abs() <= param_tol {
+    if (t1 - t0).abs() <= param_tol && q0.distance(q1) <= tol {
         return Err(failed(OffsetFailure::Defect {
             why: "trim_curve_between_points collapsed to a zero-length parameter interval",
         }));
