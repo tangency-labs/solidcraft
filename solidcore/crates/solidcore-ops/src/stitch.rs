@@ -216,7 +216,7 @@ pub fn sew(bodies: &[&Body], tolerance: f64) -> Result<Sewn> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
-    let (body, closed) = stitch_with(gather(bodies)?, tolerance, true, true)?;
+    let (body, closed) = stitch(gather(bodies)?, tolerance)?;
     let open_edges = open_edges(&body)?;
     Ok(Sewn {
         body,
