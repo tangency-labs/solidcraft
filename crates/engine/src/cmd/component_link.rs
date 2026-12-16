@@ -4568,7 +4568,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let reuse = p.get("reuse").and_then(Value::as_bool).unwrap_or(false);
     let cad_file = given.filter(|given| importer.is_none() && solidcraft_io::is_step_path(given));
     if let Some(given) = cad_file
-        && !reuse
+        && (!reuse || selection.is_some())
     {
         return Err(cad_file_refusal(given));
     }

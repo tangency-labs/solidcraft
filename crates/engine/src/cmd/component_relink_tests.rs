@@ -5211,5 +5211,8 @@ fn insert_design_refuses_a_step_file_and_names_file_insert_step() {
     // Without a link to reuse, the STEP file is refused as above.
     let stp = s.execute("component.insert_design", &json!({"path": dir.join("bracket.stp"), "reuse": true})).unwrap_err().to_string();
     assert!(stp.contains("file.insert_step"), "{stp}");
+    let with_cfg = s.execute("component.insert_design", &json!({"path": step, "reuse": true, "configuration": "Default"})).unwrap_err().to_string();
+    assert!(with_cfg.contains("file.insert_step"), "{with_cfg}");
+    assert!(!with_cfg.contains("HDR"), "{with_cfg}");
     let _ = std::fs::remove_dir_all(dir);
 }
