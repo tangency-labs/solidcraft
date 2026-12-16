@@ -4219,14 +4219,14 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
 
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
-fn copies_blend(doc: &Document, features: &[u64]) -> bool {
+fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
     let mut left = features.to_vec();
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = left.pop() {
         if !seen.insert(id) {
             continue;
         }
-        match doc.feature(id).map(|f| &f.kind) {
+        match doc.feature(id.0).map(|f| &f.kind) {
             Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) => return true,
             Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().copied()),
             _ => {}
