@@ -23959,10 +23959,11 @@ fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
             };
             let point = m.strip_prefix("no edge near the pick").unwrap_or_default().trim();
             let blend = if matches!(src.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "round" };
-            DocError::Invalid(format!(
+            // Still the kernel's refusal, with its retry and cache handling: only the words change.
+            DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
                 "{} has no edge {point} to {blend}, the {copy} position of its edge: select the feature that makes that edge with it, so it is {verb} too",
                 src.name
-            ))
+            )))
         }
         other => other,
     }
