@@ -1474,7 +1474,7 @@ mod tests {
         let native_face = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap_face)).unwrap();
         assert!(exact.logical.as_ref().unwrap().accepts(&BTreeSet::from([Element::Face(cap_face)]), Pick::Face));
         let geometry = solidcraft_engine::doc::kernel::face_geometry(&exact.body, native_face).unwrap();
-        let [[u0, u1], [v0, v1]] = exact.body.record().faces[native_face].domain;
+        let [[u0, u1], [v0, v1]] = exact.body.try_record().unwrap().faces[native_face].domain;
         let (center, _, _) = geometry.surface.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0).unwrap();
         let pixel = proj.to_screen(center).unwrap();
         assert!(surface::nearest_with(&accepted, &proj, pixel, Pick::Face).is_none(), "a displayed cap cannot acquire a face owner through a click");
