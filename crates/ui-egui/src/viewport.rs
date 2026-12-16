@@ -9730,7 +9730,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     } else {
         false.hash(&mut h);
     }
-    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+    for (item, colour) in crate::dialogs_align::coloured_picks(app).into_iter().chain(crate::dialogs_fillet_groups::coloured_picks(app)) {
         hash_sel(&item, &mut h);
         colour.to_array().hash(&mut h);
     }
@@ -10412,6 +10412,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     // Align's From and To faces and edges, each in its own colour (drawn after the rest).
     let mut align_picks = crate::dialogs_align::coloured_picks(app);
+    // A Fillet's groups of edges other than the active one, each in its group's colour (#30473).
+    align_picks.extend(crate::dialogs_fillet_groups::coloured_picks(app));
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
     }

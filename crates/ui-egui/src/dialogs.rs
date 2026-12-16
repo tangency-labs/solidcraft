@@ -984,6 +984,8 @@ pub struct Dialog {
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
+    /// A Fillet's groups of edges at their own radii (#30473). UI state: sent as `edge_radii`.
+    pub(crate) fillet_groups: crate::dialogs_fillet_groups::FilletGroups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
     pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
     /// A spacing-and-extent option for each independent rectangular pattern direction.
@@ -1434,6 +1436,7 @@ impl Dialog {
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
             boundary_groups: Default::default(),
+            fillet_groups: Default::default(),
             personal_presets: None,
             standard_sheet_rules: None,
             rect_copy_at_end: [None; 2],
@@ -3401,6 +3404,10 @@ impl Dialog {
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
+        // With groups, an edge of another group moves to the active one instead of toggling.
+        if crate::dialogs_fillet_groups::take_pick(self, &sel) {
+            return;
+        }
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
@@ -3451,6 +3458,7 @@ impl Dialog {
             self.active = 1;
         }
         self.error = None;
+        self.sync_fillet_groups();
         self.sync_thread(s);
         self.sync_material(s);
         if let Kind::Primitive { cmd, at, .. } = &mut self.kind {
@@ -3626,8 +3634,18 @@ impl Dialog {
                 *at = None;
             }
         }
+        self.sync_fillet_groups();
         self.sync_thread(s);
         self.sync_material(s);
+    }
+
+    /// Keep a Fillet's groups in line with its picks: a new pick joins the active group, a pick
+    /// that is gone leaves its group (#30473).
+    pub(crate) fn sync_fillet_groups(&mut self) {
+        if self.fillet_groups.on() {
+            let items = selection::items(&self.inputs, 0).to_vec();
+            self.fillet_groups.sync(&items);
+        }
     }
 
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
@@ -3819,6 +3837,7 @@ impl Dialog {
         if matches!(self.kind, Kind::Frame(_)) {
             crate::dialogs_frame::prompt(self);
         }
+        self.sync_fillet_groups();
         self.sync_thread(s);
     }
 }
@@ -10609,6 +10628,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 // A face pick stands for edges the command finds itself: no radius per edge then.
                 if p.get("faces").is_none()
+                    && !d.fillet_groups.on()
                     && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
                 {
                     p["edge_radii"] = radii;
@@ -10616,6 +10636,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
+                crate::dialogs_fillet_groups::apply(d, s, &mut p, None)?;
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
@@ -11990,6 +12011,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     p["body"] = json!(body);
                     if fillet {
                         fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                        crate::dialogs_fillet_groups::apply(d, s, &mut p, Some(&body))?;
                     }
                     Ok((cmd.to_string(), p))
                 })
@@ -13812,6 +13834,15 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 });
                 d.extra
                     .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
+                // Edges at more than one radius are groups, by the radius text as saved (#30473).
+                let own = edges.iter().enumerate().zip(edge_radii).filter(|((i, _), _)| !lost.contains(i));
+                let own: Vec<(Sel, String)> = own
+                    .filter_map(|((i, p), r)| match edge_pick(i, p.0)? {
+                        x @ Sel::Edge { .. } => Some((x, r.to_string())),
+                        _ => None,
+                    })
+                    .collect();
+                crate::dialogs_fillet_groups::from_saved(&mut d, &own, &radius.to_string());
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.

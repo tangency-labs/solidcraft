@@ -931,6 +931,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
+    let mut group_asked = None;
     match &mut d.kind {
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
@@ -1240,13 +1241,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
             let mut rtype = fillet_type(&d.extra);
+            // Edges in groups at their own radii take a constant round and nothing else (#30473).
+            let group_on = d.fillet_groups.on();
             if !*chamfer {
                 let previous = rtype;
                 // The Type row lists the section types; how a constant round meets its faces,
                 // tangent (the circular round) or curvature continuous, is the Continuity row's.
                 let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
                 let mut shown = shown_fillet_type(rtype);
-                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip")).enabled(!group_on)]);
                 let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
                 if picked != shown_type_index(rtype) {
                     rtype = picked;
@@ -1256,7 +1259,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
                     let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                        render(host, [field.enabled(!group_on)])
+                    });
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
@@ -1276,11 +1281,19 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     _ => ("radius", "Radius"),
                 }
             };
-            enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            if !group_on {
+                enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            }
+            if !*chamfer {
+                let blocked = crate::dialogs_fillet_groups::blocker_of(&d.extra, &d.inputs);
+                let (entered, asked) = crate::dialogs_fillet_groups::rows(&app.session, host, &mut d.fillet_groups, radius, blocked);
+                enter |= entered;
+                group_asked = Some(asked);
+            }
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
+            if !*chamfer && rtype == 0 && !group_on {
                 fillet_fit_rows(app, host, &mut d.extra);
                 enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
                 fillet_turn_row(host, &mut d.extra);
@@ -1307,7 +1320,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
-            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).enabled(!group_on).with_help(tr!("ui.fillet_options_tip"))];
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -1459,6 +1472,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, host),
+    }
+    if let Some(asked) = group_asked {
+        crate::dialogs_fillet_groups::finish(d, &app.session, asked);
     }
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
