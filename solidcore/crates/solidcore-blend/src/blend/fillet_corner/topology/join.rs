@@ -282,8 +282,10 @@ pub(crate) fn tangent_cliff_join(
             return Ok(None);
         };
         let tol = crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, target);
+        // the rims' points are a quick reject; the walls' definitions decide
         if !edge_on_continued_wall(k, target, right, &wall, tol)?
             || !edge_on_continued_wall(k, target, left, &other, tol)?
+            || !wall.same_as(&other, tol)
         {
             return Ok(None);
         }
@@ -351,7 +353,10 @@ fn cliff_join_sides(
         let Some((i, s)) = placed else {
             return Ok(None);
         };
-        let eu = beyond.remove(i);
+        let Some(eu) = beyond.get(i).copied() else {
+            return Ok(None);
+        };
+        beyond.retain(|other| *other != eu);
         if let Some(uses) = between.get_mut(s) {
             uses.push(eu);
         }

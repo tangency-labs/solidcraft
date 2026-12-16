@@ -101,6 +101,12 @@ pub struct RailsFit {
     /// walls a concave blend's run off its face is trimmed by (keep-surface overflow, only
     /// where [`RailClassificationContext::trims_concave_overflow`]).
     pub concave_overflow_trim: bool,
+    /// Not the fork's (tangency-labs/solidcore#3466): whether a crossing in
+    /// [`Self::continued_cliffs`] is a cliff join's rim (a corner's [`continued_cliff`]
+    /// crossing), not a wall the concave overflow's trim found.
+    ///
+    /// [`continued_cliff`]: RailClassificationContext::continued_cliff
+    pub across_cliff_join: bool,
 }
 
 /// `SmFilletSolver::IsKnifeEdge` (the fork's, tangency-labs/smlib `e418750`, WR-665):
@@ -979,6 +985,7 @@ impl FilletSolver {
         let mut left_across = Vec::new();
         let mut return_across = Vec::new();
         let mut continued_cliffs = Vec::new();
+        let mut across_cliff_join = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
         let trims_concave_overflow = context.trims_concave_overflow();
@@ -1003,6 +1010,7 @@ impl FilletSolver {
                         continued_cliffs: Vec::new(),
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
+                        across_cliff_join: false,
                     },
                     passed_crossings,
                 ));
@@ -1135,6 +1143,7 @@ impl FilletSolver {
                             ivl.interval.evaluate(0.5),
                         )? {
                             continued_cliffs.push((rim, wall));
+                            across_cliff_join = true;
                             continue;
                         }
                         let d_back = last.interval.max();
@@ -1216,6 +1225,7 @@ impl FilletSolver {
                             ivl.interval.evaluate(0.5),
                         )? {
                             continued_cliffs.push((rim, wall));
+                            across_cliff_join = true;
                             continue;
                         }
                         if past_end(leave, d_leave)? {
@@ -1503,6 +1513,7 @@ impl FilletSolver {
                 continued_cliffs,
                 wraps_past_both_ends,
                 concave_overflow_trim,
+                across_cliff_join,
             },
             passed_crossings,
         ))
