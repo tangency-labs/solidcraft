@@ -535,7 +535,8 @@ fn each_placement_lists_the_joints_that_attach_it() {
 
 /// A subassembly lists the joints between its own parts in a Joints row of its own, and the
 /// design's Joints row lists only the design's: a joint from the design to a part inside the
-/// subassembly is the design's, and the part lists each in a folder named after its assembly.
+/// subassembly is the design's, and the part lists it in "Joints in <design>". The subassembly's
+/// own joints are listed in its Joints row only, not again on its parts.
 #[test]
 fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let mut h = harness();
@@ -569,11 +570,11 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component).into_iter().map(|j| j.name).collect();
     assert_eq!(owned, ["Slide"]);
     let at_p: Vec<String> = crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).iter().map(|j| j.name.clone()).collect();
-    assert_eq!(at_p, ["Slide", "Bolt"], "P's folders list the joints that attach it, from S and from the design");
-    // One folder for each: "Joints in S" and "Joints in" the open design.
+    assert_eq!(at_p, ["Bolt"], "P's folder lists the design's joint that attaches it; Slide is S's alone");
+    // P has "Joints in" the open design, and no "Joints in S".
     let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
     let design = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
-    assert!(labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
 
     // The design's row lists Bolt but not Slide; S's own row, opened, lists Slide above its Origin.
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
@@ -589,6 +590,52 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
     let slide = order.iter().position(|l| l == "Slide").unwrap();
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
+}
+
+/// An assembly in an assembly: a joint between two parts of the inner one, A2 inside A1, is
+/// listed in A2's own Joints row, and neither part lists it again.
+#[test]
+fn a_nested_subassembly_lists_its_joints_in_its_own_row_only() {
+    let mut h = harness();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.activate", json!({"component": "root"}));
+    run("component.create", json!({"name": "A1"}));
+    let a2 = run("component.create", json!({"name": "A2"}));
+    let a2_component = a2["component"].as_u64().unwrap();
+    run("component.create", json!({"name": "X"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run("component.activate", json!({"component": a2_component}));
+    run("component.create", json!({"name": "Y"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 10]}));
+    run("component.activate", json!({"component": "root"}));
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "XY", "a": {"occurrence": "X:1", "face": [105, 5, 10]}, "b": {"occurrence": "Y:1", "face": [105, 5, 10]}}),
+    );
+    h.frames(3);
+
+    let doc = h.app.session.doc.clone();
+    let (a1, a2, x, y) = (occurrence(&h, "A1:1"), occurrence(&h, "A2:1"), occurrence(&h, "X:1"), occurrence(&h, "Y:1"));
+    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[a1, a2], a2_component).into_iter().map(|j| j.name).collect();
+    assert_eq!(owned, ["XY"], "A2 owns XY");
+    for part in [x, y] {
+        assert!(crate::dialogs_assembly::placement_joints(&doc, &[a1, a2, part]).is_empty(), "no part lists XY again");
+    }
+    let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    assert!(!labels.iter().any(|l| l == "Joints in A2"), "{labels:?}");
+    // The top Joints row lists the design's own joints (A2's own row starts closed).
+    let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0));
+
+    // Editing A2 in place, or a part inside it, the top Joints row lists A2's joints instead.
+    for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
+        h.app.run("component.activate", json!({"component": component, "path": path})).unwrap();
+        h.frames(3);
+        assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.frames(3);
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
