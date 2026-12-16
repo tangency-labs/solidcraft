@@ -200,17 +200,28 @@ fn renamed_text(text: &str, map: &BTreeMap<String, Option<String>>) -> Option<St
     (mapped != baseline).then_some(mapped)
 }
 
-/// Whether a string in `v` names a face `map` moves: one the renaming rewrites (in any spelling it
-/// reads, an older design's included), or one an attachment finds by name or unsplit stem.
+/// Whether a string in `v` may name a face `map` moves: one the renaming rewrites (in any spelling
+/// it reads, an older design's included), one an attachment finds by name or unsplit stem, or one
+/// the renaming cannot read (an error with this map says nothing about a smaller one).
 fn names_any(v: &Value, map: &BTreeMap<String, Option<String>>) -> bool {
     match v {
         Value::String(text) => {
-            map.contains_key(text.as_str()) || map.contains_key(solidcraft_doc::naming::strip_piece(text)) || renamed_text(text, map).is_some()
+            map.contains_key(text.as_str()) || map.contains_key(solidcraft_doc::naming::strip_piece(text)) || renames_or_fails(text, map)
         }
         Value::Array(items) => items.iter().any(|i| names_any(i, map)),
         Value::Object(fields) => fields.values().any(|i| names_any(i, map)),
         _ => false,
     }
+}
+
+/// Whether [`renamed_text`] rewrites `text` with `map`, or cannot read it.
+fn renames_or_fails(text: &str, map: &BTreeMap<String, Option<String>>) -> bool {
+    if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+        return false;
+    }
+    let (none, none_bodies) = (BTreeMap::new(), BTreeMap::new());
+    let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+    solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, map).map_or(true, |mapped| mapped != baseline)
 }
 
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
@@ -471,17 +482,16 @@ fn trial(
     // The other bodies' names are slow to work out on a large design (a third of a second at 743
     // bodies, #33250), and only matter when the design names one of this body's faces: they are
     // read only then. Whether it does is asked of the renaming itself, with every name of the body
-    // moved, over the whole design (every feature, joint and painted face of the body, more than
-    // the renaming below reaches), so any spelling it reads counts, an older design's included.
+    // moved, over the whole design (every string it holds, more than the renaming and rebinding
+    // below reach), so any spelling it reads counts, an older design's included.
     let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect();
-    let named = |v: Result<Value>| v.map_or(true, |v| names_any(&v, &every));
-    let used = s.doc.features.iter().any(|f| named(serde_json::to_value(f).map_err(|e| bad(CMD, e.to_string()))))
-        || s.doc.assembly.joints.iter().any(|j| named(serde_json::to_value(j).map_err(|e| bad(CMD, e.to_string()))))
-        || s.doc
-            .appearances
-            .faces
-            .iter()
-            .any(|f| f.body == name && f.name.as_deref().is_some_and(|n| names_any(&Value::String(n.to_owned()), &every)));
+    // The features that go are left out: their own picks of the body's faces are deleted with them.
+    let used = serde_json::to_value(&*s.doc).map_or(true, |mut v| {
+        if let Some(Value::Array(features)) = v.get_mut("features") {
+            features.retain(|f| f.get("id").and_then(Value::as_u64).is_none_or(|id| !gone.contains(&id)));
+        }
+        names_any(&v, &every)
+    });
     let state_now = s.model.state();
     let mut other_names: BTreeSet<&str> = BTreeSet::new();
     let other_faces: Vec<_> = if used {
