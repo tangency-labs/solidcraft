@@ -511,6 +511,7 @@ pub struct Browser<'s> {
     accept: Option<Accept<'s>>,
     header: Option<Header<'s>>,
     keyboard: bool,
+    enter_opens: bool,
     shrink: bool,
     scroll: bool,
     active: bool,
@@ -528,6 +529,7 @@ impl<'s> Browser<'s> {
             accept: None,
             header: None,
             keyboard: false,
+            enter_opens: true,
             shrink: true,
             scroll: true,
             active: true,
@@ -581,6 +583,14 @@ impl<'s> Browser<'s> {
         self
     }
 
+    /// Whether Enter opens the cursor row while the panel has the keyboard (the default). Off,
+    /// Enter is left to the window, for a form open beside the panel to take as its OK; the arrows
+    /// and F2 work as before.
+    pub fn enter_opens(mut self, on: bool) -> Self {
+        self.enter_opens = on;
+        self
+    }
+
     /// The rows' area hugs its rows (the default), or fills the height it is given.
     pub fn shrink(mut self, on: bool) -> Self {
         self.shrink = on;
@@ -591,7 +601,7 @@ impl<'s> Browser<'s> {
     /// id, stable from frame to frame: a host showing two presentations in one scope gives each its
     /// own (`ui.push_id`).
     pub fn show(self, ui: &mut egui::Ui, rows: impl FnOnce(&mut Rows<'_>)) -> Output {
-        let Browser { state, style, scope, presentation, accept, header, keyboard, shrink, scroll, active, per_row } = self;
+        let Browser { state, style, scope, presentation, accept, header, keyboard, enter_opens, shrink, scroll, active, per_row } = self;
         let source = Source { scope, presentation };
         if !active {
             return inactive(ui, state, source);
@@ -620,7 +630,7 @@ impl<'s> Browser<'s> {
         if !state.order.is_empty() {
             state.previous = std::mem::take(&mut state.order);
         }
-        let mut events = if keyboard { keys(ui, state) } else { Vec::new() };
+        let mut events = if keyboard { keys(ui, state, enter_opens) } else { Vec::new() };
         if per_row {
             // A key's event waits for its row to be drawn. A row the host only lays out out of view
             // (`skip`, `pass`) is drawn once the key's scroll brings it in, a few frames later; an
@@ -660,6 +670,15 @@ impl<'s> Browser<'s> {
                 done: Done::default(),
             };
             rows(&mut list);
+            // Rows dragged near the top or bottom edge of the rows' scroll area scroll them, so they
+            // can be dropped where they were out of view (#30727).
+            if scroll
+                && egui::DragAndDrop::has_payload_of_type::<Dragged>(list.ui.ctx())
+                && let Some(p) = list.ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
+                && crate::in_held_drag_reach(list.ui, p)
+            {
+                crate::held_drag_scroll(list.ui, p, true);
+            }
             list.done
         };
         let (done, panel, content_height) = if scroll {
@@ -1231,8 +1250,9 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
     shown
 }
 
-/// The arrow keys, Enter and F2 while the panel has the keyboard, over the last frame's rows.
-fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
+/// The arrow keys, Enter (when `enter_opens`) and F2 while the panel has the keyboard, over the
+/// last frame's rows.
+fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<Event> {
     let mut out = Vec::new();
     // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
     // button, not Open on the row the panel last had (#26051).
@@ -1299,10 +1319,11 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
             }
             None => row,
         };
-        // Enter opens and F2 renames an item; on a row that is no item they do nothing (Enter acts
-        // as a double click, and a folder's click picks its contents).
+        // Enter opens an item (unless a form beside the panel takes Enter) and F2 renames it; on a
+        // row that is no item they do nothing (Enter acts as a double click, and a folder's click
+        // picks its contents).
         let item = matches!(row.select, Selectable::Yes(_));
-        if take(ui, Key::Enter) && item {
+        if enter_opens && take(ui, Key::Enter) && item {
             out.push(Event::Open(row.id));
         }
         if take(ui, Key::F2) && item {
