@@ -634,7 +634,8 @@ fn hostile_library_indexes_are_refused_without_panicking() {
                 0,
                 0,
                 &semver::Version::new(1, 0, 0)
-            ).is_err_and(|error| matches!(error, Refusal::BadIndex(_)))
+            )
+            .is_err_and(|error| matches!(error, Refusal::BadIndex(_)))
         );
     }
 }
@@ -685,15 +686,18 @@ fn library_lookup_keeps_the_in_memory_sequence_floor() {
     let (id, public) = test_key();
     let answer = signed(&index_json(&id));
     let link = link::parse("solidcraft://workshop/part/tangency-labs/fasteners").unwrap();
-    assert!(lookup(
-        &[(id.as_str(), public.as_str())],
-        &|_| Ok(answer.clone()),
-        &link,
-        None,
-        43, // The signed fixture is sequence 42, below this already observed sequence.
-        NOW,
-        &semver::Version::new(1, 0, 0),
-    ).is_err());
+    assert!(
+        lookup(
+            &[(id.as_str(), public.as_str())],
+            &|_| Ok(answer.clone()),
+            &link,
+            None,
+            43, // The signed fixture is sequence 42, below this already observed sequence.
+            NOW,
+            &semver::Version::new(1, 0, 0),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -709,11 +713,13 @@ fn library_item_previews_cannot_open_an_install_confirmation() {
 #[test]
 fn library_artwork_budget_tracks_only_visible_items() {
     let (art, _) = super::browser::fixture_artwork().unwrap();
-    let visible: Vec<_> = (0..600).map(|i| {
-        let mut art = art.clone();
-        art.sha256 = std::format!("{i:064x}");
-        art
-    }).collect();
+    let visible: Vec<_> = (0..600)
+        .map(|i| {
+            let mut art = art.clone();
+            art.sha256 = std::format!("{i:064x}");
+            art
+        })
+        .collect();
     let wanted = super::browser::artwork_wanted(&visible);
     assert_eq!(wanted.len(), 16); // At most sixteen full-size images are retained.
     let next = super::browser::artwork_wanted(&visible[20..]);

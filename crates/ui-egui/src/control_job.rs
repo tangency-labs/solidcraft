@@ -2606,10 +2606,8 @@ mod tests {
     fn library_install_is_always_answered_by_a_worker() {
         let mut h = crate::scenario::Harness::new();
         h.app.apply_off_thread = None;
-        let (req, _reply) = ControlRequest::new(
-            "engine.execute",
-            json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}),
-        );
+        let (req, _reply) =
+            ControlRequest::new("engine.execute", json!({"command": "workshop.library.install", "params": {"id": "fasteners", "consent": true}}));
         let ctx = crate::fonts::test_context();
         assert!(h.app.offload_control(&ctx, req).is_none());
         assert_eq!(h.app.control_answering.len(), 1);

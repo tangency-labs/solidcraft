@@ -127,8 +127,15 @@ impl WorkshopHost for Host {
         let link = Link { kind: Kind::Part, target: Target::Id(id.to_string()), version: None };
         let floor = lock(&self.shared).catalog.sequence;
         let result = (|| {
-            let item =
-                super::lookup(index::KEYS, &|url| (self.get)(url), &link, super::sequence_file().as_deref(), floor, super::unix_now(), &app_version())?;
+            let item = super::lookup(
+                index::KEYS,
+                &|url| (self.get)(url),
+                &link,
+                super::sequence_file().as_deref(),
+                floor,
+                super::unix_now(),
+                &app_version(),
+            )?;
             let root = super::library::root().ok_or_else(|| Refusal::Download("no data folder".into()))?;
             let dir = super::download_dir()?;
             let result = super::fetch(&self.download, &item, &dir).and_then(|(path, file)| {
@@ -613,8 +620,7 @@ fn request_artwork(app: &mut SolveApp, ctx: &egui::Context, visible: &[catalog::
     if s.picture_loading {
         return;
     }
-    let next =
-        visible.iter().take(ARTWORK_CACHE_LIMIT).find(|a| !s.pictures.contains_key(&a.sha256.to_ascii_lowercase())).cloned();
+    let next = visible.iter().take(ARTWORK_CACHE_LIMIT).find(|a| !s.pictures.contains_key(&a.sha256.to_ascii_lowercase())).cloned();
     let Some(a) = next else { return };
     s.picture_loading = true;
     s.pictures.insert(a.sha256.to_ascii_lowercase(), None);
