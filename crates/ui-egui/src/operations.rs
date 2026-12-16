@@ -263,7 +263,11 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         });
     }
     if let Some(check) = &app.drawing_check {
-        rows.push(Row { cancel: Some(Cancel::DrawingCheck), ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check")) });
+        rows.push(Row {
+            queued: check.queued(),
+            cancel: Some(Cancel::DrawingCheck),
+            ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
+        });
     }
     if let Some(saving) = &app.saving {
         let command = saving.command();

@@ -3,8 +3,10 @@
 //! window does, and the window then keeps the views the copy drew
 //! ([`solidcraft_engine::Session::take_drawing_read`]), so the next check draws only what changed.
 //! One quicker than the app's wait answers at once; a longer one is a row of the operations panel,
-//! whose X drops it. A drawing changed meanwhile is checked again; another design tab, another
-//! drawing or none drops the check. Agents' and scripts' `drawing.check` does not come here.
+//! whose X drops its result. A drawing changed meanwhile is checked again; another design tab,
+//! another drawing or none drops the check. A dropped check's worker runs to its end, so the next
+//! check is queued until then: one check runs at a time. Agents' and scripts' `drawing.check` does
+//! not come here.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -19,7 +21,7 @@ use crate::operations::{Outcome, ended};
 const CHECK: &str = "drawing.check";
 
 /// The copy the check ran on, and its reply.
-type Checked = (Session, Result<Value, String>);
+pub(crate) type Checked = (Session, Result<Value, String>);
 
 /// What a check was asked of.
 #[derive(Clone, Copy, PartialEq)]
@@ -38,13 +40,27 @@ impl Asked {
     }
 }
 
-/// A Check Drawing running on a worker.
-pub(crate) struct Checking {
+/// A check's thread: its answer, and the progress a drop marks cancelled.
+pub(crate) struct Worker {
     done: Receiver<Checked>,
-    pub(crate) progress: Arc<Progress>,
+    progress: Arc<Progress>,
+}
+
+/// A Check Drawing asked for and not answered.
+pub(crate) struct Checking {
+    /// `None` while it is queued behind a dropped check's worker.
+    worker: Option<Worker>,
     /// Names the operations-panel row.
     serial: u64,
+    /// Since when (ms), for the computing toast.
+    pub(crate) started: f64,
     asked: Asked,
+}
+
+impl Checking {
+    pub(crate) fn queued(&self) -> bool {
+        self.worker.is_none()
+    }
 }
 
 /// The operations-panel row's key for `c`.
@@ -52,14 +68,44 @@ pub(crate) fn key(c: &Checking) -> String {
     format!("drawing_check:{}", c.serial)
 }
 
-/// Check the open drawing and say what was found on the status line. A check of the drawing as it
-/// is now that is already running is left to finish.
+/// The ribbon's click: check the drawing `app.run` would have checked, and say what was found on
+/// the status line.
 pub(crate) fn start(app: &mut SolveApp) {
+    if let Err(why) = crate::workspace::command_receiver(app, CHECK, &json!({})) {
+        app.set_status(why, true);
+        return;
+    }
+    request(app);
+}
+
+/// Check the open drawing. A check of the drawing as it is now that is already asked for is left to
+/// finish.
+fn request(app: &mut SolveApp) {
     let asked = Asked::of(app);
     if app.drawing_check.as_ref().is_some_and(|c| c.asked == asked) {
         return;
     }
     cancel(app);
+    let check = Checking { worker: None, serial: crate::operations::serial(), started: crate::now_ms(), asked };
+    if dropped_worker_runs(app) {
+        app.drawing_check = Some(check);
+    } else {
+        launch(app, check);
+    }
+}
+
+/// Whether a dropped check's worker is still running; its copy is let go once it answers.
+fn dropped_worker_runs(app: &mut SolveApp) -> bool {
+    let runs = app.drawing_check_dropped.as_ref().is_some_and(|done| matches!(done.try_recv(), Err(TryRecvError::Empty)));
+    if !runs {
+        app.drawing_check_dropped = None;
+    }
+    runs
+}
+
+/// Start `check`'s worker, or answer it at once.
+fn launch(app: &mut SolveApp, mut check: Checking) {
+    check.asked = Asked::of(app);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(wait) = app.apply_off_thread
         && !waits_for_the_window(app)
@@ -76,8 +122,14 @@ pub(crate) fn start(app: &mut SolveApp) {
         });
         if spawned.is_ok() {
             match crate::deferred::reply_within(&rx, wait) {
-                Some(checked) => finish(app, asked, checked),
-                None => app.drawing_check = Some(Checking { done: rx, progress, serial: crate::operations::serial(), asked }),
+                Some(checked) => {
+                    ended(app, &key(&check), outcome(&checked));
+                    finish(app, check.asked, checked);
+                }
+                None => {
+                    check.worker = Some(Worker { done: rx, progress });
+                    app.drawing_check = Some(check);
+                }
             }
             return;
         }
@@ -85,6 +137,10 @@ pub(crate) fn start(app: &mut SolveApp) {
     // Without a worker, and while the window holds commands back, as any command runs.
     let reply = app.run(CHECK, json!({}));
     say(app, reply);
+}
+
+fn outcome((_, reply): &Checked) -> Outcome {
+    reply.as_ref().map_or_else(|why| Outcome::Failed(why.clone()), |_| Outcome::Done)
 }
 
 /// Whether `app.run` would refuse the check or keep it for later, which it then says itself.
@@ -103,7 +159,7 @@ fn finish(app: &mut SolveApp, asked: Asked, (copy, reply): Checked) {
     if Asked::of(app) == asked {
         say(app, reply);
     } else {
-        start(app);
+        request(app);
     }
 }
 
@@ -120,14 +176,26 @@ fn say(app: &mut SolveApp, reply: Result<Value, String>) {
     }
 }
 
-/// Each frame: say a finished check's answer, or drop a check whose drawing is no longer shown.
+/// Each frame: say a finished check's answer, start a queued one, or drop a check whose drawing is
+/// no longer shown.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    let dropped = dropped_worker_runs(app);
+    if dropped {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let Some(check) = &app.drawing_check else { return };
     if check.asked.session != app.session.uid || check.asked.drawing != app.session.open_drawing {
         cancel(app);
         return;
     }
-    let checked = match check.done.try_recv() {
+    let Some(worker) = &check.worker else {
+        if !dropped && let Some(queued) = app.drawing_check.take() {
+            launch(app, queued);
+            ctx.request_repaint();
+        }
+        return;
+    };
+    let checked = match worker.done.try_recv() {
         Err(TryRecvError::Empty) => {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
@@ -138,24 +206,37 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(check) = app.drawing_check.take() else { return };
     match checked {
         None => {
-            let why = "the drawing could not be checked";
-            ended(app, &key(&check), Outcome::Failed(why.into()));
+            let why = app.tr("ui.drawing_check.stopped").to_string();
+            ended(app, &key(&check), Outcome::Failed(why.clone()));
             app.set_status(why, true);
         }
         Some(checked) => {
-            let outcome = checked.1.as_ref().map_or_else(|why| Outcome::Failed(why.clone()), |_| Outcome::Done);
-            ended(app, &key(&check), outcome);
+            ended(app, &key(&check), outcome(&checked));
             finish(app, check.asked, checked);
         }
     }
     ctx.request_repaint();
 }
 
-/// Drop a running check: it stops at its next check and nothing it finds is used. `false` when
-/// none is running.
+/// Drop the check asked for: nothing it finds is used. A worker already running cannot be stopped
+/// part way through its views; it runs to its end, and the next check waits for it. `false` when
+/// none was asked for.
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     let Some(check) = app.drawing_check.take() else { return false };
-    check.progress.cancel();
     ended(app, &key(&check), Outcome::Cancelled);
+    if let Some(worker) = check.worker {
+        worker.progress.cancel();
+        app.drawing_check_dropped = Some(worker.done);
+    }
     true
+}
+
+/// A check of the drawing shown whose worker answers only when the test says: through the sender,
+/// or by dropping it.
+#[cfg(test)]
+pub(crate) fn held(app: &mut SolveApp) -> std::sync::mpsc::Sender<Checked> {
+    let (tx, done) = std::sync::mpsc::channel();
+    let worker = Some(Worker { done, progress: Default::default() });
+    app.drawing_check = Some(Checking { worker, serial: crate::operations::serial(), started: crate::now_ms(), asked: Asked::of(app) });
+    tx
 }

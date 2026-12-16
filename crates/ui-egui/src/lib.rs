@@ -1057,6 +1057,8 @@ pub struct SolveApp {
     drawing_job: Option<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
     drawing_check: Option<drawing_check_job::Checking>,
+    /// A dropped check's worker, still running.
+    drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1615,6 +1617,7 @@ impl SolveApp {
             thickness_measuring: None,
             drawing_job: None,
             drawing_check: None,
+            drawing_check_dropped: None,
             insert_read: None,
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
