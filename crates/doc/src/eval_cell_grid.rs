@@ -16,7 +16,8 @@ use solidcraft_feature_cell_grid::data::CellGridSpec;
 pub const MAX_CUT_CELLS: usize = 1000;
 const _: () = assert!(MAX_CUT_CELLS < solidcraft_kernel::api::record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
-/// Past this many cells the cut takes noticeable time, and the feature says so.
+/// Past this many cells the cut takes noticeable time, and the command that makes or edits the
+/// grid says so ([`FeatureResult::slow_cut_note`]).
 pub const SLOW_CUT_CELLS: usize = 100;
 
 /// The kernel's refusal of a cell grid, in its own words (as the kernel's error carried them
@@ -35,6 +36,7 @@ pub(crate) fn tools(
     f: &Feature,
     st: &ModelState,
     warning: &mut Option<String>,
+    cells: &mut usize,
 ) -> Result<Vec<Traced>> {
     let FeatureKind::CellGrid {
         sketch,
@@ -198,9 +200,7 @@ pub(crate) fn tools(
             plan.cells.len()
         )));
     }
-    if plan.cells.len() > SLOW_CUT_CELLS {
-        append_warning(warning, format!("{} cells: cutting more than {SLOW_CUT_CELLS} takes a while", plan.cells.len()));
-    }
+    *cells = plan.cells.len();
     for note in &plan.warnings {
         append_warning(warning, note.clone());
     }
@@ -284,7 +284,7 @@ fn group_by_targets(tools: Vec<Traced>, shown: &ModelState, scope: &[String]) ->
 /// How far from the sketch plane the bodies named in `scope` reach, with a margin: the distance a
 /// through-all cell must go on either side to leave nothing. From each body's exact bounds, not
 /// from its display mesh.
-fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> {
+pub(crate) fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> {
     let mut far: f64 = 0.0;
     let mut any = false;
     for b in st.bodies.iter().filter(|b| scope.contains(&b.name)) {
