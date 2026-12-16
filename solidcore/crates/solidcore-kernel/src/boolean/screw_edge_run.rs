@@ -30,7 +30,10 @@
 //! while the other lies on a plane or a quadric (a cone, cylinder, sphere or torus), the angle the wall's definition spans (its
 //! first station to its last) is read. Past half a turn the Boolean is refused, naming the
 //! angle. Half a turn and less, and every other coincidence, pass as before; a wall laid out in
-//! half turns (`Walls::Pieces`) never reaches the rule. Nor does a wall's coincidence with a
+//! half turns (`Walls::Pieces`) never reaches the rule, nor does a wall that lies on the partner's
+//! surface over its face (its points at the quarters of its domain on it): a coil of an arc about
+//! the axis sweeps a wall on the coaxial cylinder, a true coincidence the merge reads right
+//! (a coil's flutes cut from a shaft's end). Nor does a wall's coincidence with a
 //! surface of extrusion or revolution: a swept volume's screw prisms share their walls exactly,
 //! a correct coincidence, and their walls along the axis are surfaces of extrusion
 //! (`swept_volume`'s box and bar screwed through a rod).
@@ -41,7 +44,9 @@
 
 use crate::error::boolean::BooleanFailure;
 use crate::error::{Result, SolidError};
-use crate::surface::surface::SurfaceKind;
+use crate::kernel::Kernel;
+use crate::math::Point2;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2 as face;
 use crate::topology::{Brep, FaceId};
 
@@ -60,6 +65,7 @@ pub const MOST_TURN: f64 = core::f64::consts::PI + 1e-6;
 ///
 /// [`BooleanFailure::ScrewWallEdgeRun`]; those of the surface kind tests.
 pub fn refuse_coincident_screw_wall(
+    k: &Kernel,
     primary: &Brep,
     pf: FaceId,
     other: &Brep,
@@ -86,6 +92,20 @@ pub fn refuse_coincident_screw_wall(
         ) {
             continue;
         }
+        // a wall that lies on the partner's surface (a coil of an arc about the axis lies on
+        // the coaxial cylinder through it) coincides with it in truth: only a wall that leaves
+        // it inside the face, read as coincident at the edge alone, is the case measured wrong
+        let Some(wall) = face::surface(b, f)? else {
+            continue;
+        };
+        if lies_on(
+            k,
+            wall,
+            partner_surface,
+            b.tolerance().max(partner_b.tolerance()),
+        )? {
+            continue;
+        }
         let turn = match (sweep.stations().first(), sweep.stations().last()) {
             (Some(a), Some(z)) => (z - a).abs(),
             _ => continue,
@@ -102,4 +122,32 @@ pub fn refuse_coincident_screw_wall(
         }
     }
     Ok(())
+}
+
+/// Whether `wall` lies on `partner` over its face: its points at the quarters of its natural
+/// domain each within a hundred times `tolerance` of `partner` (the walls lie within their
+/// sweep's tolerance of their screw surfaces, a thousandth of the pitch at most in the app).
+///
+/// # Errors
+///
+/// Those of the evaluations; a point that drops onto no point of `partner` is off it.
+fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Result<bool> {
+    let domain = wall.natural_uv_domain();
+    let band = 100.0 * tolerance;
+    for fu in [0.25, 0.5, 0.75] {
+        for fv in [0.25, 0.5, 0.75] {
+            let uv = Point2::new(
+                domain.u_min() + fu * (domain.u_max() - domain.u_min()),
+                domain.v_min() + fv * (domain.v_max() - domain.v_min()),
+            );
+            let p = wall.evaluate_point(k, uv)?;
+            match crate::query::api_queries::surface_closest_point(k, partner, p) {
+                Ok(c) if c.closest.distance <= band => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
 }
