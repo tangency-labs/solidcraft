@@ -282,6 +282,18 @@ mod tests {
         );
     }
 
+    /// Row 14′ a hair past its limit (#32027): at 45° moved in by 20.7107, the limit 50 tan 22.5°
+    /// rounded out, leg a closes to nothing at its mitre. The joined construction stops there
+    /// and the note says a face closes to nothing, as at the limit itself, not that a closed
+    /// rail met an open one.
+    #[test]
+    fn extended_corners_a_hair_past_a_legs_limit_say_it_closes_to_nothing() {
+        let (_, notes) = offset_surface_with(&l_sheet(45.0), &[0, 1], -20.7107, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert!(note.defect.contains("collapsed"), "{note}");
+        assert!(note.to_string().contains("a face closes to nothing there"), "{note}");
+    }
+
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
     /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
     /// several components none of which turns (the block's top and bottom; three faces apart),

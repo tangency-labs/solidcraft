@@ -2102,6 +2102,29 @@ fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSp
     }
 }
 
+/// The defect of a step wall one of whose rails has collapsed to a point beside an open one
+/// (its ends and its quarter points all within the seam test of its start).
+pub const STEP_WALL_RAIL_COLLAPSED: &str =
+    "a step-wall rail collapsed to a point beside an open one";
+
+/// Whether `rail` over `ivl`, starting at `start`, stays within `within` of its start at its
+/// quarter points and end: a rail of no length, where a closed rail goes round and comes back.
+fn rail_collapsed(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: Extent1d,
+    start: Point3,
+    within: f64,
+) -> Result<bool> {
+    for step in 1..=4 {
+        let t = ivl.min() + 0.25 * f64::from(step) * ivl.length();
+        if rail.evaluate_point(k, t)?.distance(start) > within {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Unified ruled step-wall surface between `rail_from` and `rail_to`, used identically for
 /// tangent open-face steps (D1/D2) and thicken lamina edges (§1.2, §4).
 ///
@@ -2133,9 +2156,20 @@ pub fn build_step_wall_surface(
     let from_closed = from_p0.distance(from_p1) <= seam_tol;
     let to_closed = to_p0.distance(to_p1) <= seam_tol;
     if from_closed != to_closed {
-        return Err(failed(OffsetFailure::Defect {
-            why: "step-wall rails must either both be closed or both be open",
-        }));
+        // A rail whose ends meet only because it is shorter than `seam_tol` is not closed: it
+        // has collapsed (a free edge's offset on a face closing to nothing at its mitres), and
+        // is said so, not as a closed rail beside an open one.
+        let (rail, ivl, start) = if from_closed {
+            (rail_from, ivl_from, from_p0)
+        } else {
+            (rail_to, ivl_to, to_p0)
+        };
+        let why = if rail_collapsed(k, rail, ivl, start, seam_tol)? {
+            STEP_WALL_RAIL_COLLAPSED
+        } else {
+            "step-wall rails must either both be closed or both be open"
+        };
+        return Err(failed(OffsetFailure::Defect { why }));
     }
     let (aligned_to, aligned_ivl_to) = if from_closed {
         let (t2_start, p2_start, _) = closest_param_on_curve(k, rail_to, ivl_to, from_p0, tol)?;

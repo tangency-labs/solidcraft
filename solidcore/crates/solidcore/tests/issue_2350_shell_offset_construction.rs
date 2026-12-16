@@ -3178,6 +3178,57 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
     );
 }
 
+/// A step-wall rail whose ends meet only because it is shorter than the seam test (10 `tol`)
+/// has collapsed to a point, and is said so; a closed circle beside an open arc is still a
+/// closed rail beside an open one.
+#[test]
+fn s2b_a_collapsed_step_wall_rail_is_said_collapsed_not_closed() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::edges::{
+        build_step_wall_surface, STEP_WALL_RAIL_COLLAPSED,
+    };
+    let k = Kernel::default();
+    let tol = 1e-5;
+    let why = |a: &Curve, b: &Curve| {
+        let e = build_step_wall_surface(&k, a, a.natural_interval(), b, b.natural_interval(), tol)
+            .unwrap_err();
+        match e.offset_failure() {
+            Some(OffsetFailure::Defect { why }) => *why,
+            _ => panic!("a defect: {e:?}"),
+        }
+    };
+    let p = Point3::new;
+    let open = Curve::from(Line::from_points(p(0.0, 0.0, 40.0), p(50.0, 0.0, 40.0), 3));
+    // 5.3e-5 long, as leg a's free edge moved 2.2e-5 past its limit (the L at 45° by -20.7107)
+    let point = Curve::from(Line::from_points(
+        p(50.0, 20.0, 40.0),
+        p(50.0 - 5.3e-5, 20.0, 40.0),
+        3,
+    ));
+    assert_eq!(why(&open, &point), STEP_WALL_RAIL_COLLAPSED);
+    assert_eq!(why(&point, &open), STEP_WALL_RAIL_COLLAPSED);
+    let circle = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            p(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        why(&circle, &open),
+        "step-wall rails must either both be closed or both be open"
+    );
+}
+
 // ---- Stage S2 part (c): per-vertex mitre graphs and full Σ assembly (#13827) ----
 
 #[test]
@@ -7079,6 +7130,36 @@ fn s6_sheet_a_face_trimmed_away_is_refused_naming_it() {
     assert!(
         matches!(e.offset_failure(), Some(OffsetFailure::SheetFaceVanishes { face, .. }) if *face == bottom),
         "U by -4: {e:?}"
+    );
+}
+
+/// Row 14′ a hair past its limit: the L at 45° by -20.7107 (the limit 50 tan 22.5° rounded
+/// out, 2.2e-5 past it) leaves leg a's moved free edges 5.3e-5 long, inside the step wall's
+/// seam test. S2 stops on them as collapsed, as it stops on the mitre line at the limit
+/// itself, so the faces are not joined and the collapse is named (not a closed rail beside an
+/// open one); from 1e-4 past the limit the face is refused by name.
+#[test]
+fn s6_sheet_l_a_hair_past_its_limit_names_the_collapse() {
+    use solidcore::offset::construction::mitres::edges::STEP_WALL_RAIL_COLLAPSED;
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -20.7107).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetNotJoined { defect, .. }) if *defect == STEP_WALL_RAIL_COLLAPSED
+        ),
+        "{e:?}"
+    );
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -20.7108).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetFaceVanishes { .. })
+        ),
+        "{e:?}"
     );
 }
 
