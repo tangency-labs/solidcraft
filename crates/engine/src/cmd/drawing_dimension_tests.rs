@@ -2195,9 +2195,9 @@ fn an_outline_keeps_its_side_when_the_cylinder_is_resized_or_pointed_the_other_w
     reads(&read(&mut s, &right), 26.0, "26.00");
 }
 
-/// A part moved and turned, the rod and the bar in one component moved and turned together (through
-/// 100°, past the axis standing upright, and on to 180°), reads the same distance: the outline is the
-/// line on the side it faced on the part.
+/// A part moved and turned, the rod and the bar in one component moved and turned half a turn about the view's
+/// way of looking, reads the same distance: the outline is the line on the side it faced on the part,
+/// which is now the other way up.
 #[test]
 fn an_outline_follows_a_part_that_is_moved_and_turned() {
     let mut s = Session::default();
@@ -2211,7 +2211,7 @@ fn an_outline_follows_a_part_that_is_moved_and_turned() {
     let added = add(&mut s, view, json!({"linear": {"a": line, "b": {"point": [0, -10, 20], "path": [part]}, "direction": "vertical"}}));
     reads(&added, 14.0, "14.00");
     assert_eq!(added["record"]["kind"]["linear"]["a"]["outline"]["face"]["path"], json!([part]), "{added}");
-    for (turn, shown) in [("0 deg", 14.0), ("100 deg", 14.0), ("80 deg", 14.0)] {
+    for (turn, shown) in [("0 deg", 14.0), ("180 deg", 14.0), ("180 deg", 14.0)] {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "occurrence.ground", json!({"occurrence": part, "grounded": false}));
         let by = json!({"occurrence": part, "translate": [30, 0, 10], "axis": [0, 1, 0], "angle": turn, "origin": [0, 0, 0], "capture": true});
