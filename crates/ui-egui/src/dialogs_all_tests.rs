@@ -2811,13 +2811,14 @@ fn fillet_editor_keeps_each_edges_radius() {
     };
     h.app.edit_feature(id);
     assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
-    assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
-    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    // The two radii are two groups (#30473): the Radius field is the first group's alone.
+    assert_eq!(params(&h, Some("3 mm"))["edge_radii"], json!(["3 mm", "5"]));
+    // A face added in the window: the command finds its edges, which have no radius of their own
+    // in a group, so the window says so rather than send it.
     let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
     let mut d = h.app.dialog.clone().unwrap();
     d.inputs[0].items.push(face);
-    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
-    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), tr!("ui.fillet_groups_need_edges"));
 }
 
 /// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
@@ -6742,6 +6743,13 @@ mod fillet_groups {
         let (mut h, id) = scripted(json!([[0, 15, 0], [40, 15, 0]]), json!([1, 1]));
         h.app.edit_feature(id);
         assert!(!h.app.dialog.as_ref().unwrap().fillet_groups.on());
+        // One group: a typed Radius is every edge's, as it always was.
+        let mut d = h.app.dialog.clone().unwrap();
+        if let Kind::Fillet { radius, .. } = &mut d.kind {
+            *radius = "3 mm".into();
+        }
+        let p = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+        assert!(p.get("edge_radii").is_none(), "{p}");
     }
 
     /// Two groups on parallel top edges of the box: the round of radius r along an edge of length
