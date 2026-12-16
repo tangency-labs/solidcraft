@@ -24,7 +24,7 @@ pub struct ExportBody<'a> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
-    /// `PRODUCT.id`; empty uses the product name.
+    /// `PRODUCT.id`; empty means no part number.
     pub part_number: String,
     /// `PRODUCT_DEFINITION_FORMATION.id`.
     pub revision: String,
@@ -37,7 +37,7 @@ pub struct ExportProduct<'a> {
 /// Header fields.
 #[derive(Clone, Debug, Default)]
 pub struct StepHeader {
-    /// Part number for a single-part export; empty uses the product name.
+    /// Part number for a single-part export; empty means unspecified.
     pub part_number: String,
     /// Revision for a single-part export; empty means unspecified.
     pub revision: String,
@@ -1298,4 +1298,26 @@ fn step_metadata_identifiers_survive_generated_names_and_whitespace() {
         assert_eq!(child.metadata.part_number, expected);
         assert_eq!(child.metadata.revision, if revision == "ANY" { "" } else { revision });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn step_metadata_generated_filename_is_not_a_part_number() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    for file_name in ["", "Body-1.step", "Bracket.step"] {
+        for part_number in ["", "Part", "Bracket", "Body-1"] {
+            let header = StepHeader { file_name: file_name.into(), part_number: part_number.into(), ..Default::default() };
+            let text = step_export_bodies(&[ExportBody { name: "Body-1".into(), body: &body, color: None }], &header).unwrap();
+            let imported = crate::step_import(&text).unwrap();
+            assert_eq!(imported.tree[0].metadata.part_number, part_number, "{file_name:?}");
+        }
+    }
+    // Older exports used a generated filename as both PRODUCT.id and PRODUCT.name.
+    let text = step_export_bodies(
+        &[ExportBody { name: "Body-1".into(), body: &body, color: None }],
+        &StepHeader { file_name: "Body-1.step".into(), ..Default::default() },
+    )
+    .unwrap();
+    let text = text.replace("PRODUCT('','Body-1'", "PRODUCT('Body-1','Body-1'");
+    assert_eq!(crate::step_import(&text).unwrap().tree[0].metadata.part_number, "");
 }

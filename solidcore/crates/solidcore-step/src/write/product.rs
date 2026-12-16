@@ -82,7 +82,7 @@ pub struct Material {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
-    /// `PRODUCT.id`; empty uses the product name.
+    /// `PRODUCT.id`; empty means no part number.
     pub part_number: String,
     /// `PRODUCT_DEFINITION_FORMATION.id`.
     pub revision: String,
@@ -113,7 +113,7 @@ pub struct Exported {
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
-    /// Part number for a single-part export; empty uses the product name.
+    /// Part number for a single-part export; empty means unspecified.
     pub part_number: String,
     /// Revision in `PRODUCT_DEFINITION_FORMATION.id` for a single-part export; empty means unspecified.
     pub revision: String,
@@ -381,13 +381,13 @@ pub fn products_with_face_names(
     let mut vertex_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
-        let prod = w.add_distinct("PRODUCT", &[s(if p.part_number.is_empty() { &name } else { &p.part_number }), s(&name), s(""), refs(&[pctx])]);
+        let prod = w.add_distinct("PRODUCT", &[s(&p.part_number), s(&name), s(""), refs(&[pctx])]);
         product_ids.push(prod);
         let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(&p.revision), s(""), r(prod)]);
         let d = w.add_distinct("PRODUCT_DEFINITION", &[s("design"), s(""), r(pdf), r(pdctx)]);
         let pds = w.add_distinct("PRODUCT_DEFINITION_SHAPE", &[s(""), s(""), r(d)]);
         // A named property distinguishes an explicit identifier such as BODY-1 from a
-        // generated display name used as PRODUCT.id when no part number was supplied.
+        // generated display name. An absent identifier stays empty in PRODUCT.id.
         if !p.part_number.is_empty() {
             let property = w.add_distinct("PROPERTY_DEFINITION", &[s("part_number"), s(""), r(d)]);
             let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(""), s(&p.part_number)]);
@@ -793,7 +793,7 @@ mod tests {
         assert!(text.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"));
         assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 2, "{text}");
         assert!(text.contains("MANIFOLD_SOLID_BREP('Block'") && text.contains("MANIFOLD_SOLID_BREP('Pin'"));
-        assert!(text.contains("PRODUCT('parts','parts'"));
+        assert!(text.contains("PRODUCT('','parts'"));
         assert_eq!(solidcore_bodies(&[], &Header::default()), Err(ExportError::Nothing));
     }
 
@@ -1296,7 +1296,7 @@ mod tests {
             },
         ];
         let text = products(&list, 0, &Header::default()).unwrap();
-        assert!(text.contains("PRODUCT('Part','Part'"), "{text}");
+        assert!(text.contains("PRODUCT('','Part'"), "{text}");
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Part:1','Part:1'"), "{text}");
     }
 
@@ -1340,7 +1340,7 @@ mod tests {
             ("step", "step"),
         ] {
             let text = bodies(vec![body("B", &record)], &Header { file_name: file.into(), ..Default::default() }).unwrap();
-            assert!(text.contains(&format!("PRODUCT({0},{0}", string(part))), "{file}: {text}");
+            assert!(text.contains(&format!("PRODUCT('',{}", string(part))), "{file}: {text}");
         }
     }
 
