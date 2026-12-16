@@ -445,18 +445,37 @@ pub(crate) fn snap(ei: usize, nodes: &mut Nodes, add: &[(f64, Vec3)]) -> Result<
     Ok(())
 }
 
-/// Angle (radians) between two directions; zero when either is empty.
+/// Angle (radians) between two directions; zero when either is empty or not finite. Each is first
+/// scaled by its largest component, so a derivative as long as 1e160 (a spline on a knot span of
+/// 1e-160) gives its direction rather than an overflowed length.
 pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
-    let (la, lb) = (a.len(), b.len());
-    if !(la > 0.0 && lb > 0.0) {
+    let unit = |v: Vec3| {
+        let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        (m > 0.0 && m.is_finite()).then(|| v * (1.0 / m))
+    };
+    let (Some(a), Some(b)) = (unit(a), unit(b)) else {
         return 0.0;
-    }
-    det::acos((a.dot(b) / (la * lb)).clamp(-1.0, 1.0))
+    };
+    det::acos((a.dot(b) / (a.len() * b.len())).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A direction's angle does not depend on its length: a derivative of 1e160 along a chord
+    /// turns 0 from it, not a quarter turn (its squared length overflowed before), and the
+    /// angles of ordinary and tiny vectors are kept.
+    #[test]
+    fn a_turn_is_the_same_whatever_the_lengths() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(turn(Vec3::new(1e160, 0.0, 0.0), x), 0.0);
+        let quarter = turn(Vec3::new(0.0, 1e160, 0.0), x);
+        assert!((quarter - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{quarter}");
+        let tiny = turn(Vec3::new(1e-300, 1e-300, 0.0), x);
+        assert!((tiny - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{tiny}");
+        assert_eq!(turn(Vec3::new(f64::INFINITY, 0.0, 0.0), x), 0.0);
+    }
 
     fn sample(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> Nodes {
         match sample_edge(b, ei, rules, h) {
