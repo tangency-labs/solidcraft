@@ -1,0 +1,1 @@
+offset: an offset face whose loop crosses itself is cut at the crossings, or refused, also where two of its edges meet at their common corner over a run within the tolerance; it was left in one piece, wound the wrong way round between the crossings, and the body a little too large (#16449 DM-2.3a)

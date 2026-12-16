@@ -72,6 +72,32 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
     })?
 }
 
+/// As [`ep_curve`], the points taken at evenly spaced parameters instead of by their chord
+/// lengths: for points sampled evenly along a smooth parameter of their own (a curve's image
+/// under a smooth map), which a fit on that spacing follows with far fewer points where the
+/// image turns sharply.
+///
+/// # Errors
+/// As [`ep_curve`].
+pub fn ep_curve_uniform(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree >= points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_uniform", |_| {
+        let params = param_values(&data, ParamMethod::Uniform)?;
+        let fit = interp(&data, degree, ParamMethod::Uniform)?;
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
 /// As [`ep_curve`], with the tangent at the start along `start` and at the end along `end`
 /// where they are given (the kernel's [`interp_end_directions`]: each direction taken as the end
 /// derivative, scaled to the points' polygon length): a half section whose end at a mirror

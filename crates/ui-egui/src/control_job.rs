@@ -402,6 +402,54 @@ pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<Cont
     answered
 }
 
+/// Whether a batch step runs on a copy as it runs here: a design change computed ahead
+/// ([`computes_ahead`]) other than a history step (a copy has none), a sketch step (the window
+/// picks its view) or playback, or a reading answered on a copy when sent alone
+/// ([`READ_ON_A_COPY`]) other than those that read the history, a drawing's live sheet or a
+/// plugin package. Nothing that writes a file, names one or follows the design's links: a copy
+/// has no file of its own, so it would resolve them elsewhere.
+fn runs_on_a_copy(command: &str, params: &Value) -> bool {
+    let Some(id) = spec_id(command) else { return false };
+    if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
+        return false;
+    }
+    let changes = computes_ahead(command, params) && !id.starts_with("edit.") && !id.starts_with("sketch.") && id != "timeline.play";
+    let reads = READ_ON_A_COPY.contains(&id)
+        && !matches!(id, "document.inspect" | "drawing.scene" | "drawing.view.snapshot" | "plugin.inspect" | "plugin.check");
+    (changes || reads)
+        && !ANSWERED_ON_A_COPY.contains(&id)
+        && solidcraft_engine::control_pending::command_effect(id, params) != solidcraft_control::Effect::WritesFile
+}
+
+/// The batch of a request whose client throws away what it changes (`discard: true`, a dry run),
+/// when every step runs on a copy as it runs here ([`runs_on_a_copy`]) and no run of consecutive
+/// `timeline.edit` steps defers its refreshes on the window (`defers_to_next_edit`): it is
+/// answered whole from a copy, so the window's design is never changed, restored or evaluated
+/// again for it. `None`: it runs here, as before.
+fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<crate::control_params::Batch> {
+    if req.method != "engine.batch" || req.params.get("discard").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    // Parts shown where they do not stand, an open sketch, a Form or a design still rebuilding:
+    // the window's run reads them, a copy does not.
+    if session.pending_poses.is_some()
+        || session.drag_preview.is_some()
+        || session.active_sketch.is_some()
+        || session.forms_prototype.is_some()
+        || session.provisional
+    {
+        return None;
+    }
+    let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
+    let defers_edits =
+        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let copied = !defers_edits
+        && q.commands.len() <= crate::control::MAX_BATCH
+        && crate::control::batch_refusal(&q.commands).is_none()
+        && batch_runs(&req.params).into_iter().all(|run| run.is_some_and(|(command, params)| runs_on_a_copy(&command, &params)));
+    copied.then_some(q)
+}
+
 fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
     req.ticket.computing(false);
     if req.ticket.wait_again() {
@@ -1617,9 +1665,10 @@ impl SolveApp {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
 
-    /// Whether `req` should run on a copy off-thread (a reading, or an export with
-    /// `agent_off_thread`), and `target`'s concurrent answering slots are all busy, so it must
-    /// wait in `held` instead of falling back onto the window thread.
+    /// Whether `req` should run on a copy off-thread (a reading, an export with
+    /// `agent_off_thread`, or a dry run's batch, see `discarded_batch`), and `target`'s concurrent
+    /// answering slots are all busy, so it must wait in `held` instead of falling back onto the
+    /// window thread.
     pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
         if self.apply_off_thread.is_none() {
             return false;
@@ -1628,7 +1677,8 @@ impl SolveApp {
             JobTarget::App => self.control_answering.len(),
             JobTarget::Chat => self.chat_jobs.answering.len(),
         };
-        answering_len >= MAX_ANSWERING && answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread)
+        answering_len >= MAX_ANSWERING
+            && (answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread) || discarded_batch(&self.session, req).is_some())
     }
 
     pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
@@ -1737,6 +1787,19 @@ impl SolveApp {
         if let Some((id, params)) = copy_read_for(&self.session, &req) {
             if answering_len < MAX_ANSWERING {
                 return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
+        }
+        // A dry run's batch: whole on a copy, answered from there, preference or not. Its client
+        // throws away what it changes, so the window's design is never touched for it.
+        if let Some(q) = discarded_batch(&self.session, &req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_batch_on_a_copy_into(req, q, target);
             }
             let held = match target {
                 JobTarget::App => &mut self.control_held,
@@ -1874,6 +1937,51 @@ impl SolveApp {
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
                 job.req.ticket.computing(writes_file);
+                match target {
+                    JobTarget::App => self.control_answering.push(job),
+                    JobTarget::Chat => self.chat_jobs.answering.push(job),
+                }
+            }
+        }
+        None
+    }
+
+    /// Run a dry run's batch ([`discarded_batch`]) whole on a copy of the session, off the window
+    /// thread, and answer `req` from there with what its run here would reply, plus
+    /// `discarded: true`. `Some`: it runs here (no threads).
+    fn answer_batch_on_a_copy_into(&mut self, req: ControlRequest, q: crate::control_params::Batch, target: JobTarget) -> Option<ControlRequest> {
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
+        let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let mut copy = self.session.scratch();
+        if let Some(level) = level {
+            copy.param_check = level;
+        }
+        let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
+        let rx = spawn(scope, progress_of(&req.ticket), move || {
+            let mut result =
+                crate::control::batch_on(&mut copy, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
+            if let Some(o) = result.as_object_mut() {
+                o.insert("discarded".into(), json!(true));
+            }
+            let mut reply = json!({"ok": true, "result": result});
+            if let Some(level) = level {
+                reply["param_check"] = json!(level.name());
+            }
+            Some(reply)
+        });
+        let Some(rx) = rx else { return Some(req) };
+        let job = ControlJob {
+            label: label(self, &first),
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
+        match within_wait(self, &job.done) {
+            Some(reply) => self.answered(job, reply),
+            None => {
+                job.req.ticket.computing(false);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -3197,6 +3305,140 @@ mod tests {
         for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
+    }
+
+    /// A dry run's batch that drives a joint and then sweeps a clearance, timed: sent with
+    /// `discard: true` it runs whole on a copy, beside the window, and the window's design is not
+    /// touched (no checkpoint, no drive, no restore). Its reply is that of the same batch run on
+    /// the window thread, plus `discarded: true`. Without `discard` it runs on the window thread.
+    #[test]
+    fn a_dry_run_batch_is_answered_whole_on_a_copy() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let request = |arm: u64| {
+            json!({"commands": [
+                step("joint.drive", json!({"joint": arm, "value": 30})),
+                step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30})),
+            ], "rollback": true, "timings": true})
+        };
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (here, _) = offload(&mut h, &request(arm));
+        assert!(here.is_some(), "without `discard` it runs on the window thread");
+        let mut dry = request(arm);
+        dry["discard"] = json!(true);
+        let s = &h.app.session;
+        let (doc, revision, generation, undo) = (s.doc.clone(), s.revision, s.doc_revision(), s.undo.len());
+        let (left, reply) = offload(&mut h, &dry);
+        assert!(left.is_none(), "answered beside the window");
+        assert!(h.app.control_job.is_none(), "nothing computed ahead for the window");
+        let job = h.app.control_answering.last_mut().expect("answered on a copy");
+        let answer = job.done.recv().expect("the copy answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(answer).unwrap();
+        job.done = done;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once the copy is done");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["discarded"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 2, "{beside}");
+        assert!(beside["result"]["results"][1]["pairs"].is_array(), "the sweep's result: {beside}");
+        assert_eq!(beside["result"]["timings"].as_array().map(Vec::len), Some(2), "{beside}");
+        let s = &h.app.session;
+        assert!(Arc::ptr_eq(&doc, &s.doc), "the window's design is the one it was");
+        assert_eq!((s.revision, s.doc_revision(), s.undo.len()), (revision, generation, undo), "nothing ran on the window");
+
+        // The same batch run on the window thread of a twin replies the same.
+        let (mut twin, twin_arm, _) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = offload(&mut twin, &request(twin_arm));
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let window = at_once.try_recv().expect("answered at once");
+        let mut copied = untimed(&beside);
+        copied["result"].as_object_mut().unwrap().remove("discarded");
+        assert_eq!(copied, untimed(&window));
+    }
+
+    /// A dry run's batch with a step that only the window answers as it should (the view, the
+    /// history, the views of the tab, the design's links) runs on the window thread, as before,
+    /// with `discard` or not.
+    /// One whose extra step is a reading runs on a copy.
+    #[test]
+    fn a_dry_run_batch_with_a_window_step_runs_here() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let drive = step("joint.drive", json!({"joint": arm, "value": 30}));
+        let sweep = step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30}));
+        let dry = |middle: Value| json!({"commands": [drive.clone(), middle, sweep.clone()], "timings": true, "discard": true});
+        let doc = h.app.session.doc.clone();
+        let window_steps = ["view.fit", "edit.undo", "tab.view.list", "component.update_links"];
+        for middle in window_steps.map(|command| step(command, json!({}))) {
+            let (left, _reply) = offload(&mut h, &dry(middle.clone()));
+            assert!(left.is_some(), "runs on the window thread: {middle}");
+            assert!(h.app.control_answering.is_empty(), "{middle}");
+        }
+        let mut kept = dry(step("inspect.clearance", json!({})));
+        kept["discard"] = json!(false);
+        let (left, _reply) = offload(&mut h, &kept);
+        assert!(left.is_some(), "without `discard` it runs on the window thread");
+        let (left, _reply) = offload(&mut h, &dry(step("inspect.clearance", json!({}))));
+        assert!(left.is_none(), "a reading runs on the copy with the rest");
+        assert_eq!(h.app.control_answering.len(), 1);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc), "nothing ran on the window");
+    }
+
+    /// A dry run's batch with consecutive `timeline.edit` steps stays on the window path so it
+    /// defers refreshes like the window and answers `completed: 2` without `failed` when an
+    /// intermediate edit (`height: "0"`) is repaired by the next (`height: "20"`).
+    #[test]
+    fn a_dry_run_batch_of_edits_stays_on_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        let doc = h.app.session.doc.clone();
+        let request = |id: u64| {
+            json!({
+                "commands": [
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "0"}}},
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "20"}}},
+                ],
+                "rollback": true,
+                "timings": true,
+            })
+        };
+        let mut dry = request(box_id);
+        dry["discard"] = json!(true);
+        let (left, reply) = offload(&mut h, &dry);
+        let req = left.expect("consecutive timeline.edit steps stay on the window thread");
+        assert!(h.app.control_answering.is_empty(), "not run on a copy");
+        h.app.run_control(&h.ctx, req);
+        let here = reply.try_recv().expect("answered on the window thread");
+        assert_eq!(here["ok"], true, "{here}");
+        assert_eq!(here["result"]["completed"], 2, "{here}");
+        assert!(here["result"].get("failed").is_none(), "{here}");
+        assert!(here["result"].get("discarded").is_none(), "{here}");
+
+        // The same batch on a twin's window thread replies the same.
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        twin.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let twin_id = twin.app.session.doc.features[0].id;
+        assert_eq!(twin_id, box_id);
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req_twin, reply_twin) = offload(&mut twin, &request(twin_id));
+        twin.app.run_control(&twin.ctx, req_twin.expect("runs at once"));
+        let window = reply_twin.try_recv().expect("answered at once");
+        assert_eq!(untimed(&here), untimed(&window));
     }
 
     #[test]

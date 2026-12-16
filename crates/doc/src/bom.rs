@@ -44,6 +44,7 @@ mod numbers;
 mod quantity;
 
 pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, record};
+pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
 /// A bill of materials view, saved by the word commands use for it.

@@ -18,6 +18,8 @@ solidcore-tess = { workspace = true }
 # Threads a call waits for (`par`): std threads, or the browser build's worker pool.
 solidcore-par = { workspace = true }
 solidcraft-geom = { workspace = true }
+# The T-spline maths the sheet is built from (src/tspline.rs).
+solidcore-nurbs = { workspace = true }
 # Profile-segment numbering and the shared plain maths (cad-values only).
 solidcraft-math = { workspace = true }
 solidcraft-kernel-api = { workspace = true }

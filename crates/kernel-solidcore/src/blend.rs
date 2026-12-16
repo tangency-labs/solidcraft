@@ -1754,6 +1754,14 @@ fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
 }
 
+/// For each edge of `body`, how its faces meet, decided exactly ([`edges_within`] at
+/// [`TANGENT`]): `Some(true)` tangentially all along it (smooth), `Some(false)` not (a crease a
+/// round can go on), `None` where the exact test leaves it undecided. A cancel stops the work.
+pub(crate) fn joins(body: &Body) -> Result<Vec<Option<bool>>> {
+    let all: Vec<usize> = (0..body.record().edges.len()).collect();
+    edges_within(body, &all, TANGENT)
+}
+
 /// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
 /// [`TANGENT`]) all along it: a smooth edge, with no corner to blend (a seam a face meets itself
 /// across is one). An edge whose faces are tangent at one end only (a round running into a wall

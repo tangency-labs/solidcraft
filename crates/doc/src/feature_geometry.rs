@@ -87,6 +87,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceMidsurface { .. }
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
+            | FeatureKind::SurfaceRebuild { .. }
             | FeatureKind::SurfaceMorph { .. } => &["faces"],
             FeatureKind::SplitFace { .. } => &["faces", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
@@ -132,7 +133,8 @@ impl FeatureKind {
             | FeatureKind::SheetConvert { body, .. }
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
-            | FeatureKind::SurfaceRuled { body, .. } => Some(body.as_ref()),
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceRebuild { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
             _ => None,
         }

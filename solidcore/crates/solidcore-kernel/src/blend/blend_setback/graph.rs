@@ -1018,6 +1018,57 @@ pub(super) fn graph_gk(
         && probe.as_ref().is_some_and(|p| p.lower_beside)
         && solidcore_par::threads() >= 3;
     let mut made: Vec<Option<Made>> = (0..degrees.len()).map(|_| None).collect();
+    // A fill, or only whether some degree certifies (the scale search's attempts and the
+    // growth's trials): the cheap degrees first (up to CHEAP_DEGREE, a fraction of 9's work:
+    // 55 unknowns at 9, 21 at 5), in order, before 9, where the degrees run one at a time:
+    // the least that is
+    // certified is the search's answer, as 9 tried first would leave it (a degree that
+    // meets the sector conditions meets them raised to 9, so 9 is not proven unmet beside
+    // it). One not certified is kept for the loop below, which tries 9 first and takes the
+    // kept steps in their order, so that a search none of them ends goes as before: 9's
+    // proof stops it, and a cheap degree's refusal is the answer only where 9 does not end
+    // the search first.
+    if !lower_beside && !probe_only {
+        for (i, &d) in degrees.iter().enumerate().skip(1) {
+            if d > CHEAP_DEGREE {
+                break;
+            }
+            let mut work = FillStats::default();
+            let step = attempt(d, &mut work, probe.as_deref_mut());
+            match step {
+                Ok(Step::Certified(mut nets)) => {
+                    // the work of the cheap degrees tried before it, and its own
+                    let mut works: Vec<FillStats> = Vec::new();
+                    for (_, w) in made.iter().flatten() {
+                        works.push(*w);
+                    }
+                    works.push(work);
+                    for w in &works {
+                        stats.solves += w.solves;
+                        stats.qp_rows_built = stats.qp_rows_built.saturating_add(w.qp_rows_built);
+                        stats.qp_peak_rows_held = stats.qp_peak_rows_held.max(w.qp_peak_rows_held);
+                        stats.qp_steps = stats.qp_steps.saturating_add(w.qp_steps);
+                    }
+                    if certify_only {
+                        return Ok(Fill::default());
+                    }
+                    to_world(&mut nets)?;
+                    return Ok(fill_from(&nets, cycle_round, cycle_face, cycle_rev, d)?);
+                }
+                Ok(Step::Skip) => {
+                    if let Some(slot) = made.get_mut(i) {
+                        *slot = Some((step, work));
+                    }
+                }
+                other => {
+                    if let Some(slot) = made.get_mut(i) {
+                        *slot = Some((other, work));
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if lower_beside {
         use std::sync::{Mutex, PoisonError};
         let flags = probe.as_deref().copied();
@@ -1115,6 +1166,9 @@ pub(super) fn graph_gk(
         },
     ))
 }
+
+/// The highest degree [`graph_gk`] tries before 9 where it tries them one at a time.
+pub(super) const CHEAP_DEGREE: usize = 5;
 
 /// One degree's step of [`graph_gk`]'s search.
 enum Step {

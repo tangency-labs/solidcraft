@@ -16,6 +16,8 @@ cad-geom = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
+# TypeScript code mode (`run_script`): the runtime the engine binds the commands to.
+craft-script = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 serde_json = { workspace = true }

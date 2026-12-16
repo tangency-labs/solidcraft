@@ -138,10 +138,9 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
 }
 
 /// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
-/// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
-/// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
-/// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
-/// which; this only words it. The heading is the same for all three: the search not showing a
+/// is offset from a point of the body had to be shown to be (`needs`) and how far the search
+/// reached (`deepest`), in mm. `unproved` means the search found a point that deep and its
+/// distance could not be certified. The heading is the same for all three: the search not showing a
 /// cavity is no proof that there is none (solidcore's own words: the room test could not certify
 /// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
 fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
@@ -153,7 +152,7 @@ fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved
     };
     format!(
         "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
-         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
+         more than {} mm in from the faces the wall follows{found}; try a thinner wall",
         mm(wall),
         mm(needs)
     )

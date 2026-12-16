@@ -8,8 +8,8 @@
 //! | [`rails`] | none |
 //! | [`band`] | none |
 //!
-//! **The event.** A plane face P of one loop of four edges, each shared with one other face,
-//! has two opposite edges (its rails) on plane faces N1 and N2, both convex, the three planes
+//! **The event.** A plane face P of one loop, each edge shared with one other face,
+//! has two edges (its rails) on plane faces N1 and N2, both convex, the three planes
 //! parallel to one direction: a chamfer between N1 and N2. Inset by d, P' is bounded by the lines L1 = P' ∩ N1' and
 //! L2 = P' ∩ N2', parallel to the rails, and holds the points of its plane between them.
 //! Each line moves towards the other at a constant rate, so at one distance they meet and
@@ -47,6 +47,11 @@
 //! **What is built.** The face joins the executive's collapsed faces: it gets no offset
 //! face, its rails' offsets on N1' and N2' are mated across it and its end edges squeezed
 //! out, as for a round inset by its radius or more.
+//! Where another bevel clips an end, the straight-edged strip can have more than four edges.
+//! Its rails are the unique edge pair that bounds the trimmed loop and whose offset
+//! wedge lies inside the strip's inset over the body's box.
+//! An end on a surviving face can leave an edge on a rail neighbour's inset. The ordinary
+//! offset merge clips that end run along the intersection of the two surviving planes.
 //!
 //! **Bands of revolution** (solidcraft#29963, solidcraft#32442). A plane square to an axis,
 //! a cylinder and a cone about it are the revolutions of lines of the half-plane `(r, z)`
@@ -79,19 +84,30 @@
 //! M. T. Goodrich, A. Vaxman, "Straight skeletons of three-dimensional polyhedra",
 //! Proc. ESA 2008, LNCS 5193, 148–160.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::consumed::{plane, Plane};
+use super::p1::OffsetExecutive;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, NOW, NOZ};
+use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
 use crate::surface::implicit::{lies_on, off_surface_bound, AnalyticSupport, Implicit};
 use crate::topology::brep::local_operation::{band_axis, Meridian};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
+
+const OP: &str = "offset::eliminated_strip";
 
 /// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
 /// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
@@ -109,11 +125,8 @@ fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
-/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
-/// N2 are parallel, where the normal of `p` is not strictly between theirs (a or b not
-/// positive: `p` is no chamfer of their wedge), or the value is not finite.
-fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+/// Positive weights for the strip's normal in the span of its neighbours' normals.
+fn wedge_weights(p: Plane, n1: Plane, n2: Plane) -> Option<[f64; 2]> {
     let g = n1.normal.dot(n2.normal);
     let across = 1.0 - g * g;
     if across.is_nan() || across <= 0.0 {
@@ -123,12 +136,179 @@ fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
     // n = a n1 + b n2
     let a = (c1 - g * c2) / across;
     let b = (c2 - g * c1) / across;
-    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
-        return None;
-    }
+    (a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0).then_some([a, b])
+}
+
+/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
+/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
+/// N2 are parallel, where the normal of `p` is not strictly between theirs, or the value is
+/// not finite.
+fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+    let [a, b] = wedge_weights(p, n1, n2)?;
     let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
         - d * (a + b - 1.0);
     value.is_finite().then_some(value)
+}
+
+fn plane_pair_closes(strip: Plane, n1: Plane, n2: Plane, d: f64, tol: f64, parallel: f64) -> bool {
+    let cross = n1.normal.cross(n2.normal);
+    strip.normal.dot(cross).abs() <= gamma(64)
+        && cross.length() > parallel
+        && rail_from(strip, n1, n2).is_some_and(|r| r < -tol)
+        && rail_from(strip, n2, n1).is_some_and(|r| r < -tol)
+        && ridge_outside(strip, n1, n2, d).is_some_and(|r| r <= tol)
+}
+
+fn coords(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+fn coordinate_box(x: f64, error: f64) -> Interval {
+    Interval::point(x).add(Interval {
+        lo: -error,
+        hi: error,
+    })
+}
+
+fn point_box(p: Point3, error: f64) -> [Interval; 3] {
+    coords(p).map(|x| coordinate_box(x, error))
+}
+
+fn position_box(extent: Extent3d) -> [Interval; 3] {
+    let (min, max) = (extent.min(), extent.max());
+    let interval = |lo, hi| Interval { lo, hi };
+    [
+        interval(min.x, max.x),
+        interval(min.y, max.y),
+        interval(min.z, max.z),
+    ]
+}
+
+fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
+    coords(p.normal)
+        .into_iter()
+        .zip(coords(p.origin))
+        .zip(point)
+        .fold(Interval::ZERO, |sum, ((normal, origin), x)| {
+            sum.add(Interval::point(normal).mul(x.sub(Interval::point(origin))))
+        })
+}
+
+fn line_trim(b: &Brep, e: EdgeId) -> Result<Option<[(Point3, f64); 2]>> {
+    let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(Curve::kind) else {
+        return Ok(None);
+    };
+    Ok(line.segment_over(&edge::interval(b, e)?))
+}
+
+/// Bound the strip's plane value by a nonnegative combination of the two rails' values.
+/// Interval arithmetic retains the normal component along the ridge, even on a long body
+/// whose three normals are coplanar only to rounding.
+fn wedge_closes_in_box(p: Plane, n1: Plane, n2: Plane, d: f64, bounds: Extent3d, tol: f64) -> bool {
+    let Some([a, b]) = wedge_weights(p, n1, n2) else {
+        return false;
+    };
+    let (a, b, d) = (Interval::point(a), Interval::point(b), Interval::point(d));
+    let origin = point_box(p.origin, 0.0);
+    let at_origin = d
+        .sub(a.mul(plane_value(n1, origin).add(d)))
+        .sub(b.mul(plane_value(n2, origin).add(d)));
+    let residual = coords(p.normal)
+        .into_iter()
+        .zip(coords(n1.normal))
+        .zip(coords(n2.normal));
+    let domain = position_box(bounds).into_iter().zip(origin);
+    let upper = residual
+        .zip(domain)
+        .fold(at_origin, |sum, (((n, x), y), (span, at))| {
+            let slope = Interval::point(n)
+                .sub(a.mul(Interval::point(x)))
+                .sub(b.mul(Interval::point(y)));
+            sum.add(slope.mul(span.sub(at)))
+        });
+    upper.hi <= tol
+}
+
+/// A planar chamfer whose end was cut by other faces can keep its two rails even when
+/// the loop is no longer a quadrilateral. Check both ends of each straight trim.
+fn clipped_plane_rails(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    uses: &[EdgeuseId],
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<Eliminated>> {
+    let Some(strip) = plane(b, p)? else {
+        return Ok(None);
+    };
+    let mut trim_ends = Vec::new();
+    let mut candidates = Vec::new();
+    for &u in uses {
+        k.check_cancelled(OP)?;
+        let Some((id, adjacent)) = neighbour(b, p, u)? else {
+            return Ok(None);
+        };
+        let Some(segment) = line_trim(b, id)? else {
+            return Ok(None);
+        };
+        trim_ends.extend(segment.map(|(point, error)| point_box(point, error)));
+        if unmoved.contains(&adjacent) {
+            continue;
+        }
+        let Some(rail) = plane(b, adjacent)? else {
+            continue;
+        };
+        if !eu2::is_tangent_sector(k, b, u, tan_tol_deg, false, true)? {
+            candidates.push((id, rail));
+        }
+    }
+    let tol = b.tolerance();
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    let mut eligible = Vec::new();
+    for (id, rail) in candidates {
+        let mut inside = true;
+        for &point in &trim_ends {
+            k.check_cancelled(OP)?;
+            let in_halfspace = plane_value(rail, point).hi <= tol;
+            if !in_halfspace {
+                inside = false;
+                break;
+            }
+        }
+        if inside {
+            eligible.push((id, rail));
+        }
+    }
+    let mut result = None;
+    let mut bounds = None;
+    for (i, &(e1, n1)) in eligible.iter().enumerate() {
+        for &(e2, n2) in eligible.iter().skip(i + 1) {
+            k.check_cancelled(OP)?;
+            if !plane_pair_closes(strip, n1, n2, d, tol, parallel) {
+                continue;
+            }
+            let domain = if let Some(input) = bounds {
+                input
+            } else {
+                if !crate::topology::brep::p2::is_manifold_solid(b)? {
+                    return Ok(None);
+                }
+                let input = brep_bounding_box(k, b, false)?;
+                bounds = Some(input);
+                input
+            };
+            if !wedge_closes_in_box(strip, n1, n2, d, domain, tol) {
+                continue;
+            }
+            if result.is_some() {
+                return Ok(None);
+            }
+            result = Some(Eliminated::Mated([e1, e2]));
+        }
+    }
+    Ok(result)
 }
 
 /// The face beyond edge use `u` of face `p`, where its edge lies on `p` and that one other
@@ -161,6 +341,287 @@ pub(super) enum Eliminated {
     WithItsCylinder,
 }
 
+/// A mapped edge on the face at the end of an eliminated planar strip, together with the
+/// surviving rail faces that could bound it.
+struct StripEnd {
+    points: [Point3; 2],
+    trim: EndTrim,
+    normal: Vec3,
+    rails: Vec<FaceId>,
+}
+
+enum EndTrim {
+    Segment([[Interval; 3]; 2]),
+    CurveBox([Interval; 3]),
+}
+
+impl EndTrim {
+    fn boxes(&self) -> &[[Interval; 3]] {
+        match self {
+            Self::Segment(ends) => ends,
+            Self::CurveBox(bounds) => std::slice::from_ref(bounds),
+        }
+    }
+}
+
+fn end_trim(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EndTrim>> {
+    if let Some(curve) = edge::curve(b, e)? {
+        match curve.kind() {
+            CurveKind::Line(line) => {
+                let interval = edge::interval(b, e)?;
+                let at = |t| {
+                    let [x, y, z] = coords(line.evaluate_point(t));
+                    let [dx, dy, dz] = line.point_coordinate_errors(t)?;
+                    Some([(x, dx), (y, dy), (z, dz)].map(|(p, err)| coordinate_box(p, err)))
+                };
+                return Ok(at(interval.min())
+                    .zip(at(interval.max()))
+                    .map(|(a, b)| EndTrim::Segment([a, b])));
+            }
+            // The offset can store a straight trim as a single linear spline span.
+            CurveKind::BSpline(spline)
+                if spline.degree()? == 1 && spline.number_control_points()? == 2 =>
+            {
+                return Ok(linear_spline_ends(spline, edge::interval(b, e)?)?.map(EndTrim::Segment));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(EndTrim::CurveBox(position_box(edge_bounding_box(
+        k, b, e, false,
+    )?))))
+}
+
+/// A degree-one spline with two controls is one rational Bézier segment over its
+/// active knot span, including with unclamped outer knots. Enclose each coordinate
+/// separately so a large coordinate along the plane need not widen the other two.
+fn linear_spline_ends(spline: &BSplineCurve, trim: Extent1d) -> Result<Option<[[Interval; 3]; 2]>> {
+    let nurbs = spline.nurb_ref()?;
+    let (&[a, b], &[_, start, end, _]) = (nurbs.cpts(), nurbs.knots()) else {
+        return Ok(None);
+    };
+    if !(start <= trim.min() && trim.max() <= end && start < end) {
+        return Ok(None);
+    }
+    let weight = |w| if w == NOW { 1.0 } else { w };
+    if !(weight(a.w) > 0.0 && weight(b.w) > 0.0) {
+        return Ok(None);
+    }
+    let controls = [a, b]
+        .map(|p| [p.x, p.y, if p.z == NOZ { 0.0 } else { p.z }, weight(p.w)].map(Interval::point));
+    let start = Interval::point(start);
+    let span = Interval::point(end).sub(start);
+    let at = |parameter| {
+        let t = Interval::point(parameter).sub(start).div(span);
+        // Two controls, one interpolation over at most two parameter bounds.
+        let mut work = 64;
+        let [x, y, z, w] = curve_value(&controls, t, &mut work).ok()?;
+        Some([x.div(w), y.div(w), z.div(w)])
+    };
+    Ok(at(trim.min()).zip(at(trim.max())).map(|(a, b)| [a, b]))
+}
+
+impl OffsetExecutive {
+    /// The end runs that meet the inset of a surviving rail face at two distinct points.
+    /// A run can have an interior corner outside that inset, where two strips ended on the
+    /// same face. In either case the merge trims the end face back to the common rail plane.
+    pub(super) fn strip_ends_to_merge(
+        &self,
+        k: &Kernel,
+        original: &Brep,
+        mapped: &[EdgeuseId],
+    ) -> Result<BTreeSet<EdgeuseId>> {
+        let mut keep = BTreeSet::new();
+        if self.eliminated_strips.is_empty() || !self.merge_results() {
+            return Ok(keep);
+        }
+        if !crate::topology::brep::p2::is_manifold_solid(original)? {
+            return Ok(keep);
+        }
+        let offset = self.required_offset_brep()?;
+        let tolerance = original.tolerance().max(offset.tolerance());
+        let mut ends = BTreeMap::new();
+        let mut loops = BTreeSet::new();
+        for &u in mapped {
+            k.check_cancelled(OP)?;
+            let Some(end) = self.planar_strip_end(k, original, offset, u, tolerance)? else {
+                continue;
+            };
+            let Some(lu) = eu::loopuse(original, u)? else {
+                continue;
+            };
+            ends.insert(u, end);
+            loops.insert(lu);
+        }
+        let mut run = Vec::new();
+        for lu in loops {
+            let uses = eu::loopuse_edgeuses(original, lu)?;
+            let Some(other) = uses.iter().position(|u| !ends.contains_key(u)) else {
+                continue;
+            };
+            for &u in uses.iter().cycle().skip(other + 1).take(uses.len()) {
+                k.check_cancelled(OP)?;
+                if let Some(end) = ends.get(&u) {
+                    run.push((u, end));
+                    continue;
+                }
+                if retains_end_run(k, original, &run, self.offset_distance(), tolerance)? {
+                    keep.extend(run.iter().map(|(u, _)| *u));
+                }
+                run.clear();
+            }
+        }
+        Ok(keep)
+    }
+
+    fn planar_strip_end(
+        &self,
+        k: &Kernel,
+        original: &Brep,
+        offset: &Brep,
+        u: EdgeuseId,
+        tolerance: f64,
+    ) -> Result<Option<StripEnd>> {
+        let (Some(radial), Some(source), Some(id)) = (
+            eu::radial(original, u)?,
+            eu::face(original, u)?,
+            eu::edge(original, u)?,
+        ) else {
+            return Ok(None);
+        };
+        let Some(strip) = eu::face(original, radial)? else {
+            return Ok(None);
+        };
+        let Some(rails) = self.eliminated_strips.get(&strip) else {
+            return Ok(None);
+        };
+        if rails.contains(&id)
+            || plane(original, strip)?.is_none()
+            || self.shell_faces().contains(&source)
+            || !edge::curve(original, id)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)))
+        {
+            return Ok(None);
+        }
+        let (Some(end_plane), Some(off)) = (plane(original, source)?, self.offset_edgeuse(u))
+        else {
+            return Ok(None);
+        };
+        let Some(mate) = eu::mate(offset, off)? else {
+            return Ok(None);
+        };
+        let (Some(from), Some(to)) = (end_point(offset, off)?, end_point(offset, mate)?) else {
+            return Ok(None);
+        };
+        let Some(off_edge) = eu::edge(offset, off)? else {
+            return Ok(None);
+        };
+        let points = [from, to];
+        let inset = Interval::point(self.offset_distance());
+        if !points.iter().all(|&p| {
+            within_plane(
+                plane_value(end_plane, point_box(p, 0.0)).add(inset),
+                tolerance,
+            )
+        }) {
+            return Ok(None);
+        }
+        // The provisional trim and its new topological ends can lie apart. Bound the
+        // curve itself: a plane value on a segment takes its extrema at the trim ends.
+        let Some(trim) = end_trim(k, offset, off_edge)? else {
+            return Ok(None);
+        };
+        if !trim.boxes().iter().flatten().all(|i| i.is_finite()) {
+            return Ok(None);
+        }
+        let mut neighbours = Vec::new();
+        for &rail in rails {
+            for face in edge::faces(original, rail, None)? {
+                if face != strip
+                    && !self.is_collapsed_face(face)
+                    && !self.shell_faces().contains(&face)
+                {
+                    neighbours.push(face);
+                }
+            }
+        }
+        Ok(Some(StripEnd {
+            points,
+            trim,
+            normal: end_plane.normal,
+            rails: neighbours,
+        }))
+    }
+}
+
+fn end_point(b: &Brep, u: EdgeuseId) -> Result<Option<Point3>> {
+    let Some(vertexuse) = eu::vertexuse(b, u)? else {
+        return Ok(None);
+    };
+    let Some(vertex) = b.vertexuse(vertexuse)?.vertex else {
+        return Ok(None);
+    };
+    Ok(Some(b.vertex(vertex)?.point))
+}
+
+fn within_plane(value: Interval, tolerance: f64) -> bool {
+    value.lo >= -tolerance && value.hi <= tolerance
+}
+
+fn retains_end_run(
+    k: &Kernel,
+    original: &Brep,
+    run: &[(EdgeuseId, &StripEnd)],
+    d: f64,
+    tol: f64,
+) -> Result<bool> {
+    let (Some((_, first)), Some((_, last))) = (run.first(), run.last()) else {
+        return Ok(false);
+    };
+    let (from, to) = (first.points[0], last.points[1]);
+    let length = from.distance(to);
+    if !length.is_finite()
+        || length <= tol
+        || !run
+            .iter()
+            .zip(run.iter().skip(1))
+            .all(|((_, prev), (_, next))| prev.points[1].distance(next.points[0]) <= tol)
+    {
+        return Ok(false);
+    }
+    for &rail in &first.rails {
+        if !run.iter().all(|(_, end)| end.rails.contains(&rail)) {
+            continue;
+        }
+        let Some(wall) = plane(original, rail)? else {
+            continue;
+        };
+        let signed = |p| plane_value(wall, p).add(Interval::point(d));
+        if first.normal.cross(wall.normal).length() <= gamma(64)
+            || !within_plane(signed(point_box(from, 0.0)), tol)
+            || !within_plane(signed(point_box(to, 0.0)), tol)
+        {
+            continue;
+        }
+        let mut outside = true;
+        for (_, end) in run {
+            k.check_cancelled(OP)?;
+            if !end.trim.boxes().iter().all(|&p| signed(p).lo >= -tol)
+                || !end
+                    .points
+                    .iter()
+                    .all(|&p| signed(point_box(p, 0.0)).lo >= -tol)
+            {
+                outside = false;
+                break;
+            }
+        }
+        if outside {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The two rails of original face `p`, a plane strip or a sector of a band of revolution,
 /// where its inset by `d` is empty between them (the module notes), `tan_tol_deg` the
 /// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
@@ -176,6 +637,7 @@ pub(super) fn rails(
     d: f64,
     tan_tol_deg: f64,
     unmoved: &[FaceId],
+    merge_results: bool,
 ) -> Result<Option<Eliminated>> {
     // the face is on the body's outside: `plane` gives its normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
@@ -194,6 +656,9 @@ pub(super) fn rails(
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
     let [u0, u1, u2, u3] = uses.as_slice() else {
+        if uses.len() > 4 && merge_results {
+            return clipped_plane_rails(k, b, p, &uses, d, tan_tol_deg, unmoved);
+        }
         return Ok(None);
     };
     // every edge is shared with one other face: no open edge to leave the offset open at
@@ -224,26 +689,10 @@ pub(super) fn rails(
             }
             continue;
         };
-        // the three planes are parallel to one direction, and N1' and N2' meet
-        if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64)
-            || n1.normal.cross(n2.normal).length() <= parallel
+        if plane_pair_closes(strip, n1, n2, d, tolerance, parallel)
+            && !eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
+            && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
         {
-            continue;
-        }
-        if eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
-            || eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
-        {
-            continue;
-        }
-        let (Some(rail_1), Some(rail_2), Some(ridge)) = (
-            rail_from(strip, n1, n2),
-            rail_from(strip, n2, n1),
-            ridge_outside(strip, n1, n2, d),
-        ) else {
-            continue;
-        };
-        // both rails convex, and the neighbours' ridge on the strip's inset or inside it
-        if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
     }
@@ -914,8 +1363,65 @@ pub(super) fn band(
 
 #[cfg(test)]
 mod tests {
-    use super::{crossing_radius, rail_from, ridge_outside, Plane};
+    use super::{
+        crossing_radius, linear_spline_ends, plane_value, position_box, rail_from, ridge_outside,
+        wedge_closes_in_box, within_plane, Plane,
+    };
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::extent3d::Extent3d;
     use crate::math::{det, Point3, Vec3};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::math::CPoint;
+
+    #[test]
+    fn a_straight_chamfer_trim_lies_on_an_oblique_rail_even_when_its_box_crosses_it() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let rail = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(s, s, 0.0),
+        };
+        let z = 1e9;
+        let controls = [
+            CPoint::new(-2.0, 2.0, z, 1.0),
+            CPoint::new(2.0, -2.0, z, 1.0),
+        ];
+        let trim = BSplineCurve::from_data(3, 1, 3, 1, &controls, &[0.0, 1.0, 3.0, 4.0]).unwrap();
+        let interval = Extent1d::from_min_max(1.5, 2.5);
+        let ends = linear_spline_ends(&trim, interval).unwrap().unwrap();
+
+        // The active span is [1, 3]. The trimmed endpoints are (-1, 1, z) and
+        // (1, -1, z), both on x + y = 0. The box adds a corner at (-1, -1, z).
+        for (bounds, x) in ends.into_iter().zip([-1.0, 1.0]) {
+            assert!(bounds[0].lo <= x && x <= bounds[0].hi);
+            assert!(within_plane(plane_value(rail, bounds), 1e-12));
+        }
+        let bounds = Extent3d::from_points(Point3::new(-1.0, -1.0, z), Point3::new(1.0, 1.0, z));
+        assert!(plane_value(rail, position_box(bounds)).lo < -1.0);
+    }
+
+    /// With the walls inset to x = y = 2, the strip's signed plane value on their
+    /// ridge is `(1.17156 - 4 + 4e-15 z) / sqrt(2) + 2` to rounding. It is below
+    /// the tolerance at z = 0 and above it at z = 1e10, even though the angle
+    /// between the ridge and strip is smaller than the normal's roundoff bound.
+    #[test]
+    fn a_long_ridge_can_leave_a_nearly_parallel_chamfer_inset_nonempty() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let strip = Plane {
+            origin: Point3::new(1.17156, 0.0, 0.0),
+            normal: Vec3::new(-s, -s, 4e-15 * s),
+        };
+        let x = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+        };
+        let y = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(0.0, -1.0, 0.0),
+        };
+        let bounds = |z| Extent3d::from_points(Point3::ZERO, Point3::new(4.0, 4.0, z));
+        assert!(wedge_closes_in_box(strip, x, y, 2.0, bounds(10.0), 1e-5));
+        assert!(!wedge_closes_in_box(strip, x, y, 2.0, bounds(1e10), 1e-5));
+    }
 
     /// A 0.5 chamfer between the wall x = 0 (material at x > 0) and the top z = 0
     /// (material below): its plane through (0, 0, -0.5) and (0.5, 0, 0). Each rail is 0.5

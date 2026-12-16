@@ -231,14 +231,33 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
 }
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    tick_on(app, ctx, !cfg!(target_arch = "wasm32"));
+}
+
+/// [`tick`], on a platform with worker `threads` or (the web) without.
+pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
     tick_with_spawner(app, ctx, |mut scratch, notification| {
-        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        crate::control_job::spawn(None, progress, move || {
+        let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
             solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
             scratch.plugin_state
-        })
+        };
+        // Without worker threads (the web) the listeners run here, on the window's frame. A
+        // spawn there always fails, and retrying it kept the window repainting at rest (15 frames
+        // a second) without ever delivering the change.
+        if !threads {
+            return Some(answered(run()));
+        }
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        crate::control_job::spawn(None, progress, run)
     });
+}
+
+/// A worker's answer that is already in.
+fn answered(state: AppState) -> mpsc::Receiver<AppState> {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(state);
+    rx
 }
 
 #[cfg(test)]

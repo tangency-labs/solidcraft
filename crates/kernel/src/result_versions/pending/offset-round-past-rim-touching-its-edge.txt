@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a concave round whose face narrows to a point where its rim touches the edge tangentially builds it the same way as a fillet does, trimmed by the rim's cliff (tangency-labs/solidcore#3466)

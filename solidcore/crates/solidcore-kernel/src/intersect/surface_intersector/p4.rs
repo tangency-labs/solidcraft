@@ -502,6 +502,12 @@ impl SurfaceIntersector<'_> {
         Ok(())
     }
 
+    pub(super) fn trace_uv_tolerances(&self) -> [f64; 2] {
+        self.uv_domains
+            .each_ref()
+            .map(|domain| EFF_ZERO * (1.0 + domain.max_dimension()))
+    }
+
     /// `SER(SM_ERR)` unless the UV points of `next` are in both domains (enlarged by
     /// `uv_tol`).
     fn check_in_domains(&self, next: TsectId, uv_tol: [f64; 2]) -> Result<()> {
@@ -1345,7 +1351,13 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 let p = v.intersector().point(mid)?.curve_parameter;
                 start < p && p < end
             };
-            if ok && st.found_good_point && !st.clipped && before {
+            // A knot station shortens the step but remains inside the trace domains.
+            let at_knot = v
+                .intersector()
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == mid);
+            if ok && st.found_good_point && (!st.clipped || at_knot) && before {
                 break;
             }
             step_size /= 1.5;
@@ -1353,7 +1365,10 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         v.intersector().check_in_domains(mid, uv_tol)?;
         v.intersector_mut().point_mut(mid)?.deviation = st.deviation;
         v.intersector_mut().add_point_to_curve(mid)?;
-        from = mid;
+        from = v
+            .intersector_mut()
+            .append_knot_departure(mid)?
+            .unwrap_or(mid);
     }
     if certified(v, from)? {
         return Ok(());
@@ -1418,11 +1433,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     start: TsectId,
     curves_3d: &[Curve],
 ) -> Result<()> {
-    // scale tolerances by UV domain size
-    let uv_tol = [
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[0].max_dimension()),
-        EFF_ZERO * (1.0 + v.intersector().uv_domains[1].max_dimension()),
-    ];
+    let uv_tol = v.intersector().trace_uv_tolerances();
 
     // when there are no points on the curve: pick a walking direction from the
     // start point
@@ -1774,6 +1785,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
         }
 
+        after_corner = false;
         // snap to a through or end point passed, then add the point
         if !done {
             let before_test = match tested_bits {
@@ -1781,13 +1793,27 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 None => span_end_bits(v.intersector().point(next)?),
             };
             trace_test(v, k, next, &mut done)?;
-            v.intersector_mut().point_mut(next)?.deviation = st.deviation;
+            let si = v.intersector_mut();
+            let at_knot = si
+                .knot_departure
+                .as_ref()
+                .is_some_and(|(id, _)| *id == next);
+            let point = si.point_mut(next)?;
+            point.deviation = if at_knot {
+                st.deviation.max(point.deviation)
+            } else {
+                st.deviation
+            };
             // a point TestPoint left bit for bit where it was ends a span the span test
             // certified
             if done || span_end_bits(v.intersector().point(next)?) != before_test {
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
+            if !done && v.intersector_mut().append_knot_departure(next)?.is_some() {
+                step_size = 0.0;
+                after_corner = true;
+            }
 
             // (not upstream, #26784) a trace whose window walks many times as far as it gets,
             // in a speck of what the trace has covered, goes back and forth and no longer
@@ -1818,7 +1844,6 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4i. count the points
         point_count += 1;
-        after_corner = false;
         if point_count == MAX_TRACE_POINTS {
             // the tolerance is too small or a surface is poorly defined
             return Err(SolidError::intersect(

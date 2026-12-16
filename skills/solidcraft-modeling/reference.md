@@ -1,5 +1,7 @@
 # SolidCraft command reference for agents
 
+Over MCP, build a part as one `run_script` program (TypeScript; each command below is a function taking the same parameters, `solid.box({...})`): see `code-mode.md` next to this file. The command shapes here are the same in a script, a `batch` and `call_command`.
+
 These are the shapes of the commands a part build needs, so an agent rarely has to call `find_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.

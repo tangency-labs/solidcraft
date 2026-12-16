@@ -1,1 +1,0 @@
-make: a blend loft from an edge chain whose face is an offset surface takes the one-sided limit at a pole of its base (#13610)

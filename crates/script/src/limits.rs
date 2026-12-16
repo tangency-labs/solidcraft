@@ -33,6 +33,10 @@ pub enum Limit {
     Output,
     /// Calls to the caller's own functions.
     HostCalls,
+    /// The TypeScript runtime's heap, in bytes.
+    Memory,
+    /// The TypeScript runtime's native stack, in bytes: recursion too deep.
+    Stack,
 }
 
 impl Limit {
@@ -49,6 +53,8 @@ impl Limit {
             Limit::ValueDepth => "value_depth",
             Limit::Output => "output",
             Limit::HostCalls => "host_calls",
+            Limit::Memory => "memory",
+            Limit::Stack => "stack",
         }
     }
 
@@ -66,6 +72,8 @@ impl Limit {
             Limit::ValueDepth => format!("a value nests arrays, maps or closures more than {value} deep"),
             Limit::Output => format!("print and debug wrote more than {value} bytes"),
             Limit::HostCalls => format!("it made more than {value} host calls"),
+            Limit::Memory => format!("it used more than {value} bytes of memory"),
+            Limit::Stack => format!("it recursed deeper than its {value}-byte stack holds"),
         }
     }
 }

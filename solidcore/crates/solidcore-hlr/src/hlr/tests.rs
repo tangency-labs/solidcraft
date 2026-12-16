@@ -5764,7 +5764,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
         track(&view, &line, [0., 1.], 0.),
     ];
     assert!(sag > 4.9 && ((a + out).dist(a) - 1.).abs() < 1e-12);
-    assert_eq!(crossings(&mut tracks, &ctx).unwrap().0, 2);
+    assert_eq!(crossings(&mut tracks, &ctx, &[]).unwrap().0, 2);
     assert!(
         tracks.iter().all(|t| t.splits.len() == 2),
         "{:?}",
@@ -7011,7 +7011,7 @@ fn long_items_poll_cancellation_inside_them() {
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
     assert_eq!(
-        body_silhouettes(&two, view.d, &o, &ctx, false)
+        body_silhouettes(&two, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         2
@@ -7020,7 +7020,7 @@ fn long_items_poll_cancellation_inside_them() {
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx, false),
+        body_silhouettes(&two, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -7033,7 +7033,7 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false)
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         1
@@ -7043,7 +7043,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false),
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -7057,7 +7057,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx, false),
+        body_silhouettes(&boxes, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.
@@ -7580,7 +7580,7 @@ fn the_pair_budget_counts_the_places_listed() {
         })
         .collect();
     assert!(matches!(
-        crossings(&mut tracks, &ctx),
+        crossings(&mut tracks, &ctx, &[]),
         Err(HlrError::Budget("crossing pair"))
     ));
 }
@@ -8832,4 +8832,173 @@ fn a_crease_along_a_faces_own_seam_is_drawn() {
         });
         assert_eq!(seen, drawn, "starting at the corner: {start_at_corner}");
     }
+}
+
+/// A scene where bodies hide, cross and lie on each other's lines: two boxes sharing a face (their
+/// edges there coincide, so one covers the other's), a torus over a bar, a cylinder standing in
+/// front of the boxes, a sphere behind them, and a box far off to one side.
+fn overlapping_scene() -> (Vec<Prepared>, Vec<Placement>) {
+    let o = Options::default();
+    let defs = vec![
+        prepare(&cuboid([0.; 3], [10.; 3]), &o).unwrap(),
+        prepare(&cuboid([10., 0., 0.], [20., 10., 10.]), &o).unwrap(),
+        prepare(&torus(8., 2.), &o).unwrap(),
+        prepare(&cuboid([-20., -1., -12.], [30., 1., -10.]), &o).unwrap(),
+        prepare(&cylinder(3., 14.), &o).unwrap(),
+        prepare(&sphere(6.), &o).unwrap(),
+        prepare(&cuboid([200.; 3], [210.; 3]), &o).unwrap(),
+    ];
+    let scene = vec![
+        identity(0, [0.; 3]),
+        identity(1, [0.; 3]),
+        identity(2, [5., 5., 0.]),
+        identity(3, [0.; 3]),
+        identity(4, [10., -6., -2.]),
+        identity(5, [10., 16., 5.]),
+        identity(6, [0.; 3]),
+    ];
+    (defs, scene)
+}
+
+#[test]
+fn lines_drawn_for_some_bodies_are_those_of_the_whole_drawing() {
+    let (defs, scene) = overlapping_scene();
+    for d in [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(-1., 1.5, -0.7),
+        Vec3::new(1., 0., 0.),
+    ] {
+        let view = View::new(d, Vec3::new(0., 0., 1.))
+            .or_else(|_| View::new(d, Vec3::new(0., 1., 0.)))
+            .unwrap();
+        let opts = Options::default();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        assert!(
+            whole.stats.covered_pieces > 0,
+            "{d:?}: no line covers another"
+        );
+        // Every choice of the bodies whose lines are drawn.
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let some = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &opts, &never, &Threads)
+                .unwrap();
+            // The wanted lines, in order, are the whole drawing's; the others have no pieces,
+            // or are left out.
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&some), drawn(&whole), "{d:?}, mask {mask:b}");
+            for l in some.lines.iter().filter(|l| !lines_of[l.placement]) {
+                assert!(l.pieces.is_empty(), "{d:?}, mask {mask:b}: {l:?}");
+            }
+            // With no line wanted, nothing is crossed or classified. (Otherwise the tests
+            // counted need not fall: the grid is sized from the chords there are.)
+            if mask == 0 {
+                assert_eq!(
+                    (some.stats.crossing_tests, some.stats.pieces),
+                    (0, 0),
+                    "{d:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_wanted_must_name_each_placement_or_none() {
+    let (defs, scene) = overlapping_scene();
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options::default();
+    let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+    let all = hidden_lines_of_on(&defs, &scene, &[], &view, &opts, &never, &Threads).unwrap();
+    assert_eq!(format!("{:?}", all.lines), format!("{:?}", whole.lines));
+    assert!(matches!(
+        hidden_lines_of_on(&defs, &scene, &[true], &view, &opts, &never, &Threads),
+        Err(HlrError::Invalid(_))
+    ));
+}
+
+/// Two groups of 250 long thin boxes turned 45 degrees, seen along their stacking axis, the
+/// unwanted group a millimetre aside: every unwanted chord's screen box covers most of the
+/// wanted chords' grid, yet none is near one. Choosing the needed tracks is bounded, so the scene
+/// is refused by the crossing budget at once, as main refuses the whole drawing; unbounded, the
+/// choice tested about 3e9 pairs first (24 s in a debug build).
+#[test]
+fn choosing_the_needed_curves_of_crossed_thin_boxes_is_bounded() {
+    let o = Options::default();
+    let defs = vec![prepare(&cuboid([0.; 3], [100., 0.01, 0.01]), &o).unwrap()];
+    let angle = std::f64::consts::FRAC_PI_4;
+    let mut scene = Vec::new();
+    let mut lines_of = Vec::new();
+    for (group, shift) in [(true, 0.), (false, 1.)] {
+        for i in 0..250 {
+            scene.push(turned_about_z(0, angle, [0., shift, 0.02 * i as f64]));
+            lines_of.push(group);
+        }
+    }
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let whole = hidden_lines(&defs, &scene, &view, &o, &never);
+    assert!(
+        matches!(whole, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        whole.err()
+    );
+    let start = std::time::Instant::now();
+    // A safety stop for a regression; the call answers long before it.
+    let cancel = || start.elapsed() > std::time::Duration::from_secs(60);
+    let got = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &o, &cancel, &Threads);
+    let took = start.elapsed();
+    assert!(
+        matches!(got, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        got.err()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "took {took:?} to refuse"
+    );
+}
+
+/// Past its work budget, choosing the needed curves gives up and needs them all: the drawing then
+/// classifies every unwanted curve too, and its wanted lines are still the whole drawing's.
+#[test]
+fn needed_curves_past_their_budget_still_draw_the_same_lines() {
+    let (defs, scene) = overlapping_scene();
+    let opts = Options::default();
+    let mut gave_up = 0;
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(-1., 1.5, -0.7)] {
+        let view = View::new(d, Vec3::new(0., 0., 1.)).unwrap();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let run = |budget| {
+                lines_of_within(
+                    &defs, &scene, &lines_of, &view, &opts, &never, &Threads, budget,
+                )
+                .unwrap()
+            };
+            let (chosen, all) = (run(NEEDED_WORK), run(0));
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&all), drawn(&whole), "{d:?}, mask {mask:b}");
+            assert_eq!(drawn(&chosen), drawn(&whole), "{d:?}, mask {mask:b}");
+            // With no budget, every unwanted curve that is traced is classified.
+            assert!(
+                all.stats.pieces >= chosen.stats.pieces,
+                "{d:?}, mask {mask:b}"
+            );
+            gave_up += usize::from(all.stats.pieces > chosen.stats.pieces);
+        }
+    }
+    assert!(gave_up > 0, "no choice ran past its budget");
 }

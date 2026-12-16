@@ -723,7 +723,10 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
         },
         Anchor::Feature { feature, name, at } => match s.doc.features.iter().find(|f| f.id == *feature) {
             Some(_) => Found::Anchored { at: *at },
-            None => Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at },
+            None => {
+                let name = s.doc.deleted_feature_names.get(feature).unwrap_or(name);
+                Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at }
+            }
         },
         Anchor::Occurrence { path, name, at } => match occurrence_name(s, path) {
             Some(_) => Found::Anchored { at: *at },
@@ -733,6 +736,27 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
         Anchor::View {} => Found::Anchored { at: None },
         Anchor::Unanchored { why, .. } => Found::Gone { why: why.clone(), was: None },
     }
+}
+
+/// `anchor` under the name its feature or component has now (a deleted feature: its last one),
+/// not the one it had when it was marked.
+fn named_now(s: &Session, anchor: &Anchor) -> Anchor {
+    let mut now = anchor.clone();
+    match &mut now {
+        Anchor::Feature { feature, name, .. } => {
+            let live = s.doc.feature(*feature).map(|f| &f.name);
+            if let Some(last) = live.or_else(|| s.doc.deleted_feature_names.get(feature)) {
+                name.clone_from(last);
+            }
+        }
+        Anchor::Occurrence { path, name, .. } => {
+            if let Some(current) = occurrence_name(s, path) {
+                *name = current;
+            }
+        }
+        _ => {}
+    }
+    now
 }
 
 /// One markup as `markup.list` gives it.
@@ -749,7 +773,7 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "status": m.status.word(),
         "note": m.note(),
         "thread": thread,
-        "anchor": serde_json::to_value(&m.anchor).unwrap_or(Value::Null),
+        "anchor": serde_json::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
         "found": found(s, st, &m.anchor).to_value(),
         "images": images,
         "by": m.by,

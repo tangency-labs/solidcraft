@@ -60,13 +60,8 @@ pub fn extrude_region(
     create_linear_sweep(k, &refs, n, hi - lo, true)
 }
 
-/// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude with
-/// clearance `gap` on each side of the symmetry plane and `half` distance per wing.
-#[must_use]
-pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
-    let gap = gap.abs();
-    [(gap, gap + half), (-gap - half, -gap)]
-}
+/// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude: cad-geom's.
+pub use cad_geom::extrude::symmetric_offset_intervals;
 
 /// Probe points along both wings of a symmetric-offset extrude for auto-operation detection
 /// (cut vs join), given the sketch-plane offset `start`, total extent `d`, and `near_limit`.

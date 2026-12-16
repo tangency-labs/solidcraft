@@ -313,6 +313,27 @@ fn macos_disk_image_opens_only_after_the_running_process_exits() {
     assert!(!arguments[1].contains(dmg.to_str().unwrap()), "paths are arguments, never shell code");
 }
 
+/// The disk image a verified update opens carries the quarantine mark a browser download would,
+/// so Gatekeeper checks the app in it on its first launch; an image that can't be marked is never
+/// opened.
+#[test]
+fn macos_disk_image_is_quarantined_before_finder_opens_it() {
+    let (_, arguments) = open_dmg_after_exit(Path::new("/var/tmp/update.dmg"), 1);
+    let script = &arguments[1];
+    let mark = script.find("/usr/bin/xattr -w com.apple.quarantine").expect("the image is quarantined");
+    let open = script.find("exec /usr/bin/open").expect("Finder opens the image");
+    let waited = script.find("kill -0").expect("the helper waits for SolidCraft to exit");
+    assert!(waited < mark && mark < open, "{script}");
+    assert!(script[mark..open].contains("\"$2\" || exit 1"), "the image it marks is the one opened, and a failed mark stops: {script}");
+    // The value's format: flags;hex time;agent;
+    assert!(script[mark..open].contains("\"0081;$(printf %x \"$(date +%s)\");SolidCraft;\""), "{script}");
+    #[cfg(unix)]
+    {
+        let parsed = std::process::Command::new("/bin/sh").args(["-n", "-c", script]).status().unwrap();
+        assert!(parsed.success(), "the helper is valid shell: {script}");
+    }
+}
+
 #[test]
 fn windows_installer_is_followed_by_the_new_version() {
     let args =

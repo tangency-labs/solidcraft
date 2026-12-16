@@ -1,0 +1,1 @@
+offset: merge local-operation face offsets that break through non-neighbour faces and select material regions by winding number (#32412)

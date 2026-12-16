@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::{Aabb2, Aabb3, Bvh, Ring};
 
 use crate::model::{CurveKind, Sketch};
-use crate::shape::{Shape, intersections_within};
+use crate::shape::{Shape, intersections, intersections_within};
 use crate::union_find::{find, union};
 
 const MERGE_TOL: f64 = 1e-6;
@@ -1112,6 +1112,112 @@ pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
         }
     }
     find_profiles(&d)
+}
+
+/// A closed loop of drawn curves that crosses itself, and where (see [`crossing_loops`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossingLoop {
+    /// The ids of the loop's curves, in sketch order.
+    pub curves: Vec<String>,
+    /// The pairs of its curves that cross, by id, each pair and the list in sketch order.
+    pub crossings: Vec<(String, String)>,
+}
+
+/// Loops of more curves than this aren't checked (every pair of their curves is tried).
+const MAX_CROSSING_LOOP_CURVES: usize = 1000;
+
+/// The closed loops of drawn lines and arcs that cross themselves (#29849): loops in which each
+/// end of a curve is the end of exactly one other curve (the same point, or one held on it by a
+/// coincident constraint), and two of whose curves cross away from their ends. Such a loop bounds
+/// several regions where one was drawn, and "every profile" takes each of them. A loop that only
+/// touches itself is not one: a corner on another of its curves, two corners at one point (that
+/// end then meets more than one other end), or a curve tangent to another. Construction,
+/// centerline, infinite and linked curves, circles and free-form curves are left out. Computes no
+/// geometry of its own: two curves whose boxes ([`solidcraft_geom::Seg2Geom::bounds`], widened by
+/// [`ENDPOINT_JOIN_TOL`]) are apart can't cross, the crossings are [`intersections`] inside both
+/// curves ([`Shape::param_on`]), and tangent curves are told by [`crate::curves_tangent_within`].
+pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
+    let mut pieces: Vec<(usize, Shape, usize, usize)> = Vec::new();
+    for (ci, c) in sk.curves.iter().enumerate() {
+        if c.construction || c.centerline || c.infinite || c.link.is_some() {
+            continue;
+        }
+        let (a, b) = match &c.kind {
+            CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => (*a, *b),
+            _ => continue,
+        };
+        if let Some(shape) = sk.shape(ci) {
+            pieces.push((ci, shape, a, b));
+        }
+    }
+    // The corners: the sketch's points, those a coincident constraint holds together as one.
+    let points = pieces.iter().flat_map(|&(_, _, a, b)| [a, b]).chain(sk.constraints.iter().flat_map(|c| match c.kind {
+        crate::ConstraintKind::Coincident { p, q } => vec![p, q],
+        _ => Vec::new(),
+    }));
+    let size = points.max().map_or(0, |m| m + 1);
+    let mut corner: Vec<usize> = (0..size).collect();
+    for c in &sk.constraints {
+        if let crate::ConstraintKind::Coincident { p, q } = c.kind {
+            union(&mut corner, p, q);
+        }
+    }
+    let ends: Vec<(usize, usize)> = pieces.iter().map(|&(_, _, a, b)| (find(&mut corner, a), find(&mut corner, b))).collect();
+    let mut degree = vec![0usize; size];
+    let mut loop_of: Vec<usize> = (0..pieces.len()).collect();
+    let mut first_at: Vec<Option<usize>> = vec![None; size];
+    for (k, &(a, b)) in ends.iter().enumerate() {
+        for c in [a, b] {
+            if let Some(d) = degree.get_mut(c) {
+                *d += 1;
+            }
+            match first_at.get(c).copied().flatten() {
+                Some(other) => union(&mut loop_of, other, k),
+                None => {
+                    if let Some(slot) = first_at.get_mut(c) {
+                        *slot = Some(k);
+                    }
+                }
+            }
+        }
+    }
+    let mut loops: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for k in 0..pieces.len() {
+        let root = find(&mut loop_of, k);
+        loops.entry(root).or_default().push(k);
+    }
+    let two = |c: usize| degree.get(c) == Some(&2);
+    let id = |k: usize| pieces.get(k).and_then(|p| sk.curves.get(p.0)).map(|c| c.id.clone()).unwrap_or_default();
+    // Each piece's box, widened so that an axis-parallel line's box has an inside.
+    let boxes: Vec<Option<Aabb2>> = pieces.iter().map(|p| sk.line_or_arc_seg(p.0).map(|s| s.bounds().inflated(ENDPOINT_JOIN_TOL))).collect();
+    let apart = |x: usize, y: usize| matches!((boxes.get(x), boxes.get(y)), (Some(Some(bx)), Some(Some(by))) if !bx.overlaps(by));
+    let cross = |x: usize, y: usize| {
+        let (Some(px), Some(py)) = (pieces.get(x), pieces.get(y)) else { return false };
+        !apart(x, y)
+            && !crate::shape::curves_tangent_at(sk, px.0, py.0, ENDPOINT_JOIN_TOL)
+            && intersections(&px.1, &py.1)
+                .into_iter()
+                .any(|p| px.1.param_on(p, ENDPOINT_JOIN_TOL).is_some() && py.1.param_on(p, ENDPOINT_JOIN_TOL).is_some())
+    };
+    let mut out = Vec::new();
+    for members in loops.into_values() {
+        let closed = members.iter().filter_map(|&k| ends.get(k)).all(|&(a, b)| a != b && two(a) && two(b));
+        if !closed || !(2..=MAX_CROSSING_LOOP_CURVES).contains(&members.len()) {
+            continue;
+        }
+        let mut crossings = Vec::new();
+        for (i, &x) in members.iter().enumerate() {
+            for &y in members.iter().skip(i + 1) {
+                if cross(x, y) {
+                    crossings.push((id(x), id(y)));
+                }
+            }
+        }
+        if !crossings.is_empty() {
+            out.push(CrossingLoop { curves: members.iter().map(|&k| id(k)).collect(), crossings });
+        }
+    }
+    out
 }
 
 /// The profiles without text counters: a profile bounded by text outlines alone that lies inside

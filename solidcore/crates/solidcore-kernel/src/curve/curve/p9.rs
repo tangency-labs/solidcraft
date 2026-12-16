@@ -1713,7 +1713,7 @@ impl Curve {
     /// to `dir` (`GlobalPropertyAnalysis(SM_CP_PERPENDICULAR_TO_VECTOR)` with
     /// tolerance `SM_EFF_ZERO_SQRT`), added to `add` (each evaluation's status
     /// ignored into the reused point `pt`).
-    fn add_perpendicular_points(
+    pub(super) fn add_perpendicular_points(
         &self,
         k: &Kernel,
         interval: &Extent1d,

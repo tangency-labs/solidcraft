@@ -14735,6 +14735,90 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
 }
 
+#[test]
+fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    circle_sketch(&mut s, "Legacy", json!({"face": [50, 2.5, 12]}), [30.0, -8.0], 3.6);
+    let flange = s.doc.find_feature("EdgeFlange1").unwrap().id;
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(BEFORE_SHEET_FACE_NAMES));
+    old.as_object_mut().unwrap().remove("format_pending");
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!(format!("sheet:Body1:F{flange}.0:top"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "legacy sketch should rebuild");
+    let id = s.doc.find_feature("Legacy").unwrap().id;
+    assert_eq!(s.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(reopened.doc.sketch_face_attachment(id, &reopened.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Saving and reopening must keep the recovered frame and attachment status.
+    let saved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(saved.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, saved.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(saved.doc.sketch_face_attachment(id, &saved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Translating the owning component leaves the saved local plane unchanged. The
+    // attachment check must use that same local frame, not the displayed placement.
+    let mut moved = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let made = run(&mut moved, "component.create", json!({"name": "Moved sheet", "grounded": false}));
+    let component = made["component"].as_u64().unwrap();
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut moved, "occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0], "capture": true}));
+    for feature in &mut moved.doc_mut().features {
+        feature.component = component;
+    }
+    let moved = Session::new(solidcraft_doc::Document::from_json(&moved.doc.to_json()).unwrap());
+    assert!(moved.model.results.iter().all(|r| r.error.is_none()), "{:?}", moved.model.results);
+    assert_eq!(moved.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(moved.doc.sketch_face_attachment(id, &moved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // A root sketch reads that moved sheet at world x + 200. Its saved frame and
+    // point translate by exactly 200 mm; the unframed body is still at local x.
+    let mut cross_component = (*moved.doc).clone();
+    let feature = cross_component.feature_mut(id).unwrap();
+    feature.component = 0;
+    if let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, plane, .. }, .. } = &mut feature.kind {
+        at.x += 200.0;
+        plane.origin.x += 200.0;
+    } else {
+        panic!("expected a face sketch");
+    }
+    let cross_component = Session::new(cross_component);
+    assert!(cross_component.model.results.iter().all(|r| r.error.is_none()), "{:?}", cross_component.model.results);
+    let mut expected = moved.model.state().sketch(id).unwrap().plane;
+    expected.origin.x += 200.0;
+    assert_eq!(cross_component.model.state().sketch(id).unwrap().plane, expected);
+    assert!(matches!(
+        cross_component.doc.sketch_face_attachment(id, &cross_component.model),
+        solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }
+    ));
+    // The same feature number is insufficient when the saved point is no longer on its cap.
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"]["at"] = json!([500, 500, 500]);
+    let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
+    assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
+}
+
+/// A Join operation does not bridge empty space between a tab and a sheet panel.
+#[test]
+fn a_flange_pick_on_a_disconnected_tab_explains_the_gap() {
+    let mut s = Session::default();
+    base(&mut s, 80.0, 50.0);
+    rectangle_tool(&mut s, "Tab", [82.0, 10.0], [92.0, 20.0]);
+    let joined = run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 2.5, "operation": "join"}));
+    assert!(joined["warning"].as_str().unwrap_or_default().contains("separate pieces"), "{joined}");
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("joined piece that is not connected to the sheet"), "{error}");
+    // An unrelated point outside both solids still gets the ordinary edge-pick diagnostic.
+    let error = s.execute("sheet.flange", &json!({"edges": [[120, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
+    // The same point cannot describe the root sheet when editing another component.
+    let other = run(&mut s, "component.create", json!({"name": "Other"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": other}));
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
+}
+
 /// The holes of a perforation field are not in the body, so `solid.scale` cannot scale them
 /// there: what is measured takes them off at the scaled size and place.
 #[test]

@@ -24,11 +24,9 @@ use crate::nurbs::srf_nurb::EuclidNet;
 
 /// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
 pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
-/// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
-/// degree 16, so at most `131_089` knots; `262_144` covers that.
-pub const MAX_EVAL_KNOTS: usize = 1 << 18;
-/// Most control points in one evaluable surface.
-pub const MAX_EVAL_POINTS: usize = 1 << 18;
+/// Most knots in one evaluable knot vector, and most control points in one evaluable surface
+/// (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS};
 
 /// The highest total order of [`Partials`].
 pub const MAX_PARTIAL_ORDER: usize = 4;

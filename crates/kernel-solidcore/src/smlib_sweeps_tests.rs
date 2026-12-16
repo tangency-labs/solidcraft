@@ -199,6 +199,42 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     }
 }
 
+/// A half turn carries the square's smooth knot across the side of the stock.
+#[test]
+fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
+    use solidcore_ops::sweep::{
+        Curve,
+        controlled::{ControlledSweep, Piece, sweep_controlled},
+    };
+
+    let stock = crate::box_solid(Vec3::new(-3.0, -3.0, 1.0), Vec3::new(0.0, 3.0, 9.0)).unwrap();
+    let profile = [
+        Curve::Nurbs {
+            degree: 1,
+            points: vec![[-1.0, -1.0, 0.0, 1.0], [-0.25, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]],
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        },
+        Curve::Line { start: [1.0, -1.0, 0.0], end: [1.0, 1.0, 0.0] },
+        Curve::Line { start: [1.0, 1.0, 0.0], end: [-1.0, 1.0, 0.0] },
+        Curve::Line { start: [-1.0, 1.0, 0.0], end: [-1.0, -1.0, 0.0] },
+    ];
+    let path = [Piece::Line { a: [0.0; 3], b: [0.0, 0.0, 10.0] }];
+    let (tool, _) = sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &ControlledSweep { twist: PI, ..Default::default() }).unwrap();
+    let tool = Body::from_record(tool.to_record().unwrap().0).unwrap();
+
+    let (cut, _) = crate::validating(crate::Validation::EachStep, || crate::boolean(&stock, &tool, crate::BoolOp::Cut));
+    let cut = cut.unwrap().expect("the sweep leaves part of the stock");
+    match crate::validation::check_decoded("twisted sweep cut", cut.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("{detail}"),
+    }
+    assert_eq!(cut.shell_count(), 1);
+    // At every z of the stock, its side x = 0 bisects the square by symmetry.
+    let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
+    let measured = volume(&cut);
+    assert!((measured - expected).abs() <= 1e-5, "volume {measured}, expected {expected}");
+}
+
 /// An 8 x 5 rectangle on the xy plane, centred on the path's start.
 fn bar_section() -> Region2 {
     region(Loop2::polygon(&[Vec2::new(-4.0, -2.5), Vec2::new(4.0, -2.5), Vec2::new(4.0, 2.5), Vec2::new(-4.0, 2.5)]))
@@ -406,6 +442,117 @@ fn a_drafted_extrusion_with_a_hole_names_each_side_on_its_foot_and_its_slope() {
     assert!(o.contains(&cap(false)) && o.contains(&cap(true)), "{o:?}");
     for k in 0..8 {
         assert_eq!(o.iter().filter(|x| **x == profile(k)).count(), 2, "segment {k}: {o:?}");
+    }
+}
+
+/// A half disc: the arc of radius 10 round the origin over the top, closed by the diameter.
+fn half_disc() -> Loop2 {
+    Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+        ],
+    }
+}
+
+/// The section of a loop whose arc meets a line at a corner (#32786) has its corner where the
+/// moved circle crosses the moved line: moved 1 out, the half disc's arc of radius 11 meets the
+/// line y = -1 at x = -sqrt(11^2 - 1) and x = sqrt(11^2 - 1), and both pieces end there. The
+/// walls themselves are still refused at such a corner (their meeting is a conic).
+#[test]
+fn a_section_of_an_arc_meeting_a_line_at_a_corner_meets_where_circle_and_line_cross() {
+    let segs = crate::build::section_loop(&half_disc(), 1.0, crate::DraftCorner::PreserveCurvature).unwrap();
+    let x = (121.0f64 - 1.0).sqrt();
+    let (left, right) = (Vec2::new(-x, -1.0), Vec2::new(x, -1.0));
+    let [arc, line] = segs.as_slice() else { panic!("{segs:?}") };
+    assert!(arc.start().dist(right) < 1e-12 && arc.end().dist(left) < 1e-12, "{arc:?}");
+    assert!(line.start().dist(left) < 1e-12 && line.end().dist(right) < 1e-12, "{line:?}");
+    assert!(matches!(arc, Seg2::Arc { radius, .. } if (radius - 11.0).abs() < 1e-12), "{arc:?}");
+    let refused = crate::offset_loop(&half_disc(), 1.0).unwrap_err();
+    assert!(refused.to_string().contains("an arc meets another edge at a corner"), "{refused}");
+}
+
+/// A face with a hole whose outline has arc-line corners tapers (#32786): the half disc round a
+/// 4 x 4 square hole, sloping 4 degrees up to 10. The hole's walls are planes apart from the
+/// outer ones, so the body is the half disc tapered on its own less the hole's frustum
+/// (4 - 2 x 10 tan 4 at the top): the outer wall comes from the same builder either way, and
+/// the hole's from the frustum formula.
+#[test]
+fn a_tapered_face_with_a_hole_and_arc_line_corners_is_the_outline_less_the_hole() {
+    let taper = 4f64.to_radians();
+    let build = |holes: Vec<Loop2>| {
+        crate::extrude_tapered_between(&Plane::XY, &Region2 { outer: half_disc(), holes }, 0.0, 10.0, 0.0, 1.0, taper, crate::DraftCorner::default())
+    };
+    let plain = volume(&build(Vec::new()).unwrap());
+    let hole = Loop2::polygon(&[Vec2::new(-2.0, 3.0), Vec2::new(-2.0, 7.0), Vec2::new(2.0, 7.0), Vec2::new(2.0, 3.0)]);
+    let holed = volume(&build(vec![hole]).unwrap());
+    let (s1, s2) = (4.0, 4.0 - 2.0 * 10.0 * taper.det_tan());
+    let frustum = 10.0 / 3.0 * (s1 * s1 + s2 * s2 + s1 * s2);
+    close(holed, plain - frustum, 1e-9, "half disc less the hole");
+}
+
+/// The section follows the draft's corner mode where the walls open out (#32786, CodeRabbit's
+/// finding on the hole check): moved 1 out, the half disc's two arc-line corners get an arc of
+/// radius 1 about the old corner with Round, two tangent runs to the tangents' crossing with
+/// Tangent, and the circle-line crossing with PreserveCurvature. Each section's farthest point
+/// along the corner's bisector at (10, 0) tells the three apart: 10 + 1 (Round), 11 along x with
+/// the tangent run down to y = -1 (Tangent), and sqrt(120) at y = -1 (PreserveCurvature).
+#[test]
+fn a_sections_open_corners_follow_the_drafts_corner_mode() {
+    let section = |corner| crate::build::section_loop(&half_disc(), 1.0, corner).unwrap();
+    let pts = |segs: &[Seg2]| segs.iter().flat_map(|s| s.polyline(1e-4)).collect::<Vec<Vec2>>();
+    // The farthest point towards the lower right corner (1, -1)/sqrt 2.
+    let reach = |segs: &[Seg2]| pts(segs).iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(f64::MIN, f64::max);
+    let round = section(crate::DraftCorner::Round);
+    let tangent = section(crate::DraftCorner::Tangent);
+    let carrier = section(crate::DraftCorner::PreserveCurvature);
+    assert_eq!(round.len(), 4, "{round:?}");
+    assert!(round.iter().filter(|s| matches!(s, Seg2::Arc { radius, center, .. } if (radius - 1.0).abs() < 1e-12 && center.y.abs() < 1e-12 && (center.x.abs() - 10.0).abs() < 1e-12)).count() == 2, "{round:?}");
+    assert_eq!(tangent.len(), 6, "{tangent:?}");
+    // Round: the arc about (10, 0) of radius 1 reaches 10/sqrt 2 + 1; Tangent: the corner (11, -1)
+    // reaches 12/sqrt 2; PreserveCurvature: (sqrt 120, -1) reaches (sqrt 120 + 1)/sqrt 2.
+    close(reach(&round), 10.0 / 2f64.sqrt() + 1.0, 1e-6, "round reach");
+    close(reach(&tangent), 12.0 / 2f64.sqrt(), 1e-9, "tangent reach");
+    close(reach(&carrier), (120f64.sqrt() + 1.0) / 2f64.sqrt(), 1e-9, "carrier reach");
+    // Each is a closed loop.
+    for segs in [&round, &tangent, &carrier] {
+        for (a, b) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+            assert!(a.end().dist(b.start()) < 1e-9, "{segs:?}");
+        }
+    }
+}
+
+/// A circle is one arc and has no corner, so its section is the moved circle in every corner
+/// mode (#32789 review): Round and Tangent sent it through the per-corner path, whose single kept
+/// segment read as "the taper closes the profile", so a tapered profile with a round hole was
+/// refused in those modes.
+#[test]
+fn a_circles_section_is_the_moved_circle_in_every_corner_mode() {
+    let hole = Loop2::circle(Vec2::new(5.0, 5.0), 2.0);
+    let carrier = crate::build::section_loop(&hole, 0.5, crate::DraftCorner::PreserveCurvature).unwrap();
+    for corner in [crate::DraftCorner::Round, crate::DraftCorner::Tangent] {
+        let section = crate::build::section_loop(&hole, 0.5, corner).unwrap_or_else(|e| panic!("{corner:?}: {e}"));
+        assert_eq!(section, carrier, "{corner:?}");
+    }
+    assert!(matches!(carrier.as_slice(), [Seg2::Arc { radius, .. }] if (radius - 2.5).abs() < 1e-12), "{carrier:?}");
+}
+
+/// A notched square with a short chamfer at one corner, its walls moved 0.75 in (#32789 review):
+/// the chamfer is taken away in the first round, so a second round works the corners out again.
+/// Each of the notch's two inner corners gets one arc of radius 0.75, and the section closes.
+/// Before, the first round's arcs were kept beside the second's: four arcs and a gap of 1.06.
+#[test]
+fn a_round_section_keeps_only_the_last_rounds_corner_arcs() {
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.8), (9.8, 10.0), (6.0, 10.0), (6.0, 6.0), (4.0, 6.0), (4.0, 10.0), (0.0, 10.0)];
+    let notched = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+    let section = crate::build::section_loop(&notched, -0.75, crate::DraftCorner::Round).unwrap();
+    let arcs: Vec<&Seg2> = section.iter().filter(|s| matches!(s, Seg2::Arc { .. })).collect();
+    assert_eq!(arcs.len(), 2, "{section:?}");
+    for (centre, arc) in [Vec2::new(6.0, 6.0), Vec2::new(4.0, 6.0)].into_iter().zip(&arcs) {
+        assert!(matches!(arc, Seg2::Arc { center, radius, .. } if center.dist(centre) < 1e-12 && (radius - 0.75).abs() < 1e-12), "{arc:?}");
+    }
+    for (a, b) in section.iter().zip(section.iter().cycle().skip(1)) {
+        assert!(a.end().dist(b.start()) < 1e-9, "{section:?}");
     }
 }
 

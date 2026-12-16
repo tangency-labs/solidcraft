@@ -781,16 +781,16 @@ fn a_patch_continuation_keeps_its_shape_on_an_unclamped_start_and_its_limits_on_
     let longer = extend::extended(&s, [[0.0, 1.04], [0.0, 1.0]], 1e-6).expect("continued");
     assert!(knot_range(&longer)[0][1] >= 1.04, "{:?}", knot_range(&longer));
     same_over(&s, &longer, [[0.0, 1.0], [0.0, 1.0]]);
-    // A single span [0, 1]: each end may be continued by 5% of it as given, both together; a
+    // A single span [0, 1]: each end may be continued by 10% of it as given, both together; a
     // low end past that is refused whether or not the high end is continued first.
     let flat = BSurface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
         points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
     };
-    assert!(extend::extended(&flat, [[-0.049, 1.049], [0.0, 1.0]], 1e-6).is_some());
-    assert!(extend::extended(&flat, [[-0.052, 1.0], [0.0, 1.0]], 1e-6).is_none());
-    assert!(extend::extended(&flat, [[-0.052, 1.049], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.099, 1.099], [0.0, 1.0]], 1e-6).is_some());
+    assert!(extend::extended(&flat, [[-0.102, 1.0], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.102, 1.099], [0.0, 1.0]], 1e-6).is_none());
 }
 
 #[test]

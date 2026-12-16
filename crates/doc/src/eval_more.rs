@@ -512,6 +512,9 @@ fn rib_tool(
     // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
     // not every triangle of every body for every point (#28136).
     let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
+    // The rays below cross each mesh hundreds of times: through its triangles' index, the same
+    // nearest hit (ties included) as the plain scan of every triangle.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
         insides.iter().any(|m| m.contains(w))
@@ -524,10 +527,10 @@ fn rib_tool(
     let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Option<(f64, f64)> {
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
         let mut cuts = Vec::new();
-        for m in &meshes {
+        for (m, index) in meshes.iter().zip(&indexes) {
             let mut from = 0.0;
             while cuts.len() < 4096 {
-                let Some((s, _)) = m.raycast(o + dir * from, dir) else { break };
+                let Some((s, _)) = index.raycast(m, o + dir * from, dir) else { break };
                 from += s;
                 cuts.push(from);
                 if !(from <= limit) {
@@ -925,6 +928,8 @@ fn rib_tool_normal(
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
     let inside = |q: Vec3| meshes.iter().any(|m| m.contains(q));
+    // As in [`rib_tool`]: the rays through each mesh's triangle index.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
@@ -935,10 +940,10 @@ fn rib_tool_normal(
         let mut out = Vec::new();
         for q in &along {
             let mut cuts = Vec::new();
-            for m in &meshes {
+            for (m, index) in meshes.iter().zip(&indexes) {
                 let mut from = 0.0;
                 while cuts.len() < 4096 {
-                    let Some((s, _)) = m.raycast(*q + dir * from, dir) else { break };
+                    let Some((s, _)) = index.raycast(m, *q + dir * from, dir) else { break };
                     from += s;
                     cuts.push(from);
                     if !(from <= limit) {
@@ -1558,12 +1563,29 @@ fn no_sheet(body: &Option<crate::BodyName>) -> DocError {
 /// Why a feature on a sheet's edge found no sheet made from surfaces to work on: as
 /// [`no_sheet`] where it names a body or there is no sheet, else no sheet holds a free edge at
 /// its pick.
-fn no_free_edge(st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>) -> DocError {
+fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>, owner: u64) -> DocError {
     if body.is_some() || st.surface_sheets.is_empty() {
         return no_sheet(body);
     }
     match pick {
-        Some(p) => DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): pick one on the sheet", p.x, p.y, p.z)),
+        Some(p) => {
+            // A generic join can leave a separate solid in the sheet's body. Its edges are
+            // real body edges, but are not edges of any sheet panel.
+            let disconnected = st.surface_sheets.iter().any(|sheet| {
+                (sheet_in_exact_component(doc, st, sheet, owner) || sheet_within_component(doc, st, sheet, owner))
+                    && sheet.altered_by.is_some()
+                    && st.body(&sheet.body).is_some_and(|mb| {
+                        mb.body.lumps().is_ok_and(|pieces| pieces.len() > 1)
+                            && mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside)
+                    })
+            });
+            let hint = if disconnected {
+                "the body includes a joined piece that is not connected to the sheet: pick a free edge on the sheet"
+            } else {
+                "pick one on the sheet"
+            };
+            DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): {hint}", p.x, p.y, p.z))
+        }
         None => DocError::Invalid("pick a free edge of the sheet".into()),
     }
 }
@@ -2122,7 +2144,7 @@ pub(super) fn sheet_eval(
                     }
                     // The sheet was found only by a curved edge at the first pick: no free edge
                     // lies there.
-                    Err(_) if at_free.is_none() => return Err(no_free_edge(st, body, edges.first().map(|e| e.point.0))),
+                    Err(_) if at_free.is_none() => return Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
                     Err(why) => return Err(why),
                 };
                 picks.push((edge, runs));
@@ -2339,7 +2361,7 @@ pub(super) fn sheet_eval(
             }
             Ok(())
         }
-        FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|e| e.point.0))),
+        FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
         FeatureKind::SheetPath { edge, sketch, curves, radius, body }
             if surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).is_some() =>
         {
@@ -2374,7 +2396,7 @@ pub(super) fn sheet_eval(
             }
             rebuild_surface_sheet(st, i)
         }
-        FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(st, body, Some(edge.0))),
+        FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
         FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {
@@ -2485,7 +2507,7 @@ pub(super) fn sheet_eval(
             st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
-        FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|p| p.0))),
+        FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
         FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {

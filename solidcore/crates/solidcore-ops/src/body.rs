@@ -433,6 +433,21 @@ impl BodyGuard<'_> {
     }
 }
 
+/// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
+/// they are of the same B-rep with nothing written to it between them. For a caller that tells
+/// an operation something it found of the body (`crate::BlendOptions::input_checked`) and must
+/// tell it only of that body as it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyStamp(solidcore::topology::WriteStamps);
+
+impl Body {
+    /// This body's B-rep as it is now ([`BodyStamp`]).
+    #[must_use]
+    pub fn stamp(&self) -> BodyStamp {
+        BodyStamp(self.lock().write_stamps())
+    }
+}
+
 /// A temporary bridge for SolidCraft's kernel wrapper (`crates/smlib`), which still calls the
 /// kernel crate itself for the operation families not yet moved onto this crate: it makes a
 /// body from a kernel B-rep and locks a body for its B-rep. Not part of the API: no other
@@ -1269,8 +1284,19 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the check.
     pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        #[cfg(test)]
+        INPUT_CHECKS.with(|c| c.set(c.get() + 1));
         let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
         Ok(Expect { valid, ..self })
+    }
+
+    /// [`Expect::with_valid`] of an input whose level-2 check its caller already passed
+    /// (`crate::BlendOptions::input_checked`): what `with_valid` gives a passing input.
+    pub(crate) fn checked_valid(self) -> Expect {
+        Expect {
+            valid: self.solid,
+            ..self
+        }
     }
 
     /// `self`, holding the result to its input's validity as `held` does
@@ -1401,6 +1427,12 @@ fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> 
         Err(SolidError::Unported { .. }) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
+    pub(crate) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A caller's judge of a blend's result as the caller keeps it, in place of the level-2 check

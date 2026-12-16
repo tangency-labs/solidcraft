@@ -196,8 +196,14 @@ fn proof_surface_at_displacement(
     }
     let face_sign = if sheet.source_fu_opposite { -1.0 } else { 1.0 };
     let signed_surf_d = face_sign * displacement;
-    if let Some((surf, _)) = offset_analytic_surface(k, &sheet.source_surface, signed_surf_d, tol)?
-    {
+    if let Some((surf, _)) = offset_analytic_surface(
+        k,
+        sheet.source_face,
+        &sheet.source_surface,
+        signed_surf_d,
+        displacement,
+        tol,
+    )? {
         return surface_for_incidence_proof(k, &surf);
     }
     if let Some(def) = sheet.source_surface.offset_definition() {
@@ -427,9 +433,9 @@ fn offset_curve_for_tangency_proof(
         }
     }
 
-    if let CurveKind::Ellipse(ell) = orig_curve.kind() {
+    if let Some(ell) = curve_as_circle(k, &orig_curve)? {
         if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, ell, d_test, Some(proof_moved), tol, tol)?
+            try_exact_offset_circle(k, brep, eu, &ell, d_test, Some(proof_moved), tol, tol)?
         {
             return Ok(Some(OffsetEdgeCurve {
                 curve,
@@ -855,9 +861,9 @@ pub fn offset_edge_curve(
 
     // 3. Coaxial circle / arc on a cylinder, cone, sphere, or torus:
     //    exact shifted circle/arc proved on the offset sheet.
-    if let CurveKind::Ellipse(ell) = orig_curve.kind() {
+    if let Some(ell) = curve_as_circle(k, &orig_curve)? {
         if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, ell, d, proof_surf.as_ref(), tol, cert_tol)?
+            try_exact_offset_circle(k, brep, eu, &ell, d, proof_surf.as_ref(), tol, cert_tol)?
         {
             return Ok(OffsetEdgeCurve {
                 curve,
@@ -975,7 +981,12 @@ fn try_exact_offset_circle(
         return Ok(None);
     }
 
-    let closed = p0.distance(p1) <= geom_tol;
+    let edge_closed = if let Some(e) = eu1::edge(brep, eu)? {
+        edge::is_closed(brep, e)?
+    } else {
+        false
+    };
+    let closed = edge_closed && p0.distance(p1) <= geom_tol;
     let x_axis = v0.unitize()?;
     let mut y_axis = axis.cross(x_axis).unitize()?;
     let vq = pq - new_center;
@@ -988,7 +999,10 @@ fn try_exact_offset_circle(
     } else {
         let v1 = p1 - new_center;
         let mut a1 = det::atan2(v1.dot(y_axis), v1.dot(x_axis));
-        if a1 <= 0.0 {
+        if a1.abs() <= 1e-12 {
+            return Ok(None);
+        }
+        if a1 < 0.0 {
             a1 += 2.0 * PI;
         }
         a1
@@ -1482,7 +1496,12 @@ fn defining_edge_plane(
     let bm = eval_binormal_along_eu(k, brep, eu, 0.5)?;
     let b1 = eval_binormal_along_eu(k, brep, eu, 1.0)?;
 
-    let v01 = b1.point - b0.point;
+    let v01 = if b0.point.distance(b1.point) <= tol {
+        let b_q = eval_binormal_along_eu(k, brep, eu, 0.25)?;
+        b_q.point - b0.point
+    } else {
+        b1.point - b0.point
+    };
     let v0m = bm.point - b0.point;
     let cand_n = v0m.cross(v01);
     let Ok(plane_n) = cand_n.unitize() else {
@@ -2177,6 +2196,16 @@ pub fn expected_edge_point(
     ))
 }
 
+/// Returns `Some(circle)` when `curve` is either a circular [`CurveKind::Ellipse`] or a
+/// rational circular [`CurveKind::BSpline`] recognized via [`Ellipse::is_nurb_curve_circle`].
+fn curve_as_circle(k: &Kernel, curve: &Curve) -> Result<Option<Ellipse>> {
+    match curve.kind() {
+        CurveKind::Ellipse(ell) if ell.is_circle_class() => Ok(Some(ell.clone())),
+        CurveKind::BSpline(_) => Ellipse::is_nurb_curve_circle(k, curve, None),
+        _ => Ok(None),
+    }
+}
+
 /// Evaluates the midpoint of a shared edge displaced by the mean of `d_a` and `d_b` along
 /// its two face normals (used as the anchor to select the right SSI branch and periodic arc).
 ///
@@ -2195,6 +2224,52 @@ pub fn expected_edge_midpoint(
     d_b: f64,
 ) -> Result<Point3> {
     expected_edge_point(k, brep, eu_a, d_a, eu_b, d_b, 0.5, false, false)
+}
+
+/// Intersects the two displaced tangent planes `(p_a + d_a n_a, n_a)` and
+/// `(p_b + d_b n_b, n_b)` evaluated at each edgeuse's own edge midpoint, returning
+/// `Some((origin, unit_dir))` when the two tangent planes intersect cleanly.
+///
+/// # Errors
+///
+/// Propagates missing edge/interval, binormal evaluation, or plane intersection errors.
+pub fn sharp_edge_tangent_line(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    d_a: f64,
+    eu_b: EdgeuseId,
+    d_b: f64,
+    tol: f64,
+) -> Result<Option<(Point3, Vec3)>> {
+    let ea_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let eb_id = eu1::edge(brep, eu_b)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_b }))?;
+    let param_a = edge::interval(brep, ea_id)?.evaluate(0.5);
+    let param_b = edge::interval(brep, eb_id)?.evaluate(0.5);
+    let binorm_opts = eu3::BinormalOptions::default();
+    let ea = eu3::evaluate_binormal(k, brep, eu_a, param_a, false, &binorm_opts)?;
+    let eb = eu3::evaluate_binormal(k, brep, eu_b, param_b, false, &binorm_opts)?;
+    let na = ea.face_normal.unitize()?;
+    let nb = eb.face_normal.unitize()?;
+    let pa = ea.point + na * d_a;
+    let pb = eb.point + nb * d_b;
+    let dtol = datum_tolerances(k, tol);
+    let plane_a = datum::Plane::from_normal(pa, na)?;
+    let plane_b = datum::Plane::from_normal(pb, nb)?;
+    match datum::planes_meet(&plane_a, &plane_b, &dtol) {
+        Ok(line) => Ok(Some((line.origin, line.direction))),
+        Err(ref e)
+            if matches!(
+                e.failure().map(|f| &f.reason),
+                Some(Reason::Datum(DatumFailure::ParallelPlanes))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Returns `true` when `eu` is a lamina (free boundary) edgeuse with no distinct radial face.

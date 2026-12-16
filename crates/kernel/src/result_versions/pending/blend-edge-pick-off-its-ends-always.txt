@@ -1,1 +1,0 @@
-blend: a round or chamfer named at the end of its edge is placed by the middle of that edge every time, not only when the body's box moved since the pick, so it stays on its named edges (#32693)

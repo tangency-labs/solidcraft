@@ -346,6 +346,9 @@ struct KeptBody {
     closed: bool,
     file_faces: usize,
     refused: Option<String>,
+    /// What the body's notes say of how it was imported.
+    #[serde(default)]
+    import_note: Option<String>,
     hidden: bool,
     layer: Option<String>,
     #[serde(default)]
@@ -455,6 +458,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             closed: b.closed,
             file_faces: b.file_faces,
             refused: b.refused.clone(),
+            import_note: b.body.import_note.as_deref().map(str::to_owned),
             hidden: b.hidden,
             layer: b.layer.clone(),
             material: b.material.clone(),
@@ -581,6 +585,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     for b in kept.bodies {
         let body = shared(next_decoded()?, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         b.known.seed(&body);
         bodies.push(ImportedBody {
             source_item: b.source_item,
@@ -707,6 +715,10 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
         let body = shared(&brep, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,

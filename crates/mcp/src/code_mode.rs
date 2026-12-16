@@ -1,0 +1,458 @@
+//! `run_script`: TypeScript code mode over MCP (RFC #32260). An agent sends one script that builds
+//! or edits a model with many commands, its own maths and loops, and checked expectations, instead
+//! of hundreds of single calls.
+//!
+//! The script runs on `craft-script`'s TypeScript runtime (QuickJS-NG, types blanked by oxc) on a
+//! worker thread, bound to the command registry by `solidcraft_engine::script_api`. Every command
+//! it calls comes back to this thread and runs as a `batch` step runs: the same refusals, the same
+//! parameter check, the same `engine.execute`. This is checked code mode:
+//!
+//! - each step that can change geometry gets a delta (bodies added, removed and changed, the
+//!   total, `valid` and its `problems`), and the reply lists them with the script line of each;
+//! - a step may carry expectations (`solid.extrude({...}, {expect: {bodies: 1, volume_mm3}})`), and
+//!   `expect({...})` checks the design anywhere;
+//! - the run stops at the first wrong step: a command that fails and is not caught, a step whose
+//!   expectation does not hold, or a step that leaves the design invalid (a feature that fails now
+//!   and did not before, a body that no longer encloses a volume). Expectations and invalid steps
+//!   can't be caught by the script. The reply names the step, its line and command, and why.
+//!
+//! Before the first command the design is checkpointed. A failed script goes back to the
+//! checkpoint (unless `rollback: false`), and a `dry_run` always does, after measuring: it returns
+//! the steps and their deltas and leaves the design as it was. A dry run never writes a file: any
+//! command outside the open design (files, documents, app settings, plugins) is refused in it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use craft_script::ts::{TsLimits, TsRuntime};
+use craft_script::{Call, HostError, Outcome, Run, ScriptError};
+use serde_json::{Map, Value, json};
+use solidcraft_engine::schema::ParamCheck;
+
+use crate::Options;
+use crate::backend::Backend;
+use crate::tools::{CallContext, Expect, Undo, evaluate_expect, exec, step_after, step_before, text_result};
+
+/// The script's thread: QuickJS's stack limit sits well inside it.
+const WORKER_STACK: usize = 16 * 1024 * 1024;
+const POLL: Duration = Duration::from_millis(50);
+
+/// What the script's thread asks this one to do.
+enum Request {
+    Command { id: String, params: Value, options: Option<Value>, line: Option<usize>, reply: mpsc::SyncSender<Result<Value, HostError>> },
+    Expect { expectation: Value, line: Option<usize>, reply: mpsc::SyncSender<Result<Value, HostError>> },
+}
+
+/// The script's side of the channel: every call is answered on the MCP thread.
+struct ChannelHost {
+    tx: Mutex<mpsc::Sender<Request>>,
+}
+
+impl ChannelHost {
+    fn ask(&self, make: impl FnOnce(mpsc::SyncSender<Result<Value, HostError>>) -> Request) -> Result<Value, HostError> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let gone = || HostError::Refused { kind: "stopped".into(), message: "the MCP server stopped answering the script".into() };
+        self.tx.lock().map_err(|_| gone())?.send(make(reply)).map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())?
+    }
+}
+
+impl solidcraft_engine::script_api::ScriptHost for ChannelHost {
+    fn command(&self, call: &Call<'_>, id: &str, params: Value, options: Option<Value>) -> Result<Value, HostError> {
+        let line = call.position.map(|p| p.0);
+        self.ask(|reply| Request::Command { id: id.to_owned(), params, options, line, reply })
+    }
+
+    fn expect(&self, call: &Call<'_>, expectation: Value) -> Result<Value, HostError> {
+        let line = call.position.map(|p| p.0);
+        self.ask(|reply| Request::Expect { expectation, line, reply })
+    }
+}
+
+/// Commands a script can't run. Leaving the tab or touching the checkpoints would take the design
+/// out from under the rollback; in a dry run, anything outside the open design.
+fn refusal(id: &str, params: &Value, dry_run: bool) -> Option<String> {
+    let c = solidcraft_engine::find_command(id)?.id;
+    if matches!(c, "component.edit_in_place" | "component.finish_edit" | "edit.checkpoint" | "edit.restore_checkpoint") {
+        return Some(format!("`{c}` can't run inside a script"));
+    }
+    if matches!(
+        c,
+        "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "doc.new" | "file.import" | "file.new"
+    ) || c.starts_with("tab.")
+        || c.starts_with("panel.")
+        || c.starts_with("layout.")
+    {
+        return Some(format!("`{c}` changes tabs or the window's layout, which a rollback can't undo: run it on its own"));
+    }
+    if dry_run {
+        // batch's own list of what writes files or acts outside the design, so the two dry runs
+        // refuse the same commands; then whole families a plugin needs a permission for.
+        if let Some(why) = crate::tools::dry_run_refusal(c, Some(params)) {
+            return Some(format!("{why}: a dry run never writes; run the script without dry_run"));
+        }
+        if let Some(group) = solidcraft_engine::plugin::command_group(c) {
+            return Some(format!("`{c}` reaches outside the open design ({group}), which a dry run never does: run the script without dry_run"));
+        }
+    }
+    None
+}
+
+/// The parameter check a `batch` step gets.
+fn contract(id: &str, params: &Value, in_process: bool, level: ParamCheck) -> Option<String> {
+    let step = [json!({"command": id, "params": params})];
+    let refusal = match (in_process, level) {
+        (true, ParamCheck::Off) => solidcraft_engine::batch_preflight::check(&step, ParamCheck::Strict, &[]),
+        (true, level) => solidcraft_engine::batch_preflight::check(&step, level, &[]),
+        (false, ParamCheck::Off) => solidcraft_engine::batch_preflight::contracts(&step),
+        (false, _) => None,
+    };
+    refusal.map(|r| r.error)
+}
+
+/// A command's error as the script sees it (`CommandError`, with `command` and `error.message`).
+fn command_error(id: &str, message: String) -> HostError {
+    HostError::Command { command: id.to_owned(), error: json!({"message": message}) }
+}
+
+/// The delta, shortened for the step list: the full one goes on the step that stopped the run.
+fn brief(d: &Value) -> Value {
+    let mut out = Map::new();
+    let names = |k: &str| -> Option<Value> {
+        let list = d["bodies"][k].as_array()?;
+        let n: Vec<Value> = list.iter().map(|b| if b.is_string() { b.clone() } else { b["name"].clone() }).collect();
+        (!n.is_empty()).then_some(Value::Array(n))
+    };
+    for (k, out_k) in [("added", "added"), ("removed", "removed"), ("changed", "changed")] {
+        if let Some(v) = names(k) {
+            out.insert(out_k.into(), v);
+        }
+    }
+    for k in ["total", "valid", "problems", "warnings", "unavailable"] {
+        match d.get(k) {
+            Some(Value::Array(a)) if a.is_empty() => {}
+            Some(v) if !v.is_null() => {
+                out.insert(k.into(), v.clone());
+            }
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
+
+/// What the run did, step by step, kept on the MCP thread.
+#[derive(Default)]
+struct Steps {
+    /// Every command that ran, in order.
+    ran: Vec<String>,
+    /// One row per command that can change geometry: `{step, line, command, delta?, expectation?}`.
+    rows: Vec<Value>,
+    reads: usize,
+    /// The step that stopped the run, with why.
+    failed: Option<Value>,
+}
+
+/// How `run_script` was asked to run.
+struct Mode {
+    dry_run: bool,
+    deltas: bool,
+    allow_invalid: bool,
+    in_process: bool,
+    level: ParamCheck,
+}
+
+/// One command call from the script.
+struct Asked {
+    id: String,
+    params: Value,
+    options: Option<Value>,
+    line: Option<usize>,
+}
+
+/// One command from the script, run here.
+fn command(
+    b: &mut dyn Backend,
+    mode: &Mode,
+    steps: &mut Steps,
+    last: &mut Option<crate::step_delta::Snapshot>,
+    asked: Asked,
+) -> Result<Value, HostError> {
+    let Asked { id, params, options, line } = asked;
+    let id = id.as_str();
+    let step = steps.ran.len() + 1;
+    let fail_row = |why: Value| json!({"step": step, "line": line, "command": id, "params": params, "why": why});
+    if let Some(why) = refusal(id, &params, mode.dry_run) {
+        steps.failed = Some(fail_row(json!(why)));
+        return Err(command_error(id, why));
+    }
+    let expect = match &options {
+        None => None,
+        Some(o) => {
+            let o = o.as_object().cloned().unwrap_or_default();
+            if let Some(k) = o.keys().find(|k| k.as_str() != "expect") {
+                let k: String = k.chars().take(64).collect();
+                return Err(HostError::failed(format!(
+                    "{id}: unknown step option `{k}`; the step options are {{ expect: {{ volume_mm3?, tol?, bodies?, bbox? }} }}"
+                )));
+            }
+            Expect::parse(&o).map_err(|e| HostError::failed(format!("{id}: {e}")))?
+        }
+    };
+    if let Some(why) = contract(id, &params, mode.in_process, mode.level) {
+        steps.failed = Some(fail_row(json!(why)));
+        return Err(command_error(id, why));
+    }
+    let changes = crate::step_delta::applies_to(id);
+    let watch = mode.deltas && changes;
+    if watch {
+        step_before(b, last);
+    } else if changes {
+        // A step that changes geometry without a delta leaves the last read stale.
+        *last = None;
+    }
+    let reply = match exec(b, id, params.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            steps.failed = Some(fail_row(json!(e)));
+            return Err(command_error(id, e));
+        }
+    };
+    steps.ran.push(id.to_owned());
+    // A command error the script caught is not what stopped it.
+    steps.failed = None;
+    if !changes {
+        steps.reads += 1;
+    }
+    let mut row = json!({"step": step, "line": line, "command": id});
+    let mut invalid = None;
+    if watch {
+        let (d, _) = step_after(b, last, id, &reply, 0.0);
+        if d["valid"] == false && !mode.allow_invalid {
+            invalid = Some(d.clone());
+        }
+        row["delta"] = brief(&d);
+    }
+    if let Some(e) = &expect {
+        let expectation = evaluate_expect(b, e);
+        let ok = expectation["ok"] == true;
+        row["expectation"] = if ok { json!({"ok": true}) } else { expectation.clone() };
+        if !ok {
+            let mismatch: Vec<&str> = expectation["mismatch"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            steps.failed = Some(json!({"step": step, "line": line, "command": id, "why": "expectation", "expectation": expectation}));
+            steps.rows.push(row);
+            return Err(HostError::Refused {
+                kind: "expectation".into(),
+                message: format!("step {step} ({id}{}): the expectation does not hold: {}", at_line(line), mismatch.join("; ")),
+            });
+        }
+    }
+    if changes {
+        steps.rows.push(row);
+    }
+    if let Some(d) = invalid {
+        let problems: Vec<&str> = d["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        steps.failed = Some(json!({"step": step, "line": line, "command": id, "why": "invalid", "delta": d}));
+        return Err(HostError::Refused {
+            kind: "invalid_step".into(),
+            message: format!(
+                "step {step} ({id}{}) left the design invalid: {} (pass allow_invalid: true to carry on past this)",
+                at_line(line),
+                problems.join("; ")
+            ),
+        });
+    }
+    Ok(reply)
+}
+
+fn at_line(line: Option<usize>) -> String {
+    line.map(|l| format!(", line {l}")).unwrap_or_default()
+}
+
+/// `expect({...})` from the script: the design as it is now.
+fn expect_now(b: &mut dyn Backend, steps: &mut Steps, expectation: Value, line: Option<usize>) -> Result<Value, HostError> {
+    let mut a = Map::new();
+    a.insert("expect".into(), expectation);
+    let e = match Expect::parse(&a) {
+        Ok(Some(e)) => e,
+        Ok(None) => return Err(HostError::failed("expect: give volume_mm3, bodies or bbox")),
+        Err(e) => return Err(HostError::failed(e)),
+    };
+    let result = evaluate_expect(b, &e);
+    if result["ok"] == true {
+        return Ok(json!({"ok": true, "measured": result["measured"]}));
+    }
+    let mismatch: Vec<&str> = result["mismatch"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let after = steps.ran.len();
+    steps.failed = Some(json!({"after_step": after, "line": line, "why": "expectation", "expectation": result}));
+    Err(HostError::Refused {
+        kind: "expectation".into(),
+        message: format!("expect{}: the design does not match after step {after}: {}", at_line(line), mismatch.join("; ")),
+    })
+}
+
+/// Run the script on a worker thread and answer its calls here, until it ends.
+fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, source: &str, steps: &mut Steps) -> Result<Outcome, ScriptError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<Request>();
+    let mut last: Option<crate::step_delta::Snapshot> = None;
+    std::thread::scope(|scope| {
+        let stop = cancelled.clone();
+        let worker = std::thread::Builder::new().name("run_script".into()).stack_size(WORKER_STACK).spawn_scoped(scope, move || {
+            let host = Arc::new(ChannelHost { tx: Mutex::new(tx) });
+            let rt = TsRuntime::new(solidcraft_engine::script_api::profile(TsLimits::agent(), host))
+                .map_err(|e| ScriptError::Internal { message: format!("the script binding: {e}") })?;
+            rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)))
+        });
+        let worker = match worker {
+            Ok(w) => w,
+            Err(e) => return Err(ScriptError::Internal { message: format!("could not start the script's thread: {e}") }),
+        };
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(req) => {
+                    if ctx.is_cancelled() {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                    match req {
+                        Request::Command { id, params, options, line, reply } => {
+                            let r = if cancelled.load(Ordering::Relaxed) {
+                                Err(HostError::failed("cancelled"))
+                            } else {
+                                command(b, mode, steps, &mut last, Asked { id: id.clone(), params, options, line })
+                            };
+                            if r.is_ok() {
+                                let n = steps.ran.len();
+                                ctx.report_progress(n as f64, None, Some(&format!("step {n}: {id}")));
+                            }
+                            let _ = reply.send(r);
+                        }
+                        Request::Expect { expectation, line, reply } => {
+                            let _ = reply.send(expect_now(b, steps, expectation, line));
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if ctx.is_cancelled() {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap_or_else(|_| Err(ScriptError::Internal { message: "the script's thread stopped unexpectedly".into() }))
+    })
+}
+
+/// A run's error for the reply: its type, position, message, the command and its source line.
+fn error_json(e: &ScriptError, source: &str, failed: Option<&Value>) -> Value {
+    let mut v = serde_json::to_value(e).unwrap_or_else(|_| json!({}));
+    v["message"] = json!(match e {
+        // The command's own words, not its error object written out as JSON.
+        ScriptError::Command { line, column, command, error } => {
+            let detail = error.get("message").and_then(Value::as_str).map_or_else(|| error.to_string(), str::to_owned);
+            let at = match (line, column) {
+                (Some(l), Some(c)) => format!("line {l}, column {c}: "),
+                (Some(l), None) => format!("line {l}: "),
+                _ => String::new(),
+            };
+            format!("script failed: {at}{command} failed: {detail}")
+        }
+        other => other.to_string(),
+    });
+    let line = v["line"].as_u64().or_else(|| failed.and_then(|f| f["line"].as_u64()));
+    if let Some(l) = line {
+        v["line"] = json!(l);
+        if let Some(text) = source.lines().nth(l.saturating_sub(1) as usize) {
+            v["source_line"] = json!(text.trim_end());
+        }
+    }
+    v
+}
+
+fn flag(a: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(t)) if t.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(t)) if t.trim().eq_ignore_ascii_case("false") => Ok(false),
+        Some(other) => Err(format!("run_script: `{key}` must be true or false (got {other}); example: {{\"{key}\": false}}")),
+    }
+}
+
+/// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
+pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
+    let Some(source) = a.get("source").and_then(Value::as_str) else {
+        return text_result(&json!("run_script: `source` is required: the TypeScript, as text"), true, opts);
+    };
+    let read = || -> Result<(bool, bool, bool, bool, bool), String> {
+        Ok((
+            flag(a, "dry_run", false)?,
+            flag(a, "rollback", true)?,
+            flag(a, "deltas", true)?,
+            flag(a, "report", false)?,
+            flag(a, "allow_invalid", false)?,
+        ))
+    };
+    let (dry_run, rollback, deltas, report, allow_invalid) = match read() {
+        Ok(f) => f,
+        Err(e) => return text_result(&json!(e), true, opts),
+    };
+    if let Some(k) = a.keys().find(|k| !["source", "dry_run", "rollback", "deltas", "report", "allow_invalid", "document"].contains(&k.as_str())) {
+        let k: String = k.chars().take(64).collect();
+        return text_result(
+            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, deltas, report, allow_invalid")),
+            true,
+            opts,
+        );
+    }
+    let b = if let Some(active) = b.batch_backend() { active } else { b };
+    let mode = Mode { dry_run, deltas, allow_invalid, in_process: b.in_process(), level: b.param_check() };
+    let before = report.then(|| crate::batch_report::Snapshot::take(b));
+    let start = Undo::begin(b);
+    let mut steps = Steps::default();
+    let result = on_worker(b, ctx, &mode, source, &mut steps);
+    let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": steps.ran.len() - steps.reads, "reads": steps.reads});
+    match &result {
+        Ok(outcome) => {
+            reply["value"] = outcome.value.clone();
+            let output = outcome.output.trim_end();
+            if !output.is_empty() {
+                reply["output"] = json!(output);
+            }
+        }
+        Err(e) => {
+            reply["error"] = error_json(e, source, steps.failed.as_ref());
+            if let Some(f) = &steps.failed {
+                reply["failed_step"] = f.clone();
+            }
+        }
+    }
+    if report {
+        // A dry run's report describes the design as the script left it, before going back.
+        crate::batch_report::attach(b, before.as_ref(), &mut reply);
+    }
+    let go_back = dry_run || (result.is_err() && rollback);
+    if go_back {
+        let (went_back, undone) = start.rollback(b, steps.ran.len());
+        reply["rolled_back"] = json!(went_back);
+        reply["undone"] = json!(undone);
+    } else {
+        start.finish(b);
+    }
+    if dry_run {
+        reply["dry_run"] = json!(true);
+    } else if result.is_err() && !rollback && !steps.ran.is_empty() {
+        reply["note"] = json!("rollback: false, so the steps that ran stay in the design");
+    }
+    text_result(&reply, result.is_err(), opts)
+}
+
+/// The tool's description: what an MCP-only agent reads to write a script.
+pub(crate) const RUN_SCRIPT_DESCRIPTION: &str = "Run one TypeScript program inside SolidCraft that builds or edits the model with many \
+commands, its own maths, loops and checks, in one call. Commands are functions taking one object: `solid.box({length: 100, width: 60, \
+height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, \
+`expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step \
+that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's \
+line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. Guide and \
+examples: skill_reference {skill: \"solidcraft-modeling\", file: \"code-mode.md\"}; typed signatures: engine.script_types.";

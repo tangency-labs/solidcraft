@@ -966,6 +966,60 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
     }
 }
 
+/// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
+/// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
+/// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the
+/// sliver of the boss's bottom face beyond the edge, bounded by the boss's arc and the block's
+/// edge, `h` apart at the arc's apex. The check's coincident-edge test sampled that gap beside
+/// the apex and read it within the tolerance: `h` = 2.0000000000131e-5 (the issue's 4.99998)
+/// up to 1e-13 past 2e-5 was refused ("Face has Coincident Edges"). Each is now one valid
+/// solid with the sliver, as 1e-12 past was; at 1.5e-5 the union drops the sliver. The volume
+/// is the block's and the boss's, the boss lying wholly above the top face; the same at a
+/// hundredth of the size.
+#[test]
+fn a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid() {
+    all_fixes();
+    for scale in [1.0_f64, 0.01] {
+        let (r, hb) = (5.0 * scale, 10.0 * scale);
+        let want = 60.0 * 40.0 * 25.0 * (scale * scale * scale) + PI * r * r * hb;
+        for (h, faces) in [
+            (1.5e-5, 8),
+            (2e-5, 9),
+            (2e-5 + 1e-14, 9),
+            (2e-5 + 1e-13, 9),
+            (2e-5 + 1e-12, 9),
+        ] {
+            let block = make_box([0.0; 3], [60.0 * scale, 40.0 * scale, 25.0 * scale]).unwrap();
+            let boss = [Curve::Arc {
+                center: [r - h, 20.0 * scale, 25.0 * scale],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            }];
+            let boss = extrude(
+                &boss,
+                [0.0, 0.0, 1.0],
+                hb,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let u = boolean(block, boss, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{scale} {h:e}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{scale} {h:e}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 1, "{scale} {h:e}");
+            assert_eq!(u.counts().unwrap()[0], faces, "{scale} {h:e}");
+            let v = volume(&u);
+            assert!((v - want).abs() <= 1e-9 * want, "{scale} {h:e}: {v} {want}");
+        }
+    }
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and
@@ -11961,6 +12015,23 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
     }
 }
 
+/// The boss touches the block only at z = 25: their volumes add exactly.
+#[test]
+fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
+    all_fixes();
+    for overhang in [0.00002, -0.00002, 0.0, 0.00001, 0.00003, 0.00005, 0.0001] {
+        let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let boss = solidcore_ops::make_cylinder([5.0 - overhang, 20.0, 25.0], 5.0, 10.0).unwrap();
+        let joined = boolean(block, boss, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.is_manifold_solid().unwrap());
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let expected = 60000.0 + 250.0 * PI;
+        let measured = volume(&joined);
+        eprintln!("overhang={overhang:e} volume={measured:.15} expected={expected:.15}");
+        assert!((measured - expected).abs() <= expected * 1e-9);
+    }
+}
+
 /// `solidcore#3300`: cutting a bored cube with a two-sided revolved torus whose generator
 /// ring lies tangent to the bore along `z = 0` must succeed regardless of cut order and
 /// match the volume of cutting the torus first and boring second.
@@ -15057,4 +15128,49 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
+/// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
+/// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
+/// plane over its whole face at these slopes, which the coincident-strip rule took for a
+/// coincident pair with the plane and gave no curve for their crossing. The cube's sides meet
+/// the plane in curves that end on that crossing, so they were left ending in nothing: at
+/// s = 2e-6 the cut was refused as an intersection loop left open, at 3e-6 the 1.5e-5-thick
+/// wedge came back empty. A strip is a coincident pair only between an edge of each face;
+/// a face lying in the other plane by itself keeps the crossing. Up to 2e-6 the wedge is
+/// no thicker than a zone tolerance and may be empty; from 3e-6 on it is built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test operands, not ops computing geometry
+fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
+    all_fixes();
+    for s in [1e-6_f64, 2e-6, 3e-6, 4e-6, 6e-6, 1e-5, 1e-4, 1e-3] {
+        let cube = make_box([-5.0, -5.0, -10.0], [10.0, 10.0, 10.0]).unwrap();
+        let below = make_box([-20.0, -20.0, -30.0], [40.0, 40.0, 30.0]).unwrap();
+        let (sn, cs) = (det::sin(det::atan(s)), det::cos(det::atan(s)));
+        // rows: the images of x, y and z under the turn about x; row 3: no translation
+        below
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, cs, sn, 0.0],
+                [0.0, -sn, cs, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let wedge = 125.0 * s;
+        match boolean(cube, below, BooleanOp::Subtract).unwrap() {
+            None => assert!(
+                s <= 2e-6,
+                "slope {s:e}: the wedge {wedge:e} came back empty"
+            ),
+            Some(w) => {
+                assert!(w.is_manifold_solid().unwrap(), "slope {s:e}");
+                let v = w.volume(1e-12).unwrap();
+                assert!(
+                    (v - wedge).abs() <= 1e-6 * wedge,
+                    "slope {s:e}: {v:e} against {wedge:e}"
+                );
+            }
+        }
+    }
 }

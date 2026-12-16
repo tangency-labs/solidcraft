@@ -1,1 +1,0 @@
-split: a split's trim-curve drop of a curve onto a B-spline surface whose C0 knot line lies within Test #15's pole tolerance of the curve's knot is not split there, so the split builds instead of refusing 'Bad Repeated CPts' (#29195)

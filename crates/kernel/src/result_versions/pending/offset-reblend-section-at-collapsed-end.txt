@@ -1,0 +1,1 @@
+offset: reinstating a followed round uses the corrected section where its blend surface ends at a pole (solidcore#3637)

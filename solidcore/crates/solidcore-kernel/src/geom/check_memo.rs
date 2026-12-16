@@ -269,15 +269,21 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
 }
 
 /// `salt` with what the tests read of the body as a whole: its tolerance (the floor of
-/// the vertex gap tests and the limit of the tolerance a check may grow), whether it is
-/// only validated and whether editing is enabled (which decide whether a trim may be raised).
+/// the vertex gap tests and the limit of the tolerance a check may grow) and whether it is
+/// only validated (which decides whether a trim the check builds may raise its edge's
+/// tolerance, `edgeuse::p1::set_uv_trim_curve`).
+///
+/// Whether editing is enabled is not in it: no test reads it. Where a check meets it, it
+/// picks a cache's path (a face's trim tree implanted or made standalone, a modified face's
+/// trim cache kept or made again), which answers as the other does. So a body checked clean
+/// with editing on is clean with it off, and the other way round: a removal checks its
+/// result with editing on and the blend after it checks the same body with editing off.
 fn body_salt(b: &Brep, salt: ContentId) -> ContentId {
     let mut d = Digest::new();
     d.tag(0xB0D7);
     d.hashed(&salt);
     d.f64(b.tolerance());
     d.bool(b.validate_only());
-    d.bool(b.editing_enabled());
     d.finish()
 }
 

@@ -1,1 +1,0 @@
-offset: cap wall-extension strip UV steps to the extended surface's natural domain so lifted strip edges stay inside domain instead of stalling into kinked splines (#32555)

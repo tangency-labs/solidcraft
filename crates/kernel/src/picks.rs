@@ -77,6 +77,17 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     }
 }
 
+/// A cylindrical face's extent and side from exact geometry.
+#[must_use]
+pub fn exact_cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.exact_cylinder_face(b, face),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("exact_cylinder_face", None),
+    }
+}
+
 /// Face `face` of `b` as a cone: its apex (`axis_point`), unit axis into the cone, extent along
 /// the axis, larger-end radius and side, with its half-angle in radians. `None` when the face is
 /// not a cone.

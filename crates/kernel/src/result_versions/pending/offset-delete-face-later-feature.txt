@@ -1,0 +1,1 @@
+offset: Delete Face takes off a later round or cut that runs into the picked round, deletes the round and does the later feature again, so a corner round a later round's corner patch or a later window's side breaks, which it refused, now builds

@@ -1,6 +1,7 @@
 //! The swept volume of a solid under a rigid motion: everything the solid passes through as it
 //! slides along a straight line, turns about a fixed axis or is screwed along one (the kernel's
-//! `solidcore::sweep::swept_volume`, which holds the geometry and its derivation).
+//! `solidcore::sweep::swept_volume`, which holds the geometry and its derivation), and of a ball
+//! carried along any curve ([`swept_volume_along_curve`], its canal).
 //!
 //! The workflow, as kernel calls:
 //! 1. each face is cut where the motion's characteristic crosses it (the kernel's tools, by
@@ -76,7 +77,7 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
             continue;
         }
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let surface = surface_of(&face.surface)?;
         let edges = face_curves(&sorted.record, face)?;
         if !kernel::prism_embeds(&surface, &motion, &edges) {
             return Err(Error::Unsupported(
@@ -106,7 +107,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
                 .record
                 .faces
                 .iter()
-                .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                .map(|f| surface_of(&f.surface))
                 .collect::<Result<Vec<_>>>()?;
             let points: Vec<[f64; 3]> = s.record.vertices.iter().map(|v| v.point).collect();
             Ok(kernel::turn_meets_once(&surfaces, &points, motion))
@@ -124,7 +125,7 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
         return Ok(false);
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
-        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let surface = surface_of(&face.surface)?;
         if !kernel::bulges_out(&surface, p, n) {
             return Ok(false);
         }
@@ -146,8 +147,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
             continue;
         }
         let label = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
-        let sa = solidcore_convert::surface(&fa.surface).map_err(invalid)?;
-        let sb = solidcore_convert::surface(&fb.surface).map_err(invalid)?;
+        let sa = surface_of(&fa.surface)?;
+        let sb = surface_of(&fb.surface)?;
         if !kernel::edge_turn_constant(&label, [&sa, &sb]) {
             return Ok(false);
         }
@@ -190,7 +191,7 @@ fn tools(record: &Record, motion: &Motion) -> Result<Vec<(Tool, usize)>> {
     let surfaces = record
         .faces
         .iter()
-        .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+        .map(|f| surface_of(&f.surface))
         .collect::<Result<Vec<_>>>()?;
     let reach = Reach {
         points: &points,
@@ -253,6 +254,14 @@ fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geom
         .collect()
 }
 
+/// The kernel's surface of a record surface, a cone of no half angle read as the cylinder it is
+/// ([`kernel::as_cylinder`]).
+fn surface_of(s: &Surface) -> Result<solidcore::eval::geometry::Surface> {
+    solidcore_convert::surface(s)
+        .map(kernel::as_cylinder)
+        .map_err(invalid)
+}
+
 /// A straight pcurve from `a` to `b` over `[t0, t1]`.
 fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
     Curve2::Spline {
@@ -305,7 +314,7 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
             // the interior point may lie on the characteristic (a pole on it): unless the whole
             // surface moves along itself, look inside the face for a point off it
             let face = record.faces.get(i).ok_or(Error::Exception)?;
-            let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+            let surface = surface_of(&face.surface)?;
             if kernel::characteristic(
                 &surface,
                 motion,
@@ -347,8 +356,7 @@ fn side_inside(
     motion: &Motion,
 ) -> Result<Side> {
     let id = *order.faces.get(i).ok_or(Error::Exception)?;
-    let surface = solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface))
-        .map_err(invalid)?;
+    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
     let grid = kernel::grid(face.domain);
     let found = crate::session::with_body("swept_volume::side", cut, |k, b| {
         for &uv in &grid {
@@ -581,6 +589,15 @@ fn assemble(
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
+        // a wall whose corner runs along the motion is built on its curve continued past the
+        // edge, so the corner of its surface is not that one (the face stays the edge's); a
+        // slide's curve is carried on by its own construction, which also takes a corner that
+        // runs almost along the slide
+        let along = match motion {
+            Motion::Slide { by } => kernel::slide_wall_curve(*by, &along, t)
+                .unwrap_or_else(|| kernel::wall_carrier(motion, &along, t)),
+            _ => kernel::wall_carrier(motion, &along, t),
+        };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
         let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {
@@ -801,7 +818,7 @@ pub enum PathPiece {
 
 /// The swept volume of `body` along a tool path of straight slides and arcs, end to end, the body
 /// never turning: each piece's swept volume ([`swept_volume`]) from where the last one ended,
-/// united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
+/// the pieces swept side by side on the session's threads, then united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
 /// solid of revolution about a line along the arc's axis ([`kernel::slides_round_as_turned`]);
 /// an arc of any other body is refused by name. `body` is unchanged.
 ///
@@ -829,7 +846,7 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
                 let surfaces = record
                     .faces
                     .iter()
-                    .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                    .map(|f| surface_of(&f.surface))
                     .collect::<Result<Vec<_>>>()?;
                 reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
                     Error::Unsupported(
@@ -844,8 +861,704 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
             }
         };
         let checked = motion.checked().map_err(refused)?;
-        pieces.push(swept_volume(&at, &checked)?);
+        pieces.push((at.copy()?, checked.clone()));
         at.transform(&crate::affine::translation(checked.shift(reference))?)?;
     }
-    crate::boolean::union_all(pieces)
+    // each piece from where the last left the body: independent once placed, so swept side by
+    // side, then united at once
+    let swept =
+        crate::session::map_parallel(pieces, |(placed, motion)| swept_volume(&placed, &motion))?;
+    crate::boolean::union_all(swept)
+}
+
+/// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
+/// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
+fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
+    // a solid: one bounded region of material (a spherical sheet bounds none)
+    let material = record.regions.iter().skip(1).filter(|r| !r.void).count();
+    if material != 1 {
+        return None;
+    }
+    let mut found: Option<([f64; 3], f64)> = None;
+    for face in &record.faces {
+        let Surface::Sphere { frame, radius } = &face.surface else {
+            return None;
+        };
+        match found {
+            None => found = Some((frame.origin, *radius)),
+            Some((c, r)) if c == frame.origin && r == *radius => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// Where `path` starts and its unit direction there: the kernel's evaluation of its first
+/// curve's record.
+fn path_start(path: &[crate::sweep::Curve]) -> Result<([f64; 3], [f64; 3])> {
+    let first = path.first().ok_or(Error::Argument)?;
+    let held = first.to_record()?;
+    let on = held.nurbs.as_ref().unwrap_or(&held.curve);
+    let (start, along) = crate::eval_curve::ExactCurve::new(on)?
+        .at(held.interval, 0.0)
+        .ok_or(Error::Argument)?;
+    let tangent =
+        crate::affine::directed_unit([along.x, along.y, along.z]).ok_or(Error::Argument)?;
+    Ok(([start.x, start.y, start.z], tangent))
+}
+
+/// `affine` as the 4 by 4 matrix a body's transform takes.
+fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
+    let [x, y, z] = affine.m;
+    let t = affine.t;
+    [
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// The swept volume of `body` carried along `path` without turning: everything it passes
+/// through. `path` is the motion of the body's points, a chain of curves end to end (lines,
+/// arcs, NURBS); the body is carried so that a point of it at the path's start runs along the
+/// path. `body` is unchanged. Two kinds of tool, each exact:
+///
+/// - **A ball**, along any path: its canal (pipe), the kernel's pipe of the ball's radius in the
+///   path's rotation-minimising frame, capped, with the half ball beyond each cap.
+/// - **A solid of revolution** (a flat, ball-end or bull-nose mill, a drill) along a path in one
+///   plane square to its axis, as a 2.5-axis tool path moves an upright cutter: every slice of it
+///   square to the axis is a disc, so what it sweeps is its section through the axis swept
+///   upright along the path ([`crate::sweep::curve_sweep`], [`crate::sweep::SweepFrame::Upright`]),
+///   with the half of the tool behind the section where the path starts and the half ahead of it
+///   where the path ends. The halves are the tool cut by its section ([`crate::split::split_body`]),
+///   so they meet the sweep's caps face to face.
+///
+/// The pieces are united on their shared faces ([`crate::boolean::union_all`]).
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a body that is neither (another solid along a curve
+///   needs its envelope, not built yet); a solid of revolution along a path that leaves the
+///   plane square to its axis (a ramp) or a section with a free-form edge; a path that bends
+///   tighter than the tool (its tube folds through itself: the kernel's sweep refuses it);
+/// - [`Error::Argument`] for an empty path or a path whose start gives no tangent;
+/// - those of [`Body::to_record`], [`crate::sweep::Curve::to_record`],
+///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
+///   bodies' transforms and [`crate::boolean::union_all`].
+pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
+    let (record, _) = body.to_record()?;
+    let (start, tangent) = path_start(path)?;
+    if let Some((centre, radius)) = ball_of(&record) {
+        canal_clear(path, radius, record.tolerance)?;
+        return ball_along(centre, radius, start, tangent, path);
+    }
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| surface_of(&f.surface))
+        .collect::<Result<Vec<_>>>()?;
+    let Some((point, axis)) = kernel::revolution_axis(&surfaces) else {
+        return Err(Error::Unsupported(
+            "swept volume along a curve: only a ball or a solid of revolution is carried along a curve yet; another solid needs its envelope, not built yet",
+        ));
+    };
+    // every slice of the mill square to its axis is a disc no wider than its widest radius
+    // (its farthest corner, edge or face from its axis):
+    // the canal of that radius along the path holds what it sweeps, so where that canal is
+    // certified clear of itself the mill's sweep is too
+    let curves = record
+        .edges
+        .iter()
+        .map(|e| solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let reach = kernel::revolution_reach(point, axis, &surfaces, &curves, &corners);
+    canal_clear(path, reach, record.tolerance)?;
+    upright_along(body, &surfaces, point, axis, start, tangent, path)
+}
+
+/// The kernel's certificate that the canal of a ball of `radius` along `path` is embedded: the
+/// path bends nowhere as tight as the ball and comes nowhere back within its diameter of itself
+/// ([`solidcore::sweep::canal::canal_clear`], nothing sampled).
+///
+/// # Errors
+/// [`Error::Unsupported`] with the kernel's reason; those of
+/// [`crate::sweep::Curve::to_record`].
+fn canal_clear(path: &[crate::sweep::Curve], radius: f64, tolerance: f64) -> Result<()> {
+    let mut pieces = Vec::with_capacity(path.len());
+    for piece in path {
+        let held = piece.to_record()?;
+        // the curve its interval is in: its NURBS when it has one (an arc's is exact)
+        let curve = solidcore_convert::curve(held.nurbs.as_ref().unwrap_or(&held.curve))
+            .map_err(invalid)?;
+        pieces.push((curve, held.interval));
+    }
+    solidcore::sweep::canal::canal_clear(&pieces, radius, tolerance)
+        .map(|_| ())
+        .map_err(|r| Error::Unsupported(r.reason()))
+}
+
+/// [`swept_volume_along_curve`] of the ball about `centre` of `radius`.
+fn ball_along(
+    centre: [f64; 3],
+    radius: f64,
+    start: [f64; 3],
+    tangent: [f64; 3],
+    path: &[crate::sweep::Curve],
+) -> Result<Body> {
+    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
+    let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
+        .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
+    // the profile: the ball's great circle square to the path where it starts
+    let circle = Curve::Arc {
+        center: start,
+        axis: tangent,
+        reference: x,
+        radius,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    let (pipe, placed) = curve_sweep(
+        &[circle],
+        path,
+        SweepFrame::Follow,
+        true,
+        crate::body::Contract::Closed,
+    )?;
+    // the half ball about the origin on the side of +z, revolved from a quarter disc in the xz
+    // plane; the one behind the start is it turned a half turn about x
+    let quarter = [
+        Curve::Line {
+            start: [0.0; 3],
+            end: [radius, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: std::f64::consts::FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [0.0, 0.0, radius],
+            end: [0.0; 3],
+        },
+    ];
+    // each placed on the path's start frame: x, y across the path, z along it
+    let on_start = [
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [tangent[0], tangent[1], tangent[2], 0.0],
+        [start[0], start[1], start[2], 1.0],
+    ];
+    let half = |ahead: bool| -> Result<Body> {
+        let b = revolve(
+            &quarter,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            std::f64::consts::TAU,
+            true,
+        )?;
+        if !ahead {
+            b.transform(&crate::affine::rotation(
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                std::f64::consts::PI,
+            )?)?;
+        }
+        b.transform(&on_start)?;
+        Ok(b)
+    };
+    let behind = half(false)?;
+    let ahead = half(true)?;
+    // carried to the path's end by the sweep's own placement of the profile there
+    let [_, _, end] = placed;
+    ahead.transform(&matrix(&end))?;
+    let swept = crate::boolean::union_all(vec![pipe, behind, ahead])?;
+    // the path as given moves the body's points: the centre starts where the ball is
+    swept.transform(&crate::affine::translation(kernel::slide_onto(
+        start, centre,
+    ))?)?;
+    Ok(swept)
+}
+
+/// The edges of the section face `face` of `record` as sweep curves: lines between their
+/// vertices, circles as arcs through their middles ([`kernel::section_arc`]).
+fn section_profile(record: &Record, face: &Face) -> Result<Vec<crate::sweep::Curve>> {
+    use crate::sweep::Curve;
+    let point = |v: u32| {
+        record
+            .vertices
+            .get(v as usize)
+            .map(|v| v.point)
+            .ok_or(Error::Exception)
+    };
+    face_edges(face)
+        .map(|oe| {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            let [first, last] = edge.vertices;
+            let ends = [point(first)?, point(last)?];
+            match &edge.curve {
+                solidcore_record::brep::Curve::Line { .. } => Ok(Curve::Line {
+                    start: ends[0],
+                    end: ends[1],
+                }),
+                solidcore_record::brep::Curve::Circle { frame, radius } => {
+                    let on = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+                    let (middle, _) = crate::eval_curve::ExactCurve::new(on)?
+                        .at(edge.interval, 0.5)
+                        .ok_or(Error::Argument)?;
+                    let (axis, start, end) = kernel::section_arc(
+                        frame.origin,
+                        frame.x_axis,
+                        frame.y_axis,
+                        ends,
+                        [middle.x, middle.y, middle.z],
+                    )
+                    .ok_or(Error::Argument)?;
+                    Ok(Curve::Arc {
+                        center: frame.origin,
+                        axis,
+                        reference: frame.x_axis,
+                        radius: *radius,
+                        start,
+                        end,
+                    })
+                }
+                _ => Err(Error::Unsupported(
+                    "swept volume along a curve: a tool whose section has an edge that is not a line or circle is not swept yet",
+                )),
+            }
+        })
+        .collect()
+}
+
+/// [`swept_volume_along_curve`] of a solid of revolution about the line through `point` along
+/// the unit `axis`, carried upright along a path square to it.
+#[allow(clippy::too_many_arguments)]
+fn upright_along(
+    body: &Body,
+    surfaces: &[solidcore::eval::geometry::Surface],
+    point: [f64; 3],
+    axis: [f64; 3],
+    start: [f64; 3],
+    tangent: [f64; 3],
+    path: &[crate::sweep::Curve],
+) -> Result<Body> {
+    use crate::sweep::{curve_sweep, Curve, SweepFrame};
+    let mut points = Vec::new();
+    let mut arc_axes = Vec::new();
+    for c in path {
+        match c {
+            Curve::Line { start, end } => points.extend([*start, *end]),
+            Curve::Arc { center, axis, .. } => {
+                points.push(*center);
+                arc_axes.push(*axis);
+            }
+            Curve::Nurbs { points: p, .. } => points.extend(p.iter().map(|q| [q[0], q[1], q[2]])),
+        }
+    }
+    if !kernel::square_to_axis(axis, &points, &arc_axes) {
+        return Err(Error::Unsupported(
+            "swept volume along a curve: a solid of revolution along a path that leaves the plane square to its axis (a ramp) is not swept yet",
+        ));
+    }
+    // every slice square to the axis must be a whole disc: a tool with a bore has slices that
+    // are rings, and its section swept along would leave the bore's track uncut
+    let (whole, order) = body.to_record()?;
+    let inside = body.face_internal_points(&order)?;
+    for (i, (face, at)) in whole.faces.iter().zip(&inside).enumerate() {
+        let Some(normal) = body.face_normal_at_point(&order, i, *at)? else {
+            return Err(Error::Unsupported(
+                "swept volume along a curve: a face of the tool has no normal inside it to judge",
+            ));
+        };
+        if !kernel::faces_off_axis(
+            &surface_of(&face.surface)?,
+            face.domain,
+            *at,
+            normal.value,
+            point,
+            axis,
+        ) {
+            return Err(Error::Unsupported(
+                "swept volume along a curve: a tool with a bore (its slices rings, not discs) is not swept yet",
+            ));
+        }
+    }
+    // the tool moved across, so its axis runs through the path's start
+    let foot = kernel::axis_foot(point, axis, start);
+    let tool = body.copy()?;
+    tool.transform(&crate::affine::translation(kernel::slide_onto(
+        foot, start,
+    ))?)?;
+    // cut through its axis square to the path: the half behind, the half ahead
+    let (moved, _) = tool.to_record()?;
+    let corners: Vec<[f64; 3]> = moved.vertices.iter().map(|v| v.point).collect();
+    let reach = Reach {
+        points: &corners,
+        bulge: kernel::bulge(surfaces),
+    };
+    let (plane, domain) = kernel::axial_section(start, tangent, reach).ok_or(Error::Argument)?;
+    let section = Tool {
+        surface: solidcore_convert::record_surface(plane).map_err(invalid)?,
+        domain,
+    };
+    let (behind, ahead) = crate::split::split_body(&tool, &section)?.ok_or(Error::Unsupported(
+        "swept volume along a curve: the tool's section through its axis leaves a side empty",
+    ))?;
+    // each section face of the half ahead swept upright along the path
+    let (half, _) = ahead.to_record()?;
+    let mut pieces = Vec::new();
+    let mut end = None;
+    for face in &half.faces {
+        let s = surface_of(&face.surface)?;
+        if !kernel::along_axis(&s, axis) {
+            continue;
+        }
+        let profile = section_profile(&half, face)?;
+        let (swept, placed) = curve_sweep(
+            &profile,
+            path,
+            SweepFrame::Upright(axis),
+            true,
+            crate::body::Contract::Closed,
+        )?;
+        end = Some(placed[2]);
+        pieces.push(swept);
+    }
+    let end = end.ok_or(Error::Exception)?;
+    ahead.transform(&matrix(&end))?;
+    pieces.push(behind);
+    pieces.push(ahead);
+    let swept = crate::boolean::union_all(pieces)?;
+    swept.transform(&crate::affine::translation(kernel::slide_onto(
+        start, foot,
+    ))?)?;
+    Ok(swept)
+}
+
+/// The most points [`shadow_curve`] takes along one edge before giving up on the shadow route.
+const SHADOW_MOST_POINTS: usize = 1024;
+
+/// The degree of the spline [`shadow_curve`] fits through an edge's shadow: a helical shadow is
+/// smooth along a straight edge, so a quintic holds it within the tolerance on few points, and
+/// few points are few spans for the screw sweep's walls.
+const SHADOW_DEGREE: usize = 5;
+
+/// `stock` less everything `tool` passes through under `motion`: a thread, a worm or a groove
+/// cut by a tool screwed past the stock, as a lathe cuts a thread. `stock` and `tool` are
+/// unchanged.
+///
+/// The result is `stock` less [`swept_volume`], built faster where it can be exactly: a screw
+/// is a slide in its own coordinates ([`kernel::ScrewFrame`]), so the swept volume lies within
+/// the screw sweep of the tool's **helical shadow** (the tool projected along the helices into
+/// one half-plane) from the tool's first angle to its last angle at the end, and differs from
+/// it only behind the tool where it starts and beyond it where it ends. Where the tool starts
+/// wholly before the stock along the screw and ends wholly past it (it runs in from beyond one
+/// end and out past the other, as a thread is cut), the stock meets the two alike.
+/// The shadow's outline is the projection of the edges between the faces the screw carries out
+/// of the tool and the others; turns of it that meet (a fine thread's crests) are united in the
+/// half-plane by the screw sweep itself ([`crate::sweep::screw_sweep_with`]), so no screw walls
+/// are united in space. That route is taken for a tool of flat faces whose outline is one loop,
+/// each outline curve fitted through the exact projection and checked against it between the
+/// points it was fitted through; any other tool, motion or stock takes `stock` less
+/// [`swept_volume`].
+///
+/// # Errors
+/// Those of [`swept_volume`] and [`crate::boolean::boolean`]; [`Error::Empty`] when nothing of
+/// the stock is left.
+pub fn screw_cut(stock: &Body, tool: &Body, motion: &Motion) -> Result<Body> {
+    if let Some(cut) = screw_cut_by_shadow(stock, tool, motion)? {
+        return Ok(cut);
+    }
+    let swept = swept_volume(tool, motion)?;
+    crate::boolean::boolean(stock.copy()?, swept, crate::boolean::BooleanOp::Subtract)?
+        .ok_or(Error::Empty)
+}
+
+/// [`screw_cut`] by the tool's helical shadow, or `None` where that route does not apply.
+fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Option<Body>> {
+    let Some(frame) = kernel::ScrewFrame::of(motion) else {
+        return Ok(None);
+    };
+    let Ok(Motion::Screw { angle, .. }) = motion.checked() else {
+        return Ok(None);
+    };
+    let (whole, _) = tool.to_record()?;
+    if !whole
+        .faces
+        .iter()
+        .all(|f| matches!(f.surface, Surface::Plane { .. }))
+    {
+        return Ok(None);
+    }
+    let cut = cut_at_characteristics(tool, motion)?;
+    let sorted = sort(&cut, motion)?;
+    let record = &sorted.record;
+    // the angles the tool spans, from one of its corners on
+    let Some(first) = record.vertices.first() else {
+        return Ok(None);
+    };
+    let Some((_, start_angle, _)) = frame.coordinates(first.point, 0.0) else {
+        return Ok(None);
+    };
+    // the outline: each edge between a face the screw carries out of the tool and one it
+    // does not, its two vertices
+    let mut outline: Vec<(usize, [u32; 2])> = Vec::new();
+    for (i, edge) in record.edges.iter().enumerate() {
+        let sides: Vec<bool> = edge
+            .uses
+            .iter()
+            .filter_map(|u| sorted.front.get(u.face as usize).copied())
+            .collect();
+        if sides.len() == 2 && sides.contains(&true) && sides.contains(&false) {
+            outline.push((i, edge.vertices));
+        }
+    }
+    let Some(order) = chain(&outline) else {
+        return Ok(None);
+    };
+    // only the stock's reach about the axis matters: the screw keeps every cylinder about it,
+    // so the tool beyond the stock's farthest point cuts nothing of it
+    let (lo, hi) = stock.bounds()?;
+    let (tool_lo, tool_hi) = tool.bounds()?;
+    if !frame.stock_between(
+        frame.box_heights(lo, hi),
+        frame.box_heights(tool_lo, tool_hi),
+        angle,
+    ) {
+        return Ok(None);
+    }
+    let reach =
+        kernel::clip_reach(stock_reach(&frame, stock)?.unwrap_or_else(|| frame.box_reach(lo, hi)));
+    let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let tolerance = frame.shadow_tolerance(&corners);
+    // each outline edge's shadow within the reach, in loop order, and the angles spanned
+    let mut pieces: Vec<(Shadow, bool, bool)> = Vec::new();
+    let mut theta = [f64::INFINITY, f64::NEG_INFINITY];
+    for &(edge_index, reversed) in &order {
+        let edge = record.edges.get(edge_index).ok_or(Error::Exception)?;
+        if !matches!(edge.curve, solidcore_record::brep::Curve::Line { .. }) {
+            return Ok(None);
+        }
+        let ends = edge
+            .vertices
+            .map(|v| record.vertices.get(v as usize).map(|v| v.point));
+        let [Some(a), Some(b)] = ends else {
+            return Err(Error::Exception);
+        };
+        let (p0, p1) = if reversed { (b, a) } else { (a, b) };
+        let Some(range) = frame.within_reach(p0, p1, reach) else {
+            continue;
+        };
+        let Some(shadow) = shadow_curve(&frame, edge, reversed, range, start_angle, tolerance)?
+        else {
+            return Ok(None);
+        };
+        for &(_, t, _) in &shadow.samples {
+            theta = [theta[0].min(t), theta[1].max(t)];
+        }
+        let [enters, leaves] = kernel::clipped_ends(range);
+        pieces.push((shadow, enters, leaves));
+    }
+    // corners off the outline may reach further round
+    for v in &record.vertices {
+        if let Some((_, t, _)) = frame.coordinates(v.point, start_angle) {
+            theta = [theta[0].min(t), theta[1].max(t)];
+        }
+    }
+    let Some(turns) = frame.shadow_turns(theta, angle) else {
+        return Ok(None);
+    };
+    // the shadow placed in the half-plane at the tool's first angle, swept to its last angle
+    // at the end; where the outline leaves the reach, a straight piece along its edge to where
+    // the outline comes back
+    let mut curves = Vec::new();
+    for (i, (shadow, _, leaves)) in pieces.iter().enumerate() {
+        curves.push(shadow.placed(&frame, theta[0])?);
+        if *leaves {
+            let Some((next, enters, _)) = pieces.get((i + 1) % pieces.len()) else {
+                return Ok(None);
+            };
+            let (Some(&(r0, _, z0)), Some(&(r1, _, z1))) =
+                (shadow.samples.last(), next.samples.first())
+            else {
+                return Ok(None);
+            };
+            if !*enters {
+                return Ok(None);
+            }
+            curves.push(crate::sweep::Curve::Line {
+                start: frame.point(r0, theta[0], z0),
+                end: frame.point(r1, theta[0], z1),
+            });
+        }
+    }
+    if curves.is_empty() {
+        return Ok(None);
+    }
+    let groove = crate::sweep::screw_sweep_with(
+        &curves,
+        frame.origin,
+        frame.axis,
+        frame.pitch(),
+        turns,
+        &crate::sweep::ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-6,
+            walls: crate::sweep::ScrewWalls::Joined,
+        },
+    )?;
+    crate::boolean::boolean(stock.copy()?, groove, crate::boolean::BooleanOp::Subtract)?
+        .ok_or(Error::Empty)
+        .map(Some)
+}
+
+/// How far `stock` reaches from the frame's axis, where its faces and edges let that be known
+/// exactly ([`kernel::ScrewFrame::exact_reach`]).
+fn stock_reach(frame: &kernel::ScrewFrame, stock: &Body) -> Result<Option<f64>> {
+    let (record, _) = stock.to_record()?;
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| surface_of(&f.surface))
+        .collect::<Result<Vec<_>>>()?;
+    let curves = record
+        .edges
+        .iter()
+        .map(|e| solidcore_convert::curve(&e.curve).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    Ok(frame.exact_reach(&surfaces, &curves, &points))
+}
+
+/// The outline's edges as one loop: each edge's index and whether it runs backwards in it.
+/// `None` for no edge, an edge whose ends are one vertex, or edges that are not one loop.
+fn chain(edges: &[(usize, [u32; 2])]) -> Option<Vec<(usize, bool)>> {
+    let (&(first, [start, mut at]), rest) = edges.split_first()?;
+    if start == at {
+        return None;
+    }
+    let mut left: Vec<(usize, [u32; 2])> = rest.to_vec();
+    let mut out = vec![(first, false)];
+    while !left.is_empty() {
+        let next = left.iter().position(|(_, [a, b])| *a == at || *b == at)?;
+        let (i, [a, b]) = left.swap_remove(next);
+        let reversed = b == at;
+        at = if reversed { a } else { b };
+        out.push((i, reversed));
+    }
+    (at == start).then_some(out)
+}
+
+/// One outline edge's helical shadow: its exact points' screw coordinates and the cubic fitted
+/// through them.
+struct Shadow {
+    /// `(ρ, θ, ζ)` of each point fitted through, along the loop.
+    samples: Vec<(f64, f64, f64)>,
+    /// The fit, in the plane of ρ and ζ (x = ρ, y = 0, z = ζ).
+    fit: solidcore_record::brep::Curve,
+    /// Whether the shadow is the straight segment between its ends.
+    straight: bool,
+}
+
+impl Shadow {
+    /// The fit placed in the half-plane at angle `theta`, as a sweep curve: the straight line
+    /// between its ends where the shadow is straight ([`kernel::shadow_straight`]).
+    fn placed(&self, frame: &kernel::ScrewFrame, theta: f64) -> Result<crate::sweep::Curve> {
+        if self.straight {
+            let (Some(&(r0, _, z0)), Some(&(r1, _, z1))) =
+                (self.samples.first(), self.samples.last())
+            else {
+                return Err(Error::Exception);
+            };
+            return Ok(crate::sweep::Curve::Line {
+                start: frame.point(r0, theta, z0),
+                end: frame.point(r1, theta, z1),
+            });
+        }
+        let solidcore_record::brep::Curve::Spline { knots, points } = &self.fit else {
+            return Err(Error::Exception);
+        };
+        let degree = knots
+            .len()
+            .checked_sub(points.len() + 1)
+            .ok_or(Error::Exception)?;
+        Ok(crate::sweep::Curve::Nurbs {
+            degree,
+            points: points
+                .iter()
+                .map(|&[rho, _, zeta]| {
+                    let [x, y, z] = frame.point(rho, theta, zeta);
+                    [x, y, z, 1.0]
+                })
+                .collect(),
+            knots: knots.clone(),
+        })
+    }
+}
+
+/// The helical shadow of `range` of `edge` (fractions along the loop; the edge runs backwards
+/// along it when `reversed`), fitted through more
+/// points until every exact point halfway between two of them lies within `tolerance` of the
+/// fit; `None` past [`SHADOW_MOST_POINTS`] or for a point on the axis.
+fn shadow_curve(
+    frame: &kernel::ScrewFrame,
+    edge: &Edge,
+    reversed: bool,
+    range: [f64; 2],
+    near: f64,
+    tolerance: f64,
+) -> Result<Option<Shadow>> {
+    let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
+    let at = |fraction: f64, near: f64| -> Option<(f64, f64, f64)> {
+        let (p, _) = exact.at(edge.interval, fraction)?;
+        frame.coordinates([p.x, p.y, p.z], near)
+    };
+    let mut n = 8usize;
+    while n <= SHADOW_MOST_POINTS {
+        let (nodes, halves) = kernel::shadow_stations(n, reversed, range);
+        let mut samples = Vec::with_capacity(nodes.len());
+        let mut last = near;
+        for &f in &nodes {
+            let Some(s) = at(f, last) else {
+                return Ok(None);
+            };
+            last = s.1;
+            samples.push(s);
+        }
+        let points: Vec<[f64; 3]> = samples.iter().map(|&(r, _, z)| [r, 0.0, z]).collect();
+        let (fit, _) = crate::curve_fit::ep_curve_uniform(&points, SHADOW_DEGREE)?;
+        let mut within = true;
+        for (&f, &(_, t, _)) in halves.iter().zip(&samples) {
+            let Some((r, _, z)) = at(f, t) else {
+                return Ok(None);
+            };
+            // solved well inside the tolerance, so its own error cannot decide the check
+            match crate::curve::closest_point(
+                &fit,
+                [r, 0.0, z],
+                kernel::solve_tolerance(tolerance),
+            )? {
+                Some(c) if c.distance <= tolerance => {}
+                _ => {
+                    within = false;
+                    break;
+                }
+            }
+        }
+        if within {
+            let flat: Vec<[f64; 2]> = samples.iter().map(|&(r, _, z)| [r, z]).collect();
+            let straight = kernel::shadow_straight(&flat, tolerance);
+            return Ok(Some(Shadow {
+                samples,
+                fit,
+                straight,
+            }));
+        }
+        n = n.saturating_mul(2);
+    }
+    Ok(None)
 }

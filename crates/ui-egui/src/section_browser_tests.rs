@@ -1330,3 +1330,58 @@ fn the_x_ring_sets_x_angle() {
     h.frames(2);
     assert_eq!(section_angles(&h).0, "30 deg");
 }
+
+/// #32599: Delete on a row of the dialog's Saved sections list dropped the saved section and
+/// left its plane cutting the model, with no row left to name it; the next preview and Apply
+/// joined that plane. `inspect.section.delete` takes the section's planes off show with it.
+/// A saved section that is not on show goes without touching the cut. A dialog opened on the
+/// saved section goes on as a new plane after its Delete: Done then cuts with one plane and
+/// does not save "Cut A" back.
+#[test]
+fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    assert_eq!(h.app.session.section.len(), 1, "the saved section is on show");
+    crate::dialogs::edit_section_plane(&mut h.app, None);
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { .. })));
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    assert!(h.app.session.doc.saved_sections.is_empty(), "the saved section is gone");
+    assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "and so is its cut: {:?}", h.app.session.section);
+    assert!(h.app.session.section_cuts().is_empty());
+
+    // Another cut on show stays when a saved section that is not on show is deleted.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    let before = only_cut(&h);
+    crate::dialogs::edit_section_plane(&mut h.app, None);
+    h.frames(3);
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    assert!(h.app.session.doc.saved_sections.is_empty());
+    let after = only_cut(&h);
+    assert!((after.0 - before.0).len() < 1e-9 && (after.1 - before.1).len() < 1e-9, "{after:?} vs {before:?}");
+
+    // Opened on the saved section, deleted there, then Done.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":40})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":30,"save":"Cut A"})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "Cut A");
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, crate::dialogs::Kind::Section { edit: Some(_), .. }), "the dialog edits the section's plane");
+    click(&mut h, "section:delete:Cut A");
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, crate::dialogs::Kind::Section { edit: None, .. }), "the plane it edited is gone");
+    assert!(!d.extra.contains_key("saved"));
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "Done goes through: {:?}", h.app.status);
+    assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
+    assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
+}

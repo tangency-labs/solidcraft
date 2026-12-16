@@ -2946,6 +2946,41 @@ mod tests {
         assert!(t.trimming_curves.is_empty());
     }
 
+    /// #26246 keeps the recognisers as upstream's: a revolved vase's meridian, an arc of
+    /// radius 41.1 about a centre 16 past the axis, is recognised as a surface of
+    /// revolution, not as a spindle torus.
+    #[test]
+    fn a_revolved_arc_is_recognised_as_a_surface_of_revolution() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(-16.0, 0.0, 33.0), Vec3::X, Vec3::Z);
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            41.1,
+            -4.0,
+            41.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let found = rev.recognised_analytic(&k).unwrap().unwrap();
+        assert!(
+            matches!(found.kind(), SurfaceKind::SurfOfRevolution(_)),
+            "{}",
+            found.type_string()
+        );
+    }
+
     /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the
     /// end meridian open at the requested angle rather than snapping it onto the start
     /// meridian via `DEFAULT_ANGLE_TOL = 0.01` deg, while 360 deg still closes exactly.

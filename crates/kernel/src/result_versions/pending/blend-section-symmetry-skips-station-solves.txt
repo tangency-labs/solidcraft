@@ -1,1 +1,0 @@
-blend: a constant-radius round or chamfer along an edge with exact section symmetry checks one section and lifts it along the edge instead of solving every station, so its faces move by rounding (#25587)

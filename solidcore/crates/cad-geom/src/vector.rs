@@ -134,6 +134,65 @@ pub fn length(v: [f64; 3]) -> f64 {
     non_negative_sqrt(length_squared(v))
 }
 
+/// The cosine of the angle between directions `a` and `b`: the dot product of their units
+/// ([`length_and_unit`]). `None` for a `min_length` that is negative or not finite, a direction
+/// that is not finite or no longer than `min_length`, or a cosine that is not finite.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3], min_length: f64) -> Option<f64> {
+    if !min_length.is_finite() || min_length < 0.0 {
+        return None;
+    }
+    let (la, a) = length_and_unit(a)?;
+    let (lb, b) = length_and_unit(b)?;
+    if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
+        return None;
+    }
+    let cosine = dot(a, b);
+    cosine.is_finite().then_some(cosine)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    let d = dot(a, b);
+    let score = if unsigned { d.abs() } else { d };
+    score >= min_cos
+}
+
+/// The largest distance from `p` to a point of the box `[lo, hi]` (`lo <= hi` on each axis): the
+/// distance to the farthest of its eight corners, which on each axis is the bound farther from
+/// `p`.
+#[must_use]
+pub fn box_far_distance(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+    let far = |lo: f64, hi: f64, x: f64| {
+        if (x - lo).abs() >= (hi - x).abs() {
+            x - lo
+        } else {
+            hi - x
+        }
+    };
+    length([
+        far(lo[0], hi[0], p[0]),
+        far(lo[1], hi[1], p[1]),
+        far(lo[2], hi[2], p[2]),
+    ])
+}
+
+/// The largest distance from `p` to a point of the box with opposite corners `a` and `b` (each
+/// axis's two coordinates taken in either order): [`box_far_distance`]. `None` for a coordinate
+/// that is not finite.
+#[must_use]
+pub fn box_max_distance_to_point(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> Option<f64> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(a) || !finite(b) || !finite(p) {
+        return None;
+    }
+    let order = |a: f64, b: f64| if a > b { (b, a) } else { (a, b) };
+    let ((x0, x1), (y0, y1), (z0, z1)) = (order(a[0], b[0]), order(a[1], b[1]), order(a[2], b[2]));
+    Some(box_far_distance([x0, y0, z0], [x1, y1, z1], p))
+}
+
 /// `v` made unit, or `[0, 0, 1]` for a squared length below [`EFF_ZERO_SQ`].
 #[must_use]
 pub fn unit_or_z(v: [f64; 3]) -> [f64; 3] {

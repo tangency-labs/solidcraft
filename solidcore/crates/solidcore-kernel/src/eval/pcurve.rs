@@ -2106,15 +2106,15 @@ pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
     let p = knots.len().checked_sub(count + 1)?;
     // Outside its interval, past the rounding `eval` allows at its ends, it has no point.
     find_span(knots, p, count, t)?;
-    let (first, ders) = super::plan::basis::basis_derivatives(knots, p, count, t, 1)?;
+    let (first, [values, slopes]) =
+        super::plan::basis::basis_derivatives_array::<2>(knots, p, count, t, 1)?;
     // The homogeneous point and its derivative, then the quotient rule: C' = (A' − w′C) / w.
     let (mut a, mut d) = ([0.0; 3], [0.0; 3]);
-    for (j, n) in ders.iter().enumerate() {
+    for (j, (&n0, &n1)) in values.iter().zip(&slopes).take(p + 1).enumerate() {
         let q = match c {
             Curve2::Spline { points, .. } => points.get(first + j).map(|&[u, v]| [u, v, 1.0])?,
             Curve2::RationalSpline { homogeneous, .. } => *homogeneous.get(first + j)?,
         };
-        let (n0, n1) = (*n.first()?, n.get(1).copied().unwrap_or(0.0));
         for ((ak, dk), qk) in a.iter_mut().zip(d.iter_mut()).zip(q) {
             *ak += n0 * qk;
             *dk += n1 * qk;

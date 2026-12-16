@@ -151,7 +151,11 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("plugin_shaders.rs", 1, "the white tint that shows a plugin's background as its shader drew it"),
     ("plugin_tint.rs", 1, "the white tint that shows a plugin's panel tint as its shader answered it"),
     ("navigation.rs", 1, "the navigator's face shading, made from a token"),
-    ("drawing_sheet_page.rs", 2, "the drawing sheet moves toward white, else black, to stand off the backdrop"),
+    (
+        "drawing_sheet_page.rs",
+        3,
+        "the drawing sheet moves toward white, else black, to stand off the backdrop; the dragged ink's picture: pixels blended as egui's renderer blends the marks, image data",
+    ),
     ("canvas.rs", 3, "white rings around manipulator handles"),
     (
         "body_gizmo.rs",

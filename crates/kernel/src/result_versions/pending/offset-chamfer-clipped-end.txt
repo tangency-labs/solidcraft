@@ -1,0 +1,1 @@
+offset: shell a clipped chamfer strip whose surviving end forms an inner edge instead of collapsing to a point

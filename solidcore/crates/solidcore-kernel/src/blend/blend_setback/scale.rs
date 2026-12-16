@@ -605,11 +605,15 @@ mod tests {
     }
 
     /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
-    /// degrees one at a time: the same fill or refusal and the same work, built or certify
-    /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
+    /// degrees one at a time: the same fill or refusal, built or certify only, on corners
+    /// whose fills certify at 9, below 9 only, or nowhere. One at a time, the cheap degrees go
+    /// first (`CHEAP_DEGREE`): where one of them certifies, 9 is not solved, so a built fill
+    /// is the same with no more programmes solved.
     #[test]
     fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
         let kernel = Kernel::default();
+        // fills a cheap degree certified, 9 not solved
+        let mut cheaper = 0;
         for (radii, setbacks) in [
             ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0]),
             ([2.0, 3.0, 4.0], [4.25; 3]),
@@ -634,14 +638,26 @@ mod tests {
                             fill_hole_probe(&kernel, &faces, &rounds, 1e-9, &mut probe, &mut stats);
                         (format!("{made:?}"), stats)
                     };
-                    assert_eq!(
-                        run(false),
-                        run(true),
-                        "{radii:?} {setbacks:?} at {k}, certify only {certify_only}"
-                    );
+                    let ((one, one_work), (beside, beside_work)) = (run(false), run(true));
+                    let at = format!("{radii:?} {setbacks:?} at {k}, certify only {certify_only}");
+                    assert_eq!(one, beside, "{at}");
+                    assert_eq!(one_work.uncertified, beside_work.uncertified, "{at}");
+                    // certify only, one at a time stops at the first cheap degree that certifies
+                    // or goes on to 9 after the cheap ones: its work is not the 9-first order's
+                    // either way, only its verdict is
+                    if !certify_only {
+                        assert!(one_work.solves <= beside_work.solves, "{at}");
+                        if one_work.solves < beside_work.solves {
+                            cheaper += 1;
+                        }
+                    }
                 }
             }
         }
+        assert!(
+            cheaper > 0 || solidcore_par::threads() < 3,
+            "no fill took a cheap degree"
+        );
     }
 
     #[test]
@@ -740,8 +756,9 @@ mod tests {
         }
     }
 
-    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`):
-    /// degree 9 first, then up from the least degree, and gives the same verdict; one that
+    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`,
+    /// which tries its cheap degrees before 9): degree 9 first, then up from the least
+    /// degree, and gives the same verdict; one that
     /// certifies stops at its first certified degree. An attempt whose degree 9 proves the
     /// sector conditions unmet stops there with that one programme, its verdict that of every
     /// degree by degree raising (from the least degree up, each failing attempt of the first
@@ -782,8 +799,13 @@ mod tests {
                 assert!(search.solves <= own.solves, "scale {k}");
                 assert!(search.qp_steps <= own.qp_steps, "scale {k}");
             } else {
-                assert_eq!(search.solves, own.solves, "scale {k}");
-                assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+                // the corner's own fill tries its cheap degrees (up to CHEAP_DEGREE) before
+                // 9, whose proof then ends it as it ends the attempt: the attempt's
+                // programme, and at most one more per cheap degree
+                let cheap = super::super::graph::CHEAP_DEGREE - 2;
+                assert!(own.solves >= search.solves, "scale {k}");
+                assert!(own.solves <= search.solves + cheap, "scale {k}");
+                assert!(own.qp_steps >= search.qp_steps, "scale {k}");
             }
             if !certifies {
                 assert_eq!(search.solves, 1, "degree 9's proof ends the attempt");

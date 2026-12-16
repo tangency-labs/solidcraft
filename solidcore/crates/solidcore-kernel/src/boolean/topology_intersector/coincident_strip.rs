@@ -231,8 +231,12 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
     // On fa, the side of the crossing a point lies on is the sign of its distance above
     // fb's plane; on fb, the sign of its distance below fa's (fa rises above fb on one
     // side of the line exactly where fb lies below fa). `flip` turns fb's into fa's sense.
-    let (mut above, mut below) = (false, false);
-    for (face, own_plane, other_plane, flip) in [(fa, pa, pb, 1.0), (fb, pb, pa, -1.0)] {
+    // per face, whether it lies within the tolerance above the crossing and below it
+    let mut sides = [(false, false); 2];
+    for (side, (face, own_plane, other_plane, flip)) in [(fa, pa, pb, 1.0), (fb, pb, pa, -1.0)]
+        .into_iter()
+        .enumerate()
+    {
         k.check_cancelled(OP_STRIP)?;
         let Some(hulls) = boundary_hulls(k, brep, face, own_plane, sine)? else {
             continue;
@@ -242,10 +246,19 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
                 .iter()
                 .all(|hull| hull_within_band_on_side(hull, other_plane, flip * sigma, tol))
         };
-        above |= within(1.0);
-        below |= within(-1.0);
+        if let Some(slot) = sides.get_mut(side) {
+            *slot = (within(1.0), within(-1.0));
+        }
     }
-    Ok(above && below)
+    let [(a_above, a_below), (b_above, b_below)] = sides;
+    // A strip between an edge of each face: one face bounds the pair on one side of the
+    // crossing and the other face on the other. A face within the tolerance of the other
+    // plane on both sides by itself lies in that plane over its whole extent: the crossing
+    // runs through it from edge to edge, where the faces beside it meet the other plane in
+    // curves that end on the crossing, so it is an event and stays (a cube whose top lies
+    // within the tolerance of a plane crossing it at 2e-6 was otherwise left with those
+    // curves ending in nothing and refused as an open loop).
+    Ok((a_above && b_below) || (b_above && a_below))
 }
 
 /// One edge's hull points, each with the error bound of its coordinates.

@@ -1,0 +1,1 @@
+blend: a chain split at two closed faces' seams (a bored ball's rim) chamfers as one chain once one seam is turned off it, instead of failing on the edges the turn joined

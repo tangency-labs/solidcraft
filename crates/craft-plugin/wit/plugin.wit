@@ -96,7 +96,20 @@ interface log {
     enum level { debug, info, warn, error }
     log: func(level: level, message: string);
 }
+// Additive functions preserve existing components: their imported control instance may
+// contain only progress and cancelled. The package/world version remains 0.2.0.
 interface control {
+    record run-usage {
+        fuel-used: u64,
+        fuel-limit: u64,
+        host-calls-used: u64,
+        host-calls-limit: u64,
+        elapsed-ms: u64,
+        deadline-ms: u64,
+    }
+    /// Current effective budgets; elapsed time counts guest execution only.
+    /// Like cancelled, this observation does not consume the host-call budget.
+    usage: func() -> run-usage;
     progress: func(fraction: f32, message: string);
     cancelled: func() -> bool;
 }

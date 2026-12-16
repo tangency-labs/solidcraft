@@ -82,6 +82,8 @@ pub trait FacePicks: Backend {
     fn cylinder_face_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
     /// Face `face` as a cylinder, its extent and side read from `mesh` (the body's tessellation).
     fn cylinder_face(&self, body: &Self::Form, mesh: &Mesh, face: usize) -> Option<CylinderFace>;
+    /// A cylinder from its exact boundary curves and oriented surface.
+    fn exact_cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// Face `face` as a cone: apex as `axis_point`, axis into the cone, extent, larger-end radius
     /// and side, with its half-angle in radians.
     fn cone_face(&self, body: &Self::Form, face: usize) -> Option<(CylinderFace, f64)>;

@@ -1,0 +1,1 @@
+offset: Delete Face of a round between planes imported at their faces' size traces the new sharp edge over each plane continued, so it builds where it was refused; a removal that built before traced within the planes and is unchanged up to the trace's tolerance (https://github.com/tangency-labs/solidcraft/pull/33431)

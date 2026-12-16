@@ -6379,3 +6379,23 @@ fn a_line_perpendicular_to_an_exact_horizontal_one_is_exactly_vertical() {
         assert!(end.x.abs() < rounding && (end.y + 12.0).abs() < rounding, "off {off}, perpendicular {perpendicular}: {end:?}");
     }
 }
+
+/// A closed polygon of 1000 sides (the most `crossing_loops` checks) crosses nowhere, and the
+/// check finds that without a search of the curves by id: it holds every piece's index.
+#[test]
+fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
+    let n = 1000;
+    let mut sk = Sketch::new();
+    let points: Vec<usize> = (0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * i as f64 / n as f64;
+            sk.add_point(Vec2::new(100.0 * t.det_cos(), 100.0 * t.det_sin()), None).unwrap()
+        })
+        .collect();
+    for i in 0..n {
+        sk.add_line_pts(points[i], points[(i + 1) % n], None).unwrap();
+    }
+    ID_SEARCHES.with(|c| c.set(0));
+    assert_eq!(crossing_loops(&sk), Vec::new());
+    assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
+}

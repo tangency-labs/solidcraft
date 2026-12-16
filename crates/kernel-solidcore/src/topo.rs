@@ -962,6 +962,16 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
 }
 
+/// A cylindrical face's extent and side from its exact B-rep, without tessellation.
+pub fn exact_cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    if b.is_mesh() {
+        return None;
+    }
+    let query = solidcore_ops::query::Query::new(b.kernel_record());
+    let (axis_point, axis, radius, [start, end], internal) = query.cylinder_face(face, b.tolerance())?;
+    Some(CylinderFace { axis_point, axis: axis.unit()?, radius, start, end, internal })
+}
+
 /// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
 /// into the cone (`axis`), extent along the axis (`start`, `end`), larger-end radius (`radius`),
 /// side (`internal`), and half-angle in radians. `None` when the face is not a cone, is a mesh

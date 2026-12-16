@@ -164,6 +164,24 @@ impl Aabb3 {
             self.max = max(self.max, p);
         }
     }
+    /// The box holding the images under `f` of its eight corners: for an affine `f` (a move, a
+    /// turn, a mirror), the box of the image of every point of this box. Empty for an empty box.
+    #[must_use]
+    pub fn image_bounds(&self, mut f: impl FnMut(Vec3) -> Vec3) -> Aabb3 {
+        let mut out = Aabb3::EMPTY;
+        if self.is_empty() {
+            return out;
+        }
+        let (lo, hi) = (self.min, self.max);
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    out.add(f(Vec3::new(x, y, z)));
+                }
+            }
+        }
+        out
+    }
     /// The box holding both.
     #[must_use]
     pub fn union(&self, o: &Aabb3) -> Aabb3 {
@@ -266,5 +284,23 @@ impl Extend<Vec3> for Aabb3 {
         for p in points {
             self.add(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod image_bounds_tests {
+    use super::{Aabb3, Vec3};
+
+    /// A unit box turned a quarter turn about z and moved by (10, 0, 0): its image's box is
+    /// [9, 10] x [0, 1] x [0, 1], from the corners alone. An empty box stays empty.
+    #[test]
+    fn the_image_of_a_box_is_the_box_of_its_corners_images() {
+        let mut b = Aabb3::EMPTY;
+        b.add(Vec3::new(0.0, 0.0, 0.0));
+        b.add(Vec3::new(1.0, 1.0, 1.0));
+        let turned = b.image_bounds(|p| Vec3::new(10.0 - p.y, p.x, p.z));
+        assert_eq!(turned.min, Vec3::new(9.0, 0.0, 0.0));
+        assert_eq!(turned.max, Vec3::new(10.0, 1.0, 1.0));
+        assert!(Aabb3::EMPTY.image_bounds(|p| p).is_empty());
     }
 }

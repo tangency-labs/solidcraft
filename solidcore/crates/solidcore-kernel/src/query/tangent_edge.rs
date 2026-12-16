@@ -3665,6 +3665,23 @@ pub fn tube_regularity(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
+    // a circle between two surfaces turned about its axis: `max u . k` is one value all along
+    // it, enclosed at points of the edge (`circle_tube_bounds`); the tube is regular where
+    // `(d + tol) max u . k < 1`, kept a tolerance clear of the pinch, and folds where
+    // `d max u . k >= 1`, both decided in rounded interval arithmetic
+    if let Some(pair) = pair.as_ref() {
+        if let Some((lo, hi)) = circle_tube_bounds(k, b, pair, &cn, sigma, &ivl)? {
+            let tol = Ivl::from(b.tolerance());
+            if ((Ivl::from(d) + tol) * Ivl::from(hi)).hi < 1.0 {
+                return Ok(TubeRegularity::Regular);
+            }
+            if (Ivl::from(d) * Ivl::from(lo)).lo >= 1.0 {
+                return Ok(TubeRegularity::Folds {
+                    largest: largest_clear(hi, b.tolerance()),
+                });
+            }
+        }
+    }
     let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
@@ -3690,6 +3707,199 @@ pub fn tube_regularity(
         }
     }
     Ok(TubeRegularity::Folds { largest })
+}
+
+/// The axis of the surface of `f` where it is turned about a line (a plane square to it, a
+/// cylinder, a cone, a sphere, a torus or any surface of revolution): a point of it and its unit direction. A plane gives
+/// its normal through its origin (any parallel line is an axis of it); `None` for any other surface.
+fn revolution_axis(b: &Brep, f: crate::topology::FaceId) -> Result<Option<(Vec3, Vec3, bool)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let (o, a, plane) = match surface.kind() {
+        SurfaceKind::Plane(p) => (p.position().origin(), p.evaluate_normal(), true),
+        SurfaceKind::Cone(c) => (c.rev.position.origin(), c.rev.position.z_axis(), false),
+        SurfaceKind::Torus(t) => (t.base.position.origin(), t.base.position.z_axis(), false),
+        SurfaceKind::Sphere(s) => (s.base.position.origin(), s.base.position.z_axis(), false),
+        SurfaceKind::SurfOfRevolution(r) => (r.position.origin(), r.position.z_axis(), false),
+        _ => return Ok(None),
+    };
+    let len = a.length();
+    if !(len.is_finite() && len > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((o, a * (1.0 / len), plane)))
+}
+
+/// Not upstream (#13685's closed form): where the edge of `pair` is an arc of a circle on two
+/// surfaces turned about the circle's axis (a plane square to it, a coaxial cylinder, cone,
+/// sphere, torus or other surface of revolution; not two planes), the enclosure `(lo, hi)` of
+/// `max over the arc of u . k`, which is then one value all along the edge; `None` otherwise.
+/// Every point of such an edge is every other turned about the axis, the face normals and the
+/// curvature vector with it, so the value is the same everywhere: `cos(theta) / rho`, `rho` the
+/// edge's distance from the axis and `theta` the least angle between the arc and the direction
+/// to the axis (#13685: the tube folds past `rho / max cos(theta)`). It is enclosed at the
+/// edge's ends, quarters and middle by [`tube_bounds`] over each single point, and the
+/// enclosures are joined (the lowest lower end, the highest upper end), so a decision from it
+/// holds at every one of them. The certificate's bound over pieces of the edge's NURBS form
+/// is wider by the pieces' width (2.818 proved of 3 on a radius-3 rim).
+fn circle_tube_bounds(
+    k: &Kernel,
+    b: &Brep,
+    pair: &Pair,
+    cn: &NurbsCurve,
+    sigma: Ivl,
+    ivl: &crate::geom::extent1d::Extent1d,
+) -> Result<Option<(f64, f64)>> {
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(None);
+    }
+    let (Some(fa), Some(fc)) = (eu1::face(b, pair.a.eu)?, eu1::face(b, pair.c.eu)?) else {
+        return Ok(None);
+    };
+    let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
+        return Ok(None);
+    };
+    // the axis: of the surface that is not a plane (two planes make a line, not a circle)
+    let ((o, a, _), other) = match (sa.2, sc.2) {
+        (true, true) => return Ok(None),
+        (true, false) => (sc, sa),
+        _ => (sa, sc),
+    };
+    let tol = b.tolerance().max(1e-12);
+    let parallel = a.cross(other.1).length() <= 1e-12;
+    let off = other.0 - o;
+    let on_axis = (off - a * off.dot(a)).length() <= tol;
+    // a plane's normal only needs to be along the axis; another surface's axis is the same line
+    if !parallel || (!other.2 && !on_axis) {
+        return Ok(None);
+    }
+    // the symmetry holds of the edge's curve only where it is an exact circle about the axis
+    // (a conic's rational quadratic form); a B-spline fitted to a circle (an imported part's)
+    // has its curvature move between the points read: decided by the certificate instead
+    if !exact_circle_about(cn, o, a) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for j in 0..=4u32 {
+        let s = ivl.evaluate(f64::from(j) / 4.0);
+        let Some((l, h)) = tube_bounds(cn, Some(pair), sigma, Ivl::from(s), Some(0.0)) else {
+            return Ok(None);
+        };
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    // (a lower end of minus infinity: the normals not read, no fold proved)
+    Ok(hi.is_finite().then_some((lo, hi)))
+}
+
+/// Whether `cn` is an exact circle about the line through `o` along the unit `a`, piece by
+/// piece: degree 2, in Bezier form (each inner knot of multiplicity 2), and each span a circular
+/// arc in its rational quadratic form, its ends at one distance `rho` from the axis in one plane
+/// square to it, its middle control point where the ends' tangents meet, and its middle weight
+/// `cos(theta / 2)` of the ends' (`theta` the arc's turn), each to `1e-10` of the circle's radius
+/// (plus the rounding of its coordinates); its end knots tripled (clamped).
+/// Such a curve is the circle exactly (up to the rounding of its data), its curvature
+/// `1 / rho` everywhere; anything else (a fit, a raised degree) is not taken.
+fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
+    if cn.p != 2 || cn.n < 3 || cn.n % 2 == 0 {
+        return false;
+    }
+    // the ends' knots tripled (clamped: the curve starts and ends at its end control points)
+    // and the inner ones doubled: each span its own Bezier arc
+    let knot = |i: usize| cn.u.get(i).copied();
+    let (n, m) = (cn.n, cn.u.len());
+    if m != n + 3
+        || knot(0) != knot(1)
+        || knot(1) != knot(2)
+        || knot(n) != knot(n + 1)
+        || knot(n + 1) != knot(n + 2)
+    {
+        return false;
+    }
+    let spans = (cn.n - 1) / 2;
+    for i in 1..spans {
+        match (cn.u.get(1 + 2 * i), cn.u.get(2 + 2 * i)) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+    let point = |j: usize| -> Option<(Vec3, f64)> {
+        let w = *cn.pw.get(4 * j + 3)?;
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        Some((
+            Vec3::new(
+                *cn.pw.get(4 * j)? / w,
+                *cn.pw.get(4 * j + 1)? / w,
+                *cn.pw.get(4 * j + 2)? / w,
+            ),
+            w,
+        ))
+    };
+    let Some((first, _)) = point(0) else {
+        return false;
+    };
+    let off = first - o;
+    let height = off.dot(a);
+    let rho = (off - a * height).length();
+    if !(rho.is_finite() && rho > 0.0) {
+        return false;
+    }
+    // the circle's own scale, with the rounding of its coordinates (not its distance along the
+    // axis from `o`, which any point of the axis may be)
+    let eps = 1e-10 * rho + 8.0 * f64::EPSILON * first.length();
+    for i in 0..spans {
+        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+            (point(2 * i), point(2 * i + 1), point(2 * i + 2))
+        else {
+            return false;
+        };
+        let centre = o + a * height;
+        let (r0, r2) = (p0 - centre, p2 - centre);
+        // the ends on the circle, in its plane
+        let on = |r: Vec3| (r.length() - rho).abs() <= eps && r.dot(a).abs() <= eps;
+        if !on(r0) || !on(r2) || (p1 - o).dot(a) - height > eps || height - (p1 - o).dot(a) > eps {
+            return false;
+        }
+        // the middle point where the ends' tangents meet
+        if (p1 - p0).dot(r0).abs() > eps * rho || (p1 - p2).dot(r2).abs() > eps * rho {
+            return false;
+        }
+        // its weight cos(theta / 2) of the ends' (theta < pi for a Bezier arc)
+        let cos_theta = r0.dot(r2) / (rho * rho);
+        if cos_theta.partial_cmp(&-1.0) != Some(core::cmp::Ordering::Greater) {
+            return false;
+        }
+        let half = ((1.0 + cos_theta) / 2.0).max(0.0).sqrt();
+        let ratio = w1 / (w0 * w2).sqrt();
+        if (ratio - half).abs() > 1e-10 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest radius `r` proved to keep a tube a tolerance `tol` clear of its fold where
+/// `max u . k <= hi`: `(r + tol) hi < 1` in rounded interval arithmetic; `None` for none.
+fn largest_clear(hi: f64, tol: f64) -> Option<f64> {
+    if !(hi.is_finite() && hi > 0.0) {
+        return None;
+    }
+    let mut r = (Ivl::from(1.0) / Ivl::from(hi)).lo - tol;
+    for _ in 0..64 {
+        if r.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        if ((Ivl::from(r) + Ivl::from(tol)) * Ivl::from(hi)).hi < 1.0 {
+            return Some(r);
+        }
+        // a few units in the last place down
+        r -= r * 4.0 * f64::EPSILON;
+    }
+    None
 }
 
 /// Edge `e`'s curve as NURBS data (a line, a conic or a B-spline curve); `None` for a curve with
@@ -4329,6 +4539,159 @@ fn crease_keeps_its_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The circle gate of the tube check: a circle made as a conic (rational quadratic arcs) is
+    /// an exact circle about its axis; a polynomial curve near it (as an imported part's fitted
+    /// edge may be) is not, nor is the circle about another axis.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_fitted_circle_is_not_taken_as_an_exact_one() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let mut frame = Axis2Placement::IDENTITY;
+        frame
+            .set_canonical(
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        let (o, a) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (from, to) in [(0.0, 360.0), (0.0, 90.0), (30.0, 250.0)] {
+            let c = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                2.0,
+                from,
+                to,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap();
+            let cn = NurbsCurve::of(&c).unwrap();
+            assert!(exact_circle_about(&cn, o, a), "{from}..{to}");
+            // the same circle about another axis is not this one
+            assert!(
+                !exact_circle_about(&cn, Vec3::new(0.1, 0.0, 0.0), a),
+                "{from}..{to}"
+            );
+        }
+        // the same axis line through another of its points, and the circle far along it: the
+        // gate is the circle's, wherever the axis is read from
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&c).unwrap();
+        assert!(exact_circle_about(&cn, Vec3::new(0.0, 0.0, 10000.0), a));
+        let mut far = Axis2Placement::IDENTITY;
+        far.set_canonical(
+            Vec3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let c_far = BSplineCurve::create_circle_segment(
+            3,
+            &far,
+            1.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn_far = NurbsCurve::of(&c_far).unwrap();
+        assert!(exact_circle_about(&cn_far, o, a));
+        // its middle control point moved off the tangents by 1e-7 of the radius: not a circle
+        let w1 = cn_far.pw[7];
+        cn_far.pw[5] += 1e-7 * w1;
+        assert!(!exact_circle_about(&cn_far, o, a));
+        // a quarter circle's data on unclamped knots is another curve (not on the circle)
+        let mut loose = NurbsCurve::of(&c).unwrap();
+        assert_eq!(loose.n, 3, "one Bezier span");
+        loose.u = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
+        assert!(!exact_circle_about(&loose, o, a));
+        // a polynomial (non-rational) curve on the same control points, as a fit of the circle
+        // without its weights: within a few percent of the circle, its curvature moving along it
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn = NurbsCurve::of(&c).unwrap();
+        for q in cn.pw.chunks_exact_mut(4) {
+            let w = q[3];
+            for x in q.iter_mut().take(3) {
+                *x /= w;
+            }
+            q[3] = 1.0;
+        }
+        assert!(!exact_circle_about(&cn, o, a));
+    }
+
+    /// Why a fitted circle must not take the five-point closed form: a cubic B-spline through
+    /// nine points of a circle of radius 2 (the kind of edge an imported part carries) has a
+    /// curvature that moves between the points the closed form reads (the edge's ends, quarters
+    /// and middle). Somewhere between them it is larger than the largest of the five
+    /// enclosures, so there are distances `d` with `d |k| < 1` at all five points (the closed
+    /// form would call the tube regular there, where the arc of normals holds the direction to
+    /// the axis) while `d |k| > 1` elsewhere on the edge (the tube folds).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    fn a_fitted_circles_curvature_peaks_between_the_points_the_closed_form_reads() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        let pts: Vec<Vec3> = (0..=8)
+            .map(|i| {
+                let t = f64::from(i) * core::f64::consts::PI / 4.0;
+                Vec3::new(2.0 * det::cos(t), 2.0 * det::sin(t), 4.0)
+            })
+            .collect();
+        let fit = BSplineCurve::create_interpolating_curve(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            &pts,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&fit).unwrap();
+        let (t0, t1) = (cn.u[cn.p], cn.u[cn.n]);
+        // |k| enclosed at one parameter, as tube_bounds reads it
+        let kmag = |t: f64| -> Ivl {
+            let ders = curve_derivs_over(&cn, Ivl::from(t), 2, None).unwrap();
+            let (d1, d2) = (ders[1], ders[2]);
+            let (c1, c2) = ([d1.x, d1.y, d1.z], [d2.x, d2.y, d2.z]);
+            let speed2 = dot(c1, c1);
+            let along = dot(c2, c1) / speed2;
+            norm(scale(sub3(c2, scale(c1, along)), Ivl::from(1.0) / speed2))
+        };
+        let five = (0..=4u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 4.0).hi)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let peak = (0..=400u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 400.0).lo)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // the closed form's limit 1 / five is past the fold at 1 / peak
+        assert!(peak > five * (1.0 + 1e-3), "peak {peak} five {five}");
+        assert!(1.0 / peak < 1.0 / five);
+        // and the gate turns the fit away, to the certificate
+        assert!(!exact_circle_about(
+            &cn,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        ));
+    }
 
     thread_local! {
         /// How many samples [`crease_turns`]'s interval sampler has read on this thread.

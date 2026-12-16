@@ -177,7 +177,7 @@ impl Drop for Meshing {
 pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
     app.open_meshing_next = false;
     let browser = crate::file_load::browser_preview(app);
-    let mut meshing = Meshing::start(session_world(&app.session), Caps::of(app), browser);
+    let mut meshing = Meshing::start(drawn_world(&app.session), Caps::of(app), browser);
     if browser {
         meshing.follow_browser();
     }
@@ -249,7 +249,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if !browser && app.open_meshing.is_none() {
         return;
     }
-    let world = session_world(&app.session);
+    let world = drawn_world(&app.session);
     let caps = Caps::of(app);
     if browser {
         // On returning to a preview the other tab may have finished or dropped
@@ -320,6 +320,13 @@ pub(crate) fn session_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
     s.world_state().unwrap_or_default()
 }
 
+/// What the viewport draws: [`session_world`] with the welds' beads after its bodies, display
+/// only ([`solidcraft_engine::Session::drawn_world_state`]); the panels read [`session_world`],
+/// where beads are not bodies.
+pub(crate) fn drawn_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
+    s.drawn_world_state().unwrap_or_default()
+}
+
 /// Why the session's model cannot be placed, if it cannot.
 pub(crate) fn placement_error(s: &solidcraft_engine::Session) -> Option<String> {
     s.world_state().err().map(|e| e.to_string())
@@ -344,7 +351,7 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     if let Some(w) = crate::dialogs_motion::preview_world(app) {
         return w;
     }
-    let world = session_world(&app.session);
+    let world = drawn_world(&app.session);
     let Some(m) = app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&world, &m.world)) else {
         // A tab can switch before tick restores its filter.
         return if crate::file_load::browser_preview(app) { Arc::new(ModelState::default()) } else { world };
@@ -453,7 +460,7 @@ fn warm_part(b: &ModelBody, parts: &crate::viewport::WarmedParts, edges: bool, q
 
 /// The parts the design being opened made ahead, while it is the one shown.
 pub(crate) fn warmed_parts(app: &SolveApp) -> Option<crate::viewport::WarmedParts> {
-    app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&m.world, &session_world(&app.session))).map(|m| m.parts.clone())
+    app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&m.world, &drawn_world(&app.session))).map(|m| m.parts.clone())
 }
 
 /// Whether the meshes may be made on a thread of their own. The web build cannot start one; a

@@ -1451,4 +1451,95 @@ mod tests {
             assert_eq!(got.regularization_protected, want.regularization_protected, "piece {i}");
         }
     }
+
+    /// A held box that names its faces, edges and vertices by ids offset from the record's
+    /// (faces from 100, edges from 1000, vertices from 5000) and measures its faces itself: a
+    /// held kernel whose ids are its own, so a canonical index taken for a kernel id finds no
+    /// face. Its record is made only when read.
+    #[derive(Debug)]
+    struct OffsetBox(StubBox);
+
+    const FACE_ID: u64 = 100;
+    const EDGE_ID: u64 = 1000;
+    const VERTEX_ID: u64 = 5000;
+
+    impl HeldBody for OffsetBox {
+        fn backend(&self) -> BackendId {
+            BackendId("offset")
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            self.0.counts()
+        }
+        fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            use solidcraft_kernel_api::{HeldLoop, HeldShell};
+            let mut t = solidcraft_kernel_api::topology::of_record(&self.0.record);
+            for r in &mut t.regions {
+                for s in &mut r.shells {
+                    match s {
+                        HeldShell::Faces { faces, wires } => {
+                            faces.iter_mut().for_each(|f| f.0 += FACE_ID);
+                            wires.iter_mut().for_each(|e| *e += EDGE_ID);
+                        }
+                        HeldShell::Wire { edges } => edges.iter_mut().for_each(|e| *e += EDGE_ID),
+                        HeldShell::Vertex { vertex } => *vertex += VERTEX_ID,
+                    }
+                }
+            }
+            for f in &mut t.faces {
+                f.id += FACE_ID;
+                for l in &mut f.loops {
+                    match l {
+                        HeldLoop::Edges(uses) => uses.iter_mut().for_each(|u| u.0 += EDGE_ID),
+                        HeldLoop::Vertex(v) => *v += VERTEX_ID,
+                    }
+                }
+            }
+            for e in &mut t.edges {
+                e.id += EDGE_ID;
+                e.vertices = e.vertices.map(|v| v + VERTEX_ID);
+            }
+            Some(Ok(t))
+        }
+        fn face_area(&self, face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+            // Its own face `face - FACE_ID`: the box's extent along the two axes in its plane.
+            let area = face.checked_sub(FACE_ID).and_then(|f| usize::try_from(f).ok()).and_then(|f| self.0.plane(f)).map(|(axis, _, _)| {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                (self.0.hi[u] - self.0.lo[u]) * (self.0.hi[v] - self.0.lo[v])
+            });
+            Some(Ok(area))
+        }
+    }
+
+    /// What List Faces reads ([`Body::face_area`]) of a body another kernel holds is that kernel's
+    /// area, the face found by the kernel's own id (offset from the record's here), with no record
+    /// made: every face of a 1 x 2 x 3 box, whose faces' areas are 6, 3 and 2 in pairs.
+    #[test]
+    fn list_faces_areas_of_a_held_body_come_from_its_kernel_by_its_own_ids() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let Ok(stub) = held_stub_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)) else { panic!("stub box") };
+        let inner = stub.held_body().and_then(|h| h.as_any().downcast_ref::<StubBox>()).unwrap();
+        let held = Body::held(Arc::new(OffsetBox(StubBox {
+            record: inner.record.clone(),
+            faces: inner.faces.clone(),
+            edges: inner.edges.clone(),
+            ..*inner
+        })));
+        let mut seen = Vec::new();
+        for f in 0..solid.face_count() {
+            let want = solid.face_area(f).unwrap().unwrap();
+            let got = held.face_area(f).unwrap().unwrap();
+            assert!((got - want).abs() <= 1e-9 * want, "face {f}: {got} for solidcore's {want}");
+            seen.push(got.round() as i64);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [2, 2, 3, 3, 6, 6]);
+        assert_eq!(held.face_area(solid.face_count()).unwrap(), None, "past the faces");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
 }

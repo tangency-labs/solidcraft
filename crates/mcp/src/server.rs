@@ -250,8 +250,11 @@ Each step: before a command, say what it should change; read what it did (`delta
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
-`save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
+pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
+loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
+design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
+steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
@@ -304,8 +307,11 @@ Each step: before a command, say what it should change; read what it did (`delta
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
-`save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
+loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
+design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
+steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \

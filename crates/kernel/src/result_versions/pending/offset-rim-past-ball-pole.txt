@@ -1,1 +1,0 @@
-offset: a standalone closed edge whose offset runs round the other side of a face's UV space, as a ball's rim moved past its poles, is not kept whole, so a shell with a ball on a block's side builds again (#31454)

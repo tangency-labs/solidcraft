@@ -5614,9 +5614,15 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
-/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+/// A bounded cliff and a separate material-adding blend on the same plate build together
+/// (tangency-labs/solidcore#3466): the cliff trims only the blend that crosses it, and the
+/// other blend fits its faces. The two chamfers' bands (out to 3.75 from the tangent
+/// cylinder's axis, 1.75 from the inset's, whose axes are 6 apart) stay 0.5 apart, so each
+/// adds what it adds alone: the volume is the operand's plus both chamfers' alone, to 1e-9.
+/// (This was asserted refused, `NoRoom`, while the blend refused any overflow beside a blend
+/// that adds material; each chamfer alone built, as it still does.)
 #[test]
-fn tangent_cliff_still_checks_a_separate_concave_blend() {
+fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     use solidcore_ops::blend::blend_with;
     use solidcore_ops::{make_box, make_cylinder, pick};
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5638,14 +5644,22 @@ fn tangent_cliff_still_checks_a_separate_concave_blend() {
             BlendOptions::default(),
         )
     };
+    let before = body.volume(1e-10).unwrap();
+    let mut alone = 0.0;
     for point in points {
         let copy = body.copy().unwrap();
         let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
         apply(&copy, &pick).unwrap();
         copy.check_solid().unwrap();
+        alone += copy.volume(1e-10).unwrap() - before;
     }
-    let error = apply(&body, &picks).unwrap_err();
-    assert_eq!(error, solidcore_ops::Error::NoRoom);
+    apply(&body, &picks).unwrap();
+    body.check_solid().unwrap();
+    let both = body.volume(1e-10).unwrap() - before;
+    assert!(
+        (both - alone).abs() <= 1e-9 * before,
+        "together {both}, alone {alone}"
+    );
 }
 
 /// The exact cone, the original tangent walls and the upper rail survive clipping.

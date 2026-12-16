@@ -1142,7 +1142,10 @@ impl Rev {
                 return None;
             }
             let (a0, b0, c0) = (centre.dot(e), u.dot(e), v.dot(e));
-            let f = |t: f64| a0 + b0 * det::cos(t) + c0 * det::sin(t);
+            let f = |t: f64| {
+                let (sin, cos) = det::sin_cos(t);
+                a0 + b0 * cos + c0 * sin
+            };
             let lowest = det::atan2(-c0, -b0);
             let inside = |t: f64| {
                 let k = ((range[0] - t) / std::f64::consts::TAU).ceil();
@@ -1187,7 +1190,10 @@ impl Rev {
         // zeros that sit there (a half torus's equators). A difference for the rest.
         let dw = match &self.profile {
             C3::Line { a, b } => Some(*b - *a),
-            C3::Arc { x, y, r, .. } => Some(*x * (-r[0] * det::sin(s)) + *y * (r[1] * det::cos(s))),
+            C3::Arc { x, y, r, .. } => {
+                let (sin, cos) = det::sin_cos(s);
+                Some(*x * (-r[0] * sin) + *y * (r[1] * cos))
+            }
             _ => None,
         };
         if let Some(dw) = dw {
@@ -1209,7 +1215,8 @@ impl Rev {
 
     fn point(&self, uv: [f64; 2]) -> Vec3 {
         let [r, h] = self.rh(uv[1]);
-        self.o + self.a * h + (self.e1 * det::cos(uv[0]) + self.e2 * det::sin(uv[0])) * r
+        let (sin, cos) = det::sin_cos(uv[0]);
+        self.o + self.a * h + (self.e1 * cos + self.e2 * sin) * r
     }
 
     /// Profile parameters where component `k` of the profile's (r, h) tangent vanishes: sign
@@ -1352,7 +1359,7 @@ impl Rev {
                 for sign in [1., -1.] {
                     let turn = phi + sign * std::f64::consts::FRAC_PI_2 - at;
                     let (o, a) = (self.o, self.a);
-                    let (c, s) = (det::cos(turn), det::sin(turn));
+                    let (s, c) = det::sin_cos(turn);
                     let dir = move |v: Vec3| v * c + a.cross(v) * s + a * (a.dot(v) * (1. - c));
                     let point = move |p: Vec3| o + dir(p - o);
                     if let Ok(turned) = self.profile.placed(&point, &dir) {

@@ -28,7 +28,7 @@ pub const LIST: &str = "xtask/mesh-decisions";
 pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel-solidcore"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
-/// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
+/// one argument-less `mesh()` is a T-spline's control net (`solidcore_nurbs::tspline::TSpline::mesh`),
 /// which is exact geometry, and `ModelBody` does not exist there.
 const MODEL_BODY_CRATES: &[&str] = &["crates/doc", "crates/engine"];
 

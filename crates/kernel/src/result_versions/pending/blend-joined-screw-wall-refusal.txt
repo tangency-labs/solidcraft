@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose Boolean reads a joined screw-swept wall past half a turn as lying on a plane or a quadric it leaves is refused (ScrewWallEdgeRun), not built on a body off its closed form

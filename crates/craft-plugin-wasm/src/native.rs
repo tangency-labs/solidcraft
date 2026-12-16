@@ -243,15 +243,17 @@ fn stopped_clock<H: PluginHost>(host: &H) -> Option<Instant> {
 /// A duration budget avoids overflowing an Instant for large user-approved deadlines.
 struct GuestDeadline {
     remaining: Duration,
+    budget_ms: u64,
     running_since: Option<Instant>,
 }
 impl GuestDeadline {
     fn new(milliseconds: u64) -> Self {
-        Self { remaining: Duration::from_millis(milliseconds), running_since: None }
+        Self { remaining: Duration::from_millis(milliseconds), budget_ms: milliseconds, running_since: None }
     }
     /// The budget that is left until `end`: a dialog's source reads and guest hook share one deadline.
     fn until(end: Instant) -> Self {
-        Self { remaining: end.saturating_duration_since(Instant::now()), running_since: None }
+        let remaining = end.saturating_duration_since(Instant::now());
+        Self { remaining, budget_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX), running_since: None }
     }
     fn transition(&mut self, hook: CallHook, now: Instant) {
         if hook.entering_host() {
@@ -261,6 +263,9 @@ impl GuestDeadline {
         } else {
             self.running_since.get_or_insert(now);
         }
+    }
+    fn running_ms(&self) -> u64 {
+        u64::try_from(Duration::from_millis(self.budget_ms).saturating_sub(self.remaining).as_millis()).unwrap_or(u64::MAX)
     }
     fn expired(&self, now: Instant) -> bool {
         self.running_since.map_or(Duration::ZERO, |started| now.saturating_duration_since(started)) >= self.remaining
@@ -297,6 +302,8 @@ struct State<H> {
     forms: bool,
     limits: MemoryLimits,
     execution_limits: Limits,
+    /// Snapshot of Wasmtime fuel at the latest guest-to-host boundary.
+    fuel_remaining: u64,
     failed: Option<HostError>,
     calls: u64,
     max_calls: u64,
@@ -544,6 +551,16 @@ impl<H: PluginHost> log::Host for State<H> {
     }
 }
 impl<H: PluginHost> control::Host for State<H> {
+    fn usage(&mut self) -> control::RunUsage {
+        control::RunUsage {
+            fuel_used: self.execution_limits.fuel.saturating_sub(self.fuel_remaining),
+            fuel_limit: self.execution_limits.fuel,
+            host_calls_used: self.calls,
+            host_calls_limit: self.max_calls,
+            elapsed_ms: self.deadline.running_ms(),
+            deadline_ms: self.deadline.budget_ms,
+        }
+    }
     fn progress(&mut self, fraction: f32, message: String) {
         if self.check().is_err() {
             return;
@@ -1310,6 +1327,7 @@ fn execute<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         import: None,
         panels: runtime.ui.clone(),
@@ -1381,7 +1399,6 @@ fn execute<H: PluginHost + 'static>(
                 limits.fuel
             );
             let state = store.data_mut();
-            let running = Duration::from_millis(deadline_ms).saturating_sub(state.deadline.remaining);
             let usage = craft_plugin::RunUsage {
                 fuel_consumed,
                 fuel_limit: limits.fuel,
@@ -1389,7 +1406,7 @@ fn execute<H: PluginHost + 'static>(
                 host_calls_limit: state.max_calls,
                 memory_peak_bytes: u64::try_from(state.limits.peak_bytes).unwrap_or(u64::MAX),
                 memory_limit_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
-                running_ms: u64::try_from(running.as_millis()).unwrap_or(u64::MAX),
+                running_ms: state.deadline.running_ms(),
                 deadline_ms,
             };
             state.host.run_usage(usage);
@@ -1458,6 +1475,10 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
     store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
     store.call_hook(|mut context, hook| {
+        if hook.entering_host() {
+            let remaining = context.get_fuel()?;
+            context.data_mut().fuel_remaining = remaining;
+        }
         let now = context.data().now();
         context.data_mut().deadline.transition(hook, now);
         Ok(())
@@ -2256,6 +2277,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         stopped_at,
         // A large converter has a large indirect-call table.
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: Some(import),
         panels: None,
@@ -2418,6 +2440,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(limits.deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: None,
         panels: None,

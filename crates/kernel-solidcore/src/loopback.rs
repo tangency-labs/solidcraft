@@ -1815,6 +1815,21 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    /// What List Faces reads ([`Body::face_area`]) of a held body is its kernel's integration, the
+    /// same as solidcore's on its own body, with no record made; past the faces it is none.
+    #[test]
+    fn list_faces_areas_of_a_held_body_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = drilled.face_area(f).unwrap().unwrap();
+            assert_eq!(held.face_area(f).unwrap().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.face_area(drilled.face_count()).unwrap(), None);
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     /// The plane a sketch on a held body's face lies in is its kernel's answer
     /// ([`HeldBody::sketch_plane`]), the same as solidcore's on its own body, with no record made:
     /// every face of a box with a rounded edge (planes and the round, not flat).

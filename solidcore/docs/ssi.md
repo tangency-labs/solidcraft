@@ -410,7 +410,7 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   traced" tests of a trace's first step: where an earlier trace came from the other side and
   ended at the line, the trace ends at the corner instead of tracing that curve again. A trace
   that stops right after the turn, for this or any other reason, ends on the line without the
-  corner. Steps that cross a line are not touched. The lines are those `KnotLines::of_trace`
+  corner. The stall path uses the lines `KnotLines::of_trace`
   gives: a B-spline surface's own, and an extrusion's or a revolution's profile's (only the
   profile's: a revolution's base also has the knots of its circle's arcs, which are not lines of
   the surface); other surfaces have none yet, and their traces still stop there.
@@ -418,6 +418,13 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   ![The extrusion's domain near a profile knot line. Before: curve 1 steps toward the line with shrinking steps and stops just before it; curve 2, from another start point, ends just past it. After: the last point of the trace is moved onto the line, the same point is evaluated from the other side, and the trace continues as one curve with a corner.](ssi/knot-corner.svg)
 
   *A trace stalls before a profile's knot line; after the change it turns the corner there.*
+- **A step across a smooth knot line.** On a B-spline patch, a step can cross a `C0` line where
+  the surface stays smooth and its parameter derivatives jump. The curve in space can stay
+  smooth while its UV tangent changes abruptly. A Hermite span fitted across that line can
+  give the UV trim a small radius of curvature. `compute_next_point` (`p3.rs`) intersects the
+  line's iso-curve with the other surface. When the one-sided unit normals on each surface
+  agree to the kernel's numerical zero, the trace tests the arriving span at that point.
+  The next span starts at the same point with the derivatives from the departing side.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is

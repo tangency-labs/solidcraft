@@ -25,7 +25,8 @@
 //! in the convex hull of its control points (positive weights), and a hull that lies in a
 //! half-plane through the axis (its points' angles within less than half a turn) covers no
 //! more angles than its points. A loop whose points' angles span half a turn or more is not
-//! enclosed this way and leaves its face as it is.
+//! enclosed this way: [`Clearance::Holes`] leaves its face as it is, [`Clearance::Features`]
+//! encloses it edge by edge, each edge piece by piece.
 //!
 //! The faces turned ([`Placement::Turn`]): a face on a cone or cylinder that closes round its
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
@@ -170,7 +171,8 @@ pub enum Leave {
     /// edge, an edge with no trimmed B-spline or a weight that is not positive, or a vertex
     /// or control point on the axis.
     LoopNotEnclosed,
-    /// An inner loop, or an edge of a rim's feature, whose angles span half a turn or more.
+    /// An inner loop ([`Clearance::Holes`]), or a piece of an edge, whose angles span half a
+    /// turn or more.
     LoopSpansHalfTurn,
     /// No hole or rim feature eligible for this clearance.
     NoHole,
@@ -591,9 +593,18 @@ fn placement_with(
     let now = if let Some(seam) = seam {
         for (edges, seams) in loop_edges {
             if seams.is_empty() {
-                // an inner loop: the angles it covers
+                // an inner loop: the angles it covers, edge by edge where they span half a
+                // turn or more (a ball through more than half a pin's side)
                 match covered(k, b, &position, &edges)? {
                     Ok(w) => windows.push(w),
+                    Err(Leave::LoopSpansHalfTurn) if clearance == Clearance::Features => {
+                        for &e in &edges {
+                            match covered_in_pieces(k, b, &position, e)? {
+                                Ok(w) => windows.extend(w),
+                                Err(why) => return leave(why),
+                            }
+                        }
+                    }
                     Err(why) => return leave(why),
                 }
                 continue;

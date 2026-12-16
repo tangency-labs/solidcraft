@@ -1,0 +1,1 @@
+blend: reassess inner shell containment when the first face has no sampling iso line

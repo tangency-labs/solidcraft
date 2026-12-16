@@ -152,6 +152,12 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    // A plain-JSON save of a design holding images is refused before any save starts: the
+    // refusal depends only on the design, so it never waits behind a save worker (#28675).
+    if let Some(e) = json_refused(app, &params) {
+        finish_result(app, command, &Err(e));
+        return false;
+    }
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
@@ -1007,6 +1013,23 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
 
+/// The refusal a plain-JSON save of this design gets, with the path it was going to.
+fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
+    // Host preparation checks the writer's copy with its drawings embedded.
+    if app.services.persist_design.is_some() {
+        return None;
+    }
+    let path = params.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()).or(app.session.path.as_deref())?;
+    let json = match params.get("format").and_then(Value::as_str) {
+        Some(format) => format == "json",
+        None => std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")),
+    };
+    if !json {
+        return None;
+    }
+    app.session.json_save_refusal(path).map(|why| format!("{path}: {why}"))
+}
+
 fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>) {
     app.finish_command(command, result);
     offer_container(app, result);
@@ -1595,13 +1618,15 @@ mod tests {
 
     /// A design holding binary data (here a plugin's file) can't be a plain JSON design: Save As
     /// .json is refused, writes nothing, keeps the design unsaved, and its toast offers Save as .sc.
+    /// It is refused before a save starts, so no save worker can hold the window (#28675).
     #[test]
     fn a_json_save_of_binary_data_is_refused_and_offers_a_container() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.session.doc_mut().plugin_data.insert("gears/blobs/table.bin".into(), vec![0, 1, 2, 255].into());
         let path = h.dir.join("Gears.json");
-        super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()}));
+        assert!(!super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()})), "no save started");
+        assert!(h.app.saving.is_none() && !h.app.file_picker_busy(), "the window is not held");
         super::tick(&mut h.app, true);
         assert!(!path.exists() && h.app.session.is_dirty(), "nothing written, nothing lost");
         let (text, _, error) = h.app.status.clone().unwrap();
@@ -1611,6 +1636,64 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    #[test]
+    fn json_save_keeps_separate_drawing_images_and_refuses_embedded_ones() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Drawing.json");
+        let drawing_path = h.dir.join("Sheet.scdwg");
+        let image_path = h.dir.join("Logo.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255])).save(&image_path).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("test").unwrap().sheets[0].id);
+        h.app.run("drawing.image.add", json!({"sheet": sheet, "file": image_path, "rect_mm": [10, 20, 30, 40]})).unwrap();
+
+        // Embedded image bytes cannot go in JSON; the saved design stays intact.
+        let before = std::fs::read(&path).unwrap();
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        assert!(h.app.saving.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(h.app.session.is_dirty());
+
+        h.app.run("drawing.save_file", json!({"path": drawing_path})).unwrap();
+        // Remove the existing drawing file so Save must actually write it again.
+        std::fs::rename(&drawing_path, h.dir.join("Previous.scdwg")).unwrap();
+        assert!(super::json_refused(&h.app, &json!({})).is_none());
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        super::tick(&mut h.app, true);
+        assert!(h.app.saving.is_none());
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["drawings"].as_array().is_none_or(|d| d.is_empty()));
+        assert!(drawing_path.exists());
+        assert!(!std::fs::read(&drawing_path).unwrap().is_empty());
+
+        // Host saves keep the drawing embedded, even with a separate native file.
+        let writes = browser_writes(&mut h.app);
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        assert!(writes.borrow().is_empty());
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("drawing images")));
+    }
+
+    #[test]
+    fn json_refusal_follows_the_save_path_and_explicit_format() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().plugin_data.insert("gears/blobs/table.bin".into(), vec![1].into());
+        h.app.session.path = Some(h.dir.join("Gears.JSON").to_string_lossy().into_owned());
+        for params in [json!({}), json!({"path": ""}), json!({"path": "  "}), json!({"path": "Gears.sc", "format": "json"})] {
+            assert!(super::json_refused(&h.app, &params).is_some(), "{params}");
+            assert!(!super::start(&mut h.app, "file.save", params));
+            assert!(h.app.saving.is_none());
+            assert!(h.app.status_save_sc);
+        }
+        // An explicit container format wins even when the path ends in .json.
+        assert!(super::json_refused(&h.app, &json!({"format": "container"})).is_none());
+        assert!(super::json_refused(&h.app, &json!({"path": "Gears.sc"})).is_none());
+        h.app.session.doc_mut().plugin_data.clear();
+        assert!(super::json_refused(&h.app, &json!({})).is_none());
     }
 
     #[test]

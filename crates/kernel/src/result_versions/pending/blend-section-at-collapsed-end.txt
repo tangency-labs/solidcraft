@@ -1,0 +1,1 @@
+blend: a round at the radius of a rounded tray corner keeps its shared section on both blend faces (solidcore#3637)
