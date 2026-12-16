@@ -17,10 +17,16 @@ use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANC
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 use crate::error::blend::BlendFailure;
 use crate::math::det;
-use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{rad_to_deg, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
 pub use crate::error::blend::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
@@ -242,14 +248,128 @@ pub fn chain_continuation(
     Ok(None)
 }
 
+/// Trimmed rational B-spline control polygon of `e` over its edge interval, returned only when
+/// every weight is strictly positive so the convex-hull property certifies that every point of
+/// `e` lies in `conv(pts)`.
+fn edge_control_polygon(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<Option<Vec<Point3>>> {
+    let Some(mut curve) = edge::curve(b, e)?.cloned() else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(b, e)?;
+    let nat = curve.natural_interval();
+    if ivl.min() > nat.min() + EFF_ZERO || ivl.max() < nat.max() - EFF_ZERO {
+        let mut trim_ivl = ivl;
+        curve.trim_with_zone_tol(k, &mut trim_ivl, TrimMode::Silent, tol)?;
+    }
+    let Some(bs) = curve.bspline_part(k)? else {
+        return Ok(None);
+    };
+    let (pts, weights) = bs.control_polygon()?;
+    if pts.is_empty() || !weights.iter().all(|&w| w > 0.0 && w.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(pts))
+}
+
+/// Whether the convex hull of `pts` (and therefore every point of a positive-weight rational
+/// B-spline curve with control polygon `pts`) is certified to lie within distance `r` of
+/// `wall_surface` (with model tolerance `tol`), without fixed-count sampling (#33398).
+///
+/// - For a plane, signed distance is affine so `max_i |n · (P_i - o)|` is exact on `conv(pts)`.
+/// - For a cylinder, cone, or sphere, signed outer distance `g(p)` is convex so `max_i g(P_i)`
+///   bounds `sup_{p ∈ conv(pts)} g(p)` from above, and `g(c) - ρ · sec(α)` bounds it from below
+///   where `B(c, ρ)` encloses `pts`.
+/// - For a torus or general surface, the enclosing ball `B(c, ρ)` certifies `dist(p, S) <= d(c, S) + ρ`.
+fn hull_within_wall_band(
+    k: &Kernel,
+    pts: &[Point3],
+    wall_surface: &Surface,
+    r: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(&first) = pts.first() else {
+        return Ok(false);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for &p in pts {
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let centre = (lo + hi) * 0.5;
+    let rho = pts
+        .iter()
+        .map(|&p| centre.distance(p))
+        .fold(0.0_f64, f64::max);
+    if let Some(rec) = analytic_of(k, wall_surface, tol)? {
+        let limit = r + if rec.exact { tol } else { 2.0 * tol };
+        return Ok(match rec.implicit {
+            Implicit::Plane { origin, normal } => {
+                pts.iter().all(|&p| (p - origin).dot(normal).abs() <= limit)
+            }
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                let inv_sec = (1.0 + tan_angle * tan_angle).sqrt();
+                let signed_outer = |p: Point3| -> f64 {
+                    let v = p - origin;
+                    let h = v.dot(axis);
+                    let perp = (v - axis * h).length();
+                    perp - (radius + tan_angle * h)
+                };
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| signed_outer(p))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = signed_outer(centre) - rho * inv_sec;
+                max_outer <= limit * inv_sec && min_outer_lb >= -limit * inv_sec
+            }
+            Implicit::Sphere {
+                centre: s_centre,
+                radius,
+            } => {
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| p.distance(s_centre) - radius)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = centre.distance(s_centre) - radius - rho;
+                max_outer <= limit && min_outer_lb >= -limit
+            }
+            Implicit::Torus { .. } => rec.implicit.distance(centre) + rho <= limit,
+        });
+    }
+    let natural = wall_surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        wall_surface.drop_point::<NoObject>(k, centre, &natural, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = wall_surface.evaluate_point(k, dropped.result_uv)?;
+    Ok(centre.distance(foot) + rho <= r + tol)
+}
+
+/// Unique face of `e` other than `shared` (returning `None` if `e` does not have exactly two
+/// distinct incident faces including `shared`).
+fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<FaceId>> {
+    let faces = edge::faces(b, e, None)?;
+    if faces.len() != 2 || !faces.contains(&shared) {
+        return Ok(None);
+    }
+    Ok(faces.into_iter().find(|&f| f != shared))
+}
+
 /// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
 /// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
-/// (`run_on_leaves_the_part`) and the bridge's chord is no longer than `2 * r` so the two
-/// rounds swallow it (#33398).
+/// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
+/// rational B-spline control polygon) lies within both arriving rounds' wall bands so the two
+/// rounds geometrically swallow it (#33398).
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)`; those of
-/// [`edge::blend_edgeuse`], [`runs_on_into`], and endpoint lookups.
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)` or mismatched
+/// `edges`/`radii` lengths; those of [`edge::blend_edgeuse`], [`runs_on_into`], face/curve
+/// queries, and surface recognition.
 pub fn swallowed_tangent_bridges(
     k: &Kernel,
     b: &mut Brep,
@@ -329,16 +449,30 @@ pub fn swallowed_tangent_bridges(
         if a0.edge == a1.edge || (a0.radius - a1.radius).abs() > tol {
             continue;
         }
-        let p0 = vertex::point(b, sv)?;
-        let p1 = vertex::point(b, ev)?;
-        let span = if let Some(curve) = edge::curve(b, cand)?.cloned() {
-            let ivl = edge::interval(b, cand)?;
-            let pm = curve.evaluate_point(k, ivl.evaluate(0.5))?;
-            p0.distance(pm) + pm.distance(p1)
-        } else {
-            p0.distance(p1)
+        let f_cand = edge::faces(b, cand, None)?;
+        let f_e0 = edge::faces(b, a0.edge, None)?;
+        let f_e1 = edge::faces(b, a1.edge, None)?;
+        let Some(&f_common) = f_cand.iter().find(|f| f_e0.contains(f) && f_e1.contains(f)) else {
+            continue;
         };
-        if span <= 2.0 * a0.radius + tol {
+        let (Some(f_wall_0), Some(f_wall_1)) = (
+            other_face_of_edge(b, a0.edge, f_common)?,
+            other_face_of_edge(b, a1.edge, f_common)?,
+        ) else {
+            continue;
+        };
+        let (Some(s_wall_0), Some(s_wall_1)) = (
+            face::p2::surface(b, f_wall_0)?.cloned(),
+            face::p2::surface(b, f_wall_1)?.cloned(),
+        ) else {
+            continue;
+        };
+        let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        {
             bridges.push((cand, a0.radius));
         }
     }
@@ -563,5 +697,40 @@ pub fn setback_below_resolution(
             BlendFailure::SizeBelowResolution { size, tolerance },
             EntityRef::Edge(id),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::plane::Plane;
+
+    #[test]
+    fn hull_within_wall_band_rejects_interior_excursion_even_when_ends_and_mid_fit() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        // Plane y = 0, round radius r = 5.0.
+        let plane = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // Control points whose endpoints and midpoint stay at y <= 1, while one interior control
+        // point leaves the r = 5 band (y = 8 > 5): must be rejected.
+        let excursion = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 8.0, 0.0),
+            Point3::new(2.0, 0.5, 0.0),
+            Point3::new(3.0, 0.0, 0.0),
+        ];
+        assert!(!hull_within_wall_band(&k, &excursion, &plane, 5.0, 1e-5).unwrap());
+
+        // Control polygon entirely within y <= 3.3 <= 5.0: accepted.
+        let contained = [
+            Point3::new(0.0, 3.3, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(5.5, 0.0, 0.0),
+        ];
+        assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
+        // Same polygon at r = 2.0 (< 3.3): rejected.
+        assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
     }
 }

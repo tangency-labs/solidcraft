@@ -1961,71 +1961,268 @@ fn takes_off(
     Ok(belongs)
 }
 
+/// Certified azimuth change of `bs` over `ivl` about `(origin, axis)`, using the rational
+/// B-spline convex-hull property (`w_i > 0`): each sub-interval is accepted only when every
+/// control point's radial vector lies strictly inside the open half-plane `{r · u_ref > 0}`,
+/// proving `|Δθ| < π` (strictly less than half a period) before calling `atan2`. Sub-intervals
+/// failing that certificate are bisected iteratively up to `MAX_DEPTH`; if the bound cannot be
+/// established, returns a typed error naming the loop curve and step.
+fn certified_azimuth_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    origin: Vec3,
+    axis: Vec3,
+    tol: f64,
+    curve_index: usize,
+) -> Result<f64> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let radial = |p: Point3| -> Vec3 {
+            let v = p - origin;
+            v - axis * v.dot(axis)
+        };
+        let certified = if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let r0 = radial(p_first);
+                let r1 = radial(p_last);
+                let l0 = r0.length();
+                let l1 = r1.length();
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        if pts.iter().all(|&p| radial(p).dot(u_ref) > 0.0) {
+                            Some(crate::math::det::atan2(r0.cross(r1).dot(axis), r0.dot(r1)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::OverflowPeriodicStepUncertified {
+                    curve_index,
+                    t0: sub_ivl.min(),
+                    t1: sub_ivl.max(),
+                },
+            ));
+        }
+    }
+    Ok(total)
+}
+
+/// Certified minor (poloidal) winding change of `bs` over `ivl` on a torus `(centre, axis, major)`:
+/// each sub-interval is accepted only when (a) its azimuth lies in a half-plane `{r · u_ref > 0}`
+/// and (b) the 2D bounding box `[min(r_i · u_ref) - major, max(||r_i||) - major] × [min h_i, max h_i]`
+/// (a certified superset of `(ρ(p) - major, h(p))` for all `p` in the convex hull) lies strictly in
+/// the open half-plane `{m · m_ref > 0}`, proving `|Δφ| < π`.
+fn certified_torus_minor_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    centre: Vec3,
+    axis: Vec3,
+    major: f64,
+    tol: f64,
+    curve_index: usize,
+) -> Result<f64> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let mut certified = None;
+        if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let decomp = |p: Point3| -> (Vec3, f64) {
+                    let v = p - centre;
+                    let h = v.dot(axis);
+                    (v - axis * h, h)
+                };
+                let (r0, h0) = decomp(p_first);
+                let (r1, h1) = decomp(p_last);
+                let (l0, l1) = (r0.length(), r1.length());
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        let mut min_rho = f64::INFINITY;
+                        let mut max_rho = f64::NEG_INFINITY;
+                        let mut min_h = f64::INFINITY;
+                        let mut max_h = f64::NEG_INFINITY;
+                        let mut az_ok = true;
+                        for &p in &pts {
+                            let (r, h) = decomp(p);
+                            let proj = r.dot(u_ref);
+                            if proj <= 0.0 {
+                                az_ok = false;
+                                break;
+                            }
+                            min_rho = min_rho.min(proj);
+                            max_rho = max_rho.max(r.length());
+                            min_h = min_h.min(h);
+                            max_h = max_h.max(h);
+                        }
+                        if az_ok {
+                            let m0 = Vec2::new(l0 - major, h0);
+                            let m1 = Vec2::new(l1 - major, h1);
+                            let (ml0, ml1) = (m0.length(), m1.length());
+                            if ml0 > tol && ml1 > tol {
+                                let m_sum = m0 * (1.0 / ml0) + m1 * (1.0 / ml1);
+                                let ml = m_sum.length();
+                                if ml > EFF_ZERO_SQRT {
+                                    let m_ref = m_sum * (1.0 / ml);
+                                    let corners = [
+                                        Vec2::new(min_rho - major, min_h),
+                                        Vec2::new(min_rho - major, max_h),
+                                        Vec2::new(max_rho - major, min_h),
+                                        Vec2::new(max_rho - major, max_h),
+                                    ];
+                                    if corners.iter().all(|c| c.dot(m_ref) > 0.0) {
+                                        certified = Some(crate::math::det::atan2(
+                                            m0.x * m1.y - m0.y * m1.x,
+                                            m0.dot(m1),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::OverflowPeriodicStepUncertified {
+                    curve_index,
+                    t0: sub_ivl.min(),
+                    t1: sub_ivl.max(),
+                },
+            ));
+        }
+    }
+    Ok(total)
+}
+
 /// Whether a single closed loop `lp` wraps a full period around a periodic direction of `surface`
-/// (winding number != 0 on a cylinder, cone, or torus). A single non-contractible loop on a
+/// (non-zero winding number on a cylinder, cone, or torus). A single non-contractible loop on a
 /// periodic surface does not bound a compact face on `surface` (#33398).
 fn loop_wraps_periodic(
     k: &Kernel,
     surface: &Surface,
     natural: &Extent2d,
     lp: &[LoopCurve],
+    tol: f64,
 ) -> Result<bool> {
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
-    const SAMPLES: u32 = 16;
     let per_u = surface.is_periodic(k, natural, SurfParamType::U)?;
     let per_v = surface.is_periodic(k, natural, SurfParamType::V)?;
     if !per_u && !per_v {
         return Ok(false);
     }
-    let u_period = natural.u_max() - natural.u_min();
-    let v_period = natural.v_max() - natural.v_min();
-    let wrap = |mut d: f64, period: f64| -> f64 {
-        if period > 0.0 && period.is_finite() {
-            d -= (d / period).round() * period;
-        }
-        d
+    let Some(rec) = crate::surface::recognise::analytic_of(k, surface, tol)? else {
+        return Ok(false);
     };
-    let mut total_u = 0.0_f64;
-    let mut total_v = 0.0_f64;
-    let mut prev_uv: Option<Point2> = None;
-    let mut first_uv: Option<Point2> = None;
-    for lc in lp {
-        let ivl = lc.curve.natural_interval();
-        let rev = lc.orient != OrientType::Same;
-        for s in 0..=SAMPLES {
-            let frac = f64::from(s) / f64::from(SAMPLES);
-            let t = ivl.evaluate(if rev { 1.0 - frac } else { frac });
-            let pt = lc.curve.evaluate_point(k, t)?;
-            let dropped =
-                surface.drop_point::<NoObject>(k, pt, natural, &DropPointOptions::default())?;
-            if !dropped.success {
-                return Ok(false);
+    match rec.implicit {
+        Implicit::Cone { origin, axis, .. } => {
+            let mut total = 0.0_f64;
+            for (idx, lc) in lp.iter().enumerate() {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::OverflowPeriodicStepUncertified {
+                            curve_index: idx,
+                            t0: ivl.min(),
+                            t1: ivl.max(),
+                        },
+                    ));
+                };
+                let delta = certified_azimuth_delta(&bs, ivl, origin, axis, tol, idx)?;
+                total += if lc.orient == OrientType::Same {
+                    delta
+                } else {
+                    -delta
+                };
             }
-            let uv = dropped.result_uv;
-            if let Some(p_uv) = prev_uv {
-                if per_u {
-                    total_u += wrap(uv.x - p_uv.x, u_period);
-                }
-                if per_v {
-                    total_v += wrap(uv.y - p_uv.y, v_period);
-                }
-            } else {
-                first_uv = Some(uv);
+            Ok(total.abs() > crate::math::PI)
+        }
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => {
+            let mut total_az = 0.0_f64;
+            let mut total_minor = 0.0_f64;
+            for (idx, lc) in lp.iter().enumerate() {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::OverflowPeriodicStepUncertified {
+                            curve_index: idx,
+                            t0: ivl.min(),
+                            t1: ivl.max(),
+                        },
+                    ));
+                };
+                let sign = if lc.orient == OrientType::Same {
+                    1.0
+                } else {
+                    -1.0
+                };
+                total_az += sign * certified_azimuth_delta(&bs, ivl, centre, axis, tol, idx)?;
+                total_minor +=
+                    sign * certified_torus_minor_delta(&bs, ivl, centre, axis, major, tol, idx)?;
             }
-            prev_uv = Some(uv);
+            Ok(total_az.abs() > crate::math::PI || total_minor.abs() > crate::math::PI)
         }
+        // Simple closed loops on a plane or sphere are always contractible.
+        Implicit::Plane { .. } | Implicit::Sphere { .. } => Ok(false),
     }
-    if let (Some(f_uv), Some(l_uv)) = (first_uv, prev_uv) {
-        if per_u {
-            total_u += wrap(f_uv.x - l_uv.x, u_period);
-        }
-        if per_v {
-            total_v += wrap(f_uv.y - l_uv.y, v_period);
-        }
-    }
-    let wraps_u = per_u && u_period > 0.0 && total_u.abs() > 0.5 * u_period;
-    let wraps_v = per_v && v_period > 0.0 && total_v.abs() > 0.5 * v_period;
-    Ok(wraps_u || wraps_v)
 }
 
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
@@ -2049,7 +2246,7 @@ fn takes_off_on_surface(
     blended: &[EdgeId],
     fills_void: bool,
 ) -> Result<Option<bool>> {
-    if loop_wraps_periodic(k, surface, natural, &ext.lp)? {
+    if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
         return Ok(None);
     }
     let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
