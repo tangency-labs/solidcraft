@@ -4866,6 +4866,9 @@ mod tests {
         assert_ne!(format!("{noisy}"), "1.2");
         assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), noisy, 0.2, 2), "1.20 mm");
         assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), noisy, 0.2, 1), "1.2 mm");
+        // 0.125 and 0.254 are not powers of ten: one place fewer would write 0.13 and 0.25.
+        assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), 0.125, 0.125, 2), "0.125 mm");
+        assert_eq!(format_len_drag(&solidcraft_engine::doc::Document::default(), 0.254, 0.254, 2), "0.254 mm");
     }
 
     /// #6608: a canvas value box never covers the command window: it moves out of it.
