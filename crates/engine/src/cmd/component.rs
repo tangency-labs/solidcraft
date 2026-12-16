@@ -215,7 +215,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rename")
         .contract(&RENAME_CONTRACT)
         .output(output_schema_for::<RenameResult>)
-        .params("component, name"),
+        .params(
+            "component: id or name (0 or \"root\" for the design); name: 1 to 128 characters, trimmed. Placements still named \
+             after it follow. Refused for a component a linked design keeps → component, name",
+        ),
     CommandSpec::new("component.delete", "Delete Component", crate::checked!("component.delete", delete))
         .icon("delete")
         .contract(&DELETE_CONTRACT)
