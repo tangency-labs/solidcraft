@@ -7061,7 +7061,9 @@ fn an_edge_break_countersink_leaves_the_requested_chamfer_on_a_short_block_and_a
 /// chamfer, wider than the thread's, is left as it is.
 #[test]
 fn a_chamfered_thread_on_a_shaft_with_a_chamfered_end_makes_the_wider_profile() {
-    for (chamfer, expected) in [(0.2, vec![(0.05, 4.05), (0.45, 4.45), (0.8, 4.8), (1.2, 5.0)]), (2.0, vec![(0.05, 3.05), (0.5, 3.5), (1.0, 4.0), (1.9, 4.9)])] {
+    for (chamfer, expected) in
+        [(0.2, vec![(0.05, 4.05), (0.45, 4.45), (0.8, 4.8), (1.2, 5.0)]), (2.0, vec![(0.05, 3.05), (0.5, 3.5), (1.0, 4.0), (1.9, 4.9)])]
+    {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "B"}));
         run(&mut s, "solid.chamfer", json!({"edges": [[5, 0, 30]], "distance": chamfer}));
@@ -7094,7 +7096,10 @@ fn a_taper_threads_chamfered_end_adds_nothing_inside_a_countersink_that_holds_it
         let (with, without) = (build("both"), build("none"));
         for depth in [0.5, 1.5, 1.9] {
             let at = Vec3::new(0.0, 0.0, 20.0);
-            let (a, b) = (end_radii(&with, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0), end_radii(&without, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0));
+            let (a, b) = (
+                end_radii(&with, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0),
+                end_radii(&without, at, Vec3::new(0.0, 0.0, -1.0), depth, true, 14.0),
+            );
             for (r, base) in a.into_iter().zip(b) {
                 assert!((r - base).abs() < 4e-3, "modelled {modelled}, depth {depth}: radius {r}, without chamfered ends {base}");
             }

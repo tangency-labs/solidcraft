@@ -1090,8 +1090,10 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
     let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius, c.angle));
     // the angle the edges `of` span in the circle `at` along the axis of `r` radius, and the edges
     let circle_at = |of: &[usize], at: f64, r: f64| -> (f64, Vec<usize>) {
-        let found: Vec<(usize, f64)> =
-            of.iter().filter_map(|&e| ring(e).filter(|&(u, rr, _)| (u - at).abs() <= tol && (rr - r).abs() <= tol).map(|(_, _, angle)| (e, angle))).collect();
+        let found: Vec<(usize, f64)> = of
+            .iter()
+            .filter_map(|&e| ring(e).filter(|&(u, rr, _)| (u - at).abs() <= tol && (rr - r).abs() <= tol).map(|(_, _, angle)| (e, angle)))
+            .collect();
         (found.iter().map(|f| f.1).sum(), found.into_iter().map(|f| f.0).collect())
     };
     for face in 0..b.face_count() {
