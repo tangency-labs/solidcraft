@@ -2725,8 +2725,9 @@ fn relax_crowded_faces(
 const NARROW_SHARE: f64 = 1.0 / 2.0;
 
 /// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
-/// [`keep_narrow_faces_open`]): an edge that touches another of its face's edges (a pinch) has a
-/// gap of nothing, and keeps this finest tolerance rather than an endless one.
+/// [`keep_narrow_faces_open`]). A gap narrower than twice this (a pinch, or a sliver where a
+/// chamfer meets a floor as deep as itself) cannot be kept open by any sampling this fine: the
+/// edge keeps its first nodes, which mesh that sliver as the faces around it always did.
 const NARROW_FLOOR: f64 = 1.0 / 16.0;
 
 /// Every curved edge closer than twice the chord tolerance to another edge of one of its faces
@@ -2734,9 +2735,11 @@ const NARROW_FLOOR: f64 = 1.0 / 16.0;
 /// with its chords within half that gap, so the chords of the band's two sides can't cross and
 /// its triangles can't fold onto each other. Edges with room keep their nodes, so a face wider
 /// than twice the tolerance meshes exactly as before. The resample keeps the caller's local size
-/// limit (`size_at`), as the first sampling did. Returns every edge's gap, all measured on the
-/// first nodes (before this or any relaxing replaces one), so neither the order of the edges nor
-/// a later relaxed rim changes what an edge is held to.
+/// limit (`size_at`), as the first sampling did, and is taken only when it has at least the
+/// first sampling's nodes: a finer tolerance never takes a node away from a face (a thread's
+/// three-sided run-out face left with three nodes has no triangulation that follows it). Returns
+/// every edge's gap, all measured on the first nodes (before this or any relaxing replaces one),
+/// so neither the order of the edges nor a later relaxed rim changes what an edge is held to.
 fn keep_narrow_faces_open(
     b: &brep::Brep,
     jobs: &[(usize, f64)],
@@ -2746,9 +2749,18 @@ fn keep_narrow_faces_open(
 ) -> (Vec<f64>, Vec<crate::RefusedEdge>) {
     let reach = 2.0 * rules.tol;
     let gaps = edge_gaps(b, nodes, reach);
+    let thin = thin_loop_edges(b, nodes);
     let mut kept = Vec::new();
     for (e, &gap) in gaps.iter().enumerate() {
-        if gap >= reach || gap.is_nan() {
+        // A loop of fewer than three segments (a lens of two arcs) is split evenly on all its
+        // edges by [`split_thin_loops`]; a node added to one of them here would make it a
+        // triangle with one straight side, which can cross the bent one.
+        if thin.get(e).copied().unwrap_or(false) {
+            continue;
+        }
+        // Too wide to fold, or too narrow for the finest sampling to keep open (see
+        // [`NARROW_FLOOR`]): the first nodes stay.
+        if gap >= reach || gap.is_nan() || gap * NARROW_SHARE < rules.tol * NARROW_FLOOR {
             continue;
         }
         let Some(&(_, h)) = jobs.get(e) else { continue };
@@ -2760,7 +2772,8 @@ fn keep_narrow_faces_open(
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
             match edges::sample_edge_sized(b, e, &tight, h, size_at) {
-                Ok(n) => *slot = n,
+                Ok(n) if n.points.len() >= slot.points.len() => *slot = n,
+                Ok(_) => {}
                 Err(why) => kept.push(crate::RefusedEdge {
                     edge: e,
                     reason: why.to_string(),
@@ -2769,6 +2782,31 @@ fn keep_narrow_faces_open(
         }
     }
     (gaps, kept)
+}
+
+/// Which edges run in a loop with fewer than [`MIN_LOOP_SEGMENTS`] segments on `nodes` (indexed
+/// by edge): the loops [`split_thin_loops`] splits.
+fn thin_loop_edges(b: &brep::Brep, nodes: &[edges::Nodes]) -> Vec<bool> {
+    let mut thin = vec![false; nodes.len()];
+    for f in &b.faces {
+        for l in &f.loops {
+            let Loop::Edges { edges: uses } = l else {
+                continue;
+            };
+            let segments: usize = uses
+                .iter()
+                .map(|u| nodes.get(u.edge as usize).map_or(0, |n| n.points.len().saturating_sub(1)))
+                .sum();
+            if segments < MIN_LOOP_SEGMENTS {
+                for u in uses {
+                    if let Some(slot) = thin.get_mut(u.edge as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    thin
 }
 
 /// Each face's edges, and each edge's faces (indexed by edge, `edges` long), built once.
