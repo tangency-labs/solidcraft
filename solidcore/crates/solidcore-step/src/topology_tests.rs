@@ -7800,6 +7800,11 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     // Covered by the gap the proof found (a few micrometres), nowhere near the 0.16 mm at equal parameter.
     let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
     assert!(widest < 1e-3, "an edge tolerance of {widest} mm");
+    // A small fitted gap alone does not establish that the imported solid is valid.
+    // Check the reader's body before any later boolean or healing can change it.
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "refitted patch boundary: {report}");
 }
 
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.
