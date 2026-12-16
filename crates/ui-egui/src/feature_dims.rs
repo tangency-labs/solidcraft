@@ -1342,13 +1342,27 @@ fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
             colour.a(),
         )
     };
-    // The base, when it faces the viewer: the ring as one flat polygon.
+    // One mesh for the whole head, so the sides meet without the soft rims separate shapes get
+    // at their edges, which read as lines across the cone.
+    let mut mesh = egui::epaint::Mesh::default();
+    let mut triangle = |points: [Pos2; 3], colour: Color32| {
+        let at = mesh.vertices.len() as u32;
+        for p in points {
+            mesh.colored_vertex(p, colour);
+        }
+        mesh.add_triangle(at, at + 1, at + 2);
+    };
+    // The base, when it faces the viewer: a fan from its centre.
     if let (Some(r0), Some(r1), Some(r2)) = (ring.first(), ring.get(1), ring.get(2))
         && let Some(cos) = cad_geom::dimension::facing(*r0, *r1, *r2, inside, arr(view)).filter(|c| *c > 0.0)
+        && let Some(centre) = proj.to_screen(base)
     {
-        let points: Vec<Pos2> = ring.iter().filter_map(|q| proj.on_screen_at(*q)).collect();
-        if points.len() == ring.len() {
-            painter.add(egui::Shape::convex_polygon(points, shade(cos), Stroke::NONE));
+        for i in 0..ring.len() {
+            if let (Some(a), Some(b)) =
+                (ring.get(i).and_then(|q| proj.on_screen_at(*q)), ring.get((i + 1) % ring.len()).and_then(|q| proj.on_screen_at(*q)))
+            {
+                triangle([centre, a, b], shade(cos));
+            }
         }
     }
     let Some(apex) = proj.to_screen(tip) else { return };
@@ -1356,8 +1370,9 @@ fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
         let (Some(r0), Some(r1)) = (ring.get(i), ring.get((i + 1) % ring.len())) else { continue };
         let Some(cos) = cad_geom::dimension::facing(arr(tip), *r0, *r1, inside, arr(view)).filter(|c| *c > 0.0) else { continue };
         let (Some(a), Some(b)) = (proj.on_screen_at(*r0), proj.on_screen_at(*r1)) else { continue };
-        painter.add(egui::Shape::convex_polygon(vec![apex, a, b], shade(cos), Stroke::NONE));
+        triangle([apex, a, b], shade(cos));
     }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// The box a click opened: Enter changes the value, Escape or a click elsewhere closes it.
