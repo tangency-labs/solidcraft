@@ -33,6 +33,11 @@ pub(crate) mod cell_grid {
 }
 mod chamfer_smooth_pick_tests;
 #[path = "."]
+pub(crate) mod living_hinge {
+    #[path = "living_hinge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod component {
     #[path = "."]
     pub(crate) mod drag {
@@ -47,6 +52,7 @@ pub(crate) mod component {
     #[path = "component_history_tests.rs"]
     mod history_tests;
 }
+mod component_link_saved_tests;
 #[path = "."]
 pub(crate) mod config {
     #[path = "config_certificate_tests.rs"]

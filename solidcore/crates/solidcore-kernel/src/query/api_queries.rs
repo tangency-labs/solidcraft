@@ -25,6 +25,7 @@
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
+//! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
@@ -67,7 +68,7 @@ use crate::geom::object::{BrepStore, FaceKey, ObjectRef, Shape, ShapeMember};
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
 };
-use crate::geom::tol::{context_xsect_tol_3d, SmallTopoType};
+use crate::geom::tol::{brep_zone_tol_3d, context_xsect_tol_3d, SmallTopoType};
 use crate::geom::tools::{self, EdgePick};
 use crate::heal::gap::GapFunction;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -890,6 +891,25 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
     }
 }
 
+/// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
+/// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
+/// holds only by its edges and so can miss where such a face bulges between interior knots. For
+/// culling rays, where a box that misses part of a face drops its hits (#30729).
+///
+/// # Errors
+///
+/// Those of [`brep_bounding_box`] and of the faces' surface boxes.
+pub fn brep_ray_box(k: &Kernel, brep: &Brep) -> Result<Extent3d> {
+    let mut bb = brep_bounding_box(k, brep, false)?;
+    for &f in brep.face_list() {
+        if let Some(face_box) = crate::query::face::p1::linear_face_surface_box(k, brep, f)? {
+            bb = bb.union(&face_box);
+        }
+    }
+    Ok(bb)
+}
+
 /// Loose or tight face box (`SmApiFaceBoundingBox`); missing queries are `Unported`.
 pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> Result<Extent3d> {
     if tight {
@@ -922,6 +942,112 @@ pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d>
 /// propagate, including explicit deferrals of its unfinished dependencies.
 pub fn face_internal_point(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Point3> {
     face::calculate_an_internal_point(k, brep, face)
+}
+
+/// How many times [`material_points`] shortens its step under a face before giving that face up.
+const MATERIAL_STEP_ROUNDS: usize = 6;
+
+/// Points strictly inside the material of `brep`, at most one under each face, from at most
+/// `max` faces spread evenly over its face list (not upstream). From a face's interior point
+/// ([`face_internal_point`]) the probe steps along the face's normal there, to either side, and
+/// keeps the first point that classifies in a material region. The first step is a hundredth of
+/// the body box's diagonal (at least four times the body's zone tolerance, so a small or
+/// high-tolerance body still tries a step strictly outside its boundary zone); each round that
+/// finds no material tries a quarter as far (a thin wall), clamped at that tolerance floor.
+/// Unlike points taken from the body's box (its centre, its quarters), these lie in the material
+/// of a hollow body too: a tube, a shell, a ring. A face whose point, normal or classification
+/// fails gives none.
+///
+/// # Errors
+///
+/// [`QueryFailure::BrepWithoutFaces`]; those of the body's box; unported dependencies,
+/// cancellation and preparation requests ([`ignored`]).
+pub fn material_points(k: &Kernel, brep: &mut Brep, max: usize) -> Result<Vec<Point3>> {
+    let faces = get_faces(brep)?;
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    // Every `stride`-th face, `stride` the least that leaves at most `max` of them: the length
+    // over `max`, rounded up (`max` is not zero here).
+    let extra = usize::from(faces.len().checked_rem(max).is_some_and(|rest| rest > 0));
+    let stride = faces
+        .len()
+        .checked_div(max)
+        .map_or(1, |whole| whole.saturating_add(extra))
+        .max(1);
+    let tol = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let first = 0.01 * brep_bounding_box(k, brep, false)?.size().length();
+    let mut probes = Vec::new();
+    for (_, &f) in faces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.checked_rem(stride) == Some(0))
+    {
+        k.check_cancelled(OP)?;
+        let Some(p) = ignored(face_internal_point(k, brep, f))? else {
+            continue;
+        };
+        let Some(fu) = face::upward_faceuse(brep, f)? else {
+            continue;
+        };
+        let within = face::tolerance(brep, f)?.max(tol);
+        if let Some(Some(n)) = ignored(face_normal_at_point(k, brep, f, p, within, fu))? {
+            probes.push((p, n.value));
+        }
+    }
+    let mut classifier = BrepClassifier::of_brep(brep);
+    let mut out = Vec::new();
+    for (p, n) in probes {
+        k.check_cancelled(OP)?;
+        if let Some(q) = material_step(k, &mut classifier, tol, (p, n), first)? {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+/// The first point of [`material_points`]' probe from `p` along `n` (either way) that lies in a
+/// material region of the classifier's body, the step starting at `first` (at least `4 * tol`).
+fn material_step(
+    k: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    tol: f64,
+    (p, n): (Point3, Vec3),
+    first: f64,
+) -> Result<Option<Point3>> {
+    let min_step = 4.0 * tol;
+    if !(min_step.is_finite() && min_step > 0.0) {
+        return Ok(None);
+    }
+    let mut step = if first.is_finite() && first > min_step {
+        first
+    } else {
+        min_step
+    };
+    for _ in 0..MATERIAL_STEP_ROUNDS {
+        for q in [p - n * step, p + n * step] {
+            let Some(pc) = ignored(classifier.point_3d_classify(k, q, tol, true))? else {
+                continue;
+            };
+            let (PointClassType::Region, Some(EntityRef::Region(region))) =
+                (pc.point_class(), pc.object())
+            else {
+                continue;
+            };
+            let material = ignored(crate::mass::integrator::properties::region_material(
+                classifier.brep(),
+                region,
+            ))?;
+            if material == Some(true) {
+                return Ok(Some(q));
+            }
+        }
+        if step <= min_step {
+            break;
+        }
+        step = (step * 0.25).max(min_step);
+    }
+    Ok(None)
 }
 
 /// Trim-aware UV classification (`SmApiFaceClassifyUV`), preserving the face
@@ -1829,6 +1955,25 @@ pub fn curve_point_at_arc_length(
     })
 }
 
+/// `curve`'s arc length over `interval` and the point halfway along it: [`curve_arc_length`],
+/// then [`curve_point_at_arc_length`] at half that length from the start. `Ok(None)` where the
+/// length is not finite and positive or the point is not finite.
+///
+/// # Errors
+/// Those of [`curve_arc_length`] and [`curve_point_at_arc_length`].
+pub fn curve_length_and_midpoint(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<(f64, Point3)>> {
+    let length = curve_arc_length(k, curve, interval)?;
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    let mid = curve_point_at_arc_length(k, curve, interval, false, length * 0.5)?.point;
+    Ok((mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite()).then_some((length, mid)))
+}
+
 /// Measure `curve`'s total arc length over `interval` and sample it at each fraction in
 /// `fractions` (clamped to `[0, 1]`).
 ///
@@ -2061,11 +2206,8 @@ pub fn tangent_contact_circle_circle_2d(
 ///
 /// [`SolidError::InvalidInput`] for a non-finite coordinate.
 pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<f64> {
-    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if !finite(a) || !finite(b) || !finite(point) {
-        return Err(SolidError::invalid_input(OP, "non-finite point"));
-    }
-    Ok(Extent3d::from_points(a, b).max_distance_to_point(point))
+    cad_geom::vector::box_max_distance_to_point(a.to_array(), b.to_array(), point.to_array())
+        .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
@@ -3400,6 +3542,74 @@ mod tests {
         assert!(brep_is_closed_touching_solids(&u).unwrap());
     }
 
+    /// A square tube, 20 x 20 outside and 16 x 16 inside, 40 long: every material point lies in
+    /// its 2 mm walls, where its box's centre and quarter points all fall in the hole. A plate
+    /// 0.01 thick, thinner than the first step, still gives a point under each face.
+    #[test]
+    fn material_points_lie_in_a_tubes_walls_and_in_a_thin_plate() {
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let outer = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 40.0).unwrap();
+        let hole = create_box(&mut k, Point3::new(2.0, 2.0, -1.0), 16.0, 16.0, 42.0).unwrap();
+        let mut tube =
+            crate::boolean::api_brep::boolean(&mut k, outer, hole, BooleanOperation::Difference)
+                .unwrap()
+                .result;
+        let faces = get_faces(&tube).unwrap().len();
+        let points = material_points(&k, &mut tube, 64).unwrap();
+        assert_eq!(points.len(), faces, "{points:?}");
+        let tol = brep_zone_tol_3d(&k, &tube, SmallTopoType::NormalSize);
+        let mut classifier = BrepClassifier::of_brep(&tube);
+        for p in &points {
+            let in_box = p.x > 0.0 && p.x < 20.0 && p.y > 0.0 && p.y < 20.0;
+            let in_wall = p.x < 2.0 || p.x > 18.0 || p.y < 2.0 || p.y > 18.0;
+            assert!(in_box && in_wall && p.z > 0.0 && p.z < 40.0, "{p:?}");
+            let pc = classifier.point_3d_classify(&k, *p, tol, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{p:?}");
+        }
+        // no more points than asked for, spread over the faces
+        assert_eq!(material_points(&k, &mut tube, 3).unwrap().len(), 3);
+        assert!(material_points(&k, &mut tube, 0).unwrap().is_empty());
+
+        let mut plate = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 0.01).unwrap();
+        let points = material_points(&k, &mut plate, 64).unwrap();
+        assert_eq!(points.len(), 6, "{points:?}");
+        assert!(points.iter().all(|p| p.z > 0.0 && p.z < 0.01), "{points:?}");
+    }
+
+    /// A small body with a large tolerance (box diagonal under `1e4 * tol`) still tries a step at
+    /// `4 * tol` and returns material points; a degenerate sub-tolerance body returns empty cleanly.
+    #[test]
+    fn material_points_of_small_high_tolerance_body_tries_tolerance_step() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut small = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        small.set_tolerance(1e-2);
+        let points = material_points(&k, &mut small, 64).unwrap();
+        assert_eq!(points.len(), 6, "{points:?}");
+        let tol = brep_zone_tol_3d(&k, &small, SmallTopoType::NormalSize);
+        let mut classifier = BrepClassifier::of_brep(&small);
+        for p in &points {
+            assert!(
+                p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0 && p.z > 0.0 && p.z < 1.0,
+                "{p:?}"
+            );
+            let pc = classifier.point_3d_classify(&k, *p, tol, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{p:?}");
+        }
+
+        let mut tiny = create_box(&mut k, Point3::ZERO, 0.005, 0.005, 0.005).unwrap();
+        tiny.set_tolerance(1e-2);
+        assert!(material_points(&k, &mut tiny, 64).unwrap().is_empty());
+    }
+
     #[test]
     fn material_census_of_a_box_and_an_empty_brep() {
         // the repro of issue 1436: one material region, the infinite region is no void
@@ -4153,6 +4363,77 @@ mod tests {
         // Invalid inputs are refused cleanly.
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, -1.0).is_err());
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, f64::NAN).is_err());
+    }
+
+    /// `curve_length_and_midpoint` gives, to the bit, what `curve_arc_length` and then
+    /// `curve_point_at_arc_length` at half that length give, each on a kernel of its own, on a
+    /// line, an arc, a polyline and a cubic B-spline; `None` for an interval of no length.
+    #[test]
+    fn curve_length_and_midpoint_is_the_two_queries_in_turn() {
+        let frame = crate::eval::Frame {
+            origin: [1.0, 2.0, 3.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cases = [
+            (
+                crate::eval::Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [40.0, 3.0, 1.0],
+                },
+                [0.0, 1.0],
+            ),
+            (
+                crate::eval::Curve::Circle { frame, radius: 4.0 },
+                [0.3, core::f64::consts::PI],
+            ),
+            (
+                crate::eval::Curve::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+                },
+                [0.0, 2.0],
+            ),
+            (
+                crate::eval::Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [10.0, 5.0, 0.0],
+                        [20.0, -3.0, 2.0],
+                        [30.0, 4.0, 1.0],
+                    ],
+                },
+                [0.0, 1.0],
+            ),
+        ];
+        let bits = |l: f64, p: Point3| (l.to_bits(), [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        for (case, (record, range)) in cases.iter().enumerate() {
+            let made = |k: &Kernel| {
+                crate::curve::from_parameters::from_parameters(k, record, *range).unwrap()
+            };
+            let (k1, k2, k3) = (Kernel::default(), Kernel::default(), Kernel::default());
+            let (m1, m2, m3) = (made(&k1), made(&k2), made(&k3));
+            let length = curve_arc_length(&k1, &m1.curve, &m1.interval).unwrap();
+            let mid = curve_point_at_arc_length(&k2, &m2.curve, &m2.interval, false, length * 0.5)
+                .unwrap()
+                .point;
+            let (l, p) = curve_length_and_midpoint(&k3, &m3.curve, &m3.interval)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bits(l, p), bits(length, mid), "case {case}");
+        }
+        let k = Kernel::default();
+        let line = Curve::from(
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let none = Extent1d::from_min_max(0.5, 0.5);
+        assert!(curve_length_and_midpoint(&k, &line, &none)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

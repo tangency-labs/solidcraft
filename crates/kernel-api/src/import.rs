@@ -153,6 +153,17 @@ pub struct ImportCheckProgress {
     pub cancelled: bool,
 }
 
+/// How a caller's interruptible wait for an import's check ended (`ImportChecks::wait_until`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportCheckWait {
+    /// The checks ran to the end, finding these issues.
+    Finished(Arc<Vec<ImportIssue>>),
+    /// The check run itself was stopped (Cancel); nothing it found is kept.
+    Cancelled,
+    /// The caller's stop fired while the checks are still running; the run itself was left running.
+    Stopped,
+}
+
 /// A kernel's check of an import's parts, which may still run after the import: what an
 /// [`ImportReport`] reads of it. Copies share the one run.
 pub trait ImportCheckRun: Clone + Default {

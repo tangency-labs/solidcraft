@@ -55,6 +55,27 @@ pub(super) enum Note {
     LeftOut(String),
 }
 
+/// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
+/// open without saying why: the import's warning is cut short in the timeline.
+fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
+    // Sewing can close a shell whose original topology was refused. Describe the final body.
+    if part.closed {
+        return None;
+    }
+    if let Some(why) = &part.refused {
+        return Some(format!("imported as surfaces: {why}"));
+    }
+    let mut left = read.iter().filter_map(|n| match n {
+        Note::LeftOut(why) => Some(why),
+        Note::Repaired(_) => None,
+    });
+    let first = left.next()?;
+    Some(match left.count() {
+        0 => format!("faces left out: {first}"),
+        more => format!("faces left out, the first of {} reasons: {first}", more + 1),
+    })
+}
+
 /// Why a job made no body: the item could not be read (`read`), or its body not made.
 pub(super) struct Failure {
     pub read: bool,
@@ -314,10 +335,13 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                         surface_part(ex, *item, *units, refused)
                     })
                 };
-                let (part, read) = match solidcraft_smlib::stop::token() {
+                let (mut part, read) = match solidcraft_smlib::stop::token() {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
+                if let Some(note) = missing_note(&part, &read) {
+                    part.body = part.body.with_import_note(note);
+                }
                 (Arc::new(part), Some(read))
             }
         }
@@ -497,7 +521,9 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
-    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+    // Shell counts are invariant under placement. Inspect the source so this test does not
+    // materialize every single-shell instance's lazy record just to find it needs no form.
+    if proven && body.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
         if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());

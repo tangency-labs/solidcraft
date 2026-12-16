@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.file_export_face_dxf": "Export Face as DXF",
+    "ui.exportFaceDxf": "Export Face as DXF…"
+  },
+  "ar": {
+    "cmd.file_export_face_dxf": "تصدير الوجه بصيغة DXF",
+    "ui.exportFaceDxf": "تصدير الوجه بصيغة DXF…"
+  },
+  "de": {
+    "cmd.file_export_face_dxf": "Fläche als DXF exportieren",
+    "ui.exportFaceDxf": "Fläche als DXF exportieren…"
+  },
+  "he": {
+    "cmd.file_export_face_dxf": "ייצוא פאה כ־DXF",
+    "ui.exportFaceDxf": "ייצוא פאה כ־DXF…"
+  },
+  "ja": {
+    "cmd.file_export_face_dxf": "面を DXF としてエクスポート",
+    "ui.exportFaceDxf": "面を DXF としてエクスポート…"
+  },
+  "ko": {
+    "cmd.file_export_face_dxf": "면을 DXF로 내보내기",
+    "ui.exportFaceDxf": "면을 DXF로 내보내기…"
+  },
+  "vi": {
+    "cmd.file_export_face_dxf": "Xuất mặt dưới dạng DXF",
+    "ui.exportFaceDxf": "Xuất mặt dưới dạng DXF…"
+  },
+  "zh": {
+    "cmd.file_export_face_dxf": "将面导出为 DXF",
+    "ui.exportFaceDxf": "将面导出为 DXF…"
+  }
+}
