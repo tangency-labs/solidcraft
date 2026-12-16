@@ -669,6 +669,12 @@ fn session_refusal_in(
     names: Names<'_>,
 ) -> std::result::Result<SessionRefusal, SolidError> {
     let info = s.error_info();
+    // PG PROBE (pg-test-frame round 65d, local only, remove): the kernel's own failure chain
+    #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+    if std::env::var_os("PG_BLEND_TRACE").is_some() {
+        eprintln!("PG_BLEND_TRACE error {e:?}");
+        eprintln!("PG_BLEND_TRACE info code {} comment {:?} location {:?}", info.code, info.comment, info.location);
+    }
     if let SolidError::BlendRefused {
         refusal: BlendRefusal::SetbackTooShort { vertex, least, why },
         ..

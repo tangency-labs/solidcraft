@@ -5293,3 +5293,120 @@ fn closed_circular_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
         );
     }
 }
+
+/// A bar 40 x 40 in section with its four long edges rounded 6, running `length` from `origin`
+/// along x (`along_x`) or y; `hollow` takes out a bore 34 x 34 with its long edges rounded 3
+/// (a 40 x 40 x 3 tube), open at both ends.
+fn rounded_bar(origin: [f64; 3], length: f64, along_x: bool, hollow: bool) -> Body {
+    let [x, y, z] = origin;
+    let size = |w: f64, l: f64| if along_x { [l, w, w] } else { [w, l, w] };
+    let solid = make_box([x, y, z], size(40.0, length)).unwrap();
+    let round_long_edges = |b: &Body, lo: f64, hi: f64, r: f64| {
+        let mid = 0.5 * length;
+        let edges: Vec<usize> = [(lo, lo), (lo, hi), (hi, lo), (hi, hi)]
+            .iter()
+            .map(|&(s, h)| {
+                let p = if along_x { [x + mid, y + s, z + h] } else { [x + s, y + mid, z + h] };
+                edge_at(b, p)
+            })
+            .collect();
+        blend(b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    };
+    round_long_edges(&solid, 0.0, 40.0, 6.0);
+    if !hollow {
+        return solid;
+    }
+    let bore_origin = if along_x { [x - 1.0, y + 3.0, z + 3.0] } else { [x + 3.0, y - 1.0, z + 3.0] };
+    let bore = make_box(bore_origin, size(34.0, length + 2.0)).unwrap();
+    let bore_edges: Vec<usize> = [(0.0, 0.0), (0.0, 34.0), (34.0, 0.0), (34.0, 34.0)]
+        .iter()
+        .map(|&(s, h)| {
+            let p = if along_x {
+                [x + 0.5 * length, y + 3.0 + s, z + 3.0 + h]
+            } else {
+                [x + 3.0 + s, y + 0.5 * length, z + 3.0 + h]
+            };
+            edge_at(&bore, p)
+        })
+        .collect();
+    blend(&bore, Blend::Round, &bore_edges, &[3.0], &[], Corners::Filled).unwrap();
+    boolean(solid, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// Test_Frame's mitred tube corner, as the weld playground's kernel chamfer meets it: two
+/// 40 x 40 tubes with 6 corner radii meet in an L, flush top and bottom. Their union's inside
+/// corner is a concave seam: straight up the flat sides (x = y = 40, z 6..34), then over each
+/// pair of corner radii on the mitre plane x = y to the flush top and bottom. A chamfer on the
+/// three seam edges (legs `d`, a 3 mm throat at 3 sqrt 2) has its contact lines on the radii run
+/// on across their smooth edges onto the flats, part of the way along each curved seam edge
+/// (a partial tangent rollover, `FilletGeomType::TangentRollover`). Round 64 of the playground:
+/// refused past 2.449 ("larger than the faces beside its edges allow"). Built valid, it adds
+/// material.
+#[test]
+fn a_chamfer_up_a_tube_mitre_s_inside_corner_rolls_over_the_corner_radii() {
+    fixes();
+    let c = 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let leg = 3.0 * std::f64::consts::SQRT_2;
+    // round 65b: the whole seam at d 1 was refused, its fit d / sqrt 3 whatever d (the kernel's
+    // fit is the requested offset). Each variant is reported, then the flush seam must build.
+    let l_of = |b_z: f64, hollow: bool| {
+        let a = rounded_bar([0.0, 0.0, 0.0], 100.0, true, hollow);
+        let b = rounded_bar([0.0, 0.0, b_z], 100.0, false, hollow);
+        boolean(a, b, BooleanOp::Union).unwrap().unwrap()
+    };
+    let vertical = [40.0, 40.0, 20.0];
+    let top = [34.0 + c, 34.0 + c, 34.0 + c];
+    let bottom = [34.0 + c, 34.0 + c, 6.0 - c];
+    // B 10 lower: its top-inner radius meets A's flat side y = 40 at 90°, and A's bottom-inner
+    // radius meets B's flat side x = 40 at 90°; no flush end, the chain runs on past the picks
+    let low_vertical = [40.0, 40.0, 15.0];
+    let low_top = [34.0 + c, 40.0, 24.0 + c];
+    let low_bottom = [40.0, 34.0 + c, 6.0 - c];
+    // (name, how, B's z, hollow, picks, size): `Blend::Round` is the rolling ball itself (a
+    // concave face, radius = leg at a 90° joint); `Blend::Chamfer` its flat-face sibling
+    let ch = Blend::Chamfer;
+    let rd = Blend::Round;
+    let cases: Vec<(&str, Blend, f64, bool, Vec<[f64; 3]>, f64)> = vec![
+        ("flush: vertical edge only", ch, 0.0, false, vec![vertical], 1.0),
+        ("flush: top curve only", ch, 0.0, false, vec![top], 1.0),
+        ("flush: whole seam", ch, 0.0, false, vec![vertical, top, bottom], 1.0),
+        ("flush: whole seam", ch, 0.0, false, vec![vertical, top, bottom], leg),
+        ("flush hollow: whole seam", ch, 0.0, true, vec![vertical, top, bottom], leg),
+        ("B 10 lower: vertical edge only", ch, -10.0, false, vec![low_vertical], leg),
+        ("B 10 lower: top arc only", ch, -10.0, false, vec![low_top], leg),
+        ("B 10 lower: three seam edges", ch, -10.0, false, vec![low_vertical, low_top, low_bottom], leg),
+        ("ROUND flush: top curve only", rd, 0.0, false, vec![top], 1.0),
+        ("ROUND flush: whole seam", rd, 0.0, false, vec![vertical, top, bottom], 1.0),
+        ("ROUND flush: whole seam", rd, 0.0, false, vec![vertical, top, bottom], leg),
+        ("ROUND B 10 lower: three seam edges", rd, -10.0, false, vec![low_vertical, low_top, low_bottom], leg),
+    ];
+    let mut flush_whole_built = false;
+    // PG PROBE (pg-test-frame round 65k, local only, remove): `PG_CASES=2,3` runs those only
+    #[allow(clippy::disallowed_methods)]
+    let only = std::env::var("PG_CASES").ok();
+    for (index, (name, how, b_z, hollow, picks, d)) in cases.into_iter().enumerate() {
+        if only
+            .as_deref()
+            .is_some_and(|list| !list.split(',').any(|c| c.trim() == index.to_string()))
+        {
+            continue;
+        }
+        let l = l_of(b_z, hollow);
+        let before = l.volume(1e-9).unwrap();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&l, p)).collect();
+        let outcome = match blend(&l, how, &edges, &[d], &[], Corners::Filled) {
+            Ok(_) => {
+                let report = l.check(CheckLevel::All).unwrap();
+                let after = l.volume(1e-9).unwrap();
+                let ok = report.is_valid() && after > before;
+                if ok && name == "flush: whole seam" && (d - leg).abs() < 1e-12 {
+                    flush_whole_built = true;
+                }
+                format!("built, valid {}, added {:.4}", report.is_valid(), after - before)
+            }
+            Err(err) => format!("refused: {err:?}"),
+        };
+        println!("PROBE KERNEL {name}, d {d:.4}: {outcome}");
+    }
+    assert!(flush_whole_built, "the flush seam's chamfer at the 3 mm throat's legs did not build");
+}

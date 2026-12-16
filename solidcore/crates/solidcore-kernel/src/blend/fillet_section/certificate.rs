@@ -694,8 +694,9 @@ pub enum GnLaw<'a> {
         /// The curve's NURBS data.
         n: NurbsCurve,
     },
-    /// Equal setbacks measured at the wedge of the two current feet.
-    EqualSetback(f64),
+    /// Equal setbacks measured at the wedge of the two current feet (radius-free where they
+    /// run out, [`super::station::Setback::runs_out`]).
+    EqualSetback(super::station::Setback),
 }
 
 impl<'a> GnLaw<'a> {
@@ -713,10 +714,10 @@ impl<'a> GnLaw<'a> {
 
     /// The size of a chamfer measured at the current wedge.
     #[must_use]
-    pub const fn equal_setback(&self) -> Option<f64> {
+    pub const fn equal_setback(&self) -> Option<super::station::Setback> {
         match *self {
             Self::Curve { .. } => None,
-            Self::EqualSetback(distance) => Some(distance),
+            Self::EqualSetback(setback) => Some(setback),
         }
     }
 }
@@ -867,7 +868,7 @@ fn system<'a>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&'a Ser<Ivl>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<super::station::Setback>,
 ) -> GnSystem<'a, Ivl> {
     let [p0, p1] = p;
     GnSystem {

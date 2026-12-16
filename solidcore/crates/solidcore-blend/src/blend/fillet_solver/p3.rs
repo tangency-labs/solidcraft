@@ -454,7 +454,13 @@ impl FilletSolver {
 
             // branch on SolverType
             let solver_type = ops.solver_type()?;
-            if solver_type == FilletSolverType::ConstDist {
+            if solver_type == FilletSolverType::ConstDist && ops.solver().station_runs_out() {
+                // Not the fork's: a running-out setback has no radius to clip by (its offsets
+                // stay at the faces), so its point solves the plane below, from the clamped
+                // guess.
+                // shortcut: that point is near the boundary, not on it; add the iso
+                // constraint to the plane solve if a trace end then misses its vertex.
+            } else if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
                 let stationwise = ops.solver().station_setback().is_some();
@@ -480,7 +486,16 @@ impl FilletSolver {
 
                 // NewtonRaphson iteration for the radius whose boundary crossing has
                 // rail points the proper distance apart
-                match ls.solve_it(&mut ClippedRadiusFn { k, efo: &mut efo }, radius, 1.0e-12) {
+                let pg_r = ls.solve_it(&mut ClippedRadiusFn { k, efo: &mut efo }, radius, 1.0e-12);
+                // PG PROBE (pg-test-frame round 65g, local only, remove): the clipped radius solve
+                #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+                if std::env::var_os("PG_BLEND_TRACE").is_some() && stationwise {
+                    eprintln!(
+                        "PG_CLIP surf {si} {surf_param:?} iso {iso_param} start radius {radius} target {target_distance} -> {:?}",
+                        pg_r.as_ref().map(|o| (o.found, o.t))
+                    );
+                }
+                match pg_r {
                     Ok(o) => {
                         out.found_good_point = o.found;
                         radius_found = o.t;
@@ -717,12 +732,40 @@ impl FilletSolver {
         if let Some(iv) = initial? {
             surf2_index = iv.surface2_index;
         }
+        // Not the fork's: a running-out setback's radius reaches far past the right wedge's
+        // that `LoadInitialValues` guesses (its last unknown): the guess is the current
+        // point's
+        let current_radius = current.user_doubles[0];
+        // (its curvature, 0 at a tangency)
+        if ops.solver().station_runs_out() && current_radius.is_finite() {
+            if let Some(radius) = guess_t.last_mut() {
+                *radius = current_radius;
+            }
+            if let (Some(setback), [u0, v0, u1, v1, ..]) =
+                (ops.solver().station_setback(), guess_t.as_mut_slice())
+            {
+                let uv = [Point2::new(*u0, *v0), Point2::new(*u1, *v1)];
+                if let Some([a, b]) = runout_spread_guess(k, ops, setback, uv)? {
+                    (*u0, *v0, *u1, *v1) = (a.x, a.y, b.x, b.y);
+                }
+            }
+        }
 
         // the plane through the stepped centre point, normal to the tangent
         let plane_abc = current.crv_deriv();
         let plane_orig = current.crv_pos() + *step * plane_abc;
         let plane_d = -plane_orig.dot(plane_abc);
         let approx_tol_3d = ops.solver().this_approx_tol_3d();
+        // PG PROBE (pg-test-frame round 65g, local only, remove)
+        #[allow(clippy::disallowed_methods)]
+        let pg_on = std::env::var_os("PG_BLEND_TRACE").is_some()
+            && ops.solver().station_setback().is_some();
+        // PG PROBE (pg-test-frame round 65k, local only, remove)
+        let pg_runs_out = ops.solver().station_runs_out();
+        static PG_NEWTON_PRINTS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let pg_on = pg_on
+            && PG_NEWTON_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6000;
         let mut eval_fun = SphereSolveFn {
             k,
             enfo: FilletSphereSolveEnfo::new(plane_abc, plane_d, ops),
@@ -736,11 +779,85 @@ impl FilletSolver {
 
         // Use NewtonRaphson to iterate to solution
         let mut solution = ls.solve_it(&guess_t, approx_tol_3d)?;
+        // PG PROBE (pg-test-frame round 65g, local only, remove): the Newton solves
+        #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+        if pg_on {
+            eprintln!(
+                "PG_NEWTON 1 guess {guess_t:?} plane orig {plane_orig:?} n {plane_abc:?} -> found {} x {:?} why {:?}",
+                solution.found,
+                solution.x,
+                ls.termination_reason()
+            );
+        }
+        // PG PROBE (pg-test-frame round 65k, local only, remove): at a failed running-out
+        // solve, the analytic Jacobian against central differences, and plain Newton steps
+        static PG_JAC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+        if pg_on
+            && pg_runs_out
+            && !solution.found
+            && PG_JAC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+        {
+            let n = guess_t.len();
+            let mut x = guess_t.clone();
+            let ev = ls.evaluator();
+            for it in 0..8 {
+                let mut f = vec![0.0; n];
+                let mut j = Matrix::try_new(n, n)?;
+                let r = ev.evaluate(&x, &mut f, Some(&mut j));
+                let mut jfd = Matrix::try_new(n, n)?;
+                let fd = crate::geom::local_solve_nd::compute_jacobian(
+                    &mut *ev, &mut x, &f, &mut jfd, None,
+                );
+                let mut worst = Vec::new();
+                for c in 0..n {
+                    let mut m = 0.0_f64;
+                    for row in 0..n {
+                        let a = j.at(row, c).unwrap_or(f64::NAN);
+                        let b = jfd.at(row, c).unwrap_or(f64::NAN);
+                        m = m.max((a - b).abs() / (1.0 + b.abs()));
+                    }
+                    worst.push(m);
+                }
+                let sum: f64 = f.iter().map(|v| v.abs()).sum();
+                eprintln!(
+                    "PG_JAC {it} x {x:?} f {f:?} sum {sum:e} eval {:?} fd_err {:?} worst_col_diff {worst:?}",
+                    r.as_ref().ok(),
+                    fd.as_ref().err()
+                );
+                if it == 0 {
+                    for row in 0..n {
+                        let a: Vec<f64> = (0..n).map(|c| j.at(row, c).unwrap_or(f64::NAN)).collect();
+                        let b: Vec<f64> =
+                            (0..n).map(|c| jfd.at(row, c).unwrap_or(f64::NAN)).collect();
+                        eprintln!("PG_JAC row {row} analytic {a:?}\nPG_JAC row {row} differenc {b:?}");
+                    }
+                }
+                let neg: Vec<f64> = f.iter().map(|v| -v).collect();
+                let Ok(s) = j.solve_linear_system(&neg) else {
+                    eprintln!("PG_JAC {it} singular");
+                    break;
+                };
+                for (xi, d) in x.iter_mut().zip(&s.x) {
+                    *xi += d;
+                }
+            }
+        }
 
         // Try it again and allow the plane to adjust as convergence happens
         if !solution.found {
             ls.evaluator().enfo.set_plane_adjusts(true);
             solution = ls.solve_it(&guess_t, approx_tol_3d)?;
+            // PG PROBE (pg-test-frame round 65g, local only, remove)
+            #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+            if pg_on {
+                eprintln!(
+                    "PG_NEWTON 2 -> found {} x {:?} why {:?}",
+                    solution.found,
+                    solution.x,
+                    ls.termination_reason()
+                );
+            }
         }
 
         // when a solution was found - set output
@@ -803,6 +920,77 @@ fn iso_curve_of(
 
 /// `GetSurface(rail)->EvaluateNormal(uv, TRUE, TRUE, ..)` on the solver's own offset
 /// surface, which keeps an extension the evaluation makes (as upstream's).
+/// Not the fork's: the feet `uv` of a running-out station's guess moved apart where they nearly
+/// meet (a start point on the edge itself, which its offsets of 0 make the offsets'
+/// intersection): `D = F - G` along `w x n` (`w = n_F x n_G` the normals' line, `n` their mean,
+/// the inward normals), `|D| = 2 d cos(theta / 2)` about the feet's middle, which is
+/// `chamfer::runout_station`'s station for planar faces (`(n_F x n_G) x n_F = n_G - q n_F`, the
+/// chord's direction off the ball). `None` where the feet are half their chord apart already.
+/// shortcut: below |w| = 1e-12 (exactly at a tangency) the side is unknown and the guess is
+/// kept; read it from the trace's direction if a start point sits there exactly.
+fn runout_spread_guess(
+    k: &Kernel,
+    ops: &mut dyn FilletSolverOps,
+    setback: f64,
+    uv: [Point2; 2],
+) -> Result<Option<[Point2; 2]>> {
+    use crate::blend::fillet_custom_solver::offset_evaluate_1st;
+    // the base surfaces (a running-out station's offsets are 0)
+    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(ops.solver_mut(), 0.0)?;
+    let mut jets = [(Point3::UNDEF, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO); 2];
+    for (rail, (jet, &at)) in jets.iter_mut().zip(&uv).enumerate() {
+        let orientation = ops.solver().orientation(rail)?;
+        let surface = ops
+            .solver_mut()
+            .surface_mut(rail)?
+            .ok_or_else(|| invalid("no offset surface"))?;
+        let (p, du, dv) = offset_evaluate_1st(k, &mut surface.surface, at)?;
+        let n = du.cross(dv) * orientation;
+        if !(n.length_squared() > EFF_ZERO_SQ) {
+            return Ok(None);
+        }
+        *jet = (p, du, dv, n.unitize()?);
+    }
+    let [(p_f, du_f, dv_f, n_f), (p_g, du_g, dv_g, n_g)] = jets;
+    let q = n_f.dot(n_g).clamp(-1.0, 1.0);
+    let half = setback * (0.5 * (1.0 + q)).sqrt();
+    let w = n_f.cross(n_g);
+    let n = n_f + n_g;
+    if (p_f - p_g).length() >= half || !(w.length() > 1.0e-12) || !(n.length() > EFF_ZERO) {
+        return Ok(None);
+    }
+    let a = w.cross(n);
+    if !(a.length() > EFF_ZERO) {
+        return Ok(None);
+    }
+    let a = a.unitize()?;
+    let middle = (p_f + p_g) / 2.0;
+    // each foot's uv moved by the least-squares step onto its target
+    let step = |at: Point2, p: Point3, du: Vec3, dv: Vec3, to: Point3| -> Option<Point2> {
+        let r = to - p;
+        let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = e * g - f * f;
+        if !(det.abs() > EFF_ZERO * e * g) {
+            return None;
+        }
+        let (bu, bv) = (du.dot(r), dv.dot(r));
+        Some(Point2::new(
+            at.x + (g * bu - f * bv) / det,
+            at.y + (e * bv - f * bu) / det,
+        ))
+    };
+    let [uv_f, uv_g] = uv;
+    Ok(
+        match (
+            step(uv_f, p_f, du_f, dv_f, middle + a * half),
+            step(uv_g, p_g, du_g, dv_g, middle - a * half),
+        ) {
+            (Some(f), Some(g)) => Some([f, g]),
+            _ => None,
+        },
+    )
+}
+
 fn offset_normal(k: &Kernel, solver: &mut FilletSolver, rail: usize, uv: Point2) -> Result<Vec3> {
     solver
         .surface_mut(rail)?

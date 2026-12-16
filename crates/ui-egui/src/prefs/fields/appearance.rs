@@ -46,6 +46,9 @@ macro_rules! appearance_preferences {
             /// The 3D view's colours: the theme's own, or the Light or Dark theme's whatever the window
             /// uses (#4146).
             viewport_theme: crate::theme::ViewportTheme = crate::theme::ViewportTheme::Theme, PAGE_APPEARANCE;
+            /// Lines across a weld's bead where one section of it ends and the next begins; off, a bead
+            /// shows its outline alone.
+            weld_section_lines: bool = true, PAGE_APPEARANCE;
         }
     };
 }

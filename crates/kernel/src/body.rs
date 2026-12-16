@@ -2045,6 +2045,32 @@ impl Body {
         Ok(self.nearest_face_query(p, reach)?.filter(|(d, _)| *d <= reach).map(|(_, face)| face))
     }
 
+    /// Whether each point has a trimmed face within reach, in input order.
+    /// Shares the face boxes and closest-point solvers across nearby samples.
+    /// Returns the same predicate as `face_within(p, reach)?.is_some()`.
+    pub fn points_within_faces(&self, points: &[Vec3], reach: f64) -> Result<Vec<bool>> {
+        let mut found = vec![false; points.len()];
+        if points.is_empty() {
+            return Ok(found);
+        }
+        let Some(form) = self.ops_body() else { return Ok(found) };
+        let (ops, order) = &*form;
+        // The underlying result is dense, one Option<f64> per face per point.
+        // Limit temporary storage even for a highly subdivided body.
+        let batch = (65_536 / self.face_count().max(1)).clamp(1, 2048);
+        for (samples, flags) in points.chunks(batch).zip(found.chunks_mut(batch)) {
+            let xyz: Vec<_> = samples.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let distances = ops.face_distances_within(order, &xyz, reach)
+                .map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;
+            for row in distances {
+                for (flag, distance) in flags.iter_mut().zip(row) {
+                    *flag |= distance.is_some_and(|d| d <= reach);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Every face within `reach` of `p`, by its exact distance to the trimmed face, in face
     /// order. A point on an edge or corner is within reach of each face that meets there. A mesh
     /// body holds no B-rep face, so none. The kernel also answers the nearest face, and faces it

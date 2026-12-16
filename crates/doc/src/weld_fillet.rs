@@ -332,7 +332,7 @@ fn face_width(size: Size, angle: f64) -> f64 {
 ///   Inspection Trends, July 2010, tabulates it): W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm);
 ///   W past 5/16 in and under 1 in (25 mm) 1/8 in (3.2 mm); W of 1 in and more 3/16 in (4.8 mm).
 ///   So a face exactly 25 mm wide is in the widest band.
-fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
+pub(crate) fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
     match family {
         Family::Iso => {
             let (k, max, source) = match level {

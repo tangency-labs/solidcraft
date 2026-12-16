@@ -228,6 +228,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         };
         let expanded = state.picks_expanded;
+        let chain = (state.weld_type == WeldType::Fillet).then_some(state.tangent_chain);
         let selected = picks(state);
         let count = selected.len();
         let summary = if count == 0 { tr(pick_label).to_owned() } else { tr!("dialog.selected_count", count = &count.to_string()).to_string() };
@@ -242,7 +243,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             available: can_pick,
             clearable: count > 0,
             expanded: Some(expanded),
-            chain: None,
+            chain,
             listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0 }),
         };
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
@@ -256,6 +257,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         } else if let Some(index) = outcome.removed.filter(|&index| index < selected.len()) {
             selected.remove(index);
             *event = WeldPanelEvent::PicksChanged;
+        } else if let Some(on) = outcome.chain {
+            *event = WeldPanelEvent::TangentChain(on);
         } else if outcome.activate {
             *event = WeldPanelEvent::Pick(kind);
         }

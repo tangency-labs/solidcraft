@@ -319,6 +319,10 @@ impl SolverRails for FilletSolver {
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
         self.check_station_radius(radius, OP)?;
+        // Not the fork's: a running-out setback's unknown is its curvature, and its offsets
+        // stay at the faces: the point is the chord's middle, not the ball's centre, which
+        // runs to infinity where the supports turn tangent
+        let radius = if self.station_runs_out() { 0.0 } else { radius };
         for rail in 0..2 {
             let d = radius * self.orientation(rail)?;
             self.rail_mut(rail)?.set_offset_distance(d);
@@ -1426,8 +1430,66 @@ impl ConstantDistanceFs {
         // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
         let diff2 = diff1 + radius * (n_f - n_g);
 
+        // Not the fork's: a running-out setback's rows, radius-free in the feet and their
+        // normals (`chamfer::runout_station`), the unknown `radius` its curvature
+        if let (true, Some(setback)) =
+            (self.solver.station_runs_out(), self.solver.station_setback())
+        {
+            use crate::surface::procedural_blend::chamfer::runout_station;
+            let st = runout_station(p_f, p_g, n_f, n_g, setback, n_f.cross(diff1))?;
+            let mut rows = [(0.0, 0.0, 0.0, 0.0, 0.0); 4];
+            for (row, g) in rows.iter_mut().zip(&st.gradient) {
+                *row = (
+                    g[0].dot(du_f) + g[2].dot(unit_n_f_du),
+                    g[0].dot(dv_f) + g[2].dot(unit_n_f_dv),
+                    g[1].dot(du_g) + g[3].dot(unit_n_g_du),
+                    g[1].dot(dv_g) + g[3].dot(unit_n_g_dv),
+                    0.0,
+                );
+            }
+            let g = &st.curvature_gradient;
+            rows[3] = (
+                -(g[0].dot(du_f) + g[2].dot(unit_n_f_du)),
+                -(g[0].dot(dv_f) + g[2].dot(unit_n_f_dv)),
+                -(g[1].dot(du_g) + g[3].dot(unit_n_g_du)),
+                -(g[1].dot(dv_g) + g[3].dot(unit_n_g_dv)),
+                1.0,
+            );
+            let [e0, e1, e2] = st.residual;
+            let values = [e0, e1, e2, radius - st.curvature];
+            if let Some(j) = jacobian {
+                let last_column = add(surf2_off.max(surf1_off), 2, OP)?;
+                let s1 = add(surf1_off, 1, OP)?;
+                let s2 = add(surf2_off, 1, OP)?;
+                for (n, (a, b, c, d, e)) in rows.into_iter().enumerate() {
+                    let i = add(*num_equations, n, OP)?;
+                    set_j(j, i, surf1_off, a, OP)?;
+                    set_j(j, i, s1, b, OP)?;
+                    set_j(j, i, surf2_off, c, OP)?;
+                    set_j(j, i, s2, d, OP)?;
+                    set_j(j, i, last_column, e, OP)?;
+                }
+            }
+            for v in values {
+                set_f(f, *num_equations, v, OP)?;
+                *num_equations = add(*num_equations, 1, OP)?;
+            }
+            if diff1.length() > 20.0 * setback {
+                return Err(SolidError::blend_trace(
+                    OP,
+                    TraceFailure::RailPointsDiverged {
+                        gap: diff1.length(),
+                        distance: self.distance,
+                    },
+                ));
+            }
+            self.solver.set_offsets(radius)?;
+            let scaled_tol = self.solver.conversion_tol * (1.0 + p_f.max_dimension());
+            return Ok(values.iter().all(|v| v.abs() < scaled_tol));
+        }
+
         let (value, row, diverged) = if let Some(setback) = self.solver.station_setback() {
-            let (target, dr_dp) = equal_setback_radius(setback, [n_f, n_g])?;
+            let (target, dr_dp) = self.solver.station_radius(setback, [n_f, n_g])?;
             (
                 radius - target,
                 (
@@ -1603,10 +1665,38 @@ impl ConstantDistanceFs {
         } else {
             self.distance * 10.0
         };
+        // (a running-out setback's curvature: any finite value, 0 at a tangency)
+        let lower = if self.solver.station_runs_out() {
+            -f64::MAX
+        } else {
+            0.0
+        };
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
-            Extent1d::from_min_max(0.0, upper);
+            Extent1d::from_min_max(lower, upper);
         periodicities.push(false);
-        let approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        if self.solver.station_runs_out() {
+            approx_radius = 1.0 / approx_radius;
+        }
+        // Not the fork's: a running-out setback's radius reaches far past the right wedge's
+        // guess near the tangency (round 65i: 48.5 against 3.0 at a flush end, where the solve
+        // from 3.0 lands on the far side of a closed support): the station law's at the feet
+        // guessed on the two rails, the first's on its own rail's surface
+        if let (Some(setback), InitialSurface::Rail(rail)) =
+            (self.solver.station_setback(), &surface1)
+        {
+            let feet = uv_at(guess_t, surface1_index, OP)
+                .ok()
+                .zip(uv_at(guess_t, surface2_index, OP).ok());
+            if let (true, Some((uv1, uv2)), Some(other)) =
+                (self.solver.station_runs_out(), feet, 1_usize.checked_sub(*rail))
+            {
+                let feet = [(*rail, uv1), (other, uv2)];
+                if let Some(radius) = self.station_radius_at(k, setback, feet)? {
+                    approx_radius = radius;
+                }
+            }
+        }
         self.solver.set_offsets(approx_radius)?;
 
         guess_t.push(approx_radius);
@@ -1615,6 +1705,33 @@ impl ConstantDistanceFs {
             surface2_rail,
             surface2_index,
         })
+    }
+
+    /// Not the fork's: the station's seed ([`FilletSolver::station_seed`]) between the
+    /// rails' base normals at `feet` (rail, uv); `None` where a normal vanishes or the
+    /// radius has none (opposite normals). Leaves both rails at offset 0.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations; [`SolidError::InvalidInput`] for a missing rail.
+    fn station_radius_at(
+        &mut self,
+        k: &Kernel,
+        setback: f64,
+        feet: [(usize, Point2); 2],
+    ) -> Result<Option<f64>> {
+        let mut inward = [Vec3::ZERO; 2];
+        for (normal, (rail, uv)) in inward.iter_mut().zip(feet) {
+            let orientation = self.solver.orientation(rail)?;
+            let surface = self.solver.rail_mut(rail)?;
+            surface.set_offset_distance(0.0);
+            let (_, du, dv) = offset_evaluate_1st(k, surface, uv)?;
+            let Ok(unit) = (orientation * du.cross(dv)).unitize() else {
+                return Ok(None);
+            };
+            *normal = unit;
+        }
+        Ok(self.solver.station_seed(setback, inward).ok())
     }
 
     /// The UV guess on the other rail's surface for the point `pnt` of `surface1` at

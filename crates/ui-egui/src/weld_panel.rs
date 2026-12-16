@@ -516,6 +516,8 @@ pub enum WeldPanelEvent {
     WeldStretch(usize, usize),
     /// The fillet's size measured up to the last pick.
     SizeUpTo,
+    /// Tangent Chain ticked or unticked: an edge picked brings the edges it runs on into smoothly.
+    TangentChain(bool),
 }
 
 pub(super) fn tr(id: &str) -> &str {

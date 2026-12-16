@@ -546,6 +546,12 @@ pub trait FilletSolverOps {
     /// The solver's failure.
     fn offset_radii_can_change(&self) -> Result<bool>;
 
+    /// Not the fork's: whether the solver's setback runs out where its supports turn tangent
+    /// (its points are chord middles, its feet apart). No by default.
+    fn station_runs_out(&self) -> bool {
+        false
+    }
+
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
     /// on the filleted edge where the radius has a corner, ascending. None by default.
     ///
@@ -3274,6 +3280,11 @@ where
     ) -> Result<()> {
         self.intersector
             .compute_point_values(self.solver, k, uv_values, point, previous, step_size)
+    }
+
+    /// Not the fork's: a running-out setback's points are its chords' middles, its feet apart.
+    fn points_lie_on_both_surfaces(&self) -> bool {
+        !self.solver.station_runs_out()
     }
 
     /// [`FilletIntersector::compute_next_point`].

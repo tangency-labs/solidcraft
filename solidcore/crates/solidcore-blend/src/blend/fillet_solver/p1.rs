@@ -772,8 +772,60 @@ impl FilletSolver {
         )
     }
 
-    /// Reject a Newton trial outside the equal-setback radius domain.
+    /// Not the fork's: whether the station's setback runs out where the supports turn
+    /// tangent (`ChamferDefinition::running_out`).
+    pub(crate) fn station_runs_out(&self) -> bool {
+        self.chamfer.is_some_and(
+            crate::surface::procedural_blend::chamfer::ChamferDefinition::runs_out,
+        )
+    }
+
+    /// The rolling radius of the station's equal `setback` between the inward unit `normals`,
+    /// and its derivative with respect to their dot.
+    ///
+    /// # Errors
+    ///
+    /// Those of `equal_setback_radius`.
+    pub(crate) fn station_radius(&self, setback: f64, normals: [Vec3; 2]) -> Result<(f64, f64)> {
+        crate::blend::fillet_standard_solver::p1::equal_setback_radius(setback, normals)
+    }
+
+    /// Not the fork's: the station's unknown seeded from the inward unit `normals`: a
+    /// running-out setback's rolling curvature `tan(theta / 2) / d` (`theta` the normals'
+    /// angle, 0 where the supports are tangent; the point's `user_doubles[0]`, its offsets
+    /// staying 0), else the equal setback's radius.
+    ///
+    /// # Errors
+    ///
+    /// Those of `equal_setback_radius`; [`SolidError::InvalidInput`] for normals that are
+    /// opposite or not finite.
+    pub(crate) fn station_seed(&self, setback: f64, normals: [Vec3; 2]) -> Result<f64> {
+        if !self.station_runs_out() {
+            return Ok(self.station_radius(setback, normals)?.0);
+        }
+        let [n0, n1] = normals;
+        let curvature = ((n0 - n1).length_squared() / (n0 + n1).length_squared()).sqrt() / setback;
+        if !curvature.is_finite() {
+            return Err(SolidError::invalid_input(
+                "blend::fillet_solver::p1::station_seed",
+                "a running-out station's normals have a finite wedge",
+            ));
+        }
+        Ok(curvature)
+    }
+
+    /// Reject a Newton trial outside the equal-setback radius domain (a running-out
+    /// setback's unknown is its curvature, any finite value).
     pub(crate) fn check_station_radius(&self, radius: f64, op: &'static str) -> Result<()> {
+        if self.station_runs_out() {
+            if !radius.is_finite() {
+                return Err(SolidError::invalid_input(
+                    op,
+                    "a running-out station's curvature must be finite",
+                ));
+            }
+            return Ok(());
+        }
         if self.station_setback().is_some() && !(radius.is_finite() && radius >= 0.0) {
             return Err(SolidError::invalid_input(
                 op,
@@ -2868,7 +2920,12 @@ impl<'a> FilletSphereSolveEnfo<'a> {
             }
             let norm1 = norm1.unitize()?;
 
-            let uv2 = Point2::new(x_at(x, surf2_offset)?, x_at(x, surf2_offset + 1)?);
+            // (a running-out setback's second foot as below, `surf2_offset` being still 0)
+            let s2 = match num_parameters.checked_sub(3) {
+                Some(s2) if self.solver.solver().station_runs_out() => s2,
+                _ => surf2_offset,
+            };
+            let uv2 = Point2::new(x_at(x, s2)?, x_at(x, s2 + 1)?);
             let (sg, sdug, sdvg) =
                 offset_evaluate_1st(k, solver_surface_mut(self.solver.solver_mut(), 1)?, uv2)?;
             let mut norm2 = sdug.cross(sdvg);
@@ -2890,6 +2947,30 @@ impl<'a> FilletSphereSolveEnfo<'a> {
             }
             self.plane_abc = plane_abc;
             self.plane_d = -self.plane_abc.dot(plane_orig);
+        }
+
+        // Not the fork's: a running-out setback's point is the chord's middle (its offsets stay
+        // at the faces and its unknown is the curvature, which moves no point), so the plane
+        // holds (F + G) / 2. `LoadJacobian` leaves the in/out offsets as they are
+        // (`surf2_offset` is still 0 here), so the second foot's UV is found before the
+        // curvature, the last parameter it added (round 65k: column 2 was the second u).
+        if self.solver.solver().station_runs_out() {
+            let s2 = num_parameters
+                .checked_sub(3)
+                .ok_or_else(|| invalid("LoadJacobian added no second foot"))?;
+            let uv2 = Point2::new(x_at(x, s2)?, x_at(x, s2 + 1)?);
+            let (sg, sdug, sdvg) =
+                offset_evaluate_1st(k, solver_surface_mut(self.solver.solver_mut(), 1)?, uv2)?;
+            let mid = (sf + sg) / 2.0;
+            set_f(f, 0, self.plane_abc.dot(mid) + self.plane_d)?;
+            if let Some(j) = jacobian {
+                set_j(j, 0, 0, 0.5 * self.plane_abc.dot(sduf))?;
+                set_j(j, 0, 1, 0.5 * self.plane_abc.dot(sdvf))?;
+                set_j(j, 0, s2, 0.5 * self.plane_abc.dot(sdug))?;
+                set_j(j, 0, s2 + 1, 0.5 * self.plane_abc.dot(sdvg))?;
+            }
+            let scaled_tol = self.solver.solver().conversion_tol() * (1.0 + mid.max_dimension());
+            return Ok(found_answer && f_at(f, 0)?.abs() < scaled_tol);
         }
 
         // set rF 1st row
@@ -3314,8 +3395,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
                 *normal = orientation
                     * offset.evaluate_normal_extending(k, uv, Side::Left, Side::Left)?;
             }
-            let (target, _) =
-                crate::blend::fillet_standard_solver::p1::equal_setback_radius(setback, inward)?;
+            let (target, _) = self.solver.station_radius(setback, inward)?;
             Ok(radius - target)
         } else {
             Ok(self.base_points(k, uv, other_uv)? - self.target_distance)
@@ -3471,6 +3551,11 @@ impl FilletSolver {
             }
         }
         tsect.curve_pv[0] = tsect.surface_pv[0][0][0];
+        // Not the fork's: a running-out setback's point is the chord's middle (its offsets
+        // are 0, so the two points are its feet)
+        if ops.solver().station_runs_out() {
+            tsect.curve_pv[0] = (tsect.surface_pv[0][0][0] + tsect.surface_pv[1][0][0]) / 2.0;
+        }
         let n0 = tsect.surface_pv[0][2][2];
         let n1 = tsect.surface_pv[1][2][2];
         tsect.tangent_plane_angle_rad = n0.angle_between(n1)?;

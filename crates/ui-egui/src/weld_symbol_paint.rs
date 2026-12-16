@@ -159,19 +159,23 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
         }
         let mut along = 0.0;
         while along < length {
-            let end = (along + remaining).min(length);
+            // Whether this dash or gap ends on the segment is decided once, by comparing: what
+            // rounding left of one could be too short to move `along`, and the loop never ended.
+            let ends = remaining <= length - along;
+            let end = if ends { along + remaining } else { length };
             if index.is_multiple_of(2) {
                 if shapes.len() >= MAX_DASHES {
                     return shapes;
                 }
                 shapes.push(Shape::line_segment([pair[0] + vector * (along / length), pair[0] + vector * (end / length)], stroke));
             }
-            remaining -= end - along;
-            along = end;
-            if remaining <= 0.0 {
+            if ends {
                 index = (index + 1) % lengths.len();
                 remaining = lengths[index];
+            } else {
+                remaining -= length - along;
             }
+            along = end;
         }
     }
     shapes

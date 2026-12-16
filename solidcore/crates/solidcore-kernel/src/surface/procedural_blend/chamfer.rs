@@ -95,6 +95,10 @@ pub struct ChamferDefinition {
     pub wedge: f64,
     /// The two offsets follow the local wedge to preserve an equal setback on the supports.
     stationwise: bool,
+    /// Not the fork's: where the supports turn tangent the rolling radius of an equal setback
+    /// grows without bound; this one stops growing near there, and the setbacks run out to
+    /// zero at the tangency instead.
+    runs_out: bool,
 }
 
 fn positive(x: f64) -> bool {
@@ -108,6 +112,7 @@ impl ChamferDefinition {
             size,
             wedge,
             stationwise,
+            runs_out,
         } = self;
         match size {
             ChamferSize::Distances([a, b]) => {
@@ -127,6 +132,10 @@ impl ChamferDefinition {
         }
         d.f64(*wedge);
         d.bool(*stationwise);
+        // only when set, so every other chamfer keeps its digest
+        if *runs_out {
+            d.tag(4);
+        }
     }
 
     /// The sizes at the wedge `wedge`, checked: every size finite and positive, the wedge
@@ -141,6 +150,7 @@ impl ChamferDefinition {
             size,
             wedge,
             stationwise: false,
+            runs_out: false,
         };
         definition.validate()?;
         Ok(definition)
@@ -174,6 +184,12 @@ impl ChamferDefinition {
                 "a local wedge needs equal positive setbacks",
             ));
         }
+        if self.runs_out && !self.stationwise {
+            return Err(SolidError::invalid_input(
+                OP,
+                "only a setback held at every station runs out",
+            ));
+        }
         Ok(())
     }
 
@@ -183,6 +199,25 @@ impl ChamferDefinition {
         self.stationwise = true;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Not the fork's: a setback held at every station that runs out to zero where the
+    /// supports turn tangent (module docs of `blend::fillet_standard_solver::p1`'s
+    /// `runout_setback_radius`), rather than failing there.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` unless the setback is held at every station ([`Self::at_every_station`]).
+    pub fn running_out(mut self) -> Result<Self> {
+        self.runs_out = true;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Whether the setback runs out where the supports turn tangent ([`Self::running_out`]).
+    #[must_use]
+    pub fn runs_out(self) -> bool {
+        self.runs_out
     }
 
     /// The setback that fixes the rolling radius at each station, if specified.
@@ -300,8 +335,107 @@ impl ChamferDefinition {
             size,
             wedge: self.wedge,
             stationwise: self.stationwise,
+            runs_out: self.runs_out,
         }
     }
+}
+
+/// A running-out setback's station ([`ChamferDefinition::running_out`]) as three equations in
+/// the chord's ends and the supports' inward unit normals there, and its rolling curvature
+/// `k = 1 / r`, each with its gradient with respect to `F`, `G`, `n_F`, `n_G` (in that order),
+/// for a caller to chain with its own feet's and normals' partials.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunoutStation {
+    /// The equations' values, zero at a station.
+    pub residual: [f64; 3],
+    /// Each equation's gradient.
+    pub gradient: [[crate::math::Vec3; 4]; 3],
+    /// The rolling curvature, 0 where the supports are tangent.
+    pub curvature: f64,
+    /// Its gradient.
+    pub curvature_gradient: [crate::math::Vec3; 4],
+}
+
+/// Not the fork's: the equations of a running-out setback `d` at the chord `F`, `G` between
+/// inward unit normals `n_F`, `n_G` (`D = F - G`, `q = n_F . n_G`), written without the
+/// rolling radius, which runs to infinity where the supports turn tangent:
+///
+/// - `D . w / |w|`, `w = n_F x n_G`: the normals' lines are coplanar;
+/// - `D . (n_F + n_G)`: the chord is square to their bisector (they meet equally far off);
+/// - `(D . D - 2 d^2 (1 + q)) / (2 d)`: the chord of the setback, `|D| = 2 d cos(theta / 2)`
+///   with `theta` the normals' angle (no root, no cap).
+///
+/// Together they are the ball `F + r n_F = G + r n_G` with `r = d sqrt((1 + q) / (1 - q))`,
+/// and the curvature is `k = (n_G - n_F) . D / (D . D) = 1 / r`. Where the normals are
+/// parallel the first is taken along `along` (a unit tangent the caller marches on), the
+/// limit of `w / |w|` for normals that part across the chord.
+/// shortcut: below |w| = 1e-12 the first equation's normal-gradient is dropped, so Newton
+/// there sees only its F, G terms; upgrade to the limit direction's derivative if a station
+/// sits at exact tangency and fails to converge.
+///
+/// # Errors
+///
+/// `InvalidInput` for a setback that is not finite and positive, or a chord of no length.
+pub fn runout_station(
+    f: crate::math::Point3,
+    g: crate::math::Point3,
+    n_f: crate::math::Vec3,
+    n_g: crate::math::Vec3,
+    setback: f64,
+    along: crate::math::Vec3,
+) -> Result<RunoutStation> {
+    use crate::math::Vec3;
+    if !positive(setback) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a running-out setback is finite and positive",
+        ));
+    }
+    let d = f - g;
+    let dd = d.length_squared();
+    if !(dd.is_finite() && dd > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a running-out station's chord has a length",
+        ));
+    }
+    // the coplanarity, along the normals' common perpendicular
+    let w = n_f.cross(n_g);
+    let s = w.length();
+    let (w_hat, grad_nf0, grad_ng0) = if s > 1.0e-12 {
+        let w_hat = w * (1.0 / s);
+        let pd = (d - w_hat * d.dot(w_hat)) * (1.0 / s);
+        (w_hat, n_g.cross(pd), pd.cross(n_f))
+    } else {
+        (along.unitize()?, Vec3::ZERO, Vec3::ZERO)
+    };
+    let sum = n_f + n_g;
+    let s2 = setback * setback;
+    let residual = [
+        d.dot(w_hat),
+        d.dot(sum),
+        (dd - 2.0 * s2 * (1.0 + n_f.dot(n_g))) / (2.0 * setback),
+    ];
+    let gradient = [
+        [w_hat, w_hat * -1.0, grad_nf0, grad_ng0],
+        [sum, sum * -1.0, d, d],
+        [
+            d * (1.0 / setback),
+            d * (-1.0 / setback),
+            n_g * -setback,
+            n_f * -setback,
+        ],
+    ];
+    let part = n_g - n_f;
+    let curvature = part.dot(d) / dd;
+    let df = (part - d * (2.0 * curvature)) * (1.0 / dd);
+    let curvature_gradient = [df, df * -1.0, d * (-1.0 / dd), d * (1.0 / dd)];
+    Ok(RunoutStation {
+        residual,
+        gradient,
+        curvature,
+        curvature_gradient,
+    })
 }
 
 #[cfg(test)]
@@ -322,6 +456,16 @@ mod tests {
         let [d1, d2] = back.setbacks();
         assert!(close(d1, 1.0) && close(d2, 2.0), "{d1} {d2}");
         assert!(c.holds([r1, r2]));
+    }
+
+    /// Not the fork's: only a setback held at every station runs out, and scaling keeps it.
+    #[test]
+    fn only_a_stationwise_setback_runs_out() {
+        let c = ChamferDefinition::new(ChamferSize::Distances([1.0, 1.0]), 0.5 * PI).unwrap();
+        assert!(c.running_out().is_err());
+        let held = c.at_every_station().unwrap();
+        assert!(!held.runs_out());
+        assert!(held.running_out().unwrap().scaled(2.0).runs_out());
     }
 
     #[test]
@@ -423,5 +567,85 @@ mod tests {
             ChamferDefinition::new(ChamferSize::Distances([1.0, 1.0]), PI / 2.0).unwrap();
         chamfer.wedge = -chamfer.wedge;
         assert!(chamfer.offsets().is_err());
+    }
+
+    use crate::math::Vec3;
+
+    /// The feet of a ball of radius `r` at the origin whose inward normals part by `theta`
+    /// in the x-z plane, and the setback that ball rolls for.
+    fn runout_ball(r: f64, theta: f64) -> (Vec3, Vec3, Vec3, Vec3, f64) {
+        let (s, c) = det::sin_cos(0.5 * theta);
+        let (n_f, n_g) = (Vec3::new(s, 0.0, c), Vec3::new(-s, 0.0, c));
+        (n_f * -r, n_g * -r, n_f, n_g, r * det::tan(0.5 * theta))
+    }
+
+    #[test]
+    fn a_running_out_station_holds_on_its_ball_and_gives_its_curvature() {
+        for (r, theta) in [(1.0, 0.5 * PI), (11.43, 0.2), (243.0, 0.02)] {
+            let (f, g, n_f, n_g, d) = runout_ball(r, theta);
+            let st = runout_station(f, g, n_f, n_g, d, Vec3::Y).unwrap();
+            for e in st.residual {
+                assert!(e.abs() <= 1e-12 * r, "{r} {theta}: {:?}", st.residual);
+            }
+            assert!(
+                (st.curvature - 1.0 / r).abs() <= 1e-12 / r,
+                "{r}: {}",
+                st.curvature
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_out_station_ends_flush_where_the_supports_turn_tangent() {
+        // the chord of 2 d in the common tangent plane, square to the march
+        let d = 4.0;
+        let (f, g) = (Vec3::new(d, 0.0, 0.0), Vec3::new(-d, 0.0, 0.0));
+        let st = runout_station(f, g, Vec3::Z, Vec3::Z, d, Vec3::Y).unwrap();
+        assert_eq!(st.residual, [0.0; 3]);
+        assert_eq!(st.curvature, 0.0);
+        assert!(st.gradient.iter().flatten().all(|v| v.length().is_finite()));
+        // and the setback's chord is no longer free: a longer one is off
+        let st = runout_station(f * 1.1, g, Vec3::Z, Vec3::Z, d, Vec3::Y).unwrap();
+        assert!(st.residual[2] > 0.0, "{:?}", st.residual);
+    }
+
+    #[test]
+    fn a_running_out_station_s_gradients_are_its_differences() {
+        let v = [
+            Vec3::new(1.3, -0.2, 0.4),
+            Vec3::new(-0.9, 0.3, 0.1),
+            Vec3::new(0.3, 0.1, 0.95),
+            Vec3::new(-0.4, 0.2, 0.9),
+        ];
+        let at = |v: [Vec3; 4]| runout_station(v[0], v[1], v[2], v[3], 0.7, Vec3::Y).unwrap();
+        let st = at(v);
+        let h = 1e-6;
+        for (i, axis) in (0..4).flat_map(|i| [Vec3::X, Vec3::Y, Vec3::Z].map(|a| (i, a))) {
+            let (mut up, mut down) = (v, v);
+            up[i] += axis * h;
+            down[i] -= axis * h;
+            let (a, b) = (at(up), at(down));
+            for e in 0..3 {
+                let fd = (a.residual[e] - b.residual[e]) / (2.0 * h);
+                let an = st.gradient[e][i].dot(axis);
+                assert!(
+                    (fd - an).abs() <= 1e-6 * (1.0 + an.abs()),
+                    "eq {e} arg {i}: {fd} {an}"
+                );
+            }
+            let fd = (a.curvature - b.curvature) / (2.0 * h);
+            let an = st.curvature_gradient[i].dot(axis);
+            assert!(
+                (fd - an).abs() <= 1e-6 * (1.0 + an.abs()),
+                "k arg {i}: {fd} {an}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_out_station_needs_a_setback_and_a_chord() {
+        let p = Vec3::new(1.0, 0.0, 0.0);
+        assert!(runout_station(p, p * -1.0, Vec3::Z, Vec3::Z, 0.0, Vec3::Y).is_err());
+        assert!(runout_station(p, p, Vec3::Z, Vec3::Z, 1.0, Vec3::Y).is_err());
     }
 }

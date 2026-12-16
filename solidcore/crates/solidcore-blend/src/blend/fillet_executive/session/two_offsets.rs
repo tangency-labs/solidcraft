@@ -289,6 +289,108 @@ fn wedge_at(k: &Kernel, b: &mut crate::Brep, u0: EdgeuseId, u1: EdgeuseId, t: f6
     Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
 }
 
+/// Edge `e`'s frame at its vertex `v`: the unit tangent leaving `v` and the unit binormals
+/// into its two faces there. `None` where `v` is not one end of `e` (a closed edge's included) or
+/// a direction cannot be evaluated: undecided, so nothing is joined there.
+fn frame_leaving(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    e: EdgeId,
+    v: crate::topology::VertexId,
+) -> Result<Option<(crate::math::Vec3, [crate::math::Vec3; 2])>> {
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    if start == end {
+        return Ok(None);
+    }
+    let at_start = start == Some(v);
+    if !at_start && end != Some(v) {
+        return Ok(None);
+    }
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(None);
+    };
+    let interval = b.edge(e)?.interval;
+    let t = if at_start { interval.min() } else { interval.max() };
+    let o = BinormalOptions::default();
+    let unit = |r: Result<crate::math::Vec3>| -> Result<Option<crate::math::Vec3>> {
+        match r.and_then(|w| w.unitize()) {
+            Ok(w) => Ok(Some(w)),
+            Err(err) if err.is_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        }
+    };
+    let tangent = unit(edge::end_tangent(k, b, e, at_start))?;
+    let b0 = unit(evaluate_binormal(k, b, u0, t, false, &o).map(|x| x.binormal))?;
+    let b1 = unit(evaluate_binormal(k, b, u1, t, false, &o).map(|x| x.binormal))?;
+    let (Some(tangent), Some(b0), Some(b1)) = (tangent, b0, b1) else {
+        return Ok(None);
+    };
+    Ok(Some((if at_start { tangent } else { -tangent }, [b0, b1])))
+}
+
+/// Not the fork's: joins into one chain (`chains`, [`chains_among`]'s numbers) the edges of
+/// `edges` that run on into each other at a shared vertex where both their faces change, each
+/// across a smooth edge (a straight seam between flats running on over a pair of corner radii
+/// into a curved seam): they leave the vertex opposite to each other within `tangency` radians
+/// and each face of one has the other's tangent plane there (the binormals into the faces
+/// agree pairwise within `tangency`), so a blend's section passes from one to the other
+/// unchanged. [`chains_among`] follows a run only along a face the two edges share. Returns
+/// which edges were joined so.
+///
+/// # Errors
+/// Those of the topology queries and [`SolidError::Cancelled`] from the evaluations.
+fn join_across_smooth_faces(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+    chains: &mut [usize],
+) -> Result<Vec<bool>> {
+    let mut joined = vec![false; edges.len()];
+    let cos_tol = det::cos(tangency);
+    for (i, &ei) in edges.iter().enumerate() {
+        for (j, &ej) in edges.iter().enumerate().skip(i + 1) {
+            let (Some(&ci), Some(&cj)) = (chains.get(i), chains.get(j)) else {
+                continue;
+            };
+            if ci == cj {
+                continue;
+            }
+            let (si, ei_end) = edge::start_end_vertices(b, ei)?;
+            let (sj, ej_end) = edge::start_end_vertices(b, ej)?;
+            for v in [si, ei_end].into_iter().flatten() {
+                if Some(v) != sj && Some(v) != ej_end {
+                    continue;
+                }
+                let (Some((ti, [a0, a1])), Some((tj, [c0, c1]))) =
+                    (frame_leaving(k, b, ei, v)?, frame_leaving(k, b, ej, v)?)
+                else {
+                    continue;
+                };
+                let same = |p: crate::math::Vec3, q: crate::math::Vec3| p.dot(q) > cos_tol;
+                let faces_agree = (same(a0, c0) && same(a1, c1)) || (same(a0, c1) && same(a1, c0));
+                if ti.dot(tj) < -cos_tol && faces_agree {
+                    for c in chains.iter_mut() {
+                        if *c == cj {
+                            *c = ci;
+                        }
+                    }
+                    for x in [i, j] {
+                        if let Some(flag) = joined.get_mut(x) {
+                            *flag = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(joined)
+}
+
 impl FilletSession<'_> {
     /// Prepare constant-radius solvers with independent offsets for their first
     /// and second support surfaces. Use [`FilletSurfaceGenerator::Linear`] for
@@ -725,7 +827,8 @@ impl FilletSession<'_> {
             between_planes.push(on_plane(target, u0)? && on_plane(target, u1)?);
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
-        let chains = chains_among(k, target, edges, TANGENCY)?;
+        let mut chains = chains_among(k, target, edges, TANGENCY)?;
+        let smooth_joined = join_across_smooth_faces(k, target, edges, TANGENCY, &mut chains)?;
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -774,7 +877,7 @@ impl FilletSession<'_> {
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
         for index in 0..edges.len() {
             if knife.get(index).copied().unwrap_or(false) {
-                measured.push((0.0, false));
+                measured.push((0.0, false, false));
                 continue;
             }
             let size = value(OP_ALONG, sizes, index)?;
@@ -844,10 +947,34 @@ impl FilletSession<'_> {
             // Different planar wedges cannot share an offset while retaining the requested
             // setback. Between these anchors a curved edge solves the offset at each station
             // so it meets the planar rails at their common wedge, even on a shifted side seam.
-            let stationwise = conflicting_planes
+            // Not the fork's: an edge joined to its chain where both faces change smoothly
+            // (`join_across_smooth_faces`) is measured at the chain's wedge (a planar edge's, else
+            // the narrowest), which need not hold along it; where its own wedge gives other
+            // offsets it solves them at each station, with the chain's wedge as its reference,
+            // so its section at the shared vertex is its neighbour's and its setbacks the size
+            // all along.
+            // shortcut: only the edge's middle is compared, so a curved edge whose wedge matches
+            // there but not elsewhere keeps constant offsets; compare its narrowest and widest
+            // wedges if such an edge comes up.
+            let own = wedges
+                .get(index)
+                .copied()
+                .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            let offsets_at = |w: f64| ChamferDefinition::new(size, w).and_then(|c| c.offsets());
+            let drifts = match (offsets_at(own), offsets_at(wedge)) {
+                (Ok([a0, a1]), Ok([b0, b1])) => {
+                    let tol = 0.5 * target.tolerance();
+                    (a0 - b0).abs() > tol || (a1 - b1).abs() > tol
+                }
+                _ => false,
+            };
+            let smooth_anchored = smooth_joined.get(index).copied().unwrap_or(false) && drifts;
+            let stationwise = (conflicting_planes || smooth_anchored)
                 && uniform
                 && matches!(size, ChamferSize::Distances([a, b]) if a == b);
-            measured.push((wedge, stationwise));
+            // a smooth chain's faces may turn tangent along it (a seam that runs out flush),
+            // where no rolling radius holds the setback: its setbacks run out there
+            measured.push((wedge, stationwise, stationwise && smooth_anchored));
         }
         let mut chamfers = Vec::new();
         let mut knives = Vec::new();
@@ -899,7 +1026,7 @@ impl FilletSession<'_> {
                 knives.push(id);
                 continue;
             }
-            let (wedge, stationwise) = measured
+            let (wedge, stationwise, runs_out) = measured
                 .get(index)
                 .copied()
                 .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
@@ -952,7 +1079,9 @@ impl FilletSession<'_> {
             }
             first.push(r1);
             second.push(r2);
-            chamfers.push(Some(if stationwise {
+            chamfers.push(Some(if runs_out {
+                chamfer.at_every_station()?.running_out()?
+            } else if stationwise {
                 chamfer.at_every_station()?
             } else {
                 chamfer

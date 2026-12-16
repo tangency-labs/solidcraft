@@ -309,7 +309,7 @@ pub(crate) fn section_law(
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(super::station::Setback::of)
             .map(GnLaw::EqualSetback)),
     }
 }
@@ -1868,7 +1868,11 @@ impl GnSectionFsg {
                 Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
                     return Err(e)
                 }
-                Err(_) if feet_check => return Ok(None),
+                Err(e) if feet_check => {
+                    // PG PROBE (round 67a, remove)
+                    eprintln!("PG_CHORD station {j} s {s} solve refused: {e:?}");
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             };
             for (f, &rf) in r.iter().enumerate() {
@@ -1889,6 +1893,11 @@ impl GnSectionFsg {
                     };
                     let rail: &BSplineCurve = if f == 0 { rail1 } else { rail2 };
                     if rail.evaluate_point(at)?.distance(rho) > tol {
+                        // PG PROBE (round 67a, remove)
+                        eprintln!(
+                            "PG_CHORD station {j} s {s} foot {f} off its rail by {} (tol {tol})",
+                            rail.evaluate_point(at)?.distance(rho)
+                        );
                         return Ok(None);
                     }
                     continue;

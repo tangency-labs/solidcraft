@@ -364,7 +364,8 @@ impl Drawing<'_> {
         let rise = match self.state.face {
             Face::Convex => 7.0,
             Face::Concave => -7.0,
-            Face::Standard | Face::Flat => 0.0,
+            Face::Standard => 2.5,
+            Face::Flat => 0.0,
         };
         let crown = middle + normal * rise;
         // a penetration depth reaches past the corner, into the joint

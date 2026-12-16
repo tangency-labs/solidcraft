@@ -141,4 +141,15 @@ fn dashes_follow_the_pattern_start_part_way_through_it_and_refuse_a_bad_one() {
     }
     assert!(dashed(&line, stroke, &pattern(vec![1.0, 1.0], f64::NAN)).is_empty());
     assert_eq!(dashed(&[pos2(0.0, 0.0), pos2(1.0e9, 0.0)], stroke, &pattern(vec![0.001, 0.001], 0.0)).len(), 100_000);
+    // The panel's own symbol (lettering 76 / 6 high): rounding left a gap too short to step over,
+    // and drawing it never ended. It begins and ends with equal dashes, as `Weld::draw` asks.
+    let width = f64::from(76.0_f32 / 6.0) / 9.0;
+    let (dash, gap) = (12.0 * width, 3.0 * width);
+    for k in 0..=200 {
+        let end = 90.0 + 0.5 * f64::from(k);
+        let phase = (dash - end).rem_euclid(dash + gap) / 2.0;
+        let drawn = xs(dashed(&[pos2(0.0, 0.0), pos2(end as f32, 0.0)], stroke, &pattern(vec![dash, gap], phase)));
+        let (first, last) = (drawn[0], drawn[drawn.len() - 1]);
+        assert!(((first[1] - first[0]) - (last[1] - last[0])).abs() < 1e-3, "{end}: {first:?} {last:?}");
+    }
 }

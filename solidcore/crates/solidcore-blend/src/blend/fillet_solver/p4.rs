@@ -2514,7 +2514,13 @@ fn c3_trace_start(
     // toward the next through point (the chord between their points on the first offset
     // surface): the offsets touch there and the edge's end tangent can be the line along
     // which they touch to second order.
-    if let (Some(&first), Some(&next)) = (st.tsect_pnts.first(), st.tsect_pnts.get(1)) {
+    // Not the fork's: a running-out setback keeps the edge's tangent there: its offsets are
+    // 0, so they touch along the edge itself, and a chord to the next point tilts the first
+    // station's plane across the seam (round 66e: it met the seam again 6 below).
+    let runs_out = ops.solver().station_runs_out();
+    if let (false, Some(&first), Some(&next)) =
+        (runs_out, st.tsect_pnts.first(), st.tsect_pnts.get(1))
+    {
         let first = st.store.get(cx.fillets, first)?;
         if first.point_type == IntersectionPointType::TangentPoint {
             let uv_from = first.uv_pos(SrfIndex::First);
@@ -2974,6 +2980,16 @@ fn c4_trace(
             }
         }
         st.store.write_back(cx.fillets, &st.tsect_pnts, &points)?;
+        // PG PROBE (pg-test-frame round 65f, local only, remove): the pass's own error
+        #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+        if std::env::var_os("PG_BLEND_TRACE").is_some() && stat.is_err() {
+            eprintln!(
+                "PG_TRACE_PASS {loop_count} points {} station {:?} err {:?}",
+                st.tsect_pnts.len(),
+                ops.solver().station_setback(),
+                stat.as_ref().err()
+            );
+        }
 
         if stat.is_err() && ops.solver().status == FilStatus::Unprocessed {
             ops.solver_mut().set_status(FilStatus::SurfTracingFailure);
@@ -4383,6 +4399,46 @@ fn c6_compute_point_values(
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
     use crate::math::EFF_ZERO_SQ;
 
+    // Not the fork's: a section that comes without its radius (a rail end where the supports
+    // turn tangent, which its corner puts on the edge itself, radius 0) takes its station's
+    // radius when the setback runs out there (`station_runs_out`: finite at a tangency)
+    if let Some(setback) = ops.solver().station_setback() {
+        let radius = point.user_doubles[0];
+        if ops.solver().station_runs_out() && (radius.is_nan() || radius <= 0.0) {
+            // the base surfaces' normals
+            crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(
+                ops.solver_mut(),
+                0.0,
+            )?;
+            let mut inward = [Vec3::ZERO; 2];
+            for (rail, (normal, uv)) in inward.iter_mut().zip(uv_values).enumerate() {
+                let orientation = ops.solver().orientation(rail)?;
+                *normal = (orientation * offset_evaluate_normal(k, ops, rail, uv)?).unitize()?;
+            }
+            point.user_doubles[0] = ops.solver().station_seed(setback, inward)?;
+        }
+    }
+
+    // Not the fork's: a running-out point handed over on the edge itself (a trace's start,
+    // through or end point, where its offsets of 0 meet) becomes the station whose plane holds
+    // it: the trace's points are chord middles, and a span from the edge out to the first
+    // station's feet fails every span test (round 66e)
+    let runs_out = ops.solver().station_runs_out();
+    let mut uv_values = uv_values;
+    if runs_out {
+        if let Some(uvs) = c6_runout_station_through(
+            ops,
+            k,
+            brep.as_deref_mut(),
+            uv_values,
+            [uv_domain1, uv_domain2],
+            point,
+            previous,
+        )? {
+            uv_values = uvs;
+        }
+    }
+
     // :3557 set the surface positions, tangents, normals and the tangent plane angle
     FilletSolver::compute_surface_values(k, ops, uv_values, point)?;
 
@@ -4391,6 +4447,14 @@ fn c6_compute_point_values(
         .srf_norm(SrfIndex::First)
         .cross(point.srf_norm(SrfIndex::Second))
         * curve_trace_direction;
+    // Not the fork's: a running-out station's normals' line turns over where its curvature
+    // changes sign (past there its normals' lines meet beyond the faces), so its tangent keeps
+    // the previous point's sense (round 66e: the trace turned back at the top)
+    if let (true, Some(prev)) = (runs_out, previous) {
+        if point.crv_deriv().dot(prev.crv_deriv()) < 0.0 {
+            *point.crv_deriv_mut() = -point.crv_deriv();
+        }
+    }
 
     // :3571 surfaces tangent to within tolerance
     if point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ {
@@ -4517,8 +4581,11 @@ fn c6_compute_point_values(
         *point.crv_deriv_mut() = diff / step;
         c6_unitize(point.crv_deriv_mut())?;
 
-        // :3694 tangent case: orient by the cross product of the stepped-off normals
-        if point.point_type == IntersectionPointType::TangentPoint {
+        // :3694 tangent case: orient by the cross product of the stepped-off normals (a
+        // running-out point after another keeps that one's sense, as above)
+        if point.point_type == IntersectionPointType::TangentPoint
+            && !(runs_out && previous.is_some())
+        {
             let at = if found_forw { &step_forw } else { &step_back };
             let (uv0, uv1) = (at.uv_pos(SrfIndex::First), at.uv_pos(SrfIndex::Second));
             let norm1 = offset_evaluate_normal(k, ops, 0, uv0)?;
@@ -4542,6 +4609,64 @@ fn c6_compute_point_values(
     compute_uv_vectors(point)?;
 
     Ok(())
+}
+
+/// Not the fork's: for a running-out point whose feet meet (on the edge, within the solver's
+/// tolerance), the station a step of `1e-6` along it, on the plane square to the previous
+/// point's tangent or else to its normals' line: its feet's UV (the curvature goes to
+/// `point.user_doubles[0]`). `None` where the feet are apart, neither direction is known
+/// (a tangency without a previous point) or no station is found.
+fn c6_runout_station_through(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    brep: Option<&mut Brep>,
+    uv_values: [Point2; 2],
+    [uv_domain1, uv_domain2]: [&Extent2d; 2],
+    point: &mut TsectPnt,
+    previous: Option<&TsectPnt>,
+) -> Result<Option<[Point2; 2]>> {
+    use super::p1::compute_uv_vectors;
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+
+    let mut at = point.clone();
+    FilletSolver::compute_surface_values(k, ops, uv_values, &mut at)?;
+    let tol = ops.solver().this_approx_tol_3d();
+    if at.srf_pos(SrfIndex::First).distance(at.srf_pos(SrfIndex::Second)) > tol {
+        return Ok(None);
+    }
+    let dir = match previous {
+        Some(prev) => prev.crv_deriv(),
+        None => at
+            .srf_norm(SrfIndex::First)
+            .cross(at.srf_norm(SrfIndex::Second)),
+    };
+    if !(dir.length() > 1.0e-9) {
+        return Ok(None);
+    }
+    *at.crv_deriv_mut() = dir.unitize()?;
+    compute_uv_vectors(&mut at)?;
+    let mut step = 1.0e-6;
+    let mut flags = StepSolveFlags::default();
+    let mut station = TsectPnt::new();
+    step_solve(
+        ops,
+        k,
+        brep,
+        &at,
+        &mut step,
+        uv_domain1,
+        uv_domain2,
+        &mut flags,
+        &mut station,
+    )?;
+    if !flags.found_answer {
+        return Ok(None);
+    }
+    point.user_doubles[0] = station.user_doubles[0];
+    Ok(Some([
+        station.uv_pos(SrfIndex::First),
+        station.uv_pos(SrfIndex::Second),
+    ]))
 }
 
 /// `SmVector3d::Unitize()` in place (`bSignalBadInput = TRUE`): a vector of squared
@@ -4959,9 +5084,42 @@ fn step_solve(
     // `LoadInitialValues`) when the caller has it; the flags are copied back on an
     // error too
     let mut out = super::p3::StepSolveOutcome::default();
+    // PG PROBE (pg-test-frame round 65g, local only, remove): the step in
+    let pg_step_in = *step;
     let r = FilletSolver::step_solve(
         ops, k, brep, point, step, uv_domain1, uv_domain2, next, &mut out,
     );
+    // PG PROBE (pg-test-frame round 65g, local only, remove): the step out
+    // (round 65k: at most 6000 prints, 65j's log reached 250 MB)
+    static PG_STEP_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+    if std::env::var_os("PG_BLEND_TRACE").is_some()
+        && ops.solver().station_setback().is_some()
+        && PG_STEP_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6000
+    {
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        eprintln!(
+            "PG_STEP in {pg_step_in:e} out {:e} found {} clipped {} boundary {} err {:?}\n  pos {:?} deriv {:?} type {:?} ud0 {}\n  uv0 {:?} d0 {:?} dom0 {:?}\n  uv1 {:?} d1 {:?} dom1 {:?}\n  next uv0 {:?} uv1 {:?} ud0 {}",
+            *step,
+            out.found_good_point,
+            out.clipped,
+            out.boundary_hit,
+            r.as_ref().err(),
+            point.crv_pos(),
+            point.crv_deriv(),
+            point.point_type,
+            point.user_doubles[0],
+            point.uv_pos(SrfIndex::First),
+            point.uv_deriv(SrfIndex::First),
+            uv_domain1,
+            point.uv_pos(SrfIndex::Second),
+            point.uv_deriv(SrfIndex::Second),
+            uv_domain2,
+            next.uv_pos(SrfIndex::First),
+            next.uv_pos(SrfIndex::Second),
+            next.user_doubles[0],
+        );
+    }
     flags.found_answer = out.found_good_point;
     flags.clipped = out.clipped;
     flags.boundary_hit = out.boundary_hit;
@@ -5362,6 +5520,10 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     /// The solver's virtual `OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         self.ops.offset_radii_can_change()
+    }
+
+    fn station_runs_out(&self) -> bool {
+        self.ops.solver().station_runs_out()
     }
 
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).

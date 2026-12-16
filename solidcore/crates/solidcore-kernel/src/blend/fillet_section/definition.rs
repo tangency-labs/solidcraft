@@ -551,9 +551,7 @@ pub fn evaluate_definition(
         }
     }
     let mut r = def.offsets;
-    let equal_setback = def
-        .chamfer
-        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback);
+    let equal_setback = def.chamfer.and_then(super::station::Setback::of);
     let mut law_ser = Ser::constant(0.0_f64);
     let mut law: Option<&Ser<f64>> = None;
     if let Some(curve) = &def.law {

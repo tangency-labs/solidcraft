@@ -23,6 +23,7 @@ solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
 solidcraft-feature-shaft-spline = { workspace = true }
 solidcraft-feature-weld = { workspace = true }
+solidcraft-weld-curved = { workspace = true }
 solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }

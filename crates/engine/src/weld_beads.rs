@@ -31,6 +31,31 @@ pub struct WeldBeads {
     /// The beads the weld tool last previewed: the model and the weld they were built from.
     /// Placing exactly that weld on that model takes them as they are ([`Session::keep_weld_preview`]).
     previewed: Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>,
+    /// The weld the weld tool is still working out, and what can be shown of it so far
+    /// ([`Session::keep_weld_draft`]).
+    drafted: Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>,
+    /// Welds placed before their beads were worked out.
+    early: BTreeSet<u64>,
+    /// What the user is still to be told of those.
+    news: Vec<WeldNews>,
+}
+
+/// What became of a weld placed before its beads were worked out, by its name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeldNews {
+    Placed(String),
+    Ready(String),
+    /// Why it has no bead.
+    Failed(String, String),
+}
+
+/// Whether what is kept as `kept` was made for `settings` on `world`. The groove's name builds
+/// nothing: the bead follows the plates as they are cut.
+fn made_for<'k>(kept: &'k Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<&'k Vec<Body>> {
+    let (built_on, built_from, beads) = kept.as_ref()?;
+    let mut built_from = built_from.clone();
+    built_from.groove.clone_from(&settings.groove);
+    (built_from == *settings && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then_some(beads)
 }
 
 struct Built {
@@ -96,7 +121,16 @@ struct Stale {
 /// when they cannot be rebuilt.
 fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>, String>, model: &Arc<ModelState>) {
     let mut beads = beads;
+    let early = held.early.remove(&weld.id);
+    if early {
+        held.news.push(match &beads {
+            Ok(_) => WeldNews::Ready(weld.name.clone()),
+            Err(why) => WeldNews::Failed(weld.name.clone(), why.clone()),
+        });
+    }
+    // (what an early weld shows so far is no bead to fall back on)
     if beads.is_err()
+        && !early
         && let Some(kept) = held.built.remove(&weld.id)
         && kept.settings == weld.settings
         && kept.name == weld.name
@@ -160,21 +194,54 @@ impl Session {
     pub fn keep_weld_preview(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>) {
         if let Ok(mut held) = self.weld_beads.lock() {
             held.previewed = Some((Arc::downgrade(world), settings, beads));
+            held.drafted = None;
         }
+    }
+
+    /// Say that the weld `settings` on `world` is being worked out off the window thread, with
+    /// `beads` to show until then: placing it meanwhile does not wait, and the view builds its
+    /// beads in the background ([`Session::take_weld_news`]).
+    pub fn keep_weld_draft(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.drafted = Some((Arc::downgrade(world), settings, beads));
+        }
+    }
+
+    /// No weld is being worked out any more.
+    pub fn drop_weld_draft(&self) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.drafted = None;
+        }
+    }
+
+    /// What [`Session::keep_weld_draft`] kept, when it is for `settings` on `world`.
+    pub(crate) fn drafted_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
+        made_for(&self.weld_beads.lock().ok()?.drafted, settings, world).cloned()
+    }
+
+    /// Weld `id` was placed before its beads were worked out: show `beads` until they are.
+    pub(crate) fn keep_early_weld(&self, id: u64, beads: Vec<Body>) {
+        let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
+        let name = weld.name();
+        let beads = Ok(named(&name, &weld.settings.weld_type, beads));
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.early.insert(id);
+            held.news.push(WeldNews::Placed(name.clone()));
+            // (built on no model: stale, so the view builds it)
+            held.built.insert(id, Built { world: Weak::new(), settings: weld.settings.clone(), name, beads });
+            held.shown = None;
+        }
+    }
+
+    /// What to tell the user of welds placed before their beads were worked out, each once.
+    pub fn take_weld_news(&self) -> Vec<WeldNews> {
+        self.weld_beads.lock().map(|mut held| std::mem::take(&mut held.news)).unwrap_or_default()
     }
 
     /// The beads kept by [`Session::keep_weld_preview`], when they are the beads of `settings`
     /// on `world`.
     pub(crate) fn previewed_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
-        let held = self.weld_beads.lock().ok()?;
-        let (built_on, built_from, beads) = held.previewed.as_ref()?;
-        // the groove's name builds nothing: the bead follows the plates as they are cut
-        let same = {
-            let mut built_from = built_from.clone();
-            built_from.groove.clone_from(&settings.groove);
-            built_from == *settings
-        };
-        (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| beads.clone())
+        made_for(&self.weld_beads.lock().ok()?.previewed, settings, world).cloned()
     }
 
     /// The beads `weld.create` with `params` would place on the model as it is now (the Weld
@@ -293,6 +360,16 @@ impl Session {
     pub fn weld_of_body(&self, name: &str) -> Option<u64> {
         let held = self.weld_beads.lock().ok()?;
         held.built.iter().find(|(_, b)| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name))).map(|(id, _)| *id)
+    }
+
+    /// The names of the beads the view draws for welds `ids` (W87: a lit weld's beads).
+    pub fn weld_bead_names(&self, ids: &[u64]) -> Vec<String> {
+        let Ok(held) = self.weld_beads.lock() else { return Vec::new() };
+        ids.iter()
+            .filter_map(|id| held.built.get(id))
+            .filter_map(|b| b.beads.as_ref().ok())
+            .flat_map(|beads| beads.iter().map(|bead| bead.name.clone()))
+            .collect()
     }
 
     /// Whether weld `id`'s beads are hidden (its own eye).

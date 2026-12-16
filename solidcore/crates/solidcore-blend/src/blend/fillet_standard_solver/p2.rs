@@ -3698,18 +3698,18 @@ impl super::p1::LinearCrossSectionFsg {
             || rail1.is_degenerate(k, approx_tol_3d, None)?
             || rail2.is_degenerate(k, approx_tol_3d, None)?
         {
-            return Ok(None);
+            { eprintln!("PG_DEFSURF gate 3701"); return Ok(None); } // PG PROBE (round 67a, remove)
         }
         let corners =
             fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
         if !corners.is_empty() {
-            return Ok(None);
+            { eprintln!("PG_DEFSURF gate 3706"); return Ok(None); } // PG PROBE (round 67a, remove)
         }
         let [s1, s2] = surfaces;
         let (SurfaceKind::OffsetSurface(o1), SurfaceKind::OffsetSurface(o2)) =
             (s1.kind(), s2.kind())
         else {
-            return Ok(None);
+            { eprintln!("PG_DEFSURF gate 3712"); return Ok(None); } // PG PROBE (round 67a, remove)
         };
         let rolled = [rolled_on(o1), rolled_on(o2)];
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
@@ -3723,7 +3723,7 @@ impl super::p1::LinearCrossSectionFsg {
                 | SurfaceKind::Cone(_)
                 | SurfaceKind::Sphere(_)
                 | SurfaceKind::Torus(_) => planes = false,
-                _ => return Ok(None),
+                _ => { eprintln!("PG_DEFSURF gate 3726"); return Ok(None); } // PG PROBE (round 67a, remove)
             }
         }
         // the rails' start: the wedge between the faces there, from the centre's offsets
@@ -3731,7 +3731,7 @@ impl super::p1::LinearCrossSectionFsg {
         let ivl = rail1.natural_interval();
         for t in [ivl.min(), ivl.max()] {
             if rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?) < approx_tol_3d {
-                return Ok(None);
+                { eprintln!("PG_DEFSURF gate 3734"); return Ok(None); } // PG PROBE (round 67a, remove)
             }
         }
         let s0 = center_line.natural_interval().min();
@@ -3760,7 +3760,7 @@ impl super::p1::LinearCrossSectionFsg {
         let (offsets, chamfer) = match (solver_type, ball.radii, ball.chord) {
             (FilletSolverType::ConstRadius, Some(r), _) => {
                 if !(r[0] > approx_tol_3d && r[1] > approx_tol_3d) {
-                    return Ok(None);
+                    { eprintln!("PG_DEFSURF gate 3763"); return Ok(None); } // PG PROBE (round 67a, remove)
                 }
                 let sizes = match ball.chamfer {
                     Some(c) if c.holds(r) => c,
@@ -3781,7 +3781,7 @@ impl super::p1::LinearCrossSectionFsg {
             }
             (FilletSolverType::ConstDist, _, None) => {
                 let Some(c) = ball.chamfer else {
-                    return Ok(None);
+                    { eprintln!("PG_DEFSURF gate 3784"); return Ok(None); } // PG PROBE (round 67a, remove)
                 };
                 let sizes = if planes {
                     ChamferDefinition::new(c.size, wedge)?
@@ -3790,7 +3790,7 @@ impl super::p1::LinearCrossSectionFsg {
                 };
                 (sizes.offsets()?, sizes)
             }
-            _ => return Ok(None),
+            _ => { eprintln!("PG_DEFSURF gate 3793"); return Ok(None); } // PG PROBE (round 67a, remove)
         };
         // between planes the chord is the plane through the feet, exact (#2486)
         if planes {
@@ -3807,7 +3807,7 @@ impl super::p1::LinearCrossSectionFsg {
             );
         }
         let mut gn = GnSectionFsg::chord();
-        gn.build_chord(
+        let built = gn.build_chord(
             k,
             center_line,
             [rail1, rail2],
@@ -3816,7 +3816,20 @@ impl super::p1::LinearCrossSectionFsg {
             uv,
             offsets,
             chamfer,
-        )
+        );
+        // PG PROBE (round 67a, remove)
+        eprintln!(
+            "PG_DEFSURF chord runs_out {} offsets {:?} inward {:?} -> {}",
+            chamfer.runs_out(),
+            offsets,
+            inward,
+            match &built {
+                Ok(Some(_)) => "built".to_string(),
+                Ok(None) => "None (feet are not the rails)".to_string(),
+                Err(e) => format!("err {e:?}"),
+            }
+        );
+        built
     }
 }
 

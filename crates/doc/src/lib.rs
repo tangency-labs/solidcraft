@@ -168,6 +168,7 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_build;
+pub mod weld_contact;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
@@ -188,6 +189,7 @@ pub mod weld_stud;
 pub mod weld_surfacing;
 pub mod weld_tack;
 pub mod weld_tolerance;
+pub mod weld_touch;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;

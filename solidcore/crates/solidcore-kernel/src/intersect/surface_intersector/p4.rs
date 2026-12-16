@@ -312,6 +312,13 @@ pub trait IntersectorVirtuals<'s> {
         step_size: Option<f64>,
     ) -> Result<()>;
 
+    /// Not upstream: whether the traced curve is the surfaces' intersection, so that a trace's
+    /// first point must lie on both (`DoPointIntersection`'s check). `false` for a curve
+    /// whose points stand between the surfaces, as a running-out chamfer's chord middles do.
+    fn points_lie_on_both_surfaces(&self) -> bool {
+        true
+    }
+
     /// `ComputeNextPoint(rPrevTSP, dStepSize, rNextTSP, ..)`.
     ///
     /// # Errors
@@ -2037,6 +2044,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // the first points must be on both surfaces
         if ii == 0
+            && v.points_lie_on_both_surfaces()
             && !tsp.srf_pos(SrfIndex::First).closer_than(
                 v.intersector().this_approx_tol_3d,
                 tsp.srf_pos(SrfIndex::Second),

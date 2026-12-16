@@ -244,6 +244,15 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.background_image.clear();
         }
     });
+    // The lines across a weld's bead, or its outline alone.
+    let label = tr!(app, "prefs.appearance.weld_lines");
+    ui_kit::row(ui, label, |ui| {
+        let labels = [tr!(app, "prefs.appearance.weld_lines_shown"), tr!(app, "prefs.appearance.weld_lines_hidden")];
+        let mut selected = usize::from(!app.preferences.weld_section_lines);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            app.preferences.weld_section_lines = selected == 0;
+        }
+    });
     // The logo in the theme's own logo colours or in its accent.
     let label = tr!(app, "prefs.logo");
     ui_kit::row(ui, label, |ui| {

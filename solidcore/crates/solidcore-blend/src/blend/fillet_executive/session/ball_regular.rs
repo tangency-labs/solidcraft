@@ -650,6 +650,20 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     }
     if station.enclosed < -focal {
         station.check = BallCheck::NotEnclosed;
+        // PG PROBE (pg-test-frame round 65i, local only, remove): the station that folds
+        #[allow(clippy::print_stderr, clippy::disallowed_methods)]
+        if std::env::var_os("PG_BLEND_TRACE").is_some() && ops.solver().station_setback().is_some() {
+            eprintln!(
+                "PG_NOT_ENCLOSED uv {uvs:?} ud0 {} on {on:?} feet {:?} {:?} n {:?} {:?} offsets {offsets:?} enclosed {} fits {}",
+                pnt.user_doubles[0],
+                jets[0].s,
+                jets[1].s,
+                jets[0].n,
+                jets[1].n,
+                station.enclosed,
+                station.fits
+            );
+        }
         return Ok(station);
     }
     station.check = BallCheck::Regular;
@@ -1028,6 +1042,15 @@ pub fn ball_is_regular(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<BallStation> {
+    // Not the fork's: a running-out setback's offsets stay at the faces (0), so no offset
+    // folds (1 - 0 k > 0) and no ball rolls; the scan's own sections, solved by radius, are
+    // not its stations
+    if solver.base().station_runs_out() {
+        return Ok(BallStation {
+            check: BallCheck::Regular,
+            ..BallStation::default()
+        });
+    }
     let first = ball_is_regular_scan(k, target, solver)?;
     let (rolls, on_edge) = rolls_a_ball(solver);
     if !rolls

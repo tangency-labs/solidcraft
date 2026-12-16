@@ -42,6 +42,72 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 }
 
 #[test]
+fn contact_wrap_editor_reuses_path_without_placing_the_mesh() {
+    let web = block([-4.0,-20.0,8.0],[4.0,20.0,40.0]);
+    let base = block([-30.0,-20.0,0.0],[30.0,20.0,8.0]);
+    let parts = [("web",&web),("base",&base)];
+    let w = [4.0,0.0,20.0];
+    let b = [15.0,0.0,8.0];
+    let line = vec![face("web",face_at(&web,[1.0,0.0,0.0],w),w),face("base",face_at(&base,UP,b),b)];
+    let mut s = saved("fillet",&[("z",3.0)],vec![("line",line)],|s| s.face="flat".into());
+    let editor = super::WeldEdit::default();
+    let old = editor.next_task();
+    let first = old.draft(&s,&parts).expect("first draft");
+    let path = editor.path.lock().unwrap().as_ref().unwrap().path.clone();
+    assert!(first.is_mesh());
+    s.size.insert("z".into(),5.0);
+    let next = editor.next_task();
+    assert!(!old.current());
+    assert!(old.draft(&s,&parts).is_none());
+    assert!(old.build(&s,&parts).is_err());
+    let resized = next.draft(&s,&parts).expect("resized draft");
+    assert!(resized.is_mesh());
+    assert!(resized.exact_bounds().unwrap().max.z>first.exact_bounds().unwrap().max.z);
+    assert!(std::sync::Arc::ptr_eq(&path,&editor.path.lock().unwrap().as_ref().unwrap().path));
+    let exact = next.build(&s,&parts).unwrap();
+    assert!(!exact.bodies.is_empty() && exact.bodies.iter().all(|body| !body.is_mesh()));
+}
+
+#[test]
+fn contact_wrap_rechecks_changed_supports_and_incoming_stock() {
+    let owner = block([0.0;3],[2.0;3]);
+    let seat = block([-5.0,-5.0,-1.0],[5.0,5.0,0.0]);
+    let away = block([10.0;3],[12.0;3]);
+    let other = block([20.0;3],[22.0;3]);
+    let parts = [("owner",&owner),("seat",&seat),("third",&away)];
+    let selected = vec![super::ContactEdge { part:0, edge:0, on:1 }];
+    let settings = WeldSettings::default();
+    let entry = super::CachedBranch {
+        model:super::snapshot(&parts),settings:settings.clone(),selected:selected.clone(),tubes:Vec::new(),
+        envelope:vec![([0.0;3].into(),[3.0;3].into())],
+        built:super::BuiltWeld { bodies:vec![owner.clone()], notices:vec![] },
+    };
+    let accepts = |seat:&Body,third:&Body| entry.matches(
+        &[("owner",&owner),("seat",seat),("third",third)],&selected,&settings,&[]);
+    assert!(accepts(&seat,&other));
+    assert!(!accepts(&away,&other));
+    assert!(!accepts(&seat,&owner));
+    assert!(!entry.matches(&parts,&[],&settings,&[]));
+}
+
+#[test]
+fn radial_post_saved_face_modes_are_distinct() {
+    use crate::weld_fillet::{FilletFace, FilletSize};
+    let profile = |mode: &str| {
+        let s = saved("fillet", &[("a", 3.0), ("h", 1.0)], vec![], |s| s.face = mode.into());
+        super::fillet_display_face(&s.face, FilletSize::Throat(s.size["a"]), s.size["h"])
+    };
+    assert_eq!(profile("flat"), FilletFace::Flat);
+    assert_eq!(profile("convex"), FilletFace::Convex { height: 1.0 });
+    assert_eq!(profile("concave"), FilletFace::Concave { depth: 1.0 });
+    assert!(matches!(profile("standard"), FilletFace::Convex { height } if (height - 0.3).abs() < 1e-10));
+    // An empty string is only an in-memory fallback. Saved settings
+    // require one of the four explicit face names.
+    let unspecified = super::fillet_display_face("", FilletSize::Throat(3.0), 1.0);
+    assert_eq!(unspecified, profile("standard"));
+}
+
+#[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
         let [web, base] = placed([block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])], there);
@@ -431,7 +497,22 @@ fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thicknes
     let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
     let weld = build_weld(&s, &parts).unwrap();
     assert_eq!(weld.bodies.len(), 1);
-    assert!(weld.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { share } if *share < 1.0)), "{:?}", weld.notices);
+    // the contact builder itself on the upper sheet's end edge, which says where it stops
+    let edge = upper
+        .edge_faces_and_points()
+        .iter()
+        .position(|(_, pts)| pts.len() >= 2 && pts.iter().all(|p| (p.y - 10.0).abs() < 1e-6 && p.z > 0.0 && ((p.y * p.y + p.z * p.z).sqrt() - 102.0).abs() < 1e-6))
+        .expect("the upper sheet's end edge on the lower sheet");
+    let direct = crate::weld_contact::contact_fillets(
+        &[&upper, &lower],
+        &[crate::weld_contact::ContactEdge { part: 0, edge, on: 1 }],
+        crate::weld_fillet::FilletSize::Throat(3.0),
+        crate::weld_fillet::FilletFace::Flat,
+        false,
+        solidcraft_kernel::bead::End::Square,
+    )
+    .map(|m| (m.beads.len(), m.share, m.left_out));
+    assert!(weld.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { share } if *share < 1.0)), "{:?}; the contact builder: {direct:?}", weld.notices);
     // the bead runs the sheets' whole width, beside the upper sheet's end
     let bead = weld.bodies[0].exact_bounds().unwrap();
     assert!((bead.min.x + 20.0).abs() < 1e-6 && (bead.max.x - 20.0).abs() < 1e-6, "{bead:?}");
@@ -1151,5 +1232,228 @@ fn weld_timing_probe() {
     println!("WT TABLE | weld | first build ms | second build ms | groove read ms | mesh ms | result |");
     for row in table {
         println!("{row}");
+    }
+}
+
+#[test]
+fn a_fillet_along_a_post_s_foot_coped_onto_a_pipe_follows_the_pipe() {
+    // a pipe of 10 along x; a post 8 by 12 standing on it, its foot cut to the pipe's round
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let outline = [l([-30.0, 5.0], [30.0, 5.0]), l([30.0, 5.0], [30.0, 10.0]), l([30.0, 10.0], [-30.0, 10.0]), l([-30.0, 10.0], [-30.0, 5.0])];
+    let pipe = profiles::revolve_curves(&outline, [0.0; 3], [1.0, 0.0, 0.0], TAU, true, None).unwrap();
+    let post = solidcraft_kernel::boolean(&block([-4.0, -6.0, 8.0], [4.0, 6.0, 30.0]), &pipe, BoolOp::Cut).unwrap().unwrap();
+    // the edge of the post's +x side along the pipe: it bends with the pipe's round
+    let (edge, mid) = post
+        .edge_faces_and_points()
+        .iter()
+        .enumerate()
+        .map(|(e, (_, pts))| (e, pts.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<[f64; 3]>>()))
+        .find(|(_, pts)| pts.len() > 2 && pts.iter().all(|p| (p[0] - 4.0).abs() < 1e-6 && p[2] < 10.5))
+        .map(|(e, pts)| (e, pts[pts.len() / 2]))
+        .expect("the post's foot edge on its +x side");
+    let pick = WeldPick { point: None, edge: Some(mid), face: None, body: Some("post".into()), index: Some(edge) };
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |s| s.face = "flat".into());
+    // the contact builder itself, which says where it stops
+    let edges = [crate::weld_contact::ContactEdge { part: 0, edge, on: 1 }];
+    let direct = crate::weld_contact::contact_fillets(&[&post, &pipe], &edges, crate::weld_fillet::FilletSize::Throat(3.0), crate::weld_fillet::FilletFace::Flat, false, solidcraft_kernel::bead::End::Square);
+    assert!(direct.is_ok(), "{:?}", direct.as_ref().err());
+    let started = std::time::Instant::now();
+    let weld = build_weld(&s, &[("post", &post), ("pipe", &pipe)]).unwrap();
+    let took = started.elapsed();
+    assert!(!weld.bodies.is_empty());
+    for bead in &weld.bodies {
+        // beside the post's side, along its foot, on the pipe's round (legs of 3·√2)
+        let b = bead.exact_bounds().unwrap();
+        assert!(b.min.x > 3.9 && b.max.x < 8.5 && b.min.y > -6.1 && b.max.y < 6.1 && b.min.z > 7.5 && b.max.z < 14.5, "{b:?}");
+        assert!(bead.volume_at(1e-6).is_some_and(|v| v > 0.0));
+    }
+    // laid as one loft: no blend, no boolean
+    assert!(took.as_secs_f64() < 5.0, "{took:?}");
+}
+
+#[test]
+fn all_around_a_hollow_post_coped_onto_a_pipe_welds_its_outside_as_one_run() {
+    // a pipe of 10 along x; a hollow post 8 by 12, wall 1.5, its foot cut to the pipe's round
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let outline = [l([-30.0, 5.0], [30.0, 5.0]), l([30.0, 5.0], [30.0, 10.0]), l([30.0, 10.0], [-30.0, 10.0]), l([-30.0, 10.0], [-30.0, 5.0])];
+    let pipe = profiles::revolve_curves(&outline, [0.0; 3], [1.0, 0.0, 0.0], TAU, true, None).unwrap();
+    let hollow = solidcraft_kernel::boolean(&block([-4.0, -6.0, 5.0], [4.0, 6.0, 30.0]), &block([-2.5, -4.5, 4.0], [2.5, 4.5, 31.0]), BoolOp::Cut).unwrap().unwrap();
+    let post = solidcraft_kernel::boolean(&hollow, &pipe, BoolOp::Cut).unwrap().unwrap();
+    // the foot edges on the pipe: outside (x = ±4, y = ±6) and round the bore
+    let on_pipe: Vec<(usize, [f64; 3])> = post
+        .edge_faces_and_points()
+        .iter()
+        .enumerate()
+        .filter_map(|(e, (_, pts))| {
+            let pts: Vec<[f64; 3]> = pts.iter().map(|v| [v.x, v.y, v.z]).collect();
+            let mid = *pts.get(pts.len() / 2)?;
+            pts.iter().all(|p| ((p[1] * p[1] + p[2] * p[2]).sqrt() - 10.0).abs() < 1e-6).then_some((e, mid))
+        })
+        .collect();
+    let (edge, mid) = *on_pipe.iter().find(|(_, m)| (m[0] - 4.0).abs() < 1e-6).expect("the post's foot edge on its +x side");
+    let edges: Vec<crate::weld_contact::ContactEdge> = on_pipe.iter().map(|&(edge, _)| crate::weld_contact::ContactEdge { part: 0, edge, on: 1 }).collect();
+    // the contact builder fed the bore's edges too keeps the outside loop, laid whole
+    let made = crate::weld_contact::contact_fillets(&[&post, &pipe], &edges, crate::weld_fillet::FilletSize::Throat(3.0), crate::weld_fillet::FilletFace::Flat, true, solidcraft_kernel::bead::End::Square).unwrap();
+    assert!(made.left_out.is_empty(), "{:?}", made.left_out);
+    // one run all round: each bead starts on the section the one before ends on (a corner's
+    // mitre, or where a side with more sections than one loft takes is lofted in two: sections
+    // are put in where the bead would dip into the pipe), round to the first
+    let n = made.laid.len();
+    assert!(n >= 4 && n == made.beads.len(), "{n} lofts for {} beads", made.beads.len());
+    for k in 0..n {
+        let (end, start) = (made.laid[k].last().expect("sections")[0], made.laid[(k + 1) % n][0][0]);
+        assert!((0..3).all(|q| (end[q] - start[q]).abs() < 1e-9), "bead {k} ends at {end:?}, the next starts at {start:?}");
+    }
+    // the weld picked on one outside edge, all around
+    let pick = WeldPick { point: None, edge: Some(mid), face: None, body: Some("post".into()), index: Some(edge) };
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |s| {
+        s.face = "flat".into();
+        s.all_around = true;
+    });
+    let weld = build_weld(&s, &[("post", &post), ("pipe", &pipe)]).unwrap();
+    // The complete exterior loop is one deposit. Its native face splits do not create bodies.
+    assert_eq!(weld.bodies.len(), 1);
+    assert_eq!(weld.bodies[0].lumps().unwrap().len(), 1);
+    solidcraft_kernel::check_kept(&weld.bodies[0]).unwrap();
+    // nothing in the bore: the bore's middle, just over the pipe, is far from every bead
+    for bead in &weld.bodies {
+        let (d, _) = bead.nearest_face([0.0, 0.0, 10.3].into()).unwrap();
+        assert!(d > 2.0, "a bead {d:.2} from the bore's middle");
+        assert!(bead.volume_at(1e-6).is_some_and(|v| v > 0.0));
+    }
+}
+
+/// A square tube's outside as a solid bar: 40 by 40 with corner radii of 6, along x from `x0` to
+/// `x1`, its top flat at z 20 and 28 wide.
+fn rounded_bar(x0: f64, x1: f64) -> Body {
+    use std::f64::consts::FRAC_PI_2;
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [x0, a[0], a[1]], end: [x0, b[0], b[1]] };
+    // a corner's quarter, counter-clockwise about +x from +y
+    let arc = |c: [f64; 2], quarter: f64| Curve::Arc { center: [x0, c[0], c[1]], axis: [1.0, 0.0, 0.0], reference: [0.0, 1.0, 0.0], radius: 6.0, start: quarter * FRAC_PI_2, end: (quarter + 1.0) * FRAC_PI_2 };
+    let outline = [
+        l([20.0, -14.0], [20.0, 14.0]),
+        arc([14.0, 14.0], 0.0),
+        l([14.0, 20.0], [-14.0, 20.0]),
+        arc([-14.0, 14.0], 1.0),
+        l([-20.0, 14.0], [-20.0, -14.0]),
+        arc([-14.0, -14.0], 2.0),
+        l([-14.0, -20.0], [14.0, -20.0]),
+        arc([14.0, -14.0], 3.0),
+    ];
+    profiles::extrude_curves(&outline, [1.0, 0.0, 0.0], x1 - x0, true).unwrap()
+}
+
+/// A round post of 38 up the z axis, its foot cut to each of `tubes` in turn ([`rounded_bar`]):
+/// wider than their flat of 28, so its rim runs over the flat and on down both corner radii, to
+/// z 17.3 where it is widest.
+fn post_coped_onto(tubes: &[&Body]) -> Body {
+    let circle = [Curve::Arc { center: [0.0, 0.0, 10.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 19.0, start: 0.0, end: TAU }];
+    let mut post = profiles::extrude_curves(&circle, [0.0, 0.0, 1.0], 40.0, true).unwrap();
+    for tube in tubes {
+        post = solidcraft_kernel::boolean(&post, tube, BoolOp::Cut).expect("the post cut to a tube").expect("a post left");
+    }
+    post
+}
+
+/// How far `p` lies from the nearest of `bodies`.
+fn off(bodies: &[&Body], p: [f64; 3]) -> f64 {
+    bodies
+        .iter()
+        .filter_map(|body| {
+            let faces: Vec<usize> = (0..body.face_count()).collect();
+            body.closest_to_point(&faces, &[], p).ok().flatten().map(|c| c.distance)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The fillet all around `post` (part 0) where it rests on `tubes` (parts 1 on): every edge of
+/// the post that lies on them (its ends and its middle each on one of them: an edge may run on
+/// from one tube onto the next), as resting on the tube under its middle, by the contact
+/// builder, throat 3 and flat.
+fn welded_all_around(post: &Body, tubes: &[&Body]) -> crate::weld_contact::ContactBeads {
+    use crate::weld_contact::{ContactEdge, contact_fillets};
+    let under = |x: f64, y: f64, z: f64| (0..tubes.len()).find(|&k| off(&tubes[k..=k], [x, y, z]) < 1e-3);
+    let edges: Vec<ContactEdge> = post
+        .edge_faces_and_points()
+        .iter()
+        .enumerate()
+        .filter_map(|(edge, (_, pts))| {
+            let (first, middle, last) = (pts.first()?, pts.get(pts.len() / 2)?, pts.last()?);
+            under(first.x, first.y, first.z)?;
+            under(last.x, last.y, last.z)?;
+            under(middle.x, middle.y, middle.z).map(|k| ContactEdge { part: 0, edge, on: k + 1 })
+        })
+        .collect();
+    let parts: Vec<&Body> = std::iter::once(post).chain(tubes.iter().copied()).collect();
+    contact_fillets(&parts, &edges, crate::weld_fillet::FilletSize::Throat(3.0), crate::weld_fillet::FilletFace::Flat, true, solidcraft_kernel::bead::End::Square).unwrap()
+}
+
+/// `made` is one run all round `post`, wrapped on round the tubes' corner radii, every toe on
+/// its part.
+fn assert_wraps_all_round(made: &crate::weld_contact::ContactBeads, post: &Body, tubes: &[&Body]) {
+    assert!(made.left_out.is_empty(), "{:?}", made.left_out);
+    // one run: each bead starts on the section the one before ends on, round to the first
+    let n = made.laid.len();
+    assert!(n >= 2 && n == made.beads.len(), "{n} lofts for {} beads", made.beads.len());
+    for k in 0..n {
+        let (end, start) = (made.laid[k].last().expect("sections")[0], made.laid[(k + 1) % n][0][0]);
+        assert!((0..3).all(|q| (end[q] - start[q]).abs() < 1e-9), "bead {k} ends at {end:?}, the next starts at {start:?}");
+    }
+    // on round both corner radii: roots down to where the rim is widest, 2.7 below the flat
+    for side in [-1.0, 1.0] {
+        let lowest = made.laid.iter().flatten().filter(|s| s[0][1] * side > 0.0).map(|s| s[0][2]).fold(f64::INFINITY, f64::min);
+        assert!(lowest < 17.6, "the root on side {side} goes no lower than {lowest:.2}");
+    }
+    // no bead hangs off its parts: each section's toes lie on the tube and on the post (a toe
+    // cut back along its leg lies on the leg's chord, 0.04 off a radius of 6)
+    for s in made.laid.iter().flatten() {
+        assert!(off(tubes, s[1]) < 0.1 && off(&[post], s[2]) < 0.1, "a toe off its part at root {:.2?}: {:.3} off the tube, {:.3} off the post", s[0], off(tubes, s[1]), off(&[post], s[2]));
+    }
+    for bead in &made.beads {
+        assert!(bead.volume_at(1e-6).is_some_and(|v| v > 0.0));
+    }
+}
+
+#[test]
+fn all_around_a_round_post_on_a_square_tube_the_bead_wraps_on_round_the_corner_radii() {
+    // the corner opens from 90° on the flat to 146° where the rim is widest: one bead all the way
+    let tube = rounded_bar(-30.0, 30.0);
+    let post = post_coped_onto(&[&tube]);
+    let made = welded_all_around(&post, &[&tube]);
+    assert_wraps_all_round(&made, &post, &[&tube]);
+}
+
+#[test]
+fn all_around_a_round_post_a_millimetre_from_a_tube_s_end_the_bead_narrows_there_and_runs_on() {
+    // the tube ends at x 20, a millimetre past the post's rim: legs of 4.24 do not fit on it
+    // there, so the bead narrows to what the tube carries, its toe on the tube's end edge, and
+    // goes all round with no gap
+    let tube = rounded_bar(-30.0, 20.0);
+    let post = post_coped_onto(&[&tube]);
+    let made = welded_all_around(&post, &[&tube]);
+    assert_wraps_all_round(&made, &post, &[&tube]);
+    assert!(made.share > 0.1 && made.share < 0.5, "{}", made.share);
+    // At the rail end only the horizontal leg is clipped. The post toe
+    // must not follow it down to one millimetre.
+    let near = made.laid.iter().flatten().max_by(|a, b| a[0][0].total_cmp(&b[0][0])).unwrap();
+    assert!((near[1][0] - 20.0).abs() < 0.05, "rail toe {near:?}");
+    assert!((near[2][2] - near[0][2] - 3.0 * std::f64::consts::SQRT_2).abs() < 0.05, "post toe {near:?}");
+    // The section on the far side keeps its legs of 3·√2
+    let far = made.laid.iter().flatten().filter(|s| s[0][0] < -18.0).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).fold(0.0, f64::max);
+    assert!((far - 3.0 * std::f64::consts::SQRT_2).abs() < 0.05, "{far}");
+}
+
+#[test]
+fn all_around_a_round_post_on_two_tubes_end_to_end_the_bead_carries_on_from_one_onto_the_other() {
+    // the seam between the tubes runs under the post, across its rim where it is widest: the rim's
+    // edges end there or run on across it, and any edge under the post along the seam is inside
+    // the contact
+    let (west, east) = (rounded_bar(-30.0, 0.0), rounded_bar(0.0, 30.0));
+    let post = post_coped_onto(&[&west, &east]);
+    let made = welded_all_around(&post, &[&west, &east]);
+    assert_wraps_all_round(&made, &post, &[&west, &east]);
+    // beads on both tubes
+    for side in [-1.0, 1.0] {
+        assert!(made.laid.iter().flatten().any(|s| s[0][0] * side > 5.0), "no bead on the tube on side {side}");
     }
 }
