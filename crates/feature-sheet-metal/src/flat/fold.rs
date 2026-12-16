@@ -173,7 +173,7 @@ pub fn same_axis(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
 /// Whether a plane with normal `normal` is seen along an axis running `way`: the two along each
 /// other, either sense, within `max_deg`. A bend seen so shows as its arc, as in a side view.
 pub fn plane_along_axis(normal: Vec3, way: Vec3, max_deg: f64) -> bool {
-    solidcraft_kernel::direction_cosine(normal.into(), way.into()).is_some_and(|c| c.abs() >= max_deg.to_radians().cos())
+    solidcraft_kernel::direction_cosine(normal.into(), way.into()).is_some_and(|c| c.abs() >= max_deg.to_radians().det_cos())
 }
 
 impl Fold {
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn a_plane_is_seen_along_an_axis_within_the_angle() {
         let x = Vec3::new(1.0, 0.0, 0.0);
-        let turned = |deg: f64| Vec3::new(deg.to_radians().cos(), deg.to_radians().sin(), 0.0);
+        let turned = |deg: f64| Vec3::new(deg.to_radians().det_cos(), deg.to_radians().det_sin(), 0.0);
         assert!(plane_along_axis(turned(10.0), x, 15.0));
         assert!(plane_along_axis(turned(170.0), x, 15.0));
         assert!(!plane_along_axis(turned(20.0), x, 15.0));
