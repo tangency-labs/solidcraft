@@ -1,1 +1,0 @@
-exchange: a STEP B-spline surface of more than 2^18 control points imports instead of being refused as not supported

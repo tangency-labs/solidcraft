@@ -12400,6 +12400,46 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
     assert!((removed - 84.15670).abs() < 0.002, "{removed}");
 }
 
+/// #32866: a plate whose opening is two spline halves, a notch 5 deep cut across the opening's
+/// front, and the two halves of the opening's top edge rounded 1 mm: each edge now ends on a
+/// wall of the notch. The round was refused as "larger than the faces beside its edges allow"
+/// once the notch was wide (180, and 135 off centre): each edge's rail runs on past the edge's
+/// end across the notch and meets the top face again at the far wall, and that crossing was
+/// taken for one past the edge's other end, at the back. The round is the one the same edges
+/// take before the notch is cut, less what the notch removes of it: the two orders give one part.
+#[test]
+fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
+    let build = |from: f64, to: f64, kink: f64, round_first: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-200, -80], "p1": [200, 100]}));
+        for side in [1.0, -1.0] {
+            let points: Vec<[f64; 2]> = [[0.0, -45.0], [90.0, -45.0], [175.0, -45.0], [175.0, 80.0], [90.0, 80.0 + kink], [0.0, 80.0]]
+                .iter()
+                .map(|p| [side * p[0], p[1]])
+                .collect();
+            run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20}));
+        let notch = json!({"length": to - from, "width": 60, "height": 6, "corner": [from, -100, 15], "operation": "cut"});
+        let round = json!({"edges": [[169.6875, 17.5, 20], [-169.6875, 17.5, 20]], "radius": 1});
+        if round_first {
+            run(&mut s, "solid.fillet", round);
+            run(&mut s, "solid.box", notch);
+        } else {
+            run(&mut s, "solid.box", notch);
+            run(&mut s, "solid.fillet", round);
+        }
+        volume(&mut s)
+    };
+    // the last two: the halves meet at the back with a kink, up or down, not tangent
+    for (from, to, kink) in [(-90.0, 90.0, 0.0), (-90.0, 45.0, 0.0), (-90.0, 90.0, 10.0), (-90.0, 90.0, -10.0)] {
+        let (after, before) = (build(from, to, kink, false), build(from, to, kink, true));
+        assert!((after - before).abs() <= 1e-6 * before, "notch {from} to {to}, kink {kink}: {after} against {before}");
+    }
+}
+
 /// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested
 /// rectangles extruded from z = 1), its inside vertical corner chamfered 1 mm, was refused as
 /// "1 mm is too large for this chamfer". A chamfer of a concave corner adds a triangular prism of

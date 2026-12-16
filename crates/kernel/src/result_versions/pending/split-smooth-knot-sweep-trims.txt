@@ -1,1 +1,0 @@
-split: intersection trims take the two one-sided tangents at a smooth spline knot (tangency-labs/solidcore#3691)

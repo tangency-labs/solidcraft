@@ -1292,6 +1292,11 @@ impl HeldBody for Loopback {
         Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
     }
 
+    fn meets(&self, other: &dyn HeldBody, tol: f64) -> Option<Result<bool, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(self.body.meets_exact(&other.body, tol).map_err(BackendError::from))
+    }
+
     fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
         // solidcore's certified test on the two bodies it holds.
         let other = other.as_any().downcast_ref::<Loopback>()?;
@@ -1780,6 +1785,32 @@ mod tests {
             assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    #[test]
+    fn body_contact_between_held_boxes_uses_their_kernel() {
+        let held = hold(boxed());
+        for (x, expected) in [(9.9, true), (10.001, true), (10.01, false)] {
+            let other = crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+            let other = hold(other);
+            assert_eq!(held.meets(&other).unwrap(), expected, "other starts at x={x}");
+            assert_eq!(other.held_record_reads(), Some((false, 0)));
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)));
+    }
+
+    #[test]
+    fn body_contact_between_held_boxes_keeps_an_undecided_verdict() {
+        // The 7 mm diagonal gives the same contact reach as the 0.0014 mm gap.
+        let size = Vec3::new(2.0, 3.0, 6.0);
+        let corner = Vec3::new(2.0014, 0.0, 0.0);
+        let target = hold(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let tool = hold(crate::box_solid(corner, corner + size).unwrap());
+
+        let contact = target.meets(&tool);
+        assert!(matches!(contact, Err(crate::KernelError::ContactUndecided(_))), "{contact:?}");
+        assert_eq!(target.held_record_reads(), Some((false, 0)));
+        assert_eq!(tool.held_record_reads(), Some((false, 0)));
     }
 
     /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record

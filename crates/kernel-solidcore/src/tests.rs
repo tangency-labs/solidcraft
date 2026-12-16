@@ -1468,6 +1468,82 @@ fn similar_spheres_meet() {
 }
 
 #[test]
+fn body_contact_checks_every_material_region_for_containment() {
+    let remote = box_solid(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(-15.0, 5.0, 5.0)).unwrap();
+    let inner = box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+    let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    // One region sits 2 mm inside the outer box. Neither boundary crosses the
+    // other body, and the remote region is wholly outside the box.
+    for (order, regions) in [[remote.clone(), inner.clone()], [inner, remote]].iter().enumerate() {
+        let pieces = join_apart(regions).unwrap().unwrap();
+        for angle in [0.0, 0.6] {
+            let pieces = transform(&pieces, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let outer = transform(&outer, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            let m = measure(&pieces).unwrap();
+            assert_eq!((pieces.material_region_count(), m.faces, m.edges, m.vertices), (2, 12, 24, 16));
+            assert!(pieces.meets(&outer).unwrap(), "compound order {order} at {angle} rad");
+            assert!(outer.meets(&pieces).unwrap(), "box against compound order {order} at {angle} rad");
+        }
+    }
+}
+
+#[test]
+fn body_contact_propagates_the_stop_token() {
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(8.0, 0.0, 0.0), Vec3::new(18.0, 10.0, 10.0)).unwrap();
+    let stop = Stop::new();
+    stop.stop();
+
+    let stopped = stop.within(|| a.meets(&b));
+    assert!(matches!(&stopped, Err(KernelError::Stopped(s)) if s.contains("cancelled")), "{stopped:?}");
+    assert!(a.meets(&b).unwrap());
+}
+
+#[test]
+fn body_contact_uses_the_distance_across_a_diagonal_gap() {
+    let size = Vec3::new(10.0, 10.0, 20.0);
+    let a = box_solid(Vec3::ZERO, size).unwrap();
+    for angle in [0.0, 0.6] {
+        let a = transform(&a, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        // The closest points are on the vertical edges. The contact tolerance is
+        // 0.00490 mm at zero rotation and at most 0.00566 mm after rotation.
+        // The gaps are sqrt(2) times the axis offsets, 0.00424 and 0.00636 mm.
+        for (offset, meets) in [(0.003, true), (0.0045, false)] {
+            let min = Vec3::new(10.0 + offset, 10.0 + offset, 0.0);
+            let b = box_solid(min, min + size).unwrap();
+            let b = transform(&b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+            assert_eq!(a.meets(&b).unwrap(), meets, "axis offset {offset}, rotation {angle} rad");
+            assert_eq!(b.meets(&a).unwrap(), meets, "swapped at offset {offset}, rotation {angle} rad");
+        }
+    }
+}
+
+#[test]
+fn body_contact_distinguishes_a_clear_bore_from_touching_and_overlap() {
+    let hole = cylinder(Vec3::new(30.0, 20.0, -1.0), Vec3::Z, 3.3, 7.0).unwrap();
+    let slab = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 5.0)).unwrap();
+    let plate = boolean(&slab, &hole, BoolOp::Cut).unwrap().unwrap();
+    let pin = cylinder(Vec3::new(30.0, 20.0, -4.0), Vec3::Z, 3.0, 13.0).unwrap();
+    let touching = box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 15.0)).unwrap();
+    let above = box_solid(Vec3::new(12.0, 0.0, 5.02), Vec3::new(22.0, 10.0, 15.02)).unwrap();
+    let sunk = box_solid(Vec3::new(50.0, 30.0, -2.0), Vec3::new(60.0, 40.0, 8.0)).unwrap();
+    let far = box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(210.0, 10.0, 10.0)).unwrap();
+
+    // The pin has 0.3 mm radial clearance and the lifted cube clears the plate by
+    // 0.02 mm. Both gaps exceed the plate's 0.0145 mm contact reach.
+    for (a, b, meets) in [
+        (&plate, &pin, false),
+        (&plate, &touching, true),
+        (&plate, &above, false),
+        (&plate, &sunk, true),
+        (&plate, &far, false),
+        (&touching, &above, false),
+    ] {
+        assert_eq!(a.meets(b).unwrap(), meets);
+    }
+}
+
+#[test]
 fn chamfer_top_loop_mitres() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
     let edges = [Vec3::new(0.0, 15.0, 20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(40.0, 15.0, 20.0), Vec3::new(20.0, 30.0, 20.0)];

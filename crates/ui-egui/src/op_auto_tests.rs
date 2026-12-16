@@ -335,22 +335,19 @@ fn a_check_for_inputs_since_changed_is_stopped() {
     assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "the Join of the latest inputs is OK's");
 }
 
-/// Extruded up from the face of a body, the body is the window's Target Body and drawn lit. While
-/// the Join of each new distance runs, the preview is the tool over that lit body; once it is in,
-/// the joined body stands in for it, drawn lit too. On every frame between, a preview is drawn
-/// and the body is lit, so it doesn't flash from lit to unlit at each change of the inputs (in
-/// 0.56 the joined body was drawn unlit, and the body flickered while a distance was typed or
-/// dragged).
+/// Extruding from a face, the body the sketch is on (the Join's target) is not lit: drawn whole in
+/// the selected colour it hid the sketch being extruded (owner, 0.67). The view leaves it as it
+/// is, and the joined body that stands in for it keeps the body's own colour, with only the
+/// material the extrude adds tinted, on every frame while a distance is typed or dragged.
 #[test]
-fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
+fn a_join_shown_in_the_preview_tints_only_what_it_adds() {
     let mut h = cube();
     h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
     let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
     assert_eq!(started["ok"], true, "{started}");
-    let lit = |h: &Harness| -> usize {
-        let selected = crate::preview::colors(&h.app).selected;
+    let drawn_in = |h: &Harness, colour: [u8; 4]| -> usize {
         let Some(scene) = h.app.preview.slot.lock().ok().and_then(|s| s.clone()) else { return 0 };
         let scene = scene.merged();
         scene
@@ -358,7 +355,7 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
             .chunks(crate::gpu::TRI_SIZE)
             .filter(|v| {
                 v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i)))
-                    == Some(selected)
+                    == Some(colour)
             })
             .count()
     };
@@ -372,8 +369,8 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
     };
     settle(&mut h);
     assert!(joined(&h), "the joined body stands in for the cube: {:?}", h.app.preview.error);
-    assert!(h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is lit");
-    let mut tool_frames = 0;
+    assert!(!h.app.highlighted().iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if name == "Base")), "the cube is not lit");
+    let colors = crate::preview::colors(&h.app);
     for distance in ["12 mm", "14 mm", "6 mm"] {
         if let Some(Kind::Extrude { distance: d, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *d = distance.into();
@@ -383,11 +380,9 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
             h.frames(1);
             let pv = &h.app.preview;
             assert!(pv.active && pv.error.is_none(), "{distance}: a preview is drawn on every frame ({:?})", pv.error);
+            assert_eq!(drawn_in(&h, colors.selected), 0, "{distance}: nothing is drawn in the selected colour");
             if joined(&h) {
-                assert!(lit(&h) > 0, "{distance}: the joined body stands in for the lit cube, and is drawn lit");
-            } else {
-                tool_frames += 1;
-                assert!(pv.replaced.is_empty(), "{distance}: the tool alone, over the cube the view lights");
+                assert!(drawn_in(&h, colors.added) > 0, "{distance}: the joined body tints the material the extrude adds");
             }
             if !h.app.preview.busy && !h.app.op_check.busy() && joined(&h) || began.elapsed() > Duration::from_secs(60) {
                 break;
@@ -396,7 +391,6 @@ fn a_join_shown_in_the_preview_keeps_its_body_lit_while_the_inputs_change() {
         }
         assert!(joined(&h), "{distance}: the Join of the new distance comes in");
     }
-    assert!(tool_frames > 0, "the tool shows while the Join of a new distance runs");
 }
 
 #[test]

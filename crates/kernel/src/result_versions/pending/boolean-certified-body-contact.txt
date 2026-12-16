@@ -1,0 +1,1 @@
+boolean: join targeting and empty intersection checks use certified body contact, including containment of a second material region (#13660)

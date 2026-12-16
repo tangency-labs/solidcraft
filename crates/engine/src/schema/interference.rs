@@ -20,7 +20,7 @@ use super::motion::{PartPlace, PartRef};
 const MAX_BUDGET_S: f64 = 86_400.0;
 
 /// Find the pairs of solid bodies that share volume, in world placement, and how much. Pairs are
-/// ruled out by their boxes, then by their meshes; the pairs left are intersected exactly,
+/// ruled out by their boxes and certified contact. The solid pairs left are intersected exactly,
 /// slowest first, within `budget_s`. Mesh bodies aren't intersected: each is listed in
 /// `unchecked`.
 #[derive(Debug, Deserialize, JsonSchema)]

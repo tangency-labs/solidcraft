@@ -1,1 +1,0 @@
-offset: a full cylindrical wall given a coaxial cylinder of another radius preserves its sweep parameters and builds with a closed seam instead of refusing (#13721)

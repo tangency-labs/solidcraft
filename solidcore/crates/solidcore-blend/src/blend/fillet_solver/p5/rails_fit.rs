@@ -1323,6 +1323,31 @@ impl FilletSolver {
                             {
                                 continue;
                             }
+                            // Not the fork's (SolidCraft #32866): a run that crosses the
+                            // face's side edge at one end, heading out past that end (or in
+                            // from beyond it), and whose other crossing is on no side edge of
+                            // this edge, lies past that one end: the rail's run on beyond the
+                            // end crosses a gap in the face (a notch that cuts the edge
+                            // short) and meets the face again at the gap's far wall, where
+                            // another edge ends. Only the cross section test spoke for the
+                            // other end there (the edge point nearest the far wall is the
+                            // edge's other end once the gap is wider than the way from that
+                            // wall to it), and with no stretch in span between the crossings
+                            // the rail never came back alongside the edge to reach it.
+                            let out_past = past_end_through_side_edge(
+                                k, target, fil_edge, face, &curve, d_leave, leave, true,
+                            )?;
+                            let in_past = past_end_through_side_edge(
+                                k, target, fil_edge, face, &curve, d_back, &last.end, false,
+                            )?;
+                            let past_one_end = (out_past.is_some() && came.is_empty())
+                                || (in_past.is_some() && left.is_empty());
+                            if past_one_end
+                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
+                                    .is_empty()
+                            {
+                                continue;
+                            }
                         }
                         wraps = back.is_some();
                     }

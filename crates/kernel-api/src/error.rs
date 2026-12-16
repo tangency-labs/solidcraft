@@ -24,6 +24,9 @@ pub enum KernelError {
     HalfSpaceOutOfRange,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet. Carries the query's bounds in words.
+    #[error("the operation failed: {0}")]
+    ContactUndecided(String),
     /// Work that stopped before it gave an answer: cancelled, out of fuel, or a call made inside
     /// another (solidcore's stops, as its adapter's `ops_failure` reads them). Not a refusal of
     /// the input: a caller passes it on rather than reading it as an answer. The same words as
@@ -198,6 +201,7 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => BackendError::Failed(m),
+            KernelError::ContactUndecided(m) => BackendError::ContactUndecided(m),
             // The interface's `Cancelled` names an operation, not these words: a stop crossing
             // back keeps its words as a failure.
             KernelError::Stopped(m) => BackendError::Failed(m),
@@ -231,6 +235,7 @@ impl From<BackendError> for KernelError {
                 KernelError::TooLarge(why)
             }
             BackendError::Internal(m) => KernelError::Internal(m),
+            BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
             e @ BackendError::Cancelled(_) => KernelError::Failed(e.to_string()),
             e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
             BackendError::NoRoom { why: m, .. }

@@ -417,6 +417,9 @@ pub enum BackendError {
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet.
+    #[error("{0}")]
+    ContactUndecided(String),
     /// Stopped by the cancel token.
     #[error("{0} cancelled")]
     Cancelled(String),

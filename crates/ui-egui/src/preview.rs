@@ -1684,10 +1684,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let mut looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-    for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
-        looks.insert(name.clone(), colors.selected);
-    }
+    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    // A Join's result keeps its target's own colour: only the material it adds is tinted
+    // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
+    let _ = lit;
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);

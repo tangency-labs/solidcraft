@@ -1162,7 +1162,13 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
+        run: |
+          cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
+          # The loopback step's build too (same flags and target directory as that step below): the
+          # disk's tree index claims everything on the disk was built from this tree, so a build the
+          # warm run skipped kept artefacts from an older tree that a later run took as fresh.
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
+            --features backend-loopback --lib --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1243,6 +1249,11 @@ jobs:
       # Only when a kernel crate is tested: other pull requests pay nothing. `-p` with the feature
       # builds these two libraries again, not the workspace. Its own nextest profile (`ci-features`,
       # the `ci` filter) keeps the step above's junit report, which the timings upload reads.
+      # It builds in its own directory on the target/ disk (target/loopback), which main's warm
+      # build above also builds: `-p` with the feature resolves other features than the workspace
+      # build, so these are other artefacts, and when only the workspace's were rebuilt the disk's
+      # tree index (scripts/ci/warm_target.py) made the older ones look fresh (batch/4598: solidcore-ops
+      # compiled against a solidcore-sweep from before #33205).
       - name: Run the kernel's loopback tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1258,8 +1269,8 @@ jobs:
           junit=target/nextest/ci-features/junit.xml
           rm -f "$junit"
           status=0
-          cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib \
-            --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
+            --features backend-loopback --lib --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's

@@ -1290,6 +1290,33 @@ fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted(
     );
 }
 
+#[test]
+fn a_surface_pair_left_by_the_budget_is_listed_not_checked() {
+    let mut s = Session::default();
+    cube(&mut s, "Box", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "surface.patch", json!({"edges": [[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]], "body": "Box", "body_name": "Lid"}));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.body("Box").unwrap().body.face_count(), 6);
+    assert_eq!(st.body("Lid").unwrap().body.face_count(), 1);
+
+    // The positive limit rounds to a zero Duration, so the pair cannot start contact work.
+    let i = run(&mut s, "inspect.interference", json!({"budget_s": 1e-12}));
+    assert_eq!(i["pairs_candidate"], 1, "{i}");
+    assert_eq!(i["pairs_not_checked"], 1, "{i}");
+    assert_eq!(i["budget_exceeded"], true, "{i}");
+    let unchecked = i["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{i}");
+    assert_eq!((&unchecked[0]["a"], &unchecked[0]["b"]), (&json!("Box"), &json!("Lid")), "{i}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|r| r.contains("time budget")), "{i}");
+    assert_eq!(kept(&s), 0, "the timed-out contact cannot be reused");
+
+    // A later call can finish the contact test and report its open-body result.
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["pairs_not_checked"], 0, "{i}");
+    assert_eq!(i["budget_exceeded"], false, "{i}");
+    assert_eq!(i["unchecked"][0]["reason"], OPEN_BODY_NOT_CHECKED, "{i}");
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]
@@ -1915,15 +1942,25 @@ fn the_work_of_a_repeated_call_falls_by_a_large_factor() {
     assert_eq!(warm, (0, 0));
 }
 
-/// Pairs the time budget left are never kept: the next call checks them. The contact test that
-/// cleared a pair is complete, and kept.
+/// A spent budget leaves all cold pairs unchecked. A completed contact answer can still be reused
+/// when a later call has no time to check the other pairs.
 #[test]
 fn pairs_the_budget_left_are_checked_next_time() {
     let mut s = three_cubes_and_two_cylinders();
-    let (cut, spent) = cost(&mut s, &json!({"budget_s": 1e-12}));
+    let budget = json!({"budget_s": 1e-12});
+    let cut = now(&mut s, &budget);
+    assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(3), &json!(true)), "{cut}");
+    assert_eq!(cut["pairs_intersected"], 0, "{cut}");
+    assert_eq!(kept(&s), 0, "no contact finished");
+
+    // The cylinders' boxes overlap, but the center distance sqrt(9² + 9²) exceeds their combined radii of 10 mm.
+    let clear = now(&mut s, &json!({"bodies": ["C1", "C2"]}));
+    assert_eq!(clear["pairs_cleared"], 1, "{clear}");
+    assert_eq!(kept(&s), 1, "only the cleared pair");
+    let (cut, spent) = cost(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
-    assert_eq!(spent, (3, 2));
-    assert_eq!(answer(&cut), answer(&old(&mut s, &json!({"budget_s": 1e-12}))));
+    assert_eq!(cut["pairs_cleared"], 1, "{cut}");
+    assert_eq!(spent, (2, 0));
     assert_eq!(kept(&s), 1, "only the cleared pair");
     // The two pairs the budget left are tested and intersected, the cleared one is not.
     let (cold, warm) = same_twice(&mut s, &json!({}));

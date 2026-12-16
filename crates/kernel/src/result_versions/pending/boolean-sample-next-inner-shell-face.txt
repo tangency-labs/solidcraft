@@ -1,1 +1,0 @@
-boolean: use the other faces to test containment when a face supplies no sampling ray (#32125)
