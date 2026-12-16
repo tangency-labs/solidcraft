@@ -5439,17 +5439,24 @@ pub fn keep_in_place_params(
 /// limits are a ten-thousandth of a millimetre and a microradian, so fixed decimals would print
 /// a refused gap as zero (a few microradians is a few thousandths of a degree).
 fn keep_in_place_gap(dt: f64, da: f64) -> String {
-    let small = |x: f64| if x == 0.0 { "0".to_string() } else { format!("{x:.2e}") };
+    let small = |x: f64, limit: f64| {
+        if x == 0.0 {
+            return "0".to_string();
+        }
+        let p = (2..=17).find(|&p| x <= limit || format!("{x:.p$e}").parse::<f64>().is_ok_and(|shown| shown > limit)).unwrap_or(17);
+        format!("{x:.p$e}")
+    };
+    let deg = |x: f64| if x == 0.0 { "0".to_string() } else { format!("{x:.2e}") };
     let against = |gap: f64, limit: f64, unit: &str| {
         let side = if gap > limit { "over" } else { "within" };
         format!("{side} the {limit:e} {unit} limit")
     };
     format!(
         "off by {} mm, {}, and by {} rad ({}°), {}",
-        small(dt),
+        small(dt, CONFLICT_MM),
         against(dt, CONFLICT_MM, "mm"),
-        small(da),
-        small(da.to_degrees()),
+        small(da, CONFLICT_RAD),
+        deg(da.to_degrees()),
         against(da, CONFLICT_RAD, "rad")
     )
 }
@@ -6478,5 +6485,15 @@ mod tests {
             let (before, after) = (tests + copies, probes + gathered);
             println!("| {name} | {before} ({tests} + {copies}) | {after} ({probes} + {gathered}) | {:.1}x |", before as f64 / after.max(1) as f64);
         }
+    }
+
+    #[test]
+    fn keep_in_place_gap_prints_enough_decimals_to_exceed_limit() {
+        let ang = keep_in_place_gap(0.0, 1.001e-6);
+        assert!(ang.contains("1.001e-6 rad") && ang.contains("over the 1e-6 rad limit"), "{ang}");
+        let lin = keep_in_place_gap(1.001e-4, 0.0);
+        assert!(lin.contains("1.001e-4 mm") && lin.contains("over the 1e-4 mm limit"), "{lin}");
+        let five = keep_in_place_gap(0.0, 5e-6);
+        assert!(five.contains("5.00e-6 rad") && five.contains("over the 1e-6 rad limit"), "{five}");
     }
 }
