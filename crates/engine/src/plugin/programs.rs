@@ -60,11 +60,15 @@ pub fn resolve(p: &Program) -> Option<String> {
 struct Executable {
     file: std::fs::File,
     path: PathBuf,
-    // Keep the private macOS snapshot alive until the child has finished.
-    _snapshot: Option<Scratch>,
+    /// The path the program was found at: its own name for the child (`argv[0]`), and on macOS
+    /// the path checked against the open file around launch.
+    #[cfg_attr(windows, allow(dead_code))]
+    original: PathBuf,
 }
 impl Executable {
     fn open(path: &str) -> Result<Self, Error> {
+        #[cfg(target_os = "linux")]
+        let original = path;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -83,27 +87,17 @@ impl Executable {
             // The child can reopen the parent's descriptor even after exec closes
             // its CLOEXEC descriptors. This also works for interpreter scripts.
             let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
-            Ok(Self { file, path, _snapshot: None })
+            Ok(Self { file, path, original: PathBuf::from(original) })
         }
         #[cfg(windows)]
         {
-            Ok(Self { file, path: PathBuf::from(path), _snapshot: None })
+            Ok(Self { file, path: PathBuf::from(path), original: PathBuf::from(path) })
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let dir = scratch()?;
-            let path = dir.0.join("program");
-            let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| err("approval_needed", e))?;
-            let mut source = file;
-            let mut copy =
-                std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o700).open(&path).map_err(|e| err("io", e))?;
-            std::io::copy(&mut source, &mut copy).map_err(|e| err("io", e))?;
-            copy.set_times(std::fs::FileTimes::new().set_modified(modified)).map_err(|e| err("io", e))?;
-            // Close the writable descriptor before exec (ETXTBSY on some systems).
-            drop(copy);
-            let file = std::fs::File::open(&path).map_err(|e| err("io", e))?;
-            Ok(Self { file, path, _snapshot: Some(dir) })
+            // macOS cannot launch from an open file. Programs often need their bundle, so run them
+            // in place: `same_file` checks the path still names this open file around launch.
+            Ok(Self { file, path: PathBuf::from(path), original: PathBuf::from(path) })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -148,6 +142,17 @@ impl Executable {
         })
     }
 }
+impl Executable {
+    /// Whether the program's path still names the open, verified file (macOS: see [`Executable::open`]).
+    #[cfg(target_os = "macos")]
+    fn same_file(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.file.metadata(), std::fs::metadata(&self.original)) {
+            (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+            _ => false,
+        }
+    }
+}
 fn scratch() -> Result<Scratch, Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -182,21 +187,31 @@ fn capture(executable: &Executable, args: &[String], limit: Duration, cancelled:
         return Err(err("timeout", "plugin deadline expired before launch"));
     }
     let dir = scratch()?;
-    let mut child = Command::new(&executable.path)
+    #[cfg(target_os = "macos")]
+    if !executable.same_file() {
+        return Err(err("approval_needed", "program changed after it was checked"));
+    }
+    let mut command = Command::new(&executable.path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own name, not the descriptor path it is launched through.
+        command.arg0(&executable.original);
+    }
+    let mut child = command
         .args(args)
         .current_dir(&dir.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            #[cfg(target_os = "macos")]
-            {
-                err("io", format!("cannot run verified private program copy; programs requiring their installation folder are unsupported: {e}"))
-            }
-            #[cfg(not(target_os = "macos"))]
-            err("io", e)
-        })?;
+        .map_err(|e| err("io", e))?;
+    #[cfg(target_os = "macos")]
+    if !executable.same_file() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err("approval_needed", "program changed while it was starting"));
+    }
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
