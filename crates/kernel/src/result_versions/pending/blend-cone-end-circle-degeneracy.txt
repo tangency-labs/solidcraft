@@ -1,1 +1,0 @@
-blend: keep tiny end circles distinct from cone apexes while preserving near-apex cone recognition

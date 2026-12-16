@@ -37,6 +37,7 @@ use solidcore::offset::offset_executive::p2::{
     local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
+use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
 use solidcore::offset::wall_room::{
@@ -604,10 +605,10 @@ fn replace_closed(
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, an index past the faces,
 /// repeated or naming a face the body does not have, or a closed manifold body that is not a
 /// valid solid facing out (facing in, or invalid); [`Error::WallLeavesNoRoom`] for an inward
-/// wall of a solid the kernel's room test shows no cavity for (a cavity at least the kernel's
-/// resolution across, ten times its tolerance, is kept whatever the part's size, where the
-/// test's search reaches it; it is not a proof that there is none); the
-/// kernel's refusals; those of [`finish`].
+/// wall of a solid the kernel's room test shows no cavity for. The room test asks for a cavity
+/// wider than the body's zone tolerance in a closed shell, or ten times that in an open shell.
+/// Its search can miss a cavity that exists. The kernel's refusals and those of [`finish`]
+/// also apply.
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
     shell_with(body, order, open, thickness, Contract::Proved)
 }
@@ -1072,11 +1073,16 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             ..offset_options(distance)
         };
         let tolerance = b.tolerance();
+        let mut outset = |k: &mut Kernel, x: &mut Brep| match offset_by_shell(k, x, options) {
+            Ok(Some(made)) => Ok(made),
+            Ok(None) => offset_brep_simple(k, x, options),
+            Err(e) => Err(e),
+        };
         let made = match torus_grown_past_its_hole(k, b, distance) {
             Ok(Some(made)) => Ok(made),
-            Ok(None) => match offset_by_shell(k, b, options) {
+            Ok(None) => match offset_with_pinched_rims(k, b, distance, round, &mut outset) {
                 Ok(Some(made)) => Ok(made),
-                Ok(None) => offset_brep_simple(k, b, options),
+                Ok(None) => outset(k, b),
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
