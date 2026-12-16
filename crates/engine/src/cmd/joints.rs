@@ -1556,7 +1556,7 @@ fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError,
         m.insert("occurrence".into(), json!(inner));
         m.insert("path".into(), json!(path));
     }
-    if read_origin_param(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
+    if origin_param_with_options(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
         return e;
     }
     let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");

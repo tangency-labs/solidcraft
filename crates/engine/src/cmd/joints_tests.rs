@@ -4556,6 +4556,15 @@ fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
         s.execute("joint.create", &joint(json!({"occurrence": frame, "path": [frame, bar], "circle": [104, 0, 20]}))).unwrap_err().to_string();
     assert!(error.contains(&format!("`occurrence` is the last entry of `path` (here {bar})")), "{error}");
     assert_eq!(s.doc, before);
+    let aligned = s
+        .execute(
+            "joint.create",
+            &joint(json!({"occurrence": frame, "circle": [104, 0, 20], "x": {"reference": {"type": "origin_axis", "axis": "X"}}})),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
+    assert_eq!(s.doc, before);
     let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
     assert_eq!(r["errors"], json!([]), "{r}");
     assert_eq!(s.doc.assembly.joints.len(), 1);
