@@ -488,7 +488,8 @@ fn sketch_tangent_chain_stops_at_corners_and_restores_the_pick() {
         d.set_input_chain(s, input, true);
         d.pick(s, pick("bend"));
         d.sync_input_chains(s);
-        assert_eq!(d.inputs[input].items, [pick("bend"), pick("entry"), pick("exit")], "{command}");
+        let expected = if command == "surface.boundary" && input == 0 { ["entry", "bend", "exit"] } else { ["bend", "entry", "exit"] };
+        assert_eq!(d.inputs[input].items, expected.map(pick), "{command}");
         d.set_input_chain(s, input, false);
         assert_eq!(d.inputs[input].items, [pick("bend")]);
         d.set_input_chain(s, input, true);
@@ -496,6 +497,27 @@ fn sketch_tangent_chain_stops_at_corners_and_restores_the_pick() {
         d.sync_input_chains(s);
         assert!(d.inputs[input].items.is_empty(), "{command}");
     }
+}
+
+#[test]
+fn boundary_sends_a_sketch_tangent_chain_in_loop_order() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Loop"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["base"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"sweep":90,"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,10],[30,30],[0,0]],"ids":["rise","close"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let s = &h.app.session;
+    let sketch = s.doc.find_feature("Loop").unwrap().id;
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "surface.boundary").unwrap();
+    d.set_input_chain(s, 0, true);
+    for id in ["bend", "close"] {
+        d.pick(s, crate::selection::curve_pick(id, sketch, None));
+        d.sync_input_chains(s);
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "surface.boundary");
+    assert_eq!(commands[0].1["curves"], json!(["base", "bend", "rise", "close"]));
 }
 
 #[test]

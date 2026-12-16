@@ -84,6 +84,9 @@ pub fn tangent_chain_order_with(
                 let d = sub(p, at);
                 dot(d, d).sqrt() <= tolerance(at)
             };
+            // Count a return to a visited curve as a way on, even when it is the
+            // seed. A tail at that junction is a fork. Only exclude the incoming curve.
+            let incoming = out.last().map_or(i, |&(k, _)| k);
             let next: Vec<(usize, bool, PointDir)> = curves
                 .iter()
                 .enumerate()
@@ -96,14 +99,14 @@ pub fn tangent_chain_order_with(
                         None
                     }
                 })
-                .filter(|&(k, ..)| k != i && !out.iter().any(|&(o, _)| o == k))
+                .filter(|&(k, ..)| k != incoming)
                 .collect();
             match next.as_slice() {
                 [(k, reversed, on)] if take(*k) => {
                     out.push((*k, *reversed));
                     (at, dir) = *on;
                 }
-                // Nothing on, or back to a curve the other walk took (a closed chain's end).
+                // Nothing on, or back to a curve already taken (a closed chain's end).
                 [] | [_] => return Ok(out),
                 _ if branch == AtBranch::Stop => return Ok(out),
                 _ => return Err(Branches),
@@ -274,6 +277,30 @@ mod tests {
             tangent_chain_order_with(&curves, 1, 0.99, tol, AtBranch::Stop),
             Ok(Some(vec![(0, false), (1, false), (2, false)]))
         );
+    }
+
+    #[test]
+    fn a_tangent_tail_at_the_start_of_a_loop_is_a_fork() {
+        let left = [-1.0, 0.0, 0.0];
+        let down = [0.0, -1.0, 0.0];
+        let curves = [
+            CurveEnds {
+                start: (left, down),
+                end: (X, Y),
+            },
+            CurveEnds {
+                start: (X, Y),
+                end: (left, down),
+            },
+            line(X, [1.0, 1.0, 0.0]),
+        ];
+        for i in 0..2 {
+            assert_eq!(tangent_chain_order(&curves, i, 0.99, tol), Err(Branches));
+            let order = tangent_chain_order_with(&curves, i, 0.99, tol, AtBranch::Stop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(order, [(1, false), (0, false)]);
+        }
     }
 
     #[test]
