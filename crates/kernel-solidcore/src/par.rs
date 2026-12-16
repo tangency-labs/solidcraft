@@ -122,8 +122,14 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
 /// the caller's validation mode, rigor, heal preference, watch, traced run and stop (as
 /// [`map_on_threads`]' items), so the caller's Stop stops both; returns once both are done.
 /// Where the thread cannot start (and in the browser build, which starts none), `there` runs
-/// after `here` on this thread. A panic in `there` is caught there (`crate::guard`).
+/// after `here` on this thread. A panic in `there` is caught wherever it runs (`crate::guard`).
 pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
+    let there = || {
+        let _ = guard("beside", || {
+            there();
+            Ok(())
+        });
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         let scope = crate::validation::current();
@@ -140,14 +146,7 @@ pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
                     crate::tolerance_heal::within_held(held_heal, || {
                         crate::watch::scoped(watch, || {
                             solidcraft_smlib::trace::scoped(traced, || {
-                                solidcraft_smlib::stop::scoped(stop, || {
-                                    crate::validation::within(scope, || {
-                                        let _ = guard("beside", || {
-                                            there();
-                                            Ok(())
-                                        });
-                                    })
-                                })
+                                solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, there))
                             })
                         })
                     })
@@ -300,5 +299,18 @@ mod tests {
             // Outside the scope its items are not run again, and the caller's own setting is back.
             assert!(map_on_threads(&items, 4, |_| crate::rigor::certified_retry_follows()).iter().all(|r| *r == Some(false)));
         });
+    }
+
+    #[test]
+    fn a_panic_beside_is_caught_and_the_callers_work_is_done() {
+        let (mut here, mut there) = (false, false);
+        join_beside(
+            || here = true,
+            || {
+                there = true;
+                panic!("beside");
+            },
+        );
+        assert!(here && there);
     }
 }
