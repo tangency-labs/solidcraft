@@ -1298,7 +1298,10 @@ mod tests {
             (Some(Cause::LoopsCross), PartingMethod::Shrink),
             (None, PartingMethod::Enlarge),
         ] {
-            assert!(matches!(refusal(refused(cause), method, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == refused(cause)), "{cause:?} {method:?}");
+            assert!(
+                matches!(refusal(refused(cause), method, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == refused(cause)),
+                "{cause:?} {method:?}"
+            );
         }
         let plain = kernel::KernelError::Failed("draft: refused".into());
         assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == plain));
