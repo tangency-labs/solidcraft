@@ -2160,26 +2160,3 @@ fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
         assert_bent_pole_patch_meshes(0.03, 0.3, 0.0, chord, &format!("bent, chord {chord}"));
     }
 }
-
-#[test]
-fn probe_33765_sweep() {
-    for bend in [0.1, 0.3, 0.5, 0.7, 0.9] {
-        for skew in [-0.2, -0.1, 0.0, 0.1, 0.2] {
-            for chord in [0.1, 0.06, 0.03, 0.02, 0.012, 0.008, 0.005] {
-                let what = format!("flat bend {bend} skew {skew} chord {chord}");
-                let r = std::panic::catch_unwind(|| assert_bent_pole_patch_meshes(0.0, bend, skew, chord, &what));
-                match r {
-                    Ok((a, e)) => {
-                        if (a - e).abs() > 1e-9 * e {
-                            eprintln!("SWEEP {what}: AREA {a} {e}")
-                        }
-                    }
-                    Err(p) => {
-                        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
-                        eprintln!("SWEEP {what}: FAIL {}", m.chars().take(200).collect::<String>());
-                    }
-                }
-            }
-        }
-    }
-}
