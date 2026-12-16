@@ -2477,6 +2477,37 @@ fn a_chord_that_moves_past_the_middle_without_turning_keeps_its_side() {
     }
 }
 
+/// A level diameter whose ends pass each other: the circle's centre lies on it and tells nothing,
+/// and the picked half stays where it was.
+#[test]
+fn a_diameter_whose_ends_pass_each_other_keeps_its_half() {
+    for piece in ["right", "left"] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": "A"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": "100 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.end"], "type": "distance_x", "value": "200 mm - A"}));
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+        );
+        for size in ["140 mm", "60 mm", "140 mm"] {
+            run(&mut s, "parameters.change", json!({"name": "A", "expression": size}));
+            assert_eq!(result(&s, "E1"), (None, None), "{piece} {size}");
+            let (_, y) = middle(&s);
+            assert_eq!(y > 100.0, piece == "left", "{piece} {size}: at y {y}");
+        }
+    }
+}
+
 /// The chord plumb instead of level, the chord drawn as two lines in a row, and the circle drawn as
 /// two arcs: the same piece is kept when the chord's ends pass each other. Two lines on one line,
 /// or two arcs on one circle, have no side to save, so those shapes are picked by a point.
