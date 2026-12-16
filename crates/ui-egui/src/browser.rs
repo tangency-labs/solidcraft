@@ -1294,6 +1294,8 @@ pub(crate) struct Hit {
     pub(crate) eye_at: Option<Pos2>,
     pub(crate) eye_rect: Option<Rect>,
     pub(crate) radio_at: Option<Pos2>,
+    pub(crate) grounding_clicked: bool,
+    pub(crate) grounding_at: Option<Pos2>,
     /// The trailing actions clicked, by target.
     pub(crate) actions: Vec<String>,
     pub(crate) dropped: Option<Dropped>,
@@ -1349,6 +1351,8 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
+        grounding_clicked: out.grounding_clicked,
+        grounding_at: out.grounding_at,
         ..Default::default()
     };
     for event in out.events {
@@ -2642,13 +2646,8 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
-    // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
-    };
+    // The linked design owns a kept placement's position, so its lock is a status badge.
+    let badges: &[&str] = if placement.kept { &["lock"] } else { &[] };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
     #[cfg(test)]
@@ -2685,6 +2684,7 @@ fn occurrence_rows_inner(
         cut,
         radio: Some(active),
         badges,
+        grounding: (!placement.kept).then_some(placement.grounded),
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
         emphasis,
         mark: if selected { Mark::Here } else { acts.lit.placement(&app.session.doc, path, placement.component) },
@@ -2719,10 +2719,12 @@ fn occurrence_rows_inner(
     }
     if let Some(rect) = r.rect.filter(|_| r.resp.is_some()) {
         crate::semantic_content::record_occurrence(rows.ui(), (path.to_vec(), placement.name.clone(), rect, open));
-        // Near the row's end, clear of an eye there.
-        let end = r.eye_at.filter(|e| e.x > rect.center().x).map_or(rect.right() - 12.0, |e| e.x - 24.0);
+        // Near the row's end, clear of the eye and grounding control.
+        let end = r
+            .grounding_at
+            .map_or_else(|| r.eye_at.filter(|e| e.x > rect.center().x).map_or(rect.right() - 12.0, |e| e.x - 24.0), |lock| lock.x - 15.0);
         crate::scenario::publish_handle(&format!("row:occurrence:{}", key.trim_start_matches("o:")), pos2(end, rect.center().y));
-        for (control, at) in [("fold", r.fold_at), ("eye", r.eye_at), ("activate", r.radio_at)] {
+        for (control, at) in [("fold", r.fold_at), ("eye", r.eye_at), ("activate", r.radio_at), ("ground", r.grounding_at)] {
             if let Some(at) = at {
                 crate::scenario::publish_handle(&format!("{control}:occurrence:{}", key.trim_start_matches("o:")), at);
             }
@@ -2762,6 +2764,9 @@ fn occurrence_rows_inner(
             let show = selected_eye_visible(rows.ui().ctx(), paths.iter().all(|p| app.session.occurrence_hidden(p)));
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
+    }
+    if r.grounding_clicked {
+        let _ = app.run("occurrence.ground", json!({"occurrence": occurrence, "path": path, "grounded": !placement.grounded}));
     }
     let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
