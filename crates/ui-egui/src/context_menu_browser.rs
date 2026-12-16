@@ -142,7 +142,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Component(c)
             } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {
                 RenameWhat::Group(g)
-            } else if let Some(c) = id_of(p, "canvas") {
+            } else if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
@@ -228,7 +228,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 replace_sketch_from_file(app, id, at);
             }
         }
-        "ui.editDimensions" => app.viewport.edit_dimensions = id_of(p, "sketch"),
+        "ui.editDimensions" => {
+            app.viewport.edit_dimensions = id_of(p, "sketch");
+            app.viewport.edit_feature = id_of(p, "feature");
+            crate::feature_dims::cancel();
+        }
         "ui.activate" => {
             if id_of(p, "component").is_some() {
                 let _ = app.run("component.activate", p.clone());
@@ -304,8 +308,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editFeature" => {
+            // `at`: the point of a fillet's or chamfer's face right-clicked in the view, which the
+            // arrow and value box open beside (#32697).
+            let at = p.get("at").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| cad_values::Vec3::new(x, y, z));
             if let Some(f) = id_of(p, "feature") {
-                app.edit_feature(f);
+                app.edit_feature_at(f, at);
             }
         }
         "ui.appearance" => {
@@ -374,7 +381,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editCanvas" | "ui.calibrateCanvas" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 let calibrate = item.id == "ui.calibrateCanvas";
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, c, calibrate));
                 if calibrate {
@@ -383,14 +390,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.traceCanvasRegion" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 let panel = crate::browser::CanvasPanel::trace(app, c);
                 app.set_status(crate::browser_canvas::hint_text(&panel), false);
                 app.tree.canvas_panel = Some(panel);
             }
         }
         "ui.straightenCanvas" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(app, c));
                 app.set_status(tr!("browser.straighten_click_a"), false);
             }

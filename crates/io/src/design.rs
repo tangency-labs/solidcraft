@@ -5528,7 +5528,7 @@ mod tests {
         other.name = "Same triangles, separate appearance".into();
         other.color = None;
         doc.add_feature(FeatureKind::MeshImport { file: "example.obj".into(), meshes: vec![mesh(), other] }, None).unwrap();
-        let id = doc.allocate_id().unwrap();
+        let id = doc.new_object_id().unwrap();
         doc.canvases.push(solidcraft_doc::canvas::Canvas {
             id,
             name: "Reference".into(),
