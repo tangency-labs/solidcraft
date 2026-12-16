@@ -1926,16 +1926,26 @@ fn a_sheet_sweep_with_a_leg_along_its_path_is_refused() {
     rig_fixes();
     let path = vec![Curve::Nurbs {
         degree: 2,
-        points: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 5.0, 1.0], [0.0, 0.0, 10.0, 1.0]],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ],
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
     }];
     for off in [1e-10_f64, 0.0] {
         let n = (1.0 + off * off).sqrt();
         let at = |u: f64, v: f64| [u, v * off / n, v / n];
-        let chain = vec![line(at(-1.0, 0.0), at(0.0, 0.0)), line(at(0.0, 0.0), at(0.0, -1.0))];
+        let chain = vec![
+            line(at(-1.0, 0.0), at(0.0, 0.0)),
+            line(at(0.0, 0.0), at(0.0, -1.0)),
+        ];
         let refused = |r: Result<(), Error>, how: &str| match r {
             Err(Error::Refused { reason, .. }) => {
-                assert!(reason.contains("runs along the path"), "{how} off {off}: {reason}");
+                assert!(
+                    reason.contains("runs along the path"),
+                    "{how} off {off}: {reason}"
+                );
             }
             other => panic!("{how} off {off}: the dropped leg must be refused, got {other:?}"),
         };
