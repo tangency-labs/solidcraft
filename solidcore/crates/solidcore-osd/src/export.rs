@@ -120,16 +120,26 @@ pub fn covers_planar_faces(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum TriangleError {
+    InvalidIndex,
+    Collapsed,
+}
+
 /// Corners and unit shading normals in stream order. Missing normals use the triangle plane.
-/// An invalid index is reported at its triangle without allocating a second copy of the mesh.
+/// Flag the zero-area triangles that the reader would discard at OSD's coordinate precision.
 pub fn fill_triangles(
     mesh: &Mesh,
-) -> impl ExactSizeIterator<Item = Option<[(Vec3, [f32; 3]); 3]>> + '_ {
+) -> impl ExactSizeIterator<Item = Result<[(Vec3, [f32; 3]); 3], TriangleError>> + '_ {
     mesh.triangles.iter().map(|tri| {
-        let pts = mesh.tri(tri)?;
+        let pts = mesh.tri(tri).ok_or(TriangleError::InvalidIndex)?;
         let [a, b, c] = pts;
+        let [x, y, z] = pts.map(|p| Vec3::from(p.to_f32().map(f64::from)));
+        if (y - x).cross(z - x) == Vec3::ZERO {
+            return Err(TriangleError::Collapsed);
+        }
         let flat = (b - a).cross(c - a).normalized().unwrap_or(Vec3::ZERO);
-        Some(std::array::from_fn(|i| {
+        Ok(std::array::from_fn(|i| {
             let n = mesh
                 .normals
                 .get(tri[i] as usize)

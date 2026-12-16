@@ -10,7 +10,10 @@ impl Placement {
         for i in 0..3 {
             for j in i..3 {
                 let dot: f64 = (0..3).map(|k| m[4 * i + k] * m[4 * j + k]).sum();
-                if (dot - if i == j { 1. } else { 0. }).abs() > tolerance {
+                // Compare axis length, not squared length, with the unit-length tolerance.
+                // Keep the separate orthogonality check on the dot product.
+                let deviation = if i == j { dot.sqrt() - 1. } else { dot };
+                if deviation.abs() > tolerance {
                     return Err("Unsupported scaled or sheared OSD placement".into());
                 }
             }

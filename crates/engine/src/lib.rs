@@ -1911,7 +1911,7 @@ pub struct Session {
     opened_import: Option<Arc<Document>>,
     // The full unmodified stream includes non-drawing data that cannot be
     // regenerated from a B-rep. Keep a snapshot, never re-read an external path.
-    imported_osd: Option<(Arc<[u8]>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    imported_osd: Option<Arc<[u8]>>,
     /// States to go back to (`edit.checkpoint`, `edit.restore_checkpoint`): how batches of
     /// commands are undone however long the undo history is.
     pub(crate) checkpoints: Vec<Checkpoint>,

@@ -46,7 +46,7 @@ impl Stream {
             return Err(IoError::Invalid("OSD coordinate, colour or normal outside the finite float32 range".into()));
         }
         let mut record = [code; 13];
-        for (dst, x) in record[1..].chunks_exact_mut(4).zip(xyz) {
+        for (dst, x) in record[1..].as_chunks_mut::<4>().0.iter_mut().zip(xyz) {
             dst.copy_from_slice(&x.to_le_bytes());
         }
         self.record(&record)
@@ -87,7 +87,7 @@ impl Stream {
         Ok(())
     }
 
-    fn fill(&mut self, body: &Body, mesh: &Mesh, boundaries: bool) -> Result<()> {
+    fn fill(&mut self, body: &Body, mesh: &Mesh, boundaries: bool) -> Result<usize> {
         let triangles = export::fill_triangles(mesh);
         if triangles.len() == 0 {
             return Err(IoError::Invalid("An OSD body has no triangles".into()));
@@ -98,7 +98,16 @@ impl Stream {
         let mut first = true;
         let mut last_face = None;
         let mut last_normal = None;
+        let mut collapsed = 0;
         for (i, tri) in triangles.enumerate() {
+            let corners = match tri {
+                Ok(corners) => corners,
+                Err(export::TriangleError::InvalidIndex) => return Err(IoError::Invalid("Invalid OSD mesh triangle index".into())),
+                Err(export::TriangleError::Collapsed) => {
+                    collapsed += 1;
+                    continue;
+                }
+            };
             let face = mesh.tri_face.get(i).copied().filter(|&f| (f as usize) < face_count);
             if first || last_face != face {
                 if !first {
@@ -111,7 +120,6 @@ impl Stream {
                 last_normal = None;
                 first = false;
             }
-            let corners = tri.ok_or_else(|| IoError::Invalid("Invalid OSD mesh triangle index".into()))?;
             for (p, normal) in corners {
                 if last_normal != Some(normal) {
                     self.triple(2, normal)?;
@@ -120,8 +128,14 @@ impl Stream {
                 self.vertex(p)?;
             }
         }
+        // Two opposite faces can survive rounding as coincident sheets even when
+        // the entire thickness of the body has disappeared along one axis.
+        if first || (collapsed != 0 && lost_axis(mesh)) {
+            return Err(IoError::Invalid("An OSD body collapsed at float32 precision. Move the model closer to the origin.".into()));
+        }
         self.record(&[1])?;
-        self.plane(body, last_face, boundaries)
+        self.plane(body, last_face, boundaries)?;
+        Ok(collapsed)
     }
 
     fn edges(&mut self, body: &Body, mesh: &Mesh, planar: &[Option<[f64; 3]>], outline: bool, hints: bool) -> Result<()> {
@@ -157,7 +171,15 @@ impl Stream {
     }
 }
 
-pub(super) fn write(items: &[(&ModelBody, Mesh)]) -> Result<Vec<u8>> {
+fn lost_axis(mesh: &Mesh) -> bool {
+    let Some(&first) = mesh.positions.first() else { return false };
+    let original = <[f64; 3]>::from(first);
+    let encoded = first.to_f32();
+    (0..3)
+        .any(|i| mesh.positions.iter().all(|p| p.to_f32()[i] == encoded[i]) && mesh.positions.iter().any(|&p| <[f64; 3]>::from(p)[i] != original[i]))
+}
+
+pub(super) fn write(items: &[(&ModelBody, Mesh)], notes: &mut Vec<String>) -> Result<Vec<u8>> {
     let mut stream = Stream::new();
     for (model, mesh) in items {
         let start = stream.bytes.len();
@@ -167,7 +189,10 @@ pub(super) fn write(items: &[(&ModelBody, Mesh)]) -> Result<Vec<u8>> {
         let body = &model.body;
         let polygonal = !body.is_mesh() && export::is_polygonal(body.record());
         let planar = if polygonal || body.is_mesh() || mesh.display_only_edges { Vec::new() } else { export::planar_inwards(body.record()) };
-        stream.fill(body, mesh, polygonal)?;
+        let collapsed = stream.fill(body, mesh, polygonal)?;
+        if collapsed != 0 {
+            notes.push(format!("{}: omitted {collapsed} zero-area triangles at OSD float32 precision", model.name));
+        }
         if !polygonal {
             stream.edges(body, mesh, &planar, false, true)?;
         }
@@ -181,8 +206,45 @@ pub(super) fn write(items: &[(&ModelBody, Mesh)]) -> Result<Vec<u8>> {
     if !stream.low[0].is_finite() {
         return Err(IoError::Empty);
     }
-    for (dst, x) in stream.bytes[106..154].chunks_exact_mut(8).zip(stream.low.into_iter().chain(stream.high)) {
+    for (dst, x) in stream.bytes[106..154].as_chunks_mut::<8>().0.iter_mut().zip(stream.low.into_iter().chain(stream.high)) {
         dst.copy_from_slice(&f64::from(x).to_le_bytes());
     }
     Ok(stream.bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn osd_closed_fill_survives_an_extra_vertex_on_one_side_of_a_shared_edge() {
+    let mut stream = Stream::new();
+    stream.record(&[5, 1]).unwrap();
+    let o = [0., 0., 0.];
+    let x = [2., 0., 0.];
+    let y = [0., 2., 0.];
+    let z = [0., 0., 2.];
+    let diagonal = [1. / 3_f64.sqrt(); 3];
+    for (face, normal) in [([o, y, x], [0., 0., -1.]), ([o, x, z], [0., -1., 0.]), ([o, z, y], [-1., 0., 0.]), ([x, y, z], diagonal)] {
+        stream.record(&[0, 4, 0, 0, 0]).unwrap();
+        stream.triple(2, normal.map(|v| v as f32)).unwrap();
+        for point in face {
+            stream.vertex(Vec3::from(point)).unwrap();
+        }
+        stream.record(&[1]).unwrap();
+        let mut outline = face.to_vec();
+        if face == [o, y, x] {
+            outline.push([1., 0., 0.]);
+        }
+        outline.push(face[0]);
+        for pair in outline.windows(2) {
+            stream.record(&[9]).unwrap();
+            stream.doubles(pair.iter().flatten().copied().chain(normal)).unwrap();
+        }
+        stream.record(&[8]).unwrap();
+        stream.doubles(face[0].into_iter().chain(normal)).unwrap();
+        if face == [o, y, x] {
+            let (_, report) = super::osd::read(&stream.bytes, "sheet.osd", true).unwrap();
+            assert_eq!(report["summary"], "Surface from verified planar boundaries");
+        }
+    }
+    let (_, report) = super::osd::read(&stream.bytes, "closed.osd", true).unwrap();
+    assert!(report["items"].as_array().unwrap().iter().any(|item| item["code"] == "faceted_solid"));
 }

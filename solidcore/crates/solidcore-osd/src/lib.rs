@@ -385,8 +385,27 @@ mod tests {
         assert!(!export::covers_planar_faces(&mesh, 1, |_| Some(4.)));
         assert!(!export::covers_planar_faces(&mesh, 2, |_| Some(3.)));
         mesh.triangles[0][1] = 3;
-        assert!(export::fill_triangles(&mesh).next().unwrap().is_none());
+        assert_eq!(
+            export::fill_triangles(&mesh).next().unwrap().unwrap_err(),
+            export::TriangleError::InvalidIndex
+        );
         assert!(!export::covers_planar_faces(&mesh, 1, |_| Some(3.)));
+    }
+
+    #[test]
+    fn export_rejects_a_triangle_that_collapses_at_stream_precision() {
+        use solidcore_record::Vec3;
+        let mesh = cad_mesh::Mesh {
+            positions: vec![
+                Vec3::new(1e8, 0., 0.),
+                Vec3::new(1e8 + 1., 0., 0.),
+                Vec3::new(1e8, 1., 0.),
+            ],
+            triangles: vec![[0, 1, 2]],
+            ..Default::default()
+        };
+        let error = export::fill_triangles(&mesh).next().unwrap().unwrap_err();
+        assert_eq!(error, export::TriangleError::Collapsed);
     }
 
     // A single open triangle, expressed directly as OSD records.
@@ -408,6 +427,20 @@ mod tests {
         }
         bytes.push(1);
         bytes
+    }
+
+    #[test]
+    fn placement_tolerates_axis_length_drift_but_rejects_scale_shear_and_reflection() {
+        let mut bytes = triangle();
+        bytes[171..179].copy_from_slice(&1.0000165_f64.to_le_bytes());
+        let (mesh, ..) = decode(&bytes).unwrap();
+        assert_eq!(mesh.points[1], [1.0000165, 0., 0.]);
+
+        for (xx, xy) in [(1.00003_f64, 0_f64), (1., 0.00003), (-1., 0.)] {
+            bytes[171..179].copy_from_slice(&xx.to_le_bytes());
+            bytes[179..187].copy_from_slice(&xy.to_le_bytes());
+            assert!(decode(&bytes).is_err());
+        }
     }
 
     #[test]

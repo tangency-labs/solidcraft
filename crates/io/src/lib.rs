@@ -2564,7 +2564,7 @@ pub fn export_with_parts_as_noted(
         Format::Osd => return Err(IoError::Invalid("OSD export requires the solidcore kernel".into())),
         #[cfg(feature = "solidcore")]
         Format::Osd => {
-            let (items, notes) = per_placed_body(&sel, MeshFailures::RequireAllSelected("OSD"), |b, placed| {
+            let (items, mut notes) = per_placed_body(&sel, MeshFailures::RequireAllSelected("OSD"), |b, placed| {
                 if !b.body.is_mesh()
                     && let Some(mesh) = solidcraft_kernel::osd::export::polygon_mesh(b.body.record())
                 {
@@ -2578,7 +2578,7 @@ pub fn export_with_parts_as_noted(
                     Ok((mesh, vec![format!("{}: verified the polygon triangulation against every planar face area", b.name)]))
                 })
             })?;
-            let bytes = solidcraft_kernel::guard("OSD export", || Ok(osd_out::write(&items)))??;
+            let bytes = solidcraft_kernel::guard("OSD export", || Ok(osd_out::write(&items, &mut notes)))??;
             (bytes, notes)
         }
         Format::Obj => {

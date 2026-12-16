@@ -230,7 +230,23 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
     if !solid {
         return surface_document(mesh, attrs, name, file, report, None);
     }
-    if let Some(faces) = sheets::drawn_polygons(&mesh, &attrs)
+    // Sewing hundreds of individual plane records through STEP can take minutes
+    // even for a small faceted solid. Use the normal solid converter when both
+    // the recorded boundaries and the triangle shell close independently.
+    const MAX_STEP_PLANES: usize = 512;
+    let polygons = sheets::drawn_polygons(&mesh, &attrs);
+    let large = mesh.indices.len() > 150000;
+    let dense = !large && attrs.draw_ends.len() > MAX_STEP_PLANES && polygons.as_ref().is_some_and(|faces| faces.closed);
+    // Two adjacent planes may split a shared boundary at different vertices.
+    // Prefer their closed fill over a sheet only if no relief had to be added.
+    let split_edges = !large && polygons.as_ref().is_some_and(|faces| !faces.closed);
+    let prepared = if dense || split_edges { solid::prepare(&mesh).ok().filter(|(_, relief)| *relief == 0) } else { None };
+    // Rounding at a seam can separate edges. Only use the existing seam
+    // repair here when it recovers a single closed shell, as the planes did.
+    let repaired = if dense && prepared.is_none() { repair::shells(&mesh).filter(|parts| parts.len() == 1) } else { None };
+    let use_fill = prepared.is_some() || repaired.is_some();
+    if !use_fill
+        && let Some(faces) = polygons
         && let Some(step) = planar_step(&faces)
     {
         let closed = faces.closed;
@@ -250,13 +266,12 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
     if grouped && attrs.polygon_edges.is_empty() && attrs.edges.is_empty() && arcs.is_empty() && attrs.planar_triangles == 0 {
         return surface_document(mesh, attrs, name, file, report, None);
     }
-    let large = mesh.indices.len() > 150000;
-    let mut assembly = if large { solid::assembly(&mesh) } else { None };
+    let mut repaired_shells = repaired.is_some();
+    let mut assembly = if large { solid::assembly(&mesh) } else { repaired };
     if large && assembly.is_none() {
         return surface_document(mesh, attrs, name, file, report, Some("The model exceeds the solid converter limit of 50,000 triangles."));
     }
     let display = attributes::paint(&mesh);
-    let mut repaired_shells = false;
     let mut rotational = None;
     let mut arc_repair = false;
     let mut resampled_ring = false;
@@ -265,7 +280,7 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
     let (mut mesh, repaired) = if assembly.is_some() {
         (Mesh::default(), 0)
     } else {
-        match solid::prepare(&mesh) {
+        match prepared.map_or_else(|| solid::prepare(&mesh), Ok) {
             Ok(result) => {
                 if repair::ambiguous_cavity(&result.0) {
                     return surface_document(
@@ -384,11 +399,9 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
             let label = format!("{name} {}", i + 1);
             attributes::assign(&mut looks, &mut face_looks, &label, &part.paint);
             let part = &part.mesh;
-            if resampled_ring {
-                if let Some(step) = sheets::faceted_solid(part) {
-                    features.push(json!({"id":id,"name":label,"body_names":[label],"type":"import","component":1,"inserted":true,"file":"OSD solid.step","step":step}));
-                    continue;
-                }
+            if resampled_ring && let Some(step) = sheets::faceted_solid(part) {
+                features.push(json!({"id":id,"name":label,"body_names":[label],"type":"import","component":1,"inserted":true,"file":"OSD solid.step","step":step}));
+                continue;
             }
             let positions: Vec<_> = part.points.iter().flatten().copied().collect();
             features.push(json!({"id":id,"name":label,"component":1,"inserted":true,"suppressed":false,"body_names":[label],"type":"mesh_import","file":file,"meshes":[{"name":label,"positions":positions,"triangles":part.indices}]}));
@@ -404,6 +417,14 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
         document["appearances"] = json!({"bodies":looks,"faces":face_looks});
     }
     let mut items = vec![report];
+    if use_fill {
+        let reason = if dense { "This closed drawing has many planar faces." } else { "Only the triangle shell closes along shared edges." };
+        items.push(json!({
+            "severity":"degraded","subject":name,"code":"faceted_solid",
+            "title":"Reconstructed a faceted solid",
+            "message":format!("{reason} The solid was rebuilt from the triangulation at OSD mesh precision.")
+        }));
+    }
     if arc_repair || resampled_ring {
         items.push(json!({"subject":name,"severity":"info","code":"matched_arc_seams","title":"Stitched circular edges","message":"Shared edges were matched using points and circles from the OSD file."}));
     } else if narrow_repair {

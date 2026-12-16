@@ -2551,14 +2551,28 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         // A new, unsaved design holding the file's bodies.
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
         let (mut fresh, r) = if osd {
-            let bytes = solidcraft_io::vfs::read(path, solidcraft_io::osd::MAX_BYTES).map_err(|e| bad("doc.open", &e.to_string()))?;
+            let bytes = solidcraft_io::vfs::read(path, solidcraft_io::osd::MAX_BYTES).map_err(|e| bad("doc.open", e.to_string()))?;
             let file = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-            let (doc, report) = solidcraft_io::osd::read(&bytes, file, osd_solid).map_err(|e| bad("doc.open", &e))?;
+            let (doc, mut report) = solidcraft_io::osd::read(&bytes, file, osd_solid).map_err(|e| bad("doc.open", &e))?;
             let mut fresh = Session::opened_validating(doc, None, s.validation());
+            // Reconstruction is speculative. A failed conversion can leave a partial
+            // model, so retry from the original drawing rather than its repaired mesh.
+            if osd_solid && let Some(reason) = fresh.model.results.iter().find_map(|feature| feature.error.as_ref()) {
+                let (source, mut mesh_report) = solidcraft_io::osd::read(&bytes, file, false).map_err(|e| bad("doc.open", &e))?;
+                if let Some(items) = mesh_report["items"].as_array_mut() {
+                    items.push(json!({
+                        "severity":"degraded", "subject":file, "code":"solid_conversion_failed",
+                        "title":"Retained the source mesh",
+                        "message":format!("Solid reconstruction failed. Opened the original OSD mesh. {reason}")
+                    }));
+                }
+                report = mesh_report;
+                fresh = Session::opened_validating(source, None, s.validation());
+            }
             // Both import modes can retain the original stream. This also lets a
             // large source mesh round-trip without rebuilding its drawing records.
             if fresh.model.results.iter().all(|feature| feature.error.is_none()) {
-                fresh.imported_osd = Some((bytes.into(), std::sync::Arc::downgrade(&fresh.model.state())));
+                fresh.imported_osd = Some(bytes.into());
             }
             let bodies: Vec<_> = fresh.model.state().bodies.iter().map(|b| b.name.clone()).collect();
             let warnings: Vec<_> = report["items"]
@@ -5499,9 +5513,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         && p["quality"].is_null()
         && p["chord"].is_null()
         && p["flat_faces"].is_null()
-        && let Some((bytes, imported)) = &s.imported_osd
-        && imported.ptr_eq(&std::sync::Arc::downgrade(&s.model.state()))
+        && p["curved_faces"].is_null()
+        && let Some(bytes) = &s.imported_osd
+        // Evaluation can replace the cached state without editing the imported document.
         && s.unchanged_import()
+        && s.model.results.iter().all(|feature| feature.error.is_none())
         && s.drag_moves().is_empty()
         && s.pending_moves.is_empty()
         && s.pending_poses.is_none()
@@ -7106,7 +7122,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let result = session.execute("file.export", &json!({"path":path,"bodies":["Block"]})).unwrap();
         assert_eq!(result["format"], "Osd");
         let bytes = std::fs::read(&path).unwrap();
-        let bounds: Vec<_> = bytes[106..154].chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect();
+        let bounds: Vec<_> = bytes[106..154].as_chunks::<8>().0.iter().copied().map(f64::from_le_bytes).collect();
         assert_eq!(bounds, [20., 30., 40., 30., 40., 50.]);
         let result = session.execute("doc.open", &json!({"path":path})).unwrap();
         assert_eq!(result["errors"], 0);
@@ -7116,10 +7132,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((volume - 920.).abs() < 1e-6);
     }
 
-    #[test]
-    fn native_osd_opens_a_tetrahedron_as_a_solid_or_as_the_source_mesh() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tetra.OSD");
+    fn osd_tetrahedron(points: [[f32; 3]; 4]) -> Vec<u8> {
         let mut bytes = vec![0_u8; 170];
         let signature = b"+SprutCAM: OpenGL stream file (version 2.00)";
         bytes[..signature.len()].copy_from_slice(signature);
@@ -7128,7 +7141,6 @@ Shape { geometry Box { size 2 2 2 } }",
         for i in 0..16 {
             bytes.extend(if i % 5 == 0 { 1_f64 } else { 0_f64 }.to_le_bytes());
         }
-        let points = [[0_f32, 0., 0.], [6., 0., 0.], [0., 6., 0.], [0., 0., 6.]];
         bytes.push(0);
         bytes.extend(4_u32.to_le_bytes());
         for i in [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3] {
@@ -7140,6 +7152,42 @@ Shape { geometry Box { size 2 2 2 } }",
         bytes.push(1);
         // Some OSD writers end the drawing with an empty GL_LINE_LOOP in the outline pass.
         bytes.extend([5, 0, 0, 2, 0, 0, 0, 1]);
+        bytes
+    }
+
+    #[test]
+    fn failed_osd_conversion_retains_the_source_mesh_and_reports_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thin.osd");
+        let copy = dir.path().join("copy.osd");
+        let bytes = osd_tetrahedron([[0., 0., 0.], [10., 0., 0.], [0., 10., 0.], [4., 0., 0.00001]]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = Session::default();
+        let opened = session.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(opened["errors"], 0);
+        assert!(opened["loss_report"]["items"].as_array().unwrap().iter().any(|item| item["code"] == "solid_conversion_failed"));
+        assert!(session.model.state().bodies[0].body.triangle_mesh().is_some());
+        session.execute("file.export", &json!({"path":copy})).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
+    }
+
+    #[test]
+    fn osd_precision_failure_preserves_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.osd");
+        std::fs::write(&path, b"previous contents").unwrap();
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"corner":[1e8,0,0],"length":1,"width":1,"height":1})).unwrap();
+        let err = session.execute("file.export", &json!({"path":path})).unwrap_err();
+        assert!(err.to_string().contains("float32 precision"));
+        assert_eq!(std::fs::read(path).unwrap(), b"previous contents");
+    }
+
+    #[test]
+    fn native_osd_opens_a_tetrahedron_as_a_solid_or_as_the_source_mesh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tetra.OSD");
+        let mut bytes = osd_tetrahedron([[0., 0., 0.], [6., 0., 0.], [0., 6., 0.], [0., 0., 6.]]);
         std::fs::write(&path, &bytes).unwrap();
         let mut session = Session::default();
         let opened = session.execute("doc.open", &json!({"path":path})).unwrap();
@@ -7153,7 +7201,10 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(session.model.state().bodies[0].body.triangle_mesh().is_some());
         let copy = dir.path().join("unchanged.osd");
         session.execute("file.export", &json!({"path":copy})).unwrap();
-        assert_eq!(std::fs::read(copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        session.execute("file.export", &json!({"path":copy,"curved_faces":"shaped"})).unwrap();
+        assert_ne!(std::fs::read(&copy).unwrap(), bytes);
+        assert!(session.execute("file.export", &json!({"path":copy,"curved_faces":"chord"})).is_err());
         bytes.pop();
         std::fs::write(&path, bytes).unwrap();
         assert!(session.execute("doc.open", &json!({"path":path})).is_err());
