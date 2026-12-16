@@ -5310,9 +5310,49 @@ fn face_facing(body: &solidcraft_kernel::Body, face: u32, n: Vec3, sum: f64) -> 
     }
 }
 
+/// Convert exact axial section pieces from the kernel into sketch-plane [`LinkGeom`] curves.
+fn axial_pieces_to_link_geom(pieces: Vec<solidcraft_kernel::AxialPiece>, plane: &Plane) -> Vec<LinkGeom> {
+    use solidcraft_kernel::AxialPiece;
+    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
+            AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
+            AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
+        })
+        .collect()
+}
+
+/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
+/// one of revolution (a cylinder, cone, sphere or torus) and the plane holds its axis: lines
+/// and circles from the kernel, trimmed at the face's edges ([`solidcraft_kernel::axial_face_section`],
+/// #17496, #17498, #17499, #17500). `None` for any other face or plane, which [`section`] cuts.
+fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+    let Some(pieces) = solidcraft_kernel::axial_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))? else {
+        return Ok(None);
+    };
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
+/// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
+/// ([`solidcraft_kernel::revolved_face_section`]), in the model's space. `None` for any other
+/// face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
+    solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
+}
+
+/// The section of face `face` of `body` by the sketch plane, from the face's exact surface and
+/// trims: [`axial_section`]'s lines and arcs when the plane holds the face's axis, else the
+/// kernel's section curves, with the arcs of one circle joined. `None` for a mesh body, which
+/// [`section`] cuts.
 fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
     if body.body.is_mesh() {
         return Ok(None);
+    }
+    if let Some(axial) = axial_section(body, plane, face)? {
+        return Ok(Some(axial));
     }
     let curves = body.body.face_plane_section(face as usize, plane)?;
     let mut out = Vec::new();
@@ -5333,23 +5373,30 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
         .ok_or_else(|| DocError::Invalid("section curve cannot be represented in the sketch".into()))?;
         out.extend(projection_links(projected)?);
     }
-    Ok(Some(out))
+    // The kernel cuts a closed section where its curve closes and at the surface's seam.
+    let joined = solidcraft_kernel::projection::round_conics(out.into_iter().map(outline_piece).collect());
+    Ok(Some(joined.into_iter().map(link_of_piece).collect()))
 }
 
-/// Section exact faces; triangles are used only for a mesh body.
+/// Section of a whole body by `plane` (#29763), face by face from its exact geometry: the faces
+/// [`revolved_section`] knows, with the ends they share welded, then every other face
+/// ([`exact_face_section`]). Triangles are cut only for a mesh body.
 fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
     if body.body.is_mesh() {
         return Ok(section(plane, &mesh(), None, shaded_flat(body)));
     }
-    let mut pieces = Vec::new();
-    for face in 0..body.body.face_count() {
-        let face = u32::try_from(face).map_err(|_| DocError::Invalid("face index exceeds platform limit".into()))?;
-        pieces.extend(exact_face_section(body, plane, face)?.unwrap_or_default());
+    let (mut revolved, mut others) = (Vec::new(), Vec::new());
+    for index in 0..body.body.face_count() {
+        let face = u32::try_from(index).map_err(|_| DocError::Invalid("face index exceeds format bounds".into()))?;
+        match revolved_section(body, plane, face)? {
+            Some(pieces) => revolved.extend(pieces),
+            None => others.extend(exact_face_section(body, plane, face)?.unwrap_or_default()),
+        }
     }
-    Ok(solidcraft_kernel::projection::drop_coincident(pieces.into_iter().map(outline_piece).collect(), body.body.tolerance())
-        .into_iter()
-        .map(link_of_piece)
-        .collect())
+    // The ends two faces' pieces share, found from each face's own edge, as one point.
+    solidcraft_kernel::weld_section_ends(&body.body, &mut revolved);
+    let pieces = axial_pieces_to_link_geom(revolved, plane).into_iter().chain(others).map(outline_piece).collect();
+    Ok(solidcraft_kernel::projection::drop_coincident(pieces, body.body.tolerance()).into_iter().map(link_of_piece).collect())
 }
 
 /// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.

@@ -2348,7 +2348,10 @@ fn isoparametric_curves_of_a_cylinder() {
     // The cap planes z = 0 and z = 20 trim this generator exactly.
     let mut ends = [*w.pts.first().unwrap(), *w.pts.last().unwrap()];
     ends.sort_by(|a, b| a.z.total_cmp(&b.z));
-    assert_eq!(ends, [cad_values::Vec3::new(6.0, 0.0, 0.0), cad_values::Vec3::new(6.0, 0.0, 20.0)]);
+    for (end, z) in ends.iter().zip([0.0, 20.0]) {
+        // Within rounding of cos 0 and sin 2π on a radius of 6.
+        assert!((end.x - 6.0).abs() < 1e-12 && end.y.abs() < 1e-12 && (end.z - z).abs() < 1e-12, "{ends:?}");
+    }
 }
 
 #[test]
@@ -3787,6 +3790,10 @@ fn intersect_keeps_its_exact_cuts() {
     let curves = intersect_curves(&tilted, json!({"plane": "XY", "offset": 10})).unwrap();
     assert!(!curves.is_empty(), "{curves:?}");
     assert!(curves.iter().all(|c| matches!(c["type"].as_str(), Some("spline" | "ellipse" | "conic"))), "{curves:?}");
+    for end in curves.iter().flat_map(|c| [&c["start_at"], &c["end_at"]]).filter_map(Value::as_array) {
+        let (x, y) = (end[0].as_f64().unwrap(), end[1].as_f64().unwrap());
+        assert!(((x - 10.0) * (x - 10.0) / 2.0 + y * y - 25.0).abs() < 1e-3, "off the ellipse: {end:?}");
+    }
 }
 
 /// A plane crossing a curved face's rim cuts it on the surface, not on the mesh's chord: a
