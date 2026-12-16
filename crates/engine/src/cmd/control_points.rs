@@ -32,7 +32,7 @@ const MAX_PICKS: usize = 10_000;
 pub static COMMANDS: &[CommandSpec] =
     &[CommandSpec::new("surface.move_control_points", "Move Control Points", crate::checked!("surface.move_control_points", move_points))
         .begins_edit()
-        .icon("spline_cv")
+        .icon("surface_fair")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveControlPointsResult>)
         .params(
