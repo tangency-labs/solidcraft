@@ -1058,7 +1058,13 @@ pub(crate) fn prepare(
             }
         });
     }
-    let (gaps, kept_coarse) = keep_narrow_faces_open(b, &jobs, &rules, size_at, &mut nodes);
+    // Narrow bands are kept open on the display's mesh only: the mesh path (an export) keeps its
+    // edges' nodes and its crowded faces' relaxing as they were, with no gap to keep to.
+    let (gaps, kept_coarse) = if matches!(purpose, Purpose::Display) {
+        keep_narrow_faces_open(b, &jobs, &rules, size_at, &mut nodes)
+    } else {
+        (vec![f64::INFINITY; nodes.len()], Vec::new())
+    };
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &gaps, &mut nodes);
     for (ei, e) in split_thin_loops(b, &mut nodes) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
@@ -2729,8 +2735,8 @@ const NARROW_SHARE: f64 = 1.0 / 2.0;
 /// so a sixteenth of the tolerance asks about four times the segments, and the sampler's halving
 /// can round that up to eight (a 45° arc that is one segment at the tolerance takes eight): an
 /// estimate of the work a narrow band may add, not a proved bound (it also bounds a crowded
-/// face's relaxed tolerance in [`relax_crowded_faces`]). A gap narrower than twice this (a pinch, or a sliver where a
-/// chamfer meets a floor as deep as itself) cannot be kept open by any sampling this fine: the
+/// face's relaxed tolerance in [`relax_crowded_faces`]). A gap narrower than twice this (a pinch,
+/// or a sliver where a chamfer meets a floor as deep as itself) cannot be kept open by any sampling this fine: the
 /// edge keeps its first nodes, which mesh that sliver as the faces around it always did.
 const NARROW_FLOOR: f64 = 1.0 / 16.0;
 

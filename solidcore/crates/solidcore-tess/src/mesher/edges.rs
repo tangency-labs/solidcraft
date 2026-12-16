@@ -450,8 +450,10 @@ pub(crate) fn snap(ei: usize, nodes: &mut Nodes, add: &[(f64, Vec3)]) -> Result<
 /// 1e-160) gives its direction rather than an overflowed length.
 pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
     let unit = |v: Vec3| {
+        // `max` passes over a NaN, so each component is checked on its own.
+        let finite = v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
         let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
-        (m > 0.0 && m.is_finite()).then(|| Vec3::new(v.x / m, v.y / m, v.z / m))
+        (finite && m > 0.0).then(|| Vec3::new(v.x / m, v.y / m, v.z / m))
     };
     let (Some(a), Some(b)) = (unit(a), unit(b)) else {
         return 0.0;
@@ -465,7 +467,8 @@ mod tests {
 
     /// A direction's angle does not depend on its length: a derivative of 1e160 along a chord
     /// turns 0 from it, not a quarter turn (its squared length overflowed before), and the
-    /// angles of ordinary and tiny vectors are kept.
+    /// angles of ordinary and tiny vectors are kept. A direction that is not finite, also with
+    /// one NaN component, turns 0 (none is known), never NaN.
     #[test]
     fn a_turn_is_the_same_whatever_the_lengths() {
         let x = Vec3::new(1.0, 0.0, 0.0);
@@ -477,6 +480,7 @@ mod tests {
         let subnormal = turn(Vec3::new(1e-310, 0.0, 0.0), x);
         assert_eq!(subnormal, 0.0, "a subnormal direction is still a direction");
         assert_eq!(turn(Vec3::new(f64::INFINITY, 0.0, 0.0), x), 0.0);
+        assert_eq!(turn(Vec3::new(f64::NAN, 1.0, 0.0), x), 0.0);
     }
 
     fn sample(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> Nodes {
