@@ -2032,8 +2032,10 @@ pub fn collapse_short_edges(
     for _ in 0..=edges.len() {
         let mut squeezed = false;
         let mut touched: BTreeSet<VertexId> = BTreeSet::new();
-        let asks = squeeze_asks(b, dirty.as_ref(), targets)?;
-        ahead.work_out(k, b, &asks);
+        if !crate::beside::declines(k) {
+            let asks = squeeze_asks(k, b, dirty.as_ref(), targets)?;
+            ahead.work_out(k, b, &asks);
+        }
         for e in p1::edges(b, None)? {
             k.check_cancelled(OP)?;
             if b.edge(e).is_err() {
@@ -2096,12 +2098,14 @@ pub fn collapse_short_edges(
 /// would certify: each candidate edge (as the pass picks them) whose bound is within its
 /// tolerance, with its two vertices and the point they would meet at.
 fn squeeze_asks(
+    k: &Kernel,
     b: &Brep,
     dirty: Option<&BTreeSet<VertexId>>,
     targets: &[(VertexId, Point3)],
 ) -> Result<Vec<(EdgeId, VertexId, VertexId, Point3)>> {
     let mut asks = Vec::new();
     for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
         if b.edge(e).is_err() {
             continue;
         }
@@ -4917,7 +4921,7 @@ mod tests {
             return;
         }
         let mut b = thin_box(&mut k);
-        let asks = squeeze_asks(&b, None, &[]).unwrap();
+        let asks = squeeze_asks(&k, &b, None, &[]).unwrap();
         assert!(asks.len() >= 2, "{asks:?}");
         let key = |i: usize| {
             let (e, v, w, p) = asks[i];

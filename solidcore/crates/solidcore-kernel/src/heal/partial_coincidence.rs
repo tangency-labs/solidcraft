@@ -2158,6 +2158,7 @@ impl RefusedReends {
         let mut asks: Vec<(ReendKey, VertexId, VertexId, Point3, [EdgeId; 2])> = Vec::new();
         let mut seen = HashSet::new();
         for f in p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
             for loop_id in face2::loops(b, f, false, None)? {
                 let (lu0, Some(_)) = lu1::loop_loopuses(b, loop_id)? else {
                     continue;
