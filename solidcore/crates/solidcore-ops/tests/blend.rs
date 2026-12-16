@@ -27295,7 +27295,7 @@ fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
     else {
         panic!("{refused:?}")
     };
-    assert!(size > 7.4 && size < 7.5, "{size}");
+    assert!(size > 7.4 && size <= 7.5, "{size}");
     round(size).unwrap();
     let estimated = with_estimated_sizes(|| round(asked)).unwrap_err();
     let Error::TooLarge {
@@ -27319,6 +27319,12 @@ fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
         },
     )
     .unwrap();
-    let found = search.found.map(|(found, ())| found);
-    assert_eq!(found, Some(size), "after {} blends", search.tried);
+    // the kernel names its fit to its rounding (7.4999999999997 here), the search its own
+    // step (7.5): one size to a billionth, as a message prints it
+    let found = search.found.map(|(found, ())| found).unwrap();
+    assert!(
+        (found - size).abs() < 1e-9,
+        "after {} blends: {found} vs {size}",
+        search.tried
+    );
 }
