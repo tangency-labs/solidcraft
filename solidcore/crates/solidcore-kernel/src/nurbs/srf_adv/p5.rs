@@ -62,7 +62,7 @@ use crate::nurbs::index;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, RealMatrix, MODEL_TOL};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
-use crate::nurbs::srf_fit::interp_params;
+use crate::nurbs::srf_fit::{euclidean_net, interp_params};
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
 use super::p4::{adjust_deriv_srf, adjust_weight_scale, merge_knot_vectors};
@@ -1273,7 +1273,9 @@ fn skin_boundary_fit(
                 put2(&mut rw, i, j, at(cw, j)?)?;
             }
         }
-        tl = interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?;
+        // (not upstream) chords between the points where they lie, not between homogeneous
+        // points: the same parameters wherever the sections are placed (`euclidean_net`)
+        tl = interp_params(&euclidean_net(&rw), ParamMethod::ChordLength, DataDir::U)?;
     } else {
         for (i, t) in tl.iter_mut().enumerate() {
             *t = tsv(i)?;
