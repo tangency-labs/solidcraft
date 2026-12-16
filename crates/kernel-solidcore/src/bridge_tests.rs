@@ -307,7 +307,7 @@ fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
             .collect()
     };
     let sheet = bridge(&row(0.0), &row(1.0), [Continuity::G0; 2], [0.0; 2]).unwrap();
-    let gap = boundary_gap(&sheet, &rim, false).unwrap();
+    let gap = boundary_gap(&sheet, &rim, false, 5).unwrap();
     assert!((gap - expected).abs() < 1e-10, "boundary gap {gap}, circular sagitta {expected}");
 }
 
@@ -330,6 +330,21 @@ fn a_blend_between_closed_rims_lines_their_seams_up() {
             for p in row {
                 assert!((Vec3::new(p.x, p.y, 0.0).len() - 10.0).abs() < 1e-5, "{orders:?}: off the wall at {p:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_blend_too_coarse_for_its_rims_is_rebuilt_until_its_boundary_lies_on_them() {
+    // Five stations round a closed radius-10 rim are four points of it: the cubic through them
+    // strays from the circle by tenths of a millimetre, so the blend takes more stations.
+    let low = open_tube(0.0, 0.0, 30.0);
+    let high = open_tube(40.0, 0.0, 40.0);
+    let (made, gap) = blend_between(&low, &rim_at(30.0), &high, &rim_at(40.0), [Continuity::G1; 2], [0.0, 0.0], None, None, 5, false).unwrap();
+    assert!(gap <= BLEND_FIT, "the boundary lies on the rims: {gap}");
+    for row in sample_grid(&made, 33, 9).unwrap() {
+        for p in row {
+            assert!((Vec3::new(p.x, p.y, 0.0).len() - 10.0).abs() < 2.0 * BLEND_FIT, "off the wall at {p:?}");
         }
     }
 }

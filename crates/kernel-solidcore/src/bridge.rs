@@ -808,15 +808,23 @@ pub fn sample_grid(body: &Body, along: usize, across: usize) -> Result<Vec<Vec<V
         .collect()
 }
 
-/// The largest sampled distance from the bridge boundary to the chain it was built on.
-/// The first boundary runs at `v0`, the second at `v1`. Excursions between stations can be missed.
-fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
+/// How far a blend's boundary may stray from its chains (mm) before it is rebuilt on more stations.
+const BLEND_FIT: f64 = 1e-3;
+/// The most stations a blend is rebuilt on.
+const MAX_REFINED_STATIONS: usize = 641;
+
+/// The largest sampled distance from the bridge boundary to the chain it was built on, sampled
+/// four times between neighbouring `stations` and at least 256 times. The first boundary runs at
+/// `v0`, the second at `v1`. Excursions between samples can be missed.
+fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, stations: usize) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
+    let samples = (4 * stations.saturating_sub(1)).max(256);
     let mut worst: f64 = 0.0;
-    for i in 0..=256 {
-        let q =
-            surf.point([u0 + (u1 - u0) * i as f64 / 256.0, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+    for i in 0..=samples {
+        let q = surf
+            .point([u0 + (u1 - u0) * i as f64 / samples as f64, v])
+            .ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
         let distance =
             line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
         worst = worst.max(distance);
@@ -942,7 +950,8 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
 /// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
-/// boundaries to the input chains.
+/// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
+/// chains at `samples` stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`].
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -980,13 +989,28 @@ pub fn blend_between(
     let faces_a = support_faces(record_a, &chain_a, leave_a, a.size())?;
     let faces_b = support_faces(record_b, &chain_b, leave_b, b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
-    let stations_a = line_a.stations(samples, start_a, backwards_a)?;
-    let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-    let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
-    let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
-    let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
+    let build = |count: usize| -> Result<(Body, f64)> {
+        let stations_a = line_a.stations(count, start_a, backwards_a)?;
+        let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
+        let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
+        let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+        let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
+        let gap = boundary_gap(&made, &line_a, false, count)?.max(boundary_gap(&made, &line_b, true, count)?);
+        Ok((made, gap))
+    };
+    // Detail finer than the stations' spacing (a short step in a long chain) is cut across
+    // between them: rebuilt on twice the stations while that brings the boundary nearer.
+    let (mut made, mut gap) = build(samples)?;
+    let mut count = samples;
+    while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
+        count = (2 * count - 1).min(MAX_REFINED_STATIONS);
+        let Ok((finer, finer_gap)) = build(count) else { break };
+        if finer_gap >= gap {
+            break;
+        }
+        (made, gap) = (finer, finer_gap);
+    }
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {
