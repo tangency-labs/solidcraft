@@ -287,7 +287,8 @@ fn flyout_icons(item: &Value, surface: &str) {
 }
 
 fn ribbon(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
-    for tab in workspace::visible_tabs(&h.app) {
+    let tabs: Vec<String> = workspace::visible_tabs(&h.app).into_iter().map(str::to_string).collect();
+    for tab in tabs {
         click(h, &format!("tab:{tab}"));
         let panels = solidcraft_ui_egui::scenario::handles(&format!("panel:{tab}:"));
         assert!(!panels.is_empty(), "no panels on {tab}");
@@ -659,9 +660,10 @@ fn menus_part() -> BTreeMap<String, bool> {
     h.call("ui.resize", json!({"width":360,"height":1000}));
     let mut overflow_count = 0;
     let mut overflow_rows = 0;
-    for tab in workspace::visible_tabs(&h.app) {
+    let tabs: Vec<String> = workspace::visible_tabs(&h.app).into_iter().map(str::to_string).collect();
+    for tab in &tabs {
         // The tabs were clicked above at full width; narrow layouts can clip their hit regions.
-        h.app.ui.tab = tab.into();
+        h.app.ui.tab = tab.as_str().into();
         h.frames(3);
         if solidcraft_ui_egui::scenario::handle_at("toolbar:overflow").is_some() {
             overflow_count += 1;
