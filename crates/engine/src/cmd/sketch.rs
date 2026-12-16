@@ -513,7 +513,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&SOLVE_CONTRACT)
         .output(output_schema_for::<SolveResult>)
-        .params(concat!("reports the solver status and degrees of freedom", sketch_target_doc!())),
+        .params(concat!("reports a sketch's solve as last evaluated: it does not solve again, and a sketch not yet evaluated is refused (a sheet sketch is solved now) → status (solved|failed), dof, planar_dof, failing: the constraints still violated, wires_solve: the 3D constraints' solve (null without drawn 3D curves), profiles: how many", sketch_target_doc!())),
 ];
 
 // ---------------------------------------------------------------------------------------------
