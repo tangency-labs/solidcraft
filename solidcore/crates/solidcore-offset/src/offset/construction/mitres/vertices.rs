@@ -55,6 +55,7 @@ use super::{MitreOptions, SheetId};
 const OP: &str = "offset::construction::mitres::vertices";
 const MAX_ARRANGEMENT_TRIPLES: usize = 8_192;
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }

@@ -222,11 +222,9 @@ fn proof_surface_at_displacement(
     let signed_surf_d = face_sign * displacement;
     if let Some((surf, _)) = offset_analytic_surface(
         k,
-        sheet.source_face,
         &sheet.source_surface,
         signed_surf_d,
         displacement,
-        tol,
     )? {
         return surface_for_incidence_proof(k, &surf);
     }
