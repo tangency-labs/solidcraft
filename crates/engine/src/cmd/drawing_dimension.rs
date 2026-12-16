@@ -1131,8 +1131,9 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
         else {
             continue;
         };
-        let direction = TextDirection::of(d);
-        let Some(paper) = paper_group(one, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, direction, &fonts, Default::default())
+        let (direction, text_height_mm) = (TextDirection::of(d), crate::drawing_dimension_paper::text_height_mm(d, one));
+        let Some(paper) =
+            paper_group(one, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, direction, &fonts, Default::default(), text_height_mm)
         else {
             continue;
         };
