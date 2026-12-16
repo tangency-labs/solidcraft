@@ -606,9 +606,9 @@ mod tests {
 
     /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
     /// degrees one at a time: the same fill or refusal, built or certify only, on corners
-    /// whose fills certify at 9, below 9 only, or nowhere; certify only, the same work too.
-    /// Built one at a time, the cheap degrees go first (`CHEAP_DEGREE`): where one of them
-    /// certifies, 9 is not solved, so the fill is the same with no more programmes solved.
+    /// whose fills certify at 9, below 9 only, or nowhere. One at a time, the cheap degrees go
+    /// first (`CHEAP_DEGREE`): where one of them certifies, 9 is not solved, so a built fill
+    /// is the same with no more programmes solved.
     #[test]
     fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
         let kernel = Kernel::default();
@@ -641,14 +641,15 @@ mod tests {
                     let ((one, one_work), (beside, beside_work)) = (run(false), run(true));
                     let at = format!("{radii:?} {setbacks:?} at {k}, certify only {certify_only}");
                     assert_eq!(one, beside, "{at}");
-                    if certify_only {
-                        assert_eq!(one_work, beside_work, "{at}");
-                    } else {
+                    assert_eq!(one_work.uncertified, beside_work.uncertified, "{at}");
+                    // certify only, one at a time stops at the first cheap degree that certifies
+                    // or goes on to 9 after the cheap ones: its work is not the 9-first order's
+                    // either way, only its verdict is
+                    if !certify_only {
                         assert!(one_work.solves <= beside_work.solves, "{at}");
                         if one_work.solves < beside_work.solves {
                             cheaper += 1;
                         }
-                        assert_eq!(one_work.uncertified, beside_work.uncertified, "{at}");
                     }
                 }
             }
