@@ -532,8 +532,9 @@ fn narrowest_wedge(
 }
 
 /// The wedges of edge `id` a chamfer of `size` is checked at for varying along it: its middle
-/// (`middle`, measured already), its two ends and its narrowest ([`narrowest_wedge`]). None for an
-/// edge whose section is the same all along it ([`exact_section`]: its wedge is constant).
+/// (`middle`, measured already), its two ends and its narrowest ([`narrowest_wedge`]); only the
+/// middle for an edge whose section is the same all along it ([`exact_section`]: its wedge is
+/// constant).
 /// A wedge that cannot be read there is left out.
 ///
 /// # Errors
@@ -546,11 +547,12 @@ fn wedge_samples(
     size: ChamferSize,
     middle: Option<f64>,
 ) -> Result<Vec<f64>> {
+    let mut out: Vec<f64> = middle.into_iter().collect();
     let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
     let Some(u1) = eu1::radial(b, u0)? else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
     // a section that is exactly a circle or a line on each face and the same all along the
     // edge (`exact_section`, from the faces' kinds) has one wedge all along it
@@ -569,10 +571,9 @@ fn wedge_samples(
             .max((at - start).length())
             .max((end - at).length());
         if exact_section([fa, fb], at, span, b.tolerance()) {
-            return Ok(Vec::new());
+            return Ok(out);
         }
     }
-    let mut out: Vec<f64> = middle.into_iter().collect();
     let interval = b.edge(id)?.interval;
     for t in [interval.evaluate(0.0), interval.evaluate(1.0)] {
         match wedge_at(k, b, u0, u1, t) {
@@ -1221,6 +1222,15 @@ impl FilletSession<'_> {
                 let mut high = f64::NEG_INFINITY;
                 for &other in &on_chain {
                     if planes(&other) {
+                        // a planar edge's wedge is its middle's all along it
+                        if let Some(w) = wedges.get(other).copied() {
+                            if let Ok([r, _]) =
+                                ChamferDefinition::new(size, w).and_then(|c| c.offsets())
+                            {
+                                low = low.min(r);
+                                high = high.max(r);
+                            }
+                        }
                         continue;
                     }
                     let id = edges.get(other).copied().ok_or_else(|| {
