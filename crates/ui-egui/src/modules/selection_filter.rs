@@ -19,6 +19,7 @@ enum Choice {
     Reset,
     /// Add mode (#24826): a plain click in the view adds to the selection.
     ClickAdds,
+    DimensionsOnClick,
 }
 
 struct Entry {
@@ -64,9 +65,13 @@ impl SelectionFilter {
         // Add mode (#24826) beside the modes it changes, and only here: a mode switched while
         // working belongs in the tool's own menu, not in Preferences.
         add("click_adds", "prefs.selection_click_adds", None, Choice::ClickAdds)?;
+        add("dimensions_on_click", "select.dimensions_on_click", None, Choice::DimensionsOnClick)?;
         Ok(Self { id, entries })
     }
 }
+
+/// The command the "Show dimensions on click" row runs.
+const DIMENSIONS_ON_CLICK: &str = "select.dimensions_on_click";
 
 fn message(key: &str) -> Text {
     super::command_catalog::label(key, solidcraft_ui_text::tr_label(key))
@@ -106,6 +111,11 @@ impl Entry {
             Choice::Lasso => (Some(app.ui.lasso_select), ActionRef::Ui(UiAction::Toggle), None),
             Choice::Reset => (None, ActionRef::Ui(UiAction::ApplyPreset), None),
             Choice::ClickAdds => (Some(app.preferences.selection_click_adds), ActionRef::Ui(UiAction::Toggle), None),
+            Choice::DimensionsOnClick => {
+                let on = app.preferences.dimensions_on_face_click;
+                let command = ActionRef::Command { id: DIMENSIONS_ON_CLICK.into(), params: Some(serde_json::json!({"on": !on})) };
+                (Some(on), command, None)
+            }
         };
         NodeKind::Action(Action {
             label: message(self.label),
@@ -162,6 +172,10 @@ impl Module<SolveApp> for SelectionFilter {
             Choice::Shape(lasso) => app.ui.lasso_select = lasso,
             Choice::Reset => selection_mode::reset_filters(app),
             Choice::ClickAdds => app.preferences.selection_click_adds = !app.preferences.selection_click_adds,
+            Choice::DimensionsOnClick => {
+                let on = !app.preferences.dimensions_on_face_click;
+                let _ = app.run(DIMENSIONS_ON_CLICK, serde_json::json!({"on": on}));
+            }
         }
         Outcome { undo: UndoClass::Ui, ..Outcome::default() }
     }

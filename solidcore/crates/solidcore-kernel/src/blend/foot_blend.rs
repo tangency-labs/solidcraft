@@ -58,8 +58,13 @@
 
 pub mod bead_end;
 pub mod foot_end;
-pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
-use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
+pub use bead_end::{
+    bead_pair, face_holds, face_holds_except, face_holds_over_holes, hole_loops, read_edge_use,
+    BeadEnd,
+};
+use bead_end::{
+    continuing_faces, held_on_any, reach_box, reaching_support, with_holes, FacesWithHoles,
+};
 
 use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
@@ -78,14 +83,14 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::procedural_blend::bead::{
     half_bound, half_sagitta_bound, overhang_bound, planar_half_bound, sagitta_bound, BeadFace,
-    HALF_WEIGHT_ROUNDING, MIN_HALF_WEIGHT,
+    BeadFaceExt, HALF_WEIGHT_ROUNDING, MIN_HALF_WEIGHT,
 };
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::sweep::section_blend::Motion;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId, LoopId};
 
 const OP: &str = "blend::foot_blend";
 const OP_RECERTIFY: &str = "blend::foot_blend::FootBlendDefinition::recertify";
@@ -605,9 +610,9 @@ impl FootBlend {
             let up = crate::topology::face::p2::outer_faceuse(body, *face)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no face use"))?;
             // the face's outer use is the one on a void: the infinite region or a cavity
-            // (`outer_faceuse` gives the mate where the upward use is not on the infinite
-            // region, without asking whether the mate is on a void); material on both sides
-            // leaves the face no outer side
+            // (`outer_faceuse` gives the mate where the upward use is on neither, without
+            // asking whether the mate is on a void); material on both sides leaves the face
+            // no outer side
             let fu = if on_a_void(body, up)? {
                 up
             } else {
@@ -1730,6 +1735,29 @@ impl FootBlend {
 }
 
 impl FootBlend {
+    /// Checks `within`, the spans' leader parameters (none: the whole interval): each a number,
+    /// from before to, inside the interval, after the one before it (spans that meet are kept).
+    /// Asked before any answer, so a span the build could not use is refused whatever the faces
+    /// hold (`CodeRabbit` on #29090).
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a span that is not so.
+    fn check_within(&self, within: &[[f64; 2]]) -> Result<()> {
+        let (lo, hi) = (self.interval.min(), self.interval.max());
+        let mut last = lo;
+        for &[from, to] in within {
+            if !(from.is_finite() && to.is_finite() && last <= from && from < to && to <= hi) {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld's spans are numbers in order along the joint, inside it, none overlapping the next",
+                ));
+            }
+            last = to;
+        }
+        Ok(())
+    }
+
     /// The stations a weld's sizes are checked and searched at: on the leader's knots in the
     /// interval, at least 4 between each two and 32 in all. `within` the spans' leader
     /// parameters, ascending (none: the whole interval): only the stations inside them, and
@@ -2359,6 +2387,95 @@ impl FootBlend {
         self.toes_held(k, targets, legs, within, ends, excused, true)
     }
 
+    /// Which toes' strips lie over a hole of their face (#24180 W19 item 2): for each support, the
+    /// strip from the root to its toe at `legs` over the weld's spans `within` (none: the whole
+    /// joint), proved against the rims of the [`hole_loops`] of its face and of the faces the toe
+    /// runs on onto past a split of it ([`FootBlend::onward`]) only, as
+    /// [`FootBlend::toes_on_bodies`] proves it against the rest. `true` where a hole's rim lies in
+    /// it, or the proof does not finish (so the weld tells of a hole it may be built over). A hole
+    /// that cuts the joint is a gap, not a hole under the toe, and is never reported: a joint
+    /// stops at it only where the face holds a step beside the root ([`FootBlend::of_faces`]),
+    /// where its rim meets the strip within the margin at the joint's end, which the proof
+    /// clears. Each support's face on its own body, as [`FootBlend::of_faces`] makes them; both
+    /// bodies are only read.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_bodies`]' checks of the legs and spans; those of the copies,
+    /// the topology and the proof.
+    pub fn strips_over_holes(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        let [first, second] = targets;
+        let mut first = first.clone_standing_for_self()?;
+        let mut second = second.clone_standing_for_self()?;
+        self.over_holes(k, Toes::Two([&mut first, &mut second]), legs, within)
+    }
+
+    /// [`FootBlend::strips_over_holes`] with both supports' faces on one body, as
+    /// [`FootBlend::of_edge`] makes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`FootBlend::strips_over_holes`].
+    pub fn strips_over_holes_on(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        let mut target = target.clone_standing_for_self()?;
+        self.over_holes(k, Toes::One(&mut target), legs, within)
+    }
+
+    /// [`FootBlend::strips_over_holes`] on `targets`.
+    fn over_holes(
+        &self,
+        k: &Kernel,
+        mut targets: Toes<'_>,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<[bool; 2]> {
+        check_legs(legs)?;
+        self.check_within(within)?;
+        let mut over = [false; 2];
+        for (i, side) in self.sides.iter().enumerate() {
+            let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
+                continue;
+            };
+            // the holes of the face and of the faces its toe runs on onto past a split of it
+            // ([`FootBlend::onward`]), as the build leaves them all out of its proof
+            let onward = self.onward(k, target, face, legs)?;
+            let onward = with_holes(k, target, &onward)?;
+            let mut asked = hole_loops(k, target, face)?;
+            for (_, holes) in &onward {
+                asked.extend(holes.iter().copied());
+            }
+            if asked.is_empty() {
+                continue;
+            }
+            let proved = self.strip_off_faces(
+                k,
+                i,
+                target,
+                face,
+                &onward,
+                legs,
+                within,
+                &Rims::HolesOnly(asked),
+            )?;
+            if let Some(slot) = over.get_mut(i) {
+                *slot = !matches!(proved, Strip::Held);
+            }
+        }
+        Ok(over)
+    }
+
     /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
     /// the toes `excused` holds counting as on their faces
     /// ([`FootBlend::toes_on_faces_except`]), and with the strips proved where `prove`
@@ -2399,9 +2516,18 @@ impl FootBlend {
             let periods = periods_of(k, &side.surface, &domain)?;
             frames.push((domain, periods));
         }
+        // each side's face's holes (#24180 W19 item 2): a toe over one is on the face
+        let mut holes: [Vec<LoopId>; 2] = [Vec::new(), Vec::new()];
+        for (i, side) in self.sides.iter().enumerate() {
+            if let (Some(face), Some(target), Some(slot)) =
+                (side.face, targets.get(i), holes.get_mut(i))
+            {
+                *slot = hole_loops(k, target, face)?;
+            }
+        }
         // the faces each side's toe may run on onto past a split of its face, found the first
         // time a toe of that side is off its face ([`FootBlend::onward`])
-        let onward: std::cell::RefCell<[Option<Vec<FaceId>>; 2]> =
+        let onward: std::cell::RefCell<[Option<FacesWithHoles>; 2]> =
             std::cell::RefCell::new([None, None]);
         // whether the foot `p` (`uv` on support `i`) is on `face`, or on a face it runs on onto
         let on_face = |targets: &mut Toes<'_>,
@@ -2413,7 +2539,8 @@ impl FootBlend {
             let (Some((domain, periods)), Some(target)) = (frames.get(i), targets.get(i)) else {
                 return Ok(true);
             };
-            if face_holds(k, target, face, wrapped(domain, *periods, uv))? {
+            let ignored = holes.get(i).map_or(&[][..], Vec::as_slice);
+            if face_holds_except(k, target, face, wrapped(domain, *periods, uv), ignored)? {
                 return Ok(true);
             }
             let mut slots = onward.borrow_mut();
@@ -2421,7 +2548,8 @@ impl FootBlend {
                 return Ok(false);
             };
             if slot.is_none() {
-                *slot = Some(self.onward(k, target, face, legs)?);
+                let faces = self.onward(k, target, face, legs)?;
+                *slot = Some(with_holes(k, target, &faces)?);
             }
             held_on_any(k, target, slot.as_deref().unwrap_or(&[]), p)
         };
@@ -2479,7 +2607,7 @@ impl FootBlend {
                 let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
                     continue;
                 };
-                match self.strip_off_face(k, i, target, face, legs, within)? {
+                match self.strip_off_face(k, i, target, face, legs, within, &Rims::NotHoles)? {
                     Strip::Held => {}
                     Strip::Off(at) => {
                         off = Some((i, at));
@@ -2554,6 +2682,7 @@ impl FootBlend {
                             at
                         },
                         within,
+                        &Rims::NotHoles,
                     )? {
                         Strip::Held => Ok(Ok(true)),
                         Strip::Off(_) => Ok(Ok(false)),
@@ -2983,6 +3112,15 @@ impl StripRoots {
     }
 }
 
+/// Which loops of a support's face [`FootBlend::strip_off_faces`] proves the strip clear of.
+enum Rims {
+    /// Every loop but the face's holes ([`hole_loops`]): the bead is built over a hole under its
+    /// toe (#24180 W19 item 2).
+    NotHoles,
+    /// These holes only: whether a toe's strip lies over one ([`FootBlend::strips_over_holes`]).
+    HolesOnly(Vec<LoopId>),
+}
+
 /// What [`FootBlend::strip_off_face`] proved of a support's strip.
 enum Strip {
     /// On the face over the weld's spans.
@@ -3046,10 +3184,11 @@ impl FootBlend {
         face: FaceId,
         legs: [f64; 2],
         within: &[[f64; 2]],
+        rims: &Rims,
     ) -> Result<Strip> {
         // a split's edge in the strip leaves it off the face or, where the proof stops at it,
         // unproved: either way it is tried again over the faces that continue the face
-        let alone = self.strip_off_faces(k, i, target, face, &[], legs, within)?;
+        let alone = self.strip_off_faces(k, i, target, face, &[], legs, within, rims)?;
         if matches!(alone, Strip::Held) {
             return Ok(alone);
         }
@@ -3057,7 +3196,8 @@ impl FootBlend {
         if onward.is_empty() {
             return Ok(alone);
         }
-        self.strip_off_faces(k, i, target, face, &onward, legs, within)
+        let onward = with_holes(k, target, &onward)?;
+        self.strip_off_faces(k, i, target, face, &onward, legs, within, rims)
     }
 
     /// Whether the strip of support `i` at the leg `z`, from the root to the toe over the
@@ -3115,9 +3255,10 @@ impl FootBlend {
         i: usize,
         target: &mut Brep,
         face: FaceId,
-        onward: &[FaceId],
+        onward: &[(FaceId, Vec<LoopId>)],
         legs: [f64; 2],
         within: &[[f64; 2]],
+        rims: &Rims,
     ) -> Result<Strip> {
         use crate::blend::fillet_section::certificate::{
             curve_derivs_over, curve_derivs_over_about, NurbsCurve,
@@ -3131,6 +3272,12 @@ impl FootBlend {
             ));
         };
         let eta = strip_margin(z);
+        // the face's holes (#24180 W19 item 2): left out of the boundary proved, unless only
+        // they are proved
+        let face_holes = match rims {
+            Rims::NotHoles => hole_loops(k, target, face)?,
+            Rims::HolesOnly(_) => Vec::new(),
+        };
         let (lo, hi) = (self.interval.min(), self.interval.max());
         let domain = side.surface.natural_uv_domain_with_nurb(k)?;
         let periods = periods_of(k, &side.surface, &domain)?;
@@ -3146,7 +3293,12 @@ impl FootBlend {
             match self.foot(k, i, root, tangent, 0.5 * z, None)? {
                 Ok((p, uv, r)) => {
                     let uv = wrapped(&domain, periods, uv);
-                    if !face_holds(k, target, face, uv)? && !held_on_any(k, target, onward, p)? {
+                    // over the holes' rims only, the strip's own point decides nothing
+                    let only_holes = matches!(rims, Rims::HolesOnly(_));
+                    if !only_holes
+                        && !face_holds_except(k, target, face, uv, &face_holes)?
+                        && !held_on_any(k, target, onward, p)?
+                    {
                         return Ok(Strip::Off(p));
                     }
                     root_uv = root_uv.or(Some(r));
@@ -3223,9 +3375,19 @@ impl FootBlend {
         // it has in their loops: an edge between two of them has two, as a seam has
         let mut edges: Vec<(EdgeId, usize)> = Vec::new();
         let mut face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
-        for f in std::iter::once(face).chain(onward.iter().copied()) {
+        for f in std::iter::once(face).chain(onward.iter().map(|&(f, _)| f)) {
             face_tolerance = face_tolerance.max(crate::topology::face::p2::tolerance(target, f)?);
+            let left_out = match rims {
+                Rims::NotHoles if f == face => face_holes.clone(),
+                Rims::NotHoles => hole_loops(k, target, f)?,
+                Rims::HolesOnly(_) => Vec::new(),
+            };
             for l in crate::topology::face::p2::loops(target, f, false, None)? {
+                match rims {
+                    Rims::NotHoles if left_out.contains(&l) => continue,
+                    Rims::HolesOnly(only) if !only.contains(&l) => continue,
+                    _ => {}
+                }
                 for eu in crate::topology::loopuse::loop_edgeuses(target, l)? {
                     let Some(e) = eu1::edge(target, eu)? else {
                         continue;
@@ -7405,6 +7567,12 @@ const CHAIN_FIRST: f64 = 0.125;
 /// the first, where Krawczyk's test fails (by the quarter, 10 steps up the leg).
 const CHAIN_GROWTH: f64 = 1.25;
 
+/// The most times [`FootBlend::prove_chain`] halves one of its steps up the leg where its
+/// test fails (the first step toward the root, or a box of the climb, each its own count):
+/// as many as [`PROOF_HALVINGS`] halves a piece along the joint. Near the root a step's box
+/// spans a fair part of a small tube's turn, which a test over the whole step can fail on.
+const CHAIN_HALVINGS: usize = PROOF_HALVINGS;
+
 /// How far from the root [`FootBlend::prove_chain`] starts, in bounds on the gap between the
 /// support's point on the root's path and the root: there the gap moves the branch's direction
 /// by at most one part in this many (the root itself is known no closer than that gap).
@@ -9141,7 +9309,10 @@ impl FootBlend {
     /// The leg is climbed in steps from [`CHAIN_FIRST`] of it, each [`CHAIN_GROWTH`] times as
     /// far from the root as the one before, each a box ([`FootBlend::prove_box`]:
     /// Krawczyk's test with `t` over the piece and `ρ` over the step), the last about the
-    /// foot's own path. Below the first step, where the equations' two rows meet at the root
+    /// foot's own path. A step whose test fails is halved in `ρ`, at most
+    /// [`CHAIN_HALVINGS`] times, its middle a point proved as the steps' are (the first step
+    /// toward the root, never to `start` or below); a chain proved without one takes the same
+    /// steps as before. Below the first step, where the equations' two rows meet at the root
     /// (`|S − e|² = ρ²` loses its rank), the points are taken as `x = r(t) + ρ y` about the
     /// root's path `r(t)` on the form (the stations' roots on it, joined), and the test runs on
     /// `y` with the equations divided by `ρ` and `ρ²` (`W = (S(x) − e)/ρ`: `W·e′ = 0`,
@@ -9262,27 +9433,18 @@ impl FootBlend {
         if !start.is_finite() || start >= first {
             return Ok(None);
         }
-        // the branch's points at t̃ at each step's leg (the station's foot there), on the form;
-        // the boxes are anchored at them, the last at the foot's path's middle
+        // the branch's point at (t̃, ρ) (the station's foot there), on the form near `near`,
+        // proved at its own (t̃, ρ) to rounding: where two boxes meet, this point in the regions
+        // of both (each the only root there) makes their roots one; and the root on the support
         let (root, tangent) = self.root_at(k, tm)?;
-        let mut x: Vec<[f64; 2]> = Vec::new();
-        let mut root_uv = None;
-        let mut at = Point2::new(mr0, mr1);
-        for &rho in &steps {
+        let point = |rho: f64, near: Point2| -> Result<Option<(Point2, [Ivl; 2], Point2)>> {
             let Ok((p, _, r)) = self.foot(k, i, root, tangent, rho, None)? else {
                 return Ok(None);
             };
-            root_uv = Some(r);
-            let Some(u) = support.place(k, p, Some(at))? else {
+            let Some(u) = support.place(k, p, Some(near))? else {
                 return Ok(None);
             };
-            at = support.unwrapped(u, at);
-            x.push([at.x, at.y]);
-        }
-        // each of them proved at its own (t̃, ρ), to rounding: where two boxes meet, this point
-        // in the regions of both (each the only root there) makes their roots one
-        let mut held: Vec<[Ivl; 2]> = Vec::new();
-        for (&rho, &[u, v]) in steps.iter().zip(&x) {
+            let at = support.unwrapped(u, near);
             let Some((kp, _)) = Self::prove_box(
                 support,
                 leader,
@@ -9290,7 +9452,7 @@ impl FootBlend {
                 tm,
                 [rho, rho],
                 rho,
-                [u, v],
+                [at.x, at.y],
                 [0.0; 2],
                 [0.0; 2],
             )?
@@ -9298,10 +9460,23 @@ impl FootBlend {
                 return Ok(None);
             };
             let [k0, k1] = kp;
-            held.push([Ivl::from(u) + k0, Ivl::from(v) + k1]);
+            Ok(Some((at, [Ivl::from(at.x) + k0, Ivl::from(at.y) + k1], r)))
+        };
+        // each step's leg, the point its box is anchored at (the last at the foot's path's
+        // middle) and its proved point
+        let mut nodes: Vec<(f64, [f64; 2], [Ivl; 2])> = Vec::with_capacity(steps.len());
+        let mut root_uv = None;
+        let mut at = Point2::new(mr0, mr1);
+        for &rho in &steps {
+            let Some((p, held, r)) = point(rho, at)? else {
+                return Ok(None);
+            };
+            root_uv = Some(r);
+            at = p;
+            nodes.push((rho, [p.x, p.y], held));
         }
-        if let Some(last) = x.last_mut() {
-            *last = foot.mid;
+        if let Some(last) = nodes.last_mut() {
+            last.1 = foot.mid;
         }
         // the form's sense against the support's own normal, which the side was read against
         let Some(r) = root_uv else {
@@ -9317,16 +9492,12 @@ impl FootBlend {
         }
         let sense = side.side * agree.signum();
         let normal = icross(pr.at(1, 0), pr.at(0, 1));
-        // below the first step: y = (x − r(t))/ρ about the first point, W = gap/ρ + S̄_x y
-        // (S̄_x the form's partials over the segment from r(t) to x, in r(T) + [0, ρ₁] Y)
-        let Some(&[x1u, x1v]) = x.first() else {
-            return Ok(None);
-        };
-        let y_mid = [(x1u - mr0) / first, (x1v - mr1) / first];
-        let lifted_gap = v_scale(gap, Ivl::from(1.0) / Ivl::new(start, first));
-        let reach = Ivl::new(0.0, first);
+        // below the first step, at `first`: y = (x − r(t))/ρ about the first point, W = gap/ρ +
+        // S̄_x y (S̄_x the form's partials over the segment from r(t) to x, in r(T) + [0, ρ₁] Y)
         let [p0, p1] = path;
-        let lift = |y: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+        let lift = |first: f64, y: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+            let lifted_gap = v_scale(gap, Ivl::from(1.0) / Ivl::new(start, first));
+            let reach = Ivl::new(0.0, first);
             let [y0, y1] = y;
             Ok(support
                 .partials_shifted([p0 + reach * y0, p1 + reach * y1], 1, Some(about))?
@@ -9336,22 +9507,40 @@ impl FootBlend {
                     [w, su, sv]
                 }))
         };
-        let value = |y: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
-            Ok(lift(y)?.map(|[w, ..]| [idot(w, d), idot(w, w) - Ivl::from(1.0)]))
-        };
-        let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
-            Ok(lift(y)?.map(|[w, su, sv]| {
-                [
-                    [idot(su, d), two * idot(w, su)],
-                    [idot(sv, d), two * idot(w, sv)],
-                ]
-            }))
-        };
-        let Some((ky, region)) = krawczyk_about(y_mid, &value, &jacobian)? else {
-            return Ok(None);
+        // a first step not proved is halved toward the root, at most CHAIN_HALVINGS times and
+        // never to `start` or below; its upper half becomes a box of the climb
+        let mut halvings = 0;
+        let (ky, region, first) = loop {
+            let Some(&(first, [x1u, x1v], _)) = nodes.first() else {
+                return Ok(None);
+            };
+            let y_mid = [(x1u - mr0) / first, (x1v - mr1) / first];
+            let value = |y: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+                Ok(lift(first, y)?.map(|[w, ..]| [idot(w, d), idot(w, w) - Ivl::from(1.0)]))
+            };
+            let jacobian = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+                Ok(lift(first, y)?.map(|[w, su, sv]| {
+                    [
+                        [idot(su, d), two * idot(w, su)],
+                        [idot(sv, d), two * idot(w, sv)],
+                    ]
+                }))
+            };
+            if let Some((ky, region)) = krawczyk_about(y_mid, &value, &jacobian)? {
+                break (ky, region, first);
+            }
+            let half = 0.5 * first;
+            if halvings >= CHAIN_HALVINGS || start >= half {
+                return Ok(None);
+            }
+            halvings += 1;
+            let Some((p, held, _)) = point(half, Point2::new(mr0, mr1))? else {
+                return Ok(None);
+            };
+            nodes.insert(0, (half, [p.x, p.y], held));
         };
         // it leaves along the face
-        let Some([w, ..]) = lift(ky)? else {
+        let Some([w, ..]) = lift(first, ky)? else {
             return Ok(None);
         };
         let into = idot(w, icross(normal, d)) * Ivl::from(sense);
@@ -9362,6 +9551,7 @@ impl FootBlend {
         // the first step and `y` in Krawczyk's box: their enclosure; and those nearer the root
         // than `start`, in the ball of that radius about the joint's piece
         if let Some(c) = cover.as_deref_mut() {
+            let reach = Ivl::new(0.0, first);
             let [ky0, ky1] = ky;
             let Some(q) = support.partials([p0 + reach * ky0, p1 + reach * ky1], 0)? else {
                 return Ok(None);
@@ -9385,7 +9575,7 @@ impl FootBlend {
         }
         // the point at (t̃, ρ₁) in its region: y = (x − r(t̃))/ρ₁
         let inside = |e: Ivl, r: Ivl| e.lo > r.lo && e.hi < r.hi;
-        let Some(&[p0u, p0v]) = held.first() else {
+        let Some(&(_, _, [p0u, p0v])) = nodes.first() else {
             return Ok(None);
         };
         let [g0r, g1r] = region;
@@ -9393,17 +9583,17 @@ impl FootBlend {
         if !inside((p0u - m0) * lift1, g0r) || !inside((p0v - m1) * lift1, g1r) {
             return Ok(None);
         }
-        let tops = steps.len().saturating_sub(1);
-        for (q, ((r, p), h)) in steps
-            .windows(2)
-            .zip(x.windows(2))
-            .zip(held.windows(2))
-            .enumerate()
-        {
-            let (&[r0, r1], &[[u0, v0], [u1, v1]], &[[a0, a1], [b0, b1]]) = (r, p, h) else {
+        // the climb, box by box: a box not proved is halved in ρ, at most CHAIN_HALVINGS times
+        // (its own count), the middle a point proved as the steps' are
+        let mut depth = vec![0_usize; nodes.len().saturating_sub(1)];
+        let mut q = 0;
+        while q + 1 < nodes.len() {
+            let (Some(&(r0, [u0, v0], [a0, a1])), Some(&(r1, [u1, v1], [b0, b1])), Some(&halved)) =
+                (nodes.get(q), nodes.get(q + 1), depth.get(q))
+            else {
                 return Ok(None);
             };
-            let top = q + 1 == tops;
+            let top = q + 2 == nodes.len();
             // along the joint, the root's slope moved toward the foot's with the leg; the last
             // step the foot's own
             let along = if top {
@@ -9426,7 +9616,19 @@ impl FootBlend {
                 out,
             )?
             else {
-                return Ok(None);
+                if halved >= CHAIN_HALVINGS {
+                    return Ok(None);
+                }
+                let rm = 0.5 * (r0 + r1);
+                let Some((p, held, _)) = point(rm, Point2::new(u0, v0))? else {
+                    return Ok(None);
+                };
+                nodes.insert(q + 1, (rm, [p.x, p.y], held));
+                if let Some(h) = depth.get_mut(q) {
+                    *h = halved + 1;
+                }
+                depth.insert(q + 1, halved + 1);
+                continue;
             };
             // the strip's points over the step: `x = mid + along (t − t̃) + out (ρ − r1) + δ`,
             // `δ` in Krawczyk's box, and their enclosure
@@ -9462,6 +9664,7 @@ impl FootBlend {
                     return Ok(None);
                 }
             }
+            q += 1;
         }
         Ok(Some(normal))
     }

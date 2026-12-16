@@ -111,9 +111,19 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::drawing_workspace::start_projected(app, parent);
             }
         }
+        "drawing.view.section.planned" if item.params.is_some() => {
+            if let Some(parent) = p.get("parent").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_workspace::start_section(app, parent);
+            }
+        }
         "ui.finishSketch" => app.finish_sketch(),
         "ui.cancelSketch" => app.cancel_sketch(),
         "ui.pasteInPlace" => drop(crate::edit_clipboard::paste_sketch(app, None, crate::edit_clipboard::SketchPaste::InPlace)),
+        "ui.editOffsetCurve" => {
+            if let Some(link) = p.get("link").and_then(Value::as_str) {
+                crate::dialogs_offset_curve::edit(app, link);
+            }
+        }
         "ui.editEquationCurve" => {
             if let Some(id) = p.get("curve").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_equation(app, id);

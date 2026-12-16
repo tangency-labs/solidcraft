@@ -46,14 +46,14 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             // A piece trim refuses (a closed spline crossed once) stays as it was.
             let before = sk.clone();
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
-            let cut = super::super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(
-                |released| {
+            let cut = super::super::sketch_group::refuse_members(sk, &id, cmd)
+                .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), ci, q, cmd))
+                .and_then(|released| {
                     let ci = detach_linked(sk, ci, cmd)?;
                     let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
                     let (out, gone) = remove_piece(sk, ci, q, cmd)?;
                     Ok((out.released(released).following(follows), gone))
-                },
-            );
+                });
             match cut {
                 Ok((out, gone)) => {
                     trimmed.push(out);

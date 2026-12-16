@@ -60,7 +60,10 @@
 //!   the ball's piece ([`BlendSpine::Point`]) where the geometry says the face is as wide as
 //!   the ball: the ball's centre is the same at every point of the round and the ball lies
 //!   on the face along its contact arc, within the solver's tolerance
-//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced.
+//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced. Where
+//!   the edge's points find the zone open, the face is read again where the ball touches it
+//!   (solidcraft #23594): its radius at the edge itself is not where the ball rolls, and the
+//!   round takes that strip away.
 //! - **Out-params.** `FromSurface`, `ClassifyExactBlend` and `CalcExactFilletGeom` return
 //!   their results (`rQuadric`, `rBlend`, `rbBuilt`); `Implicit` returns `(A, b, c)`.
 //! - **Rational classes.** The conic, conic-pair and nodal-quartic classes are built
@@ -248,9 +251,19 @@ fn focal_offset(
 /// Not the fork (solidcore #2652): how a face of no natural quadric matches a ball of
 /// radius `|off|` along an edge (`curve` over `ivl`, on the face): [`EdgeMatch::Full`] where
 /// its larger radius of curvature toward the ball is the ball's (within `tol`) at each of
-/// 17 stations, [`EdgeMatch::Partial`] with its least radius there where that holds at some
-/// stations only or the radius crosses the ball's between two, [`EdgeMatch::None`]
-/// otherwise (or where a station does not drop onto the face).
+/// [`EDGE_STATIONS`]` + 1` stations, [`EdgeMatch::Partial`] with its least radius there where
+/// that holds at some stations only or the radius crosses the ball's between two,
+/// [`EdgeMatch::None`] otherwise (or where a station does not drop onto the face).
+///
+/// Not the fork (solidcraft #23594): given `contacts` (the caller solves them where the
+/// edge's points find the zone open), a station is read where the ball touches the face, its
+/// section's contact on the face (the face's `face`-th, at the station's index), as Lukács's
+/// enclosure check reads it (`docs/generic-blend.md` §3.3). The face's radius on the edge
+/// itself is not where the ball rolls: a face that bends tighter than the ball just at the
+/// edge (a wave's crest), on the strip the round takes away, has no offset collapsing under
+/// the ball. A station without a section (a face as wide as the ball, whose offset
+/// collapses, has none: #16768's `BallCheck::Collapsed`), or whose bending does not read at
+/// the contact, is read at the edge's point, as before.
 ///
 /// # Errors
 ///
@@ -262,10 +275,12 @@ fn edge_match(
     ivl: crate::geom::extent1d::Extent1d,
     off: f64,
     tol: f64,
+    contacts: &[Option<[Point2; 2]>],
+    face: usize,
 ) -> Result<EdgeMatch> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
-    const STATIONS: u32 = 16;
+    const STATIONS: u32 = EDGE_STATIONS;
     let radius = off.abs();
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let (mut all, mut some, mut crosses) = (true, false, false);
@@ -278,7 +293,17 @@ fn edge_match(
         if !dropped.success {
             return Ok(EdgeMatch::None);
         }
-        let rho = match bending_toward_ball(k, surface, dropped.result_uv, off)? {
+        // (solidcraft #23594) where the ball touches the face, else (no section there, or no
+        // bending read at the contact) the edge's point
+        let at_contact = match contact_uv(contacts, i as usize, face) {
+            Some(uv) => bending_toward_ball(k, surface, uv, off)?,
+            None => None,
+        };
+        let bending = match at_contact {
+            Some(b) => Some(b),
+            None => bending_toward_ball(k, surface, dropped.result_uv, off)?,
+        };
+        let rho = match bending {
             Some(b) if b.k_max > 0.0 => 1.0 / b.k_max,
             _ => BIG_DOUBLE,
         };
@@ -302,6 +327,37 @@ fn edge_match(
     } else {
         EdgeMatch::None
     })
+}
+
+/// The steps of the edge's parameter [`edge_match`] reads a face at (its stations: the ends
+/// and the 15 points between, equally spaced), for the ball's contacts the caller solves
+/// there.
+pub const EDGE_STATIONS: u32 = 16;
+
+/// The ball's contact on face `face` at station `station` of `contacts` (solidcraft #23594),
+/// `None` where none was solved there.
+fn contact_uv(contacts: &[Option<[Point2; 2]>], station: usize, face: usize) -> Option<Point2> {
+    contacts
+        .get(station)
+        .copied()
+        .flatten()
+        .and_then(|c| c.get(face).copied())
+}
+
+/// The face's collapsed offset at `uv` ([`focal_offset`]) with its bending toward the ball
+/// there, `None` where either reads nothing.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn focal_at(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    off: f64,
+    tol: f64,
+) -> Result<Option<(BlendQuadric, Bending)>> {
+    Ok(focal_offset(k, surface, uv, off, tol)?.zip(bending_toward_ball(k, surface, uv, off)?))
 }
 
 /// [`edge_match`]'s answer.
@@ -555,6 +611,9 @@ pub enum CollapsedBallZone {
 /// As wide as the ball along part of the edge only, it is refused
 /// ([`CollapsedOffset::partial`]), naming the face's least radius of curvature toward the
 /// ball along the edge: open, as below it the ball no longer matches the face anywhere.
+/// (solidcraft #23594) Its geometry is read where the ball touches it: `contacts` holds the
+/// ball's section's contacts on the two faces at each of the edge's [`EDGE_STATIONS`]` + 1`
+/// stations (`None` where no section is found; empty where neither face needs them).
 ///
 /// # Errors
 ///
@@ -566,11 +625,14 @@ pub fn ball_zone_open_at_an_end(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<Option<CollapsedOffset>> {
-    Ok(match ball_zone_state(ops, k, b, radius, joined)? {
-        CollapsedBallZone::Open(open) => Some(open),
-        CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
-    })
+    Ok(
+        match ball_zone_state(ops, k, b, radius, joined, contacts)? {
+            CollapsedBallZone::Open(open) => Some(open),
+            CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
+        },
+    )
 }
 
 /// Classifies a collapsed-offset edge into open zone, closed point-ball (`#2403`), or
@@ -585,6 +647,7 @@ pub fn ball_zone_state(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<CollapsedBallZone> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
@@ -652,7 +715,7 @@ pub fn ball_zone_state(
         }
         let offset = if face.kind == QuadricKind::None {
             let base = slot.surface.base_surface();
-            match edge_match(k, base, &curve, ivl, off, tol)? {
+            match edge_match(k, base, &curve, ivl, off, tol, contacts, i)? {
                 // as wide as the ball along part of the edge only: refused, naming the face's
                 // least radius there (hub #2243)
                 EdgeMatch::Partial(least) => {
@@ -663,15 +726,29 @@ pub fn ball_zone_state(
                 }
                 EdgeMatch::None => face.offset(off, tol),
                 EdgeMatch::Full => {
-                    let (Some(collapsed), Some(Bending { k_max, .. })) = (
-                        focal_offset(k, base, uv, off, tol)?,
-                        bending_toward_ball(k, base, uv, off)?,
-                    ) else {
+                    // (solidcraft #23594) read where the ball touches the face in the edge's
+                    // middle and at its ends, as `edge_match` read it, where it was solved
+                    let mid_station = (EDGE_STATIONS / 2) as usize;
+                    let ends = [
+                        contact_uv(contacts, 0, i),
+                        contact_uv(contacts, EDGE_STATIONS as usize, i),
+                    ];
+                    // a contact that reads nothing is read at the edge's point, as
+                    // `edge_match` reads it
+                    let at_contact = match contact_uv(contacts, mid_station, i) {
+                        Some(at) => focal_at(k, base, at, off, tol)?,
+                        None => None,
+                    };
+                    let read = match at_contact {
+                        Some(read) => Some(read),
+                        None => focal_at(k, base, uv, off, tol)?,
+                    };
+                    let Some((collapsed, Bending { k_max, .. })) = read else {
                         return Ok(CollapsedBallZone::Unclassified);
                     };
                     // the face's radius there, the one named
                     if let Some(slot) = focal.get_mut(i) {
-                        *slot = Some((off, 1.0 / k_max, base.clone()));
+                        *slot = Some((off, 1.0 / k_max, base.clone(), ends));
                     }
                     collapsed
                 }
@@ -711,11 +788,11 @@ pub fn ball_zone_state(
         } else {
             face.radius
         },
-        |(_, rho, _)| *rho,
+        |(_, rho, _, _)| *rho,
     );
 
     // each end of the edge: does the plane through it square to the edge hold the centre?
-    for t in [ivl.min(), ivl.max()] {
+    for (end, t) in [ivl.min(), ivl.max()].into_iter().enumerate() {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
             return Ok(CollapsedBallZone::Unclassified);
@@ -727,15 +804,20 @@ pub fn ball_zone_state(
             continue;
         }
         // the collapsed offset as it is at this end: (solidcore #2652) a focal curve read again
-        // at the end's own foot
-        let here = if let Some((off, _, base)) = focal.as_ref() {
-            let domain = base.natural_uv_domain_with_nurb(k)?;
-            let dropped =
-                base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
-            if !dropped.success {
-                return Ok(CollapsedBallZone::Unclassified);
-            }
-            let Some(at_end) = focal_offset(k, base, dropped.result_uv, *off, tol)? else {
+        // at the end's own foot, (solidcraft #23594) or where the ball touches the face there
+        let here = if let Some((off, _, base, ends)) = focal.as_ref() {
+            let at = if let Some(uv) = ends.get(end).copied().flatten() {
+                uv
+            } else {
+                let domain = base.natural_uv_domain_with_nurb(k)?;
+                let dropped =
+                    base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
+                if !dropped.success {
+                    return Ok(CollapsedBallZone::Unclassified);
+                }
+                dropped.result_uv
+            };
+            let Some(at_end) = focal_offset(k, base, at, *off, tol)? else {
                 return Ok(CollapsedBallZone::Unclassified);
             };
             at_end

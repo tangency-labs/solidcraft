@@ -105,6 +105,8 @@ fn navigation(module: &Described) -> Vec<Item> {
         } else if key == "click_adds" {
             // Add mode (#24826), under the pick filters: a setting, not a mode.
             rows.extend([Item::sep(), row(module, node, action, key).alias("nav:selection:click_adds")]);
+        } else if key == "dimensions_on_click" {
+            rows.extend([Item::sep(), row(module, node, action, key).alias("nav:selection:dimensions_on_click")]);
         }
     }
     rows
