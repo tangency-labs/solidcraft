@@ -34,6 +34,8 @@ pub enum NoCentre {
 /// them: of the two such lines, the one between the edges, running from the crossing towards each
 /// edge's middle. Either line is cut to where the edges' projections onto it overlap, so it never
 /// runs past either edge, and the two rules agree as the angle between the edges goes to nothing.
+/// Its ends run the way `a` runs, from `a`'s first end towards its second, whichever rule gave the
+/// line: a slight taper either way keeps the order the parallel edges had.
 pub fn centre_between(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<[Vec2; 2], NoCentre> {
     if !(a.iter().chain(&b).all(|p| p.is_finite()) && tol.is_finite() && tol >= 0.0) {
         return Err(NoCentre::NotFinite);
@@ -64,6 +66,12 @@ pub fn centre_between(a: [Vec2; 2], b: [Vec2; 2], tol: f64) -> Result<[Vec2; 2],
     let along = (way(mid_a, 0)? + way(mid_b, 1)?)
         .normalized()
         .ok_or(NoCentre::OneLine)?;
+    // The same line either way along it: take the way `a` runs, as parallel edges do.
+    let along = if along.dot(ua) < 0.0 {
+        along * -1.0
+    } else {
+        along
+    };
     clip(crossing, along, a, b, tol)
 }
 
@@ -268,16 +276,32 @@ mod tests {
     }
 
     /// An L corner: the 45 degree line out of the corner, as far as the shorter arm reaches along
-    /// it. Each edge may be given either way round.
+    /// it. Each edge may be given either way round: the line is the same, and its ends run the way
+    /// the first edge runs.
     #[test]
     fn a_square_corner_gives_the_45_degree_bisector_over_the_shorter_arm() {
         let got = centre_between([v(0.0, 0.0), v(10.0, 0.0)], [v(0.0, 6.0), v(0.0, 0.0)], TOL);
         assert!(near(got.unwrap(), [v(0.0, 0.0), v(3.0, 3.0)]), "{got:?}");
         let turned = centre_between([v(10.0, 0.0), v(0.0, 0.0)], [v(0.0, 0.0), v(0.0, 6.0)], TOL);
         assert!(
-            near(turned.unwrap(), [v(0.0, 0.0), v(3.0, 3.0)]),
+            near(turned.unwrap(), [v(3.0, 3.0), v(0.0, 0.0)]),
             "{turned:?}"
         );
+    }
+
+    /// A slight taper either way keeps the ends in the order parallel edges give them, so an end a
+    /// drawing names by its place in that order stays the same end as the model changes.
+    #[test]
+    fn a_slight_taper_keeps_the_ends_in_the_parallel_order() {
+        let a = [v(0.0, 0.0), v(10.0, 0.0)];
+        let parallel = centre_between(a, [v(0.0, 10.0), v(10.0, 10.0)], TOL).unwrap();
+        for b in [[v(0.0, 10.0), v(10.0, 9.9)], [v(0.0, 9.9), v(10.0, 10.0)]] {
+            let tapered = centre_between(a, b, TOL).unwrap();
+            assert!(
+                tapered[0].dist(parallel[0]) < 0.1 && tapered[1].dist(parallel[1]) < 0.1,
+                "{b:?}: {tapered:?} against {parallel:?}"
+            );
+        }
     }
 
     /// A 30 degree wedge of two equal sides: the line at 15 degrees from the point, as long as each
