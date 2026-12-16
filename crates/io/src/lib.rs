@@ -219,7 +219,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
-pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
+pub use dxf3d::{Entity3, Geom3, bounds_3d, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
