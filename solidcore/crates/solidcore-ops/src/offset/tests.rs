@@ -12418,6 +12418,140 @@ fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
     );
 }
 
+/// The area two discs cover together: radii `a` and `b`, their centres `d` apart, where they
+/// overlap (the discs less their common lens, whose two parts are circular segments).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn two_discs(a: f64, b: f64, d: f64) -> f64 {
+    let from_a = (d * d + a * a - b * b) / (2.0 * d);
+    PI * (a * a + b * b) - disc_segment(a, from_a) - disc_segment(b, d - from_a)
+}
+
+/// `plate` less an upright hole for each (centre, radius, floor), up through its top at z = 20.
+fn drilled(plate: Body, holes: &[([f64; 2], f64, f64)]) -> Body {
+    holes.iter().fold(plate, |b, &([x, y], r, floor)| {
+        let hole = turned_cylinder([x, y, floor], r, 21.0 - floor);
+        crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    })
+}
+
+/// solidcraft#32440: a plate 20 thick with a blind hole (floor at z = 5) that breaks into a
+/// through hole, shelled inward open at the top. The wall t under the blind floor reaches
+/// z = 5 - t, below the cavity's floor at z = t. So the notch in the through hole's inset
+/// reaches below that inset's own foot and crosses it twice. The inset was not rebuilt, because
+/// its seam was taken for an edge it shares with another face, and the cavity stayed open along
+/// the foot: the part was refused, or the pockets beside both holes stayed solid without a
+/// message.
+///
+/// The blind floor is nearer the cavity's floor than the wall, so the cavity is the same as with
+/// two through holes: the plate inset by t less the two discs grown by t, 20 - t high.
+/// - The issue's 60 x 32 plate: the insets of the holes divide the cavity into three pockets.
+///   The discs are clipped by the sides y = -(16 - t) (both) and y = 16 - t (the large one),
+///   and their lens lies between the sides. The volumes are the issue's, found by hand.
+/// - A 70 x 70 plate that holds both discs, the holes 17 apart in three directions: the two
+///   seams lie on the cavity, in the part of one inset the other hole's takes away, or in the
+///   hole itself. Every direction was refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_plate_whose_blind_hole_breaks_into_a_through_hole_is_hollowed_whole() {
+    all_fixes();
+    let open_top = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 20.0).abs() < 1e-6 && (x.max.z - 20.0).abs() < 1e-6
+        })
+    };
+    for (t, small, large, by_hand) in [
+        (3.5, 5.0, -1.0, 7662.70),
+        (3.8, -1.0, 5.0, 6568.41),
+        (4.0, 5.0, -1.0, 5898.82),
+    ] {
+        let half = 16.0 - t;
+        let covered = two_discs(8.0 + t, 10.0 + t, 298.0_f64.sqrt())
+            - disc_segment(8.0 + t, half - 3.0)
+            - 2.0 * disc_segment(10.0 + t, half);
+        let cavity = ((60.0 - 2.0 * t) * 2.0 * half - covered) * (20.0 - t);
+        assert!((cavity - by_hand).abs() < 0.006, "wall {t}: {cavity}");
+        let plate = make_box([-30.0, -16.0, 0.0], [60.0, 32.0, 20.0]).unwrap();
+        let b = drilled(
+            plate,
+            &[([-12.0, -3.0], 8.0, small), ([5.0, 0.0], 10.0, large)],
+        );
+        let want = volume(&b) - cavity;
+        let what = format!("60 x 32 plate, floors at {small} and {large}");
+        shells_to(&b, &[open_top(&b)], t, want, &what);
+    }
+    let (t, cavity) = (4.0, (62.0 * 62.0 - two_discs(12.0, 14.0, 17.0)) * 16.0);
+    for (way, small, large) in [
+        ([1.0, 0.0], 5.0, -1.0),
+        ([0.0, 1.0], 5.0, -1.0),
+        ([-0.8, -0.6], -1.0, 5.0),
+    ] {
+        let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 20.0]).unwrap();
+        let beside = [17.0 * way[0], 17.0 * way[1]];
+        let b = drilled(plate, &[(beside, 8.0, small), ([0.0, 0.0], 10.0, large)]);
+        let want = volume(&b) - cavity;
+        let what = format!("70 x 70 plate, small hole towards {way:?}, floors {small} and {large}");
+        shells_to(&b, &[open_top(&b)], t, want, &what);
+    }
+}
+
+/// solidcraft#32440: a 60 x 44 x 20 plate with a hole of radius 4.2 along x and an upright hole
+/// of radius 3.9 that meets it, shelled 2 inward open at the bottom. The lying hole's inset just
+/// dips below the open bottom, by `dip`, so the upright hole's inset crosses itself at its foot
+/// and is rebuilt with its seam. Its rim at the closed top is one closed edge no crossing cuts.
+///
+/// The cavity is the plate's inset less the two holes grown by 2 (`hollowed` builds it by
+/// booleans, with no offset). At a dip of 0.06 it is cut to that volume. At 0.09 the merge leaves
+/// two edges in one place: the cavity is open there, and a part given back as it was would pass
+/// for a shell. It is refused, as it was before such an inset was rebuilt; a later fix may build
+/// it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
+fn a_lying_holes_inset_dipping_through_the_open_bottom_never_leaves_the_plate_solid() {
+    all_fixes();
+    let wall = 2.0;
+    let cut = |grown: f64, dip: f64| {
+        let plate = make_box(
+            [-30.0 + grown, -22.0 + grown, 0.0],
+            [60.0 - 2.0 * grown, 44.0 - 2.0 * grown, 20.0 - grown],
+        )
+        .unwrap();
+        let lying = make_cylinder([0.0; 3], 4.2 + grown, 62.0).unwrap();
+        let (s, k) = det::sin_cos(2.996_f64);
+        lying
+            .transform(&[
+                [0.0, k, s, 0.0],
+                [0.0, -s, k, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-31.0, -0.86, 4.2 + wall - dip, 1.0],
+            ])
+            .unwrap();
+        let b = crate::boolean::boolean(plate, lying, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        drilled(b, &[([1.43, -2.97], 3.9 + grown, -1.0)])
+    };
+    let open_bottom = |b: &Body| face(b, &order(b), |x| x.max.z.abs() < 1e-6);
+
+    let part = cut(0.0, 0.06);
+    let hollowed = volume(&part) - volume(&cut(wall, 0.06));
+    shells_to(
+        &part,
+        &[open_bottom(&part)],
+        wall,
+        hollowed,
+        "a dip of 0.06",
+    );
+
+    let part = cut(0.0, 0.09);
+    let hollowed = volume(&part) - volume(&cut(wall, 0.09));
+    if shell(&part, &order(&part), &[open_bottom(&part)], -wall).is_ok() {
+        let v = volume(&part);
+        assert!(rel(v, hollowed) < 1e-9, "a dip of 0.09: {v} {hollowed}");
+    }
+}
+
 /// solidcraft#31610: the block |x| <= 30, |y| <= 20, 0 <= z <= 12, its upright edges rounded at
 /// 8 and its bottom edge at `r`, with a step 15 wide and 8 deep cut into its front (y = -20)
 /// down to z = `h` about each x of `steps`, shelled `t` inward, open at the top or closed. Where

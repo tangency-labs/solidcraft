@@ -2895,6 +2895,17 @@ impl OffsetExecutive {
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
             stitch_merged_offset(kernel, &mut result, to_be_solid)?;
+            // (not upstream, solidcraft#32440) The merge can fail on a face rebuilt with its seam
+            // (`resolve_crossing_loops`), as where a wall only just dips through an open face's
+            // plane: it leaves two edges in one place, and the cavity is open there.
+            // `make_manifold` then drops the walls of the open part without a message, so the
+            // body is refused here, as it was before such a face was rebuilt.
+            if self.rebuilt_with_seam
+                && super::merge::leaves_doubled_edge(kernel, &result, 10.0 * original.tolerance())?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+            }
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the
