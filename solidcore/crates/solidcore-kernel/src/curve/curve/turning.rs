@@ -940,6 +940,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_backtracking_hermite_reaches_its_inner_projected_maximum() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        // z(t) = 4t - 3t², with its maximum at t = 2/3.
+        let curve = Curve::from(HermiteCurve::new(Vec3::ZERO, z * 4.0, z, z * -2.0, 3));
+        let [low, high] = curve
+            .directional_ends(
+                &Kernel::default(),
+                &curve.natural_interval(),
+                Vec3::new(1.0, 0.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(low, Vec3::ZERO);
+        assert!((high.z - 4.0 / 3.0).abs() <= 4.0 * f64::EPSILON, "{high:?}");
+    }
+
+    #[test]
     fn a_spline_reaches_its_inner_projected_maximum() {
         for (x, way) in [
             (0.0, Vec3::new(1.0, 1e-14, 0.0)),
