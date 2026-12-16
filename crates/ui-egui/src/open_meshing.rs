@@ -252,8 +252,10 @@ pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
 
 /// Resume background meshing for the active session's world when it still has cold bodies (such as
 /// returning to a tab whose initial meshing was interrupted or accepting a link reload), keeping
-/// already-ready bodies visible and leaving the camera untouched.
-pub(crate) fn resume_if_cold(app: &mut SolveApp) {
+/// already-ready bodies visible and leaving the camera untouched. When `same_design` is true (a
+/// reload), any in-flight `framed` and Home `remember` request carry over so the Home picture and
+/// finish reframe are not lost; switching tabs (`same_design == false`) drops the other tab's.
+pub(crate) fn resume_if_cold(app: &mut SolveApp, same_design: bool) {
     if app.open_meshing_next || crate::file_load::browser_preview(app) {
         return;
     }
@@ -262,13 +264,26 @@ pub(crate) fn resume_if_cold(app: &mut SolveApp) {
     if app.open_meshing.as_ref().is_some_and(|m| Arc::ptr_eq(&world, &m.world) && m.caps == caps) {
         return;
     }
+    let carried = same_design.then(|| app.open_meshing.as_ref().filter(|m| !m.complete).map(|m| (m.framed, m.remember.clone()))).flatten();
     if world.bodies.is_empty() || world.bodies.iter().all(|b| body_ready(b, caps.quality)) {
         if app.open_meshing.as_ref().is_some_and(|m| !Arc::ptr_eq(&world, &m.world)) {
+            if let Some((framed, remember)) = carried {
+                if framed == Some(app.cam) {
+                    app.fit_view();
+                }
+                if let Some(key) = remember {
+                    crate::home::remember_source(&mut app.home, &app.session, &key);
+                }
+            }
             app.open_meshing = None;
         }
         return;
     }
-    app.open_meshing = Some(Meshing::start_inner(world, caps, false, true));
+    let mut next = Meshing::start_inner(world, caps, false, true);
+    if let Some((framed, remember)) = carried {
+        (next.framed, next.remember) = (framed, remember);
+    }
+    app.open_meshing = Some(next);
 }
 
 /// Record that `app.cam` was framed from outlines while meshing is active (for example, a tab

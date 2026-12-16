@@ -3547,3 +3547,63 @@ fn tab_switch_cold_assembly_bench() {
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("TABSWITCH_BENCH wall_ms={wall_ms:.2} tessellate_ms={:.2} bodies={}", work.tessellate_ms, world1.bodies.len());
 }
+
+/// Update Links accepted while the open is still meshing keeps that open's Home picture and its
+/// framing on the finished meshes; a switch to another tab drops both (#33128).
+#[test]
+fn reload_while_open_meshing_is_active_keeps_remember_and_tab_switch_does_not_leak_it() {
+    let dir = scratch("reload-open-meshing");
+    let part = dir.join("plate.solidcraft");
+    let case = dir.join("case.solidcraft");
+    let save_part = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 30, "width": 20, "height": height})).unwrap();
+        s.execute("file.save", &json!({"path": part, "cache": false})).unwrap();
+    };
+    save_part(5.0);
+
+    let ctx = crate::fonts::test_context();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let finish = |app: &mut SolveApp| {
+        let mut now = 1e6;
+        while crate::open_meshing::active(app) {
+            assert!(std::time::Instant::now() < deadline, "open_meshing finished");
+            now += 1.0;
+            crate::open_meshing::refresh(app, now);
+            crate::open_meshing::tick(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+    app.run("component.insert_design", json!({"path": part})).unwrap();
+    app.run("file.save", json!({"path": case})).unwrap();
+    // Saving drew a Home picture of its own: only the open's is looked at below.
+    app.home = Default::default();
+    app.home.open = false;
+
+    let key = case.to_string_lossy().into_owned();
+    crate::open_meshing::start(&mut app, Some(key.clone()));
+    let outline_cam = app.cam;
+    save_part(60.0);
+    app.start("component.update_links");
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "Update Links finished");
+        crate::file_load::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(crate::open_meshing::active(&app), "the reloaded body is cold");
+    finish(&mut app);
+    assert!(crate::home::remembering(&app.home), "the reload keeps the open's Home picture");
+    assert_ne!(app.cam, outline_cam, "the view framed from outlines is framed again on the new meshes");
+
+    // Another tab must not draw its design under the first one's file.
+    app.home = Default::default();
+    app.home.open = false;
+    crate::open_meshing::start(&mut app, Some(key));
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    finish(&mut app);
+    assert!(!crate::home::remembering(&app.home), "a tab switch drops the other design's picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}

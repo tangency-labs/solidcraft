@@ -4181,6 +4181,8 @@ const THIN_BODY_PX: f32 = 2.0;
 struct ThinEdges {
     world: Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
     bounds: Vec<(String, solidcraft_viewport::vec::Bounds, Mat4)>,
+    /// Indices in `world.bodies` whose cached bound came from an unmeshed hidden body's outlines.
+    cold: Vec<usize>,
     view: Option<u64>,
     mask_key: u64,
     bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
@@ -4211,9 +4213,11 @@ fn thin_edges(
     let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
     let key = crate::sketch_display::projection_key(&proj, pixels_per_point);
     let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
-    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world)) {
+    let q = crate::prefs::drawn_quality(app);
+    let fresh = cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world))
+        && cache.cold.iter().all(|&i| world.bodies.get(i).is_none_or(|b| !app.body_drawn(&b.name) && !body_bounds_mesh_ready(b, q)));
+    if !fresh {
         use solidcraft_engine::doc::display_quality::DisplayQuality;
-        let q = crate::prefs::drawn_quality(app);
         let mesh_entry = |name: String,
                           mesh: &solidcraft_engine::geom::Mesh,
                           placement: solidcraft_engine::doc::Mat,
@@ -4234,13 +4238,16 @@ fn thin_edges(
             };
             (name, bounds, Mat4(frame))
         };
+        let mut cold = Vec::new();
         cache.bounds = world
             .bodies
             .iter()
-            .map(|body| {
+            .enumerate()
+            .map(|(i, body)| {
                 if !app.body_drawn(&body.name) && !body_bounds_mesh_ready(body, q) {
                     let outline = body.outline_bounds();
                     if !outline.is_empty() {
+                        cold.push(i);
                         return (body.name.clone(), solidcraft_engine::render::view_bounds(&outline), Mat4::IDENTITY);
                     }
                 }
@@ -4262,6 +4269,7 @@ fn thin_edges(
                 mesh_entry(body.name.clone(), &mesh, placement, support_frame)
             })
             .collect();
+        cache.cold = cold;
         cache.world = Some(world.clone());
         cache.view = None;
     }

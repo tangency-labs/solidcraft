@@ -946,7 +946,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
-    crate::open_meshing::resume_if_cold(app);
+    crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
         crate::open_meshing::frame_on_finish(app);
