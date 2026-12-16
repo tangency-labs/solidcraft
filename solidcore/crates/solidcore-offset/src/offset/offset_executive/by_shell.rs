@@ -28,6 +28,7 @@ use crate::Result;
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
 use crate::offset::thin_features::shell_brep;
+use crate::offset::wall_room::{shell_wall_room, WallRoom};
 use crate::topology::brep::p3::brep_copy_mapped;
 
 /// The bounded regions of `b` that are empty space.
@@ -156,13 +157,24 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
     Ok(Some(grown))
 }
 
-/// `b` shelled with a wall inward (`options.offset.distance` < 0) shell by shell
-/// ([module](self)), `open` its faces left open. The material that stays is what lies within
-/// the wall of a face that stays: the outer shell's solid shelled by itself, and round each
-/// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
-/// empty. `None` for a wall outward, a sheet's shell, a body without cavities or with cavities
-/// this does not take ([`cavities`]), and an open face that is a cavity's wall: those shell as
-/// before.
+/// `b` shelled shell by shell ([module](self)), `open` its faces left open. The material that
+/// stays is what lies within the wall of a face that stays, on the wall's side of it.
+///
+/// With a wall inward (`options.offset.distance` < 0): the outer shell's solid shelled by
+/// itself, and round each cavity a skin of the wall's thickness, as far as the outer solid
+/// reaches; the cavities stay empty.
+///
+/// With a wall outward (> 0): the outer shell's solid shelled outward by itself, and inside each
+/// cavity a skin of the wall's thickness, the cavity less itself offset inward by the wall (all
+/// of it when it closes up). A cavity's faces bound the material from inside it, so their wall
+/// stands in the cavity, which lies within the body the outward shell leaves empty: the skins
+/// stand apart from the outer wall and from each other, lumps of their own; a cavity the room
+/// test cannot measure leaves the body to the executive. The executive's
+/// offset of every face at once kept the cavity's walls offset into it but not the cavity's
+/// faces, and the cavity came back full of material (solidcraft#33622).
+///
+/// `None` for a sheet's shell, a body without cavities or with cavities this does not take
+/// ([`cavities`]), and an open face that is a cavity's wall: those shell as before.
 ///
 /// # Errors
 ///
@@ -175,7 +187,7 @@ pub fn shell_by_shell(
     open: &[FaceId],
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
-    if wall <= 0.0 || !options.create_offset_solid {
+    if wall == 0.0 || wall.is_nan() || !options.create_offset_solid {
         return Ok(None);
     }
     let voids = cavities(b)?;
@@ -211,6 +223,17 @@ pub fn shell_by_shell(
         return Ok(None);
     }
     let mut made = shell_brep(k, &outer, options, &open_in_outer)?;
+    if wall < 0.0 {
+        for i in 0..voids.len() {
+            let Some(skin) = cavity_skin(k, b, i, -wall, options.offset)? else {
+                return Ok(None);
+            };
+            if !faces(&skin, None)?.is_empty() {
+                made = boolean(k, made, skin, BooleanOperation::Union)?.result;
+            }
+        }
+        return Ok(Some(made));
+    }
     let mut emptied = Vec::new();
     for i in 0..voids.len() {
         // the cavity as a solid: every face but its walls deleted
@@ -238,4 +261,45 @@ pub fn shell_by_shell(
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
     Ok(Some(made))
+}
+
+/// The skin of an outward wall `wall` (> 0) inside cavity `i` of `b` ([`void_regions`]'s
+/// order): the cavity as a solid less that solid offset inward by `wall`, or the whole cavity
+/// where the kernel's room test ([`shell_wall_room`]) shows no point of it deeper than the
+/// wall, so the inward offset leaves nothing; `None` for a cavity the room test cannot measure.
+///
+/// # Errors
+///
+/// Those of the copies, the face deletion, the room test, the offset and the difference.
+fn cavity_skin(
+    k: &mut Kernel,
+    b: &Brep,
+    i: usize,
+    wall: f64,
+    offset: OffsetOptions,
+) -> Result<Option<Brep>> {
+    // the cavity as a solid: every face but its walls deleted
+    let mut cavity = without_faces(k, b, |c, voids, f| {
+        Ok(!borders(c, f, voids.get(i..=i).unwrap_or_default())?)
+    })?;
+    match shell_wall_room(k, &mut cavity, &[], wall)? {
+        WallRoom::Room { .. } => {}
+        WallRoom::NotShown { .. } | WallRoom::NoWalls => return Ok(Some(cavity)),
+        WallRoom::Unmeasurable { .. } => return Ok(None),
+    }
+    // (inward: the cavity's own offset, against its faces' normals)
+    let shrunk = offset_brep_simple(
+        k,
+        &mut cavity,
+        OffsetOptions {
+            distance: -wall,
+            ..offset
+        },
+    )?;
+    if faces(&shrunk, None)?.is_empty() {
+        return Ok(Some(cavity));
+    }
+    Ok(Some(
+        boolean(k, cavity, shrunk, BooleanOperation::Difference)?.result,
+    ))
 }

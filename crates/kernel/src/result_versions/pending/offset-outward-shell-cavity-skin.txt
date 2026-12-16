@@ -1,0 +1,1 @@
+offset: a block with a sealed cavity shelled outward keeps the cavity empty but for its wall's skin, instead of filling it (#33622)

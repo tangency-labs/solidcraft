@@ -14925,6 +14925,61 @@ fn a_cavity_offsets_the_other_way() {
     }
 }
 
+/// solidcraft#33622 (found by SCX's truth catalogue, brett19): a block with a sealed cavity
+/// shelled outward keeps the cavity, less the cavity's own wall, empty. The 20 mm cube at the
+/// origin less the cavity c (the 6 mm cube at 7, or the ball of radius 3 at its centre), shelled
+/// t open at the top. A wall stands on every face but the top, on the side away from the
+/// material: inward, the cube's 8000 less the inset (20 - 2t)^2 (20 - t) and, round the cavity,
+/// the cavity grown by t less the cavity; outward, the grown cup (20 + 2t)^2 (20 + t) less 8000
+/// and, inside the cavity, the cavity less the cavity shrunk by t (all of it when it closes up),
+/// either way a lump of its own. Outward the cube's cavity came back full (2380 for 2316 at t = 1): the
+/// executive's offset of every face at once dropped the cavity's own offset.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn an_outward_shell_of_a_block_with_a_cavity_keeps_the_cavity_empty() {
+    all_fixes();
+    let ball = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let cube = |a: f64| a.max(0.0).powi(3);
+    for (cavity, label) in [(true, "cube"), (false, "ball")] {
+        let size = |grown: f64| {
+            if cavity {
+                cube(6.0 + 2.0 * grown)
+            } else {
+                ball((3.0 + grown).max(0.0))
+            }
+        };
+        for t in [-1.0, -2.0, 1.0, 2.0, 4.0] {
+            let block = make_box([0.0; 3], [20.0; 3]).unwrap();
+            let void = if cavity {
+                make_box([7.0; 3], [6.0; 3]).unwrap()
+            } else {
+                make_sphere([10.0; 3], 3.0).unwrap()
+            };
+            let b = crate::boolean::boolean(block, void, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let top = face(&b, &o, |bx| {
+                (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
+            });
+            shell(&b, &o, &[top], t).unwrap_or_else(|e| panic!("{label} t {t}: {e:?}"));
+            let want = if t < 0.0 {
+                8000.0 - (20.0 + 2.0 * t).powi(2) * (20.0 + t) + size(-t) - size(0.0)
+            } else {
+                (20.0 + 2.0 * t).powi(2) * (20.0 + t) - 8000.0 + size(0.0) - size(-t)
+            };
+            let v = volume(&b);
+            assert!(rel(v, want) < 1e-9, "{label} t {t}: V {v} vs {want}");
+            // the cavity's skin stands apart from the outer wall, either way
+            assert_eq!(b.solid_count().unwrap(), 2, "{label} t {t}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label} t {t}: {}", report.text);
+        }
+    }
+    // the issue's figures
+    assert_eq!(22.0f64 * 22.0 * 21.0 - 8000.0 + 216.0 - 64.0, 2316.0);
+}
+
 /// A torus grown past its hole is its tube's section outside the axis turned about the axis
 /// (tangency-labs/solidcore#3526): R 4, r 2 grown by 3 is the disk of radius t = 5 about the
 /// point 4 from the axis, cut at the axis (a segment of half-chord h = 3 lost), turned a whole
