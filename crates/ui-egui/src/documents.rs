@@ -73,6 +73,13 @@ pub struct DocSlot {
     restore_views: bool,
 }
 
+impl DocSlot {
+    /// Drop cached Form state so the next switch reloads it from the session.
+    pub(crate) fn clear_forms(&mut self) {
+        self.forms = None;
+    }
+}
+
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
 /// picks and values, the Parameters and Design Properties windows with what was typed in them

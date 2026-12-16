@@ -722,12 +722,18 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
     let shown = owns(&app.session);
     let restore = |app: &mut SolveApp, params: Value| {
         if shown {
-            app.run("edit.restore_checkpoint", params).is_ok()
+            let (revision, selected) = (app.session.revision, app.session.selection.clone());
+            let r = app.session.execute("edit.restore_checkpoint", &params).map_err(|e| e.to_string());
+            let _ = app.after_command("edit.restore_checkpoint", &params, revision, selected, r.clone());
+            r.is_ok()
         } else {
-            app.docs
-                .background_mut()
-                .find(|slot| owns(&slot.session))
-                .is_some_and(|slot| slot.session.execute("edit.restore_checkpoint", &params).is_ok())
+            app.docs.background_mut().find(|slot| owns(&slot.session)).is_some_and(|slot| {
+                let Ok(result) = slot.session.execute("edit.restore_checkpoint", &params) else { return false };
+                if result.get("form_restored").and_then(Value::as_bool) == Some(true) {
+                    slot.clear_forms();
+                }
+                true
+            })
         }
     };
     match saved {
