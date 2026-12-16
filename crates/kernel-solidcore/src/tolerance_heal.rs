@@ -143,8 +143,12 @@ pub(crate) fn heal_ahead(body: &Body) -> Option<OpsHeal> {
 }
 
 /// [`heal_ahead`], stopped also by `unneeded`: a caller that runs it ahead stops it there once it
-/// knows the heal will not be asked for, rather than waiting for it.
+/// knows the heal will not be asked for, rather than waiting for it. Stopped before it starts, it
+/// does not make the body's form either (making it cannot be stopped).
 pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::cancel::CancelToken>) -> Option<OpsHeal> {
+    if unneeded.is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled) {
+        return None;
+    }
     let form = body.ops_body()?;
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_beside(ops, order, join_unless(unneeded));
@@ -395,8 +399,12 @@ pub(crate) struct OpsCusps(
 );
 
 /// solidcore-ops' curve-cusp heal of `body`'s form, as [`heal_curve_cusps_given_check`] runs it
-/// (under this thread's token), for a caller that runs it ahead. `None` for a body with no form.
+/// (under this thread's token), for a caller that runs it ahead. `None` for a body with no form,
+/// and where `unneeded` is already stopped (as [`heal_ahead_unless`]).
 fn cusps_ahead(body: &Body, unneeded: &solidcore_ops::cancel::CancelToken) -> Option<OpsCusps> {
+    if unneeded.is_cancelled() {
+        return None;
+    }
     let form = body.ops_body()?;
     let healed = cusps_of(&form, Some(unneeded));
     Some(OpsCusps(form, healed))
@@ -988,6 +996,22 @@ mod tests {
         };
         assert_eq!(started(None), 0);
         assert_eq!(started(Some(&solidcore_ops::cancel::CancelToken::new())), 1);
+    }
+
+    /// A heal ahead that nobody needs any more when it would start does not make the body's
+    /// form, which cannot be stopped.
+    #[test]
+    fn an_unneeded_heal_ahead_makes_no_form() {
+        let v = solidcore_record::Vec3::new;
+        let made = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let part = Body::from_record(made.record().clone()).unwrap();
+        let unneeded = solidcore_ops::cancel::CancelToken::new();
+        unneeded.cancel();
+        assert!(heal_ahead_unless(&part, Some(&unneeded)).is_none());
+        assert!(cusps_ahead(&part, &unneeded).is_none());
+        assert!(!part.ops_settled());
+        assert!(heal_ahead_unless(&part, Some(&solidcore_ops::cancel::CancelToken::new())).is_some());
+        assert!(part.ops_settled());
     }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
