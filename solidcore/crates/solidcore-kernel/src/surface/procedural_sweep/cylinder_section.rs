@@ -927,6 +927,16 @@ fn line_crossings(
                 continue;
             }
             if s <= reach || s >= 1.0 - reach {
+                // at the profile's own end, within the tolerance of the radius: the crossing is
+                // that end, whose iso curve is the wall's edge (a vertex on the cylinder);
+                // anywhere else a span's end on the radius goes the general way
+                let end = if s <= reach { k0 } else { k1 };
+                let at = if s <= reach { a } else { a + d };
+                let near = |x: f64| (end - x).abs() <= 8.0 * f64::EPSILON * (1.0 + x.abs());
+                if (at.length() - radius).abs() <= tolerance && (near(lo) || near(hi)) {
+                    roots.push(if near(lo) { lo } else { hi });
+                    continue;
+                }
                 return Ok(None);
             }
             let w = k0 + (k1 - k0) * s;
@@ -949,6 +959,7 @@ fn line_crossings(
         return Ok(None);
     }
     roots.sort_by(f64::total_cmp);
+    roots.dedup();
     Ok(Some(roots))
 }
 
@@ -1071,11 +1082,36 @@ fn curve_crossings(
             right.reverse();
             (left, right)
         };
-        // the stretches of [0, 1], each with its coefficients and depth
-        let mut stack = vec![(0.0_f64, 1.0_f64, coefficients, 0_u32)];
+        // the weight's Bernstein coefficients, degree p, for the band's bound below
+        let weights: Vec<Ivl> = radial.iter().map(|(_, w)| *w).collect();
+        // a stretch's distance from the radius is within `|f| / (W² R)`: `f = W² (d² - R²)` and
+        // `d + R >= R`; Bernstein coefficients enclose `f` and `W` on the stretch
+        let within_tolerance = |v: &[Ivl], w: &[Ivl]| -> bool {
+            let f = v
+                .iter()
+                .fold(0.0_f64, |m, x| m.max(x.lo.abs()).max(x.hi.abs()));
+            let w_min = w.iter().fold(f64::INFINITY, |m, x| m.min(x.lo));
+            w_min > 0.0
+                && (Ivl::from(f) / (Ivl::from(w_min) * Ivl::from(w_min) * Ivl::from(radius))).hi
+                    <= tolerance
+        };
+        let first_piece = k0 <= lo;
+        let last_piece = k1 >= hi;
+        // the stretches of [0, 1], each with its coefficients, its weight's, and its depth
+        let mut stack = vec![(0.0_f64, 1.0_f64, coefficients, weights, 0_u32)];
         let mut isolated: Vec<(f64, f64, f64)> = Vec::new();
-        while let Some((s0, s1, v, depth)) = stack.pop() {
+        let mut bands: Vec<(f64, f64)> = Vec::new();
+        while let Some((s0, s1, v, w, depth)) = stack.pop() {
             if strict(&v) != 0.0 {
+                continue;
+            }
+            // a stretch at an end of the profile that lies within the tolerance of the radius: the
+            // profile runs along the cylinder there (a vertex on the radius, a flank leaving it
+            // square), a band whatever it crosses inside it; a band within the profile counts only
+            // where it joins one at an end (below)
+            let at_end = (first_piece && s0 == 0.0) || (last_piece && s1 == 1.0);
+            if at_end && within_tolerance(&v, &w) {
+                bands.push((s0, s1));
                 continue;
             }
             let derivative: Vec<Ivl> = v.windows(2).map(|p| p[1] - p[0]).collect();
@@ -1087,13 +1123,39 @@ fn curve_crossings(
                 isolated.push((s0, s1, ends.0));
                 continue;
             }
+            if within_tolerance(&v, &w) {
+                bands.push((s0, s1));
+                continue;
+            }
             let mid = 0.5 * (s0 + s1);
             if depth >= ISOLATION_DEPTH || !(s0 < mid && mid < s1) {
                 return Ok(None);
             }
             let (left, right) = halve(&v);
-            stack.push((mid, s1, right, depth + 1));
-            stack.push((s0, mid, left, depth + 1));
+            let (w_left, w_right) = halve(&w);
+            stack.push((mid, s1, right, w_right, depth + 1));
+            stack.push((s0, mid, left, w_left, depth + 1));
+        }
+        // the bands, joined where they meet: each must reach an end of the profile, where the
+        // profile's end is the crossing (its iso curve, the wall's own edge, lies within the
+        // tolerance of the cylinder); a band inside the profile is a touch, and the whole goes
+        // the general way
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut joined: Vec<(f64, f64)> = Vec::new();
+        for (s0, s1) in bands {
+            match joined.last_mut() {
+                Some(last) if last.1 == s0 => last.1 = s1,
+                _ => joined.push((s0, s1)),
+            }
+        }
+        for (s0, s1) in joined {
+            if first_piece && s0 == 0.0 {
+                roots.push(lo);
+            } else if last_piece && s1 == 1.0 {
+                roots.push(hi);
+            } else {
+                return Ok(None);
+            }
         }
         for (s0, s1, sign) in isolated {
             let (mut a, mut b) = (k0 + (k1 - k0) * s0, k0 + (k1 - k0) * s1);

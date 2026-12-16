@@ -1052,6 +1052,79 @@ cases!(
     screw_sweep_radial_taper,
 );
 
+/// A fine thread's tooth cut from an annulus whose bore its flanks start on, with its walls
+/// joined over whole turns (bool-wrong's case for #33417). The tooth is brep-bench's fine thread
+/// with sharp crests seen in one half-plane: each flank the curve (4.5 / cos φ, ±(0.05 - φ / 2π))
+/// for φ in [0, 18°], fitted through 41 points, carried on inward to radius 4.4 by two lines, so
+/// its vertex (4.5, -0.45) lies on the bore (radius 4.5) and each flank leaves the bore square,
+/// by 4.5 φ² / 2. The walls meet the bore along that vertex's helix exactly (the screw section of
+/// a profile end on the radius), not along traced helices a little off it. Each turn the cut
+/// takes the tooth's part beyond the bore turned once (Pappus): 2π ∫ ρ w(ρ) dρ over [4.5, ρc],
+/// w = 0.1 - acos(4.5 / ρ) / π, with ∫ ρ acos(a / ρ) dρ = ρ² acos(a / ρ) / 2 - a √(ρ² - a²) / 2.
+#[test]
+fn a_joined_fine_tooth_starting_on_the_bore_is_cut_by_its_closed_form() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let spline = |c: solidcore_record::brep::Curve| match c {
+        solidcore_record::brep::Curve::Spline { knots, points } => Curve::Nurbs {
+            degree: knots.len() - points.len() - 1,
+            points: points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+            knots,
+        },
+        other => panic!("not a spline: {other:?}"),
+    };
+    let crest = 0.05 * TAU;
+    let flank = |up: bool| -> Curve {
+        let mut points: Vec<[f64; 3]> = (0..=40)
+            .map(|i| {
+                let phi = crest * f64::from(i) / 40.0;
+                let z = if up {
+                    -0.45 - phi / TAU
+                } else {
+                    -0.55 + phi / TAU
+                };
+                [4.5 / det::cos(phi), 0.0, z]
+            })
+            .collect();
+        if !up {
+            points.reverse();
+        }
+        spline(solidcore_ops::curve_fit::ep_curve(&points, 3).unwrap().0)
+    };
+    let fine = vec![
+        line([4.4, 0.0, -0.55], [4.4, 0.0, -0.45]),
+        line([4.4, 0.0, -0.45], [4.5, 0.0, -0.45]),
+        flank(true),
+        flank(false),
+        line([4.5, 0.0, -0.55], [4.4, 0.0, -0.55]),
+    ];
+    let (a, rc) = (4.5_f64, 4.5 / det::cos(crest));
+    let moment = rc * rc * det::acos(a / rc) / 2.0 - a * det::sqrt(rc * rc - a * a) / 2.0;
+    let per_turn = TAU * (0.1 * (rc * rc - a * a) / 2.0 - moment / PI);
+    for turns in [1.0, 3.0] {
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-6,
+            walls: ScrewWalls::Joined,
+        };
+        let teeth = screw_sweep_with(&fine, [0.0; 3], Z, 1.0, turns, &options).unwrap();
+        let outer = solidcore_ops::make_cylinder([0.0, 0.0, -2.0], 5.2, turns + 4.0).unwrap();
+        let inner = solidcore_ops::make_cylinder([0.0, 0.0, -3.0], 4.5, turns + 6.0).unwrap();
+        let annulus = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+        let before = annulus.volume(1e-10).unwrap();
+        let cut = boolean(annulus, teeth, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{turns} turns: {}", report.text);
+        let removed = before - cut.volume(1e-10).unwrap();
+        let want = per_turn * turns;
+        assert!(
+            rel(removed, want) < 1e-6,
+            "{turns} turns: removed {removed}, want {want}"
+        );
+    }
+}
+
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
 }
