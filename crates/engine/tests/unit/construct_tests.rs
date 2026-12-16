@@ -714,6 +714,19 @@ fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [at.x, at.y, at.z]}, "name": "E"}));
     let (o, d) = axis(&s, "E");
     assert!(parallel(d, Vec3::Y) && on_line(o, d, at), "{o:?} {d:?}");
+
+    let mut state = (*s.model.state()).clone();
+    let wall_body = state.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.x > 150.0).unwrap();
+    let name = solidcraft_doc::naming::edge_names_at(wall_body, &[at]).remove(0);
+    let expected = wall_body.name.clone();
+    // Raising the pick 100 mm puts it beyond both members' reach. The wall's edge
+    // midpoint remains nearer than the bar's: their horizontal separation exceeds 100 mm.
+    let stale = at + Vec3::new(0.0, 0.0, 100.0);
+    for _ in 0..2 {
+        let (body, _, _) = solidcraft_doc::construct::named_edge_pick(&state, stale, &name).unwrap();
+        assert_eq!(body, expected, "a stale pick chooses the nearer member in either body order");
+        state.bodies.reverse();
+    }
 }
 
 #[test]

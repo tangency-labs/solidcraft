@@ -558,14 +558,16 @@ fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> R
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut named = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit)));
-    let first = named.next()?;
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
+    let mut named = candidates.into_iter();
+    let nearest = named.next()?;
     // Older references have only a world point to distinguish placements of the same edge.
     let on_edge = |(body, hit): &(&ModelBody, crate::name_lookup::EdgeHit)| {
         let reach = (body.body.size() * 2e-3).max(1e-3);
         kernel::edge_distance(&body.body, hit.edge, at).ok().flatten().is_some_and(|distance| distance <= reach)
     };
-    if on_edge(&first) { Some(first) } else { named.find(on_edge).or(Some(first)) }
+    if on_edge(&nearest) { Some(nearest) } else { named.find(on_edge).or(Some(nearest)) }
 }
 
 /// The body, edge index and current point of an edge found by its persistent name.
