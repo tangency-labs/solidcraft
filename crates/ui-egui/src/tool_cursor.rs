@@ -128,7 +128,7 @@ mod tests {
     }
 
     fn icon_of(id: &str) -> &'static str {
-        solidcraft_engine::find_command(id).unwrap().icon
+        solidcraft_engine_app::find_command(id).unwrap().icon
     }
 
     #[test]
@@ -358,10 +358,10 @@ mod tests {
     /// Every interactive tool's command has an icon to show.
     #[test]
     fn every_interactive_tool_has_a_badge_icon() {
-        let missing: Vec<&str> = solidcraft_engine::command_specs()
+        let missing: Vec<&str> = solidcraft_engine_app::command_specs()
             .iter()
             .filter_map(|spec| crate::tools::Tool::for_command(spec.id).map(|tool| tool.cmd))
-            .filter(|cmd| solidcraft_engine::find_command(cmd).is_none_or(|spec| spec.icon.is_empty()))
+            .filter(|cmd| solidcraft_engine_app::find_command(cmd).is_none_or(|spec| spec.icon.is_empty()))
             .collect();
         assert!(missing.is_empty(), "tools without a badge icon: {missing:?}");
     }

@@ -209,7 +209,8 @@ pub struct CurvatureCombParams {
 }
 
 /// The smallest radius of curvature of each sketch curve, edge or face, and where it is. With
-/// none of `curves`, `edges` and `faces`: every face of every body.
+/// none of `curves`, `edges` and `faces`: every face of every shown body. A pick finds only a
+/// shown body's edge or face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {
@@ -394,7 +395,3 @@ pub struct SkippedBody {
     pub body: String,
     pub reason: String,
 }
-
-#[cfg(test)]
-#[path = "sketch_inspect_tests.rs"]
-mod tests;

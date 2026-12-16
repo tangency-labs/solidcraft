@@ -99,4 +99,20 @@ impl FilletSession<'_> {
             })
             .collect()
     }
+
+    /// Two blends whose ends share a boundary that an overflow would cut away.
+    #[must_use]
+    pub fn overflow_end_pairs(&self) -> Vec<[EdgeId; 2]> {
+        self.executive
+            .overflow_end_pairs
+            .iter()
+            .filter_map(|&pair| match pair {
+                [
+                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(a)),
+                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(b)),
+                ] => Some([a, b]),
+                _ => None,
+            })
+            .collect()
+    }
 }

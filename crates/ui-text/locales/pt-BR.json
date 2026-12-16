@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Menu de contexto · segure para o menu radial",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Superfícies curvas",
-  "prefs.cut_preview_tint_help": "Uma prévia preenche o material que um recurso remove, e a forma que ele substitui, com um fantasma vermelho translúcido. Quando desativado, esses preenchimentos são totalmente transparentes e só os contornos são desenhados.",
   "prefs.dark_parts_shading_help": "Sombrear a vista em luz linear com um suave preenchimento de céu, para que faces escuras mantenham um gradiente em vez de ficarem pretas",
   "prefs.dialog_buttons": "Botões das caixas de diálogo",
   "prefs.dialogs": "Caixas de diálogo",

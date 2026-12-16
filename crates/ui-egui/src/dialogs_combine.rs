@@ -134,7 +134,12 @@ pub(crate) fn rows(
     let rules: Vec<_> = f.rules.iter().enumerate().map(|(i, rule)| (format!("dialog:combine_remove:{}", i + 1), rule_label(i, rule))).collect();
     let mut removed = vec![false; rules.len()];
     let mut add = false;
-    let mut fields = vec![Field::toggle("enable", tr!("ui.combine_place_tool"), &mut f.on).enabled(one).target("dialog:combine_place_tool")];
+    let mut fields = vec![
+        Field::toggle("enable", tr!("ui.combine_place_tool"), &mut f.on)
+            .enabled(one)
+            .target("dialog:combine_place_tool")
+            .reveals(&[TOOL_REFERENCE, TARGET_REFERENCE]),
+    ];
     if !one {
         fields.push(Field::hint("one_tool", tr!("ui.combine_placement_one_tool")));
     }

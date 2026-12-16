@@ -1,0 +1,589 @@
+//! Points and directions as `[x, y, z]`.
+
+/// `a - b`, component by component.
+#[must_use]
+#[inline]
+pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// `a + b`, component by component.
+#[must_use]
+#[inline]
+pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// The dot product, summed x, y, z in that order.
+#[must_use]
+#[inline]
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] * b[0]) + (a[1] * b[1]) + (a[2] * b[2])
+}
+
+/// `a · (b × c)`: the signed volume of the box the three span.
+#[must_use]
+#[inline]
+pub fn triple_product(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    a[0] * ((b[1] * c[2]) - (b[2] * c[1]))
+        + a[1] * ((b[2] * c[0]) - (b[0] * c[2]))
+        + a[2] * ((b[0] * c[1]) - (b[1] * c[0]))
+}
+
+/// How far `point` lies along `direction` from `origin`: `(point - origin) · direction` (the
+/// distance itself for a unit `direction`).
+#[must_use]
+#[inline]
+pub fn distance_along(point: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> f64 {
+    dot(sub(point, origin), direction)
+}
+
+/// Squared length, summed x, y, z in that order.
+#[must_use]
+#[inline]
+pub fn length_squared(v: [f64; 3]) -> f64 {
+    (v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])
+}
+
+/// The largest absolute coordinate.
+#[must_use]
+#[inline]
+pub fn max_dimension(v: [f64; 3]) -> f64 {
+    let mut d = if v[0].abs() > v[1].abs() {
+        v[0].abs()
+    } else {
+        v[1].abs()
+    };
+    if v[2].abs() > d {
+        d = v[2].abs();
+    }
+    d
+}
+
+/// The cross product `a × b`.
+#[must_use]
+#[inline]
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        (a[1] * b[2]) - (a[2] * b[1]),
+        (a[2] * b[0]) - (a[0] * b[2]),
+        (a[0] * b[1]) - (a[1] * b[0]),
+    ]
+}
+
+/// `v * d`, component by component.
+#[must_use]
+#[inline]
+pub fn scaled(v: [f64; 3], d: f64) -> [f64; 3] {
+    [v[0] * d, v[1] * d, v[2] * d]
+}
+
+/// A squared length within this of zero is no length: [`unit`] refuses it.
+pub const EFF_ZERO_SQ: f64 = 1.0e-24;
+
+/// The square root, with every input not above zero giving `0.0`.
+#[must_use]
+#[inline]
+pub fn non_negative_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
+}
+
+/// `v` divided by `sqrt(len_sq)`, its squared length; `v` itself when that is already 1 to within
+/// [`EFF_ZERO_SQ`].
+#[inline]
+fn unit_of_nonzero(v: [f64; 3], len_sq: f64) -> [f64; 3] {
+    if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
+        let len = non_negative_sqrt(len_sq);
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        v
+    }
+}
+
+/// `v` made unit; `None` for a squared length below [`EFF_ZERO_SQ`].
+#[must_use]
+pub fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len_sq = length_squared(v);
+    if len_sq < EFF_ZERO_SQ {
+        return None;
+    }
+    Some(unit_of_nonzero(v, len_sq))
+}
+
+/// `v`'s length and its unit, however large or small `v` is: it is scaled by its largest
+/// coordinate first. `None` for a vector that is zero or not finite.
+#[must_use]
+pub fn length_and_unit(v: [f64; 3]) -> Option<(f64, [f64; 3])> {
+    let finite = v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    let scale = max_dimension(v);
+    if !(finite && scale > 0.0) {
+        return None;
+    }
+    let scaled = [v[0] / scale, v[1] / scale, v[2] / scale];
+    let len_sq = length_squared(scaled);
+    Some((
+        scale * non_negative_sqrt(len_sq),
+        unit_of_nonzero(scaled, len_sq),
+    ))
+}
+
+/// The length, `sqrt` of [`length_squared`] (no scaling: see [`length_and_unit`] for that).
+#[must_use]
+#[inline]
+pub fn length(v: [f64; 3]) -> f64 {
+    non_negative_sqrt(length_squared(v))
+}
+
+/// The cosine of the angle between directions `a` and `b`: the dot product of their units
+/// ([`length_and_unit`]). `None` for a `min_length` that is negative or not finite, a direction
+/// that is not finite or no longer than `min_length`, or a cosine that is not finite.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3], min_length: f64) -> Option<f64> {
+    if !min_length.is_finite() || min_length < 0.0 {
+        return None;
+    }
+    let (la, a) = length_and_unit(a)?;
+    let (lb, b) = length_and_unit(b)?;
+    if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
+        return None;
+    }
+    let cosine = dot(a, b);
+    cosine.is_finite().then_some(cosine)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    let d = dot(a, b);
+    let score = if unsigned { d.abs() } else { d };
+    score >= min_cos
+}
+
+/// The largest distance from `p` to a point of the box `[lo, hi]` (`lo <= hi` on each axis): the
+/// distance to the farthest of its eight corners, which on each axis is the bound farther from
+/// `p`.
+#[must_use]
+pub fn box_far_distance(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+    let far = |lo: f64, hi: f64, x: f64| {
+        if (x - lo).abs() >= (hi - x).abs() {
+            x - lo
+        } else {
+            hi - x
+        }
+    };
+    length([
+        far(lo[0], hi[0], p[0]),
+        far(lo[1], hi[1], p[1]),
+        far(lo[2], hi[2], p[2]),
+    ])
+}
+
+/// The largest distance from `p` to a point of the box with opposite corners `a` and `b` (each
+/// axis's two coordinates taken in either order): [`box_far_distance`]. `None` for a coordinate
+/// that is not finite.
+#[must_use]
+pub fn box_max_distance_to_point(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> Option<f64> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(a) || !finite(b) || !finite(p) {
+        return None;
+    }
+    let order = |a: f64, b: f64| if a > b { (b, a) } else { (a, b) };
+    let ((x0, x1), (y0, y1), (z0, z1)) = (order(a[0], b[0]), order(a[1], b[1]), order(a[2], b[2]));
+    Some(box_far_distance([x0, y0, z0], [x1, y1, z1], p))
+}
+
+/// `v` made unit, or `[0, 0, 1]` for a squared length below [`EFF_ZERO_SQ`].
+#[must_use]
+pub fn unit_or_z(v: [f64; 3]) -> [f64; 3] {
+    unit(v).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// Why [`unit_ortho_vectors`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrthoRefused {
+    /// The vector's squared length is below [`EFF_ZERO_SQ`].
+    NoLength,
+    /// No perpendicular was found (a vector whose square overflows).
+    NoPerpendicular,
+}
+
+/// An orthonormal frame `[x, y, z]` with `x` along `v`: `y` in the plane of `v` and `y_reference`
+/// (on its side) when that is given and not parallel to `v`, else perpendicular to `x` trying
+/// `(0, 1, 0)` then `(0, 0, 1)`; `z = x × y`.
+///
+/// # Errors
+/// [`OrthoRefused`]: `v` of no length, or no perpendicular found.
+pub fn unit_ortho_vectors(
+    v: [f64; 3],
+    y_reference: Option<[f64; 3]>,
+) -> Result<[[f64; 3]; 3], OrthoRefused> {
+    let x_axis = unit(v).ok_or(OrthoRefused::NoLength)?;
+    if let Some(y_ref) = y_reference {
+        let z_axis = cross(x_axis, y_ref);
+        let len_sq = length_squared(z_axis);
+        if len_sq > EFF_ZERO_SQ {
+            let z_axis = unit_or_z(z_axis);
+            let y_axis = unit_or_z(cross(z_axis, x_axis));
+            return Ok([x_axis, y_axis, z_axis]);
+        }
+    }
+    let mut z_axis = cross(x_axis, [0.0, 1.0, 0.0]);
+    let len_sq = length_squared(z_axis);
+    if len_sq < EFF_ZERO_SQ {
+        z_axis = cross(x_axis, [0.0, 0.0, 1.0]);
+        if length_squared(z_axis) < EFF_ZERO_SQ {
+            return Err(OrthoRefused::NoPerpendicular);
+        }
+    }
+    let z_axis = unit_or_z(z_axis);
+    let y_axis = unit_or_z(cross(z_axis, x_axis));
+    Ok([x_axis, y_axis, z_axis])
+}
+
+/// The signed angle in radians about the unit `normal`, from the unit `start` to the unit `end`
+/// (both square to `normal`, to 1e-9), in `(-PI, PI]`: a half turn is `PI`. `None` for inputs that
+/// are not unit or not square to the normal.
+#[must_use]
+pub fn signed_unit_angle(normal: [f64; 3], start: [f64; 3], end: [f64; 3]) -> Option<f64> {
+    if ![normal, start, end]
+        .iter()
+        .all(|v| (length_squared(*v) - 1.0).abs() <= 1e-9)
+        || dot(normal, start).abs() > 1e-9
+        || dot(normal, end).abs() > 1e-9
+    {
+        return None;
+    }
+    let sin = dot(normal, cross(start, end));
+    let cos = dot(start, end).clamp(-1.0, 1.0);
+    Some(if cos < 0.0 && sin.abs() < 1e-12 {
+        core::f64::consts::PI
+    } else {
+        crate::det::atan2(sin, cos)
+    })
+}
+
+/// Arc cosine clamped to `0` / `PI` for arguments outside `(-1, 1)`.
+#[must_use]
+pub fn clamped_acos(x: f64) -> f64 {
+    if x >= 1.0 {
+        return 0.0;
+    }
+    if x <= -1.0 {
+        return core::f64::consts::PI;
+    }
+    crate::det::acos(x)
+}
+
+/// Arc sine clamped to `±PI/2` for arguments outside `(-1, 1)`.
+#[must_use]
+pub fn clamped_asin(x: f64) -> f64 {
+    if x >= 1.0 {
+        return core::f64::consts::PI / 2.0;
+    }
+    if x <= -1.0 {
+        return -core::f64::consts::PI / 2.0;
+    }
+    crate::det::asin(x)
+}
+
+/// The angle between `a` and `o` in `[0, PI]`, by the arc cosine of their cosine, or for near
+/// parallel vectors (cosine squared at least 0.81) the arc sine of their sine. `zero_sq` is the
+/// caller's tolerance: a vector whose squared length is within it of zero has no direction
+/// (`None`). A kernel passes its own tolerance context's squared zero.
+#[must_use]
+pub fn angle_between(a: [f64; 3], o: [f64; 3], zero_sq: f64) -> Option<f64> {
+    let v1_len_sq = length_squared(a);
+    let v2_len_sq = length_squared(o);
+    if v1_len_sq.abs() <= zero_sq || v2_len_sq.abs() <= zero_sq {
+        return None;
+    }
+    let dot_prep = dot(a, o);
+    let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
+    let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
+    let cosine = dot_sign * non_negative_sqrt(dot_squared);
+    Some(if dot_squared < 0.81 {
+        clamped_acos(cosine)
+    } else {
+        let crs = cross(a, o);
+        let crs_norm = length_squared(crs);
+        let mag = non_negative_sqrt(crs_norm / v1_len_sq / v2_len_sq);
+        if cosine < 0.0 {
+            core::f64::consts::PI - clamped_asin(mag)
+        } else {
+            clamped_asin(mag)
+        }
+    })
+}
+
+/// Whether `a` and `o` are parallel to within `ang_tol_deg` degrees either way, and whether they
+/// point against each other (`Some(true)` past a right angle, `None` when either has no length).
+/// `zero_sq` as for [`angle_between`]; an angle it cannot give counts as 0.
+#[must_use]
+pub fn parallel_sense(
+    a: [f64; 3],
+    o: [f64; 3],
+    ang_tol_deg: f64,
+    zero_sq: f64,
+) -> (bool, Option<bool>) {
+    let mut parallel = false;
+    let mut anti = None;
+    if length_squared(a) > EFF_ZERO_SQ && length_squared(o) > EFF_ZERO_SQ {
+        let mut ang = angle_between(a, o, zero_sq).unwrap_or(0.0);
+        if ang > core::f64::consts::PI / 2.0 {
+            ang = core::f64::consts::PI - ang;
+            anti = Some(true);
+        } else {
+            anti = Some(false);
+        }
+        if ang < ang_tol_deg * (core::f64::consts::PI / 180.0) {
+            parallel = true;
+        }
+    }
+    (parallel, anti)
+}
+
+/// `v` with the sense of `like`: itself, or reversed when they point against each other. `None`
+/// for numbers that are not finite or either of no length. `zero_sq` as for [`angle_between`].
+#[must_use]
+pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 3]> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(v) || !finite(like) {
+        return None;
+    }
+    if length_squared(v) <= EFF_ZERO_SQ || length_squared(like) <= EFF_ZERO_SQ {
+        return None;
+    }
+    let scale = |v: [f64; 3]| scaled(v, 1.0 / v[0].abs().max(v[1].abs()).max(v[2].abs()));
+    let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
+    Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
+}
+
+/// The unit direction from `from` to `to`; `None` when they are one point (as [`unit`]) or a
+/// coordinate is not finite.
+#[must_use]
+pub fn direction_between(from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    length_and_unit(sub(to, from)).map(|(_, u)| u)
+}
+
+/// How far a curve reaches along a unit direction, measured from the origin: its nearest and its
+/// furthest point's [`dot`] with the direction, and the furthest point itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reach {
+    /// The least `p · direction` over the curve.
+    pub near: f64,
+    /// The greatest `p · direction` over the curve.
+    pub far: f64,
+    /// A point of the curve where `far` is reached.
+    pub at_far: [f64; 3],
+}
+
+/// The [`Reach`] of a set of points (a line's two ends, a polyline's vertices): `None` for no
+/// points or a value that is not finite. Of points that reach equally far, the first is `at_far`.
+#[must_use]
+pub fn reach_along(points: &[[f64; 3]], direction: [f64; 3]) -> Option<Reach> {
+    let mut reach: Option<Reach> = None;
+    for &p in points {
+        let d = dot(p, direction);
+        if !d.is_finite() {
+            return None;
+        }
+        reach = Some(match reach {
+            None => Reach {
+                near: d,
+                far: d,
+                at_far: p,
+            },
+            Some(r) => Reach {
+                near: r.near.min(d),
+                far: if d > r.far { d } else { r.far },
+                at_far: if d > r.far { p } else { r.at_far },
+            },
+        });
+    }
+    reach
+}
+
+/// The exact [`Reach`] of an arc of a circle along the unit `direction`, in closed form: the arc
+/// runs counter-clockwise about the unit `axis`, through `span` radians (a full turn for a whole
+/// circle), on the circle of `center` and `radius`, from one of `ends` to the other through `mid`,
+/// the point halfway along it. Its extremes are the circle's own (the centre plus or minus
+/// `radius` along the part of `direction` square to the axis) where those lie on the arc, else its
+/// ends. Which end the arc starts from is the one that, turned by `span`, lands within `tol` of
+/// the other and passes `mid` halfway; `None` when neither does, or for numbers that are not
+/// finite.
+#[must_use]
+pub fn arc_reach_along(
+    center: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    span: f64,
+    ends: [[f64; 3]; 2],
+    mid: [f64; 3],
+    direction: [f64; 3],
+    tol: f64,
+) -> Option<Reach> {
+    if !(radius.is_finite() && radius > 0.0 && span.is_finite() && span > 0.0 && tol.is_finite()) {
+        return None;
+    }
+    let tau = 2.0 * core::f64::consts::PI;
+    // The point at angle `t` from the start direction `s` (unit, square to the axis).
+    let at = |s: [f64; 3], t: f64| {
+        let w = cross(axis, s);
+        let (sin, cos) = crate::det::sin_cos(t);
+        add(
+            center,
+            add(scaled(s, radius * cos), scaled(w, radius * sin)),
+        )
+    };
+    let start_dir = |p: [f64; 3]| {
+        let v = sub(p, center);
+        unit(sub(v, scaled(axis, dot(v, axis))))
+    };
+    let close = |a: [f64; 3], b: [f64; 3]| length_squared(sub(a, b)) <= tol * tol;
+    let lands = |from: [f64; 3], to: [f64; 3]| {
+        start_dir(from).filter(|&s| close(at(s, span), to) && close(at(s, span / 2.0), mid))
+    };
+    let s = if span >= tau - 1e-12 {
+        start_dir(ends[0])?
+    } else {
+        match lands(ends[0], ends[1]) {
+            Some(s) => s,
+            None => lands(ends[1], ends[0])?,
+        }
+    };
+    let w = cross(axis, s);
+    // `p(t) · d = c · d + r (cos t (s · d) + sin t (w · d))`: greatest at `atan2(w · d, s · d)`.
+    let (a, b) = (dot(s, direction), dot(w, direction));
+    let mut angles = vec![0.0, span.min(tau)];
+    if crate::det::hypot(a, b) * radius > 0.0 {
+        let top = crate::det::atan2(b, a).rem_euclid(tau);
+        for t in [top, (top + core::f64::consts::PI).rem_euclid(tau)] {
+            if t <= span {
+                angles.push(t);
+            }
+        }
+    }
+    let points: Vec<[f64; 3]> = angles.iter().map(|&t| at(s, t)).collect();
+    reach_along(&points, direction)
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::{Reach, arc_reach_along, direction_between, reach_along};
+
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    #[test]
+    fn direction_between_is_the_unit_from_one_point_to_the_other() {
+        assert_eq!(
+            direction_between([1.0, 2.0, 3.0], [1.0, 2.0, 7.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        let d = direction_between([0.0, 0.0, 0.0], [-3.0, 4.0, 0.0]).unwrap_or_default();
+        assert!((d[0] + 0.6).abs() < 1e-15 && (d[1] - 0.8).abs() < 1e-15 && d[2] == 0.0);
+        assert_eq!(direction_between([5.0, 5.0, 5.0], [5.0, 5.0, 5.0]), None);
+        assert_eq!(
+            direction_between([0.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn reach_along_is_the_least_and_greatest_projection() {
+        let pts = [[0.0, 0.0, 8.0], [100.0, 60.0, 8.0], [10.0, -5.0, 2.0]];
+        let r = reach_along(&pts, Z).unwrap();
+        assert_eq!((r.near, r.far, r.at_far), (2.0, 8.0, [0.0, 0.0, 8.0]));
+        let r = reach_along(&pts, [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!((r.near, r.far), (-8.0, -2.0));
+        assert_eq!(reach_along(&pts, X).unwrap().at_far, [100.0, 60.0, 8.0]);
+        assert_eq!(reach_along(&[], X), None);
+        assert_eq!(reach_along(&[[f64::INFINITY, 0.0, 0.0]], X), None);
+    }
+
+    /// A whole circle of radius 10 about +Z at the origin reaches 10 along X wherever its seam
+    /// is, at (10, 0, 0); tilted 60° off its axis it reaches 10 sin 60°.
+    #[test]
+    fn a_whole_circle_reaches_its_radius_wherever_its_seam_lies() {
+        let tau = 2.0 * core::f64::consts::PI;
+        for seam in [[10.0, 0.0, 0.0], [0.0, -10.0, 0.0], [-6.0, 8.0, 0.0]] {
+            let r = arc_reach_along([0.0; 3], Z, 10.0, tau, [seam, seam], seam, X, 1e-9).unwrap();
+            assert!(near(r.far, 10.0) && near(r.near, -10.0), "{seam:?}: {r:?}");
+            assert!(near(r.at_far[0], 10.0) && r.at_far[1].abs() < 1e-12);
+        }
+        let d = [3f64.sqrt() / 2.0, 0.0, 0.5];
+        let r = arc_reach_along(
+            [0.0, 0.0, 4.0],
+            Z,
+            10.0,
+            tau,
+            [[0.0, 10.0, 4.0]; 2],
+            [0.0, -10.0, 4.0],
+            d,
+            1e-9,
+        )
+        .unwrap();
+        assert!(near(r.far, 2.0 + 10.0 * 3f64.sqrt() / 2.0), "{r:?}");
+        // Along the axis every point is level: centre's height.
+        let r = arc_reach_along(
+            [0.0, 0.0, 4.0],
+            Z,
+            10.0,
+            tau,
+            [[0.0, 10.0, 4.0]; 2],
+            [0.0, -10.0, 4.0],
+            Z,
+            1e-9,
+        )
+        .unwrap();
+        assert!(near(r.far, 4.0) && near(r.near, 4.0));
+    }
+
+    /// A quarter arc from (10, 0) to (0, 10) about +Z holds its extreme along (1, 1) at 45°, but
+    /// not the one along -X, which is its end at x = 0; given its ends either way round, the same.
+    #[test]
+    fn an_arc_keeps_only_the_extremes_on_it() {
+        let quarter = core::f64::consts::FRAC_PI_2;
+        let ends = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let half = 10.0 * 0.5f64.sqrt();
+        let mid = [half, half, 0.0];
+        let d = [0.5f64.sqrt(), 0.5f64.sqrt(), 0.0];
+        for e in [ends, [ends[1], ends[0]]] {
+            let r = arc_reach_along([0.0; 3], Z, 10.0, quarter, e, mid, d, 1e-9).unwrap();
+            assert!(near(r.far, 10.0) && near(r.near, half), "{r:?}");
+            let r = arc_reach_along([0.0; 3], Z, 10.0, quarter, e, mid, [-1.0, 0.0, 0.0], 1e-9)
+                .unwrap();
+            assert!(near(r.far, 0.0) && near(r.near, -10.0), "{r:?}");
+        }
+        // A half circle from (10, 0) to (-10, 0): its middle says which half. Through (0, 10) it
+        // reaches 10 along +Y; through (0, -10) (the arc from (-10, 0) round to (10, 0)) only 0.
+        let ends = [[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]];
+        let pi = core::f64::consts::PI;
+        let y = [0.0, 1.0, 0.0];
+        let upper =
+            arc_reach_along([0.0; 3], Z, 10.0, pi, ends, [0.0, 10.0, 0.0], y, 1e-9).unwrap();
+        assert!(near(upper.far, 10.0) && near(upper.near, 0.0), "{upper:?}");
+        let lower =
+            arc_reach_along([0.0; 3], Z, 10.0, pi, ends, [0.0, -10.0, 0.0], y, 1e-9).unwrap();
+        assert!(near(lower.far, 0.0) && near(lower.near, -10.0), "{lower:?}");
+        // Ends that no turn of `span` joins: refused.
+        assert_eq!(
+            arc_reach_along(
+                [0.0; 3],
+                Z,
+                10.0,
+                quarter,
+                [[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]],
+                mid,
+                X,
+                1e-9
+            ),
+            None::<Reach>
+        );
+    }
+}

@@ -1,65 +1,10 @@
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
-/// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The
-/// schema tests (`schema/mesh_tests.rs`) convert it too.
-pub(crate) fn imported_box() -> Session {
-    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
-    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
-    let mut doc = Document::default();
-    doc.add_feature(
-        FeatureKind::MeshImport {
-            file: "public-safe-box.stl".into(),
-            meshes: vec![MeshData {
-                name: "Mesh".into(),
-                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
-                triangles: mesh.triangles.iter().flatten().copied().collect(),
-                color: Some([0.2, 0.5, 0.8]),
-                corner_normals: Default::default(),
-            }],
-        },
-        Some("Imported mesh"),
-    )
-    .unwrap();
-    Session::new(doc)
-}
-
-/// A closed box with planar grids dense enough to have interior collapsible edges.
-pub(crate) fn subdivided_box() -> Session {
-    let mut s = imported_box();
-    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
-    let mesh = &mut meshes[0];
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let faces = [
-        ([0., 0., 0.], [0., 3., 0.], [3., 0., 0.]),
-        ([0., 0., 12.], [3., 0., 0.], [0., 3., 0.]),
-        ([0., 0., 0.], [3., 0., 0.], [0., 0., 3.]),
-        ([0., 12., 0.], [0., 0., 3.], [3., 0., 0.]),
-        ([0., 0., 0.], [0., 0., 3.], [0., 3., 0.]),
-        ([12., 0., 0.], [0., 3., 0.], [0., 0., 3.]),
-    ];
-    for (origin, u, v) in faces {
-        let base = (positions.len() / 3) as u32;
-        for y in 0..=4 {
-            for x in 0..=4 {
-                positions.extend((0..3).map(|i| origin[i] + u[i] * f64::from(x) + v[i] * f64::from(y)));
-            }
-        }
-        for y in 0..4 {
-            for x in 0..4 {
-                let a = base + y * 5 + x;
-                triangles.extend([a, a + 1, a + 6, a, a + 6, a + 5]);
-            }
-        }
-    }
-    mesh.positions = positions.into();
-    mesh.triangles = triangles.into();
-    s.refresh();
-    s
-}
+// In src/test_helpers.rs, shared with tests/unit/; other modules' tests name them here.
+pub(crate) use super::{imported_box, subdivided_box};
 
 #[test]
 fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
@@ -139,6 +84,62 @@ fn reduction_reports_actual_count_for_a_noisy_mesh() {
 }
 
 #[test]
+fn reduction_reports_zero_area_cleanup_without_editing_the_source() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    m.triangles = triangles.into();
+    s.refresh();
+    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":40}));
+    assert!(reply["warning"].as_str().unwrap().contains("removed 1 zero-area triangle"));
+    let state = s.model.state();
+    let original = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
+    assert_eq!(original, 6 * 32 + 1);
+    assert_eq!(reply["original_triangles"], original);
+    let reduced = &state.body(reply["created_bodies"][0].as_str().unwrap()).unwrap().body;
+    assert!(reduced.is_closed_mesh());
+}
+
+#[test]
+fn reduction_refusal_identifies_the_original_uncertain_triangle() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    positions.extend([0., 0., 30., 1e-170, 0., 30., 0., 1e-170, 30.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    let original_index = triangles.len() / 3;
+    let vertices = [extra + 3, extra + 4, extra + 5];
+    triangles.extend(vertices);
+    m.triangles = triangles.into();
+    s.refresh();
+    // Mesh import can weld and renumber vertices. Check against the indexed
+    // mesh on the body, which is what Reduce Mesh actually receives.
+    let state_before = s.model.state();
+    let (_, original_triangles) = state_before.body("Mesh").unwrap().body.triangle_mesh().unwrap();
+    let original_triangles = original_triangles.to_vec();
+    assert_eq!(original_triangles.len(), original_index + 1);
+    let original_vertices = original_triangles[original_index];
+    let error = s.execute("mesh.reduce", &json!({"body":"Mesh","percentage":40})).unwrap_err();
+    let expected = format!("numerically uncertain triangle at input index {original_index} (zero-based), vertices {original_vertices:?}");
+    assert!(error.to_string().contains(&expected), "expected {expected}; got {error}");
+    let state = s.model.state();
+    let triangles_after = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1;
+    assert_eq!(triangles_after, original_triangles.as_slice());
+    assert!(state.body("Mesh Reduced").is_none());
+}
+
+#[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
     let mut source = subdivided_box();
@@ -215,11 +216,33 @@ fn edits_share_an_imported_meshs_triangles_with_undo() {
         triangles: vec![0, 0, 0].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     })
     .unwrap();
     assert_eq!(saved, json!({"name":"M","positions":[1.5,2.0,3.0],"triangles":[0,0,0]}));
     let back: MeshData = serde_json::from_value(saved).unwrap();
     assert_eq!(&back.positions[..], &[1.5, 2.0, 3.0]);
+}
+
+#[test]
+fn fan_diagonals_round_trip_and_an_older_design_has_none() {
+    // Marks save as plain pairs of vertex indices and come back as they went (#26924).
+    let saved = serde_json::to_value(MeshData {
+        name: "Quad".into(),
+        positions: vec![0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.].into(),
+        triangles: vec![0, 1, 2, 0, 2, 3].into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: vec![0, 2].into(),
+    })
+    .unwrap();
+    assert_eq!(saved["fan_diagonals"], json!([0, 2]));
+    let back: MeshData = serde_json::from_value(saved).unwrap();
+    assert_eq!(&back.fan_diagonals[..], &[0, 2]);
+    // What an older design holds: no key at all, and the mesh loads with no marks.
+    let old = json!({"name":"Box","positions":[0.,0.,0.,1.,0.,0.,0.,1.,0.],"triangles":[0,1,2]});
+    let back: MeshData = serde_json::from_value(old).unwrap();
+    assert!(back.fan_diagonals.is_empty());
 }
 
 #[test]
@@ -258,6 +281,95 @@ fn mesh_conversion_is_parametric_undoable_and_editable_after_cold_reopen() {
     assert!(cold.model.results.iter().all(|r| r.error.is_none()));
 }
 
+fn body_names(s: &Session) -> Vec<String> {
+    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+fn assert_no_errors(s: &Session) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Features before the conversion keep the mesh's name, features after it take the solid's (#31973).
+#[test]
+fn a_converted_solid_takes_its_new_name_and_every_feature_still_builds() {
+    let mut s = imported_box();
+    run(&mut s, "solid.scale", json!({"bodies":["Mesh"],"factor":2}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,20,60]],"radius":2}));
+    let before = volume(&mut s);
+    let renamed = run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+    assert_eq!(renamed["name"], "block");
+    let check = |s: &mut Session, name: &str| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), [name]);
+        assert!((volume(s) - before).abs() < 1e-6);
+    };
+    check(&mut s, "block");
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, "block");
+    run(&mut reopened, "solid.fillet", json!({"body":"block","edges":[[20,20,60]],"radius":2}));
+    assert_no_errors(&reopened);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "Mesh");
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, "block");
+    run(&mut s, "body.rename", json!({"body":"block","name":"lid"}));
+    check(&mut s, "lid");
+    run(&mut s, "body.rename", json!({"body":"lid","name":"Mesh"}));
+    check(&mut s, "Mesh");
+}
+
+/// With the history rolled back to the mesh, a new mesh name reaches a solid still named after
+/// it, and leaves a solid with a name of its own alone (#31973).
+#[test]
+fn a_converted_solid_follows_its_meshs_new_name_until_it_has_its_own() {
+    for own in [false, true] {
+        let mut s = imported_box();
+        run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+        run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+        if own {
+            run(&mut s, "body.rename", json!({"body":"Mesh","name":"lid"}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), [if own { "lid" } else { "block" }]);
+    }
+}
+
+#[test]
+fn a_solid_converted_in_a_component_takes_its_new_name_there() {
+    let mut s = Session::default();
+    let (body, owner) = insert_box_mesh(&mut s, "rename");
+    run(&mut s, "mesh.convert", json!({"body":body}));
+    run(&mut s, "body.rename", json!({"body":body,"name":"block"}));
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert_no_errors(s);
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body("block").expect("the new name")), owner);
+    }
+}
+
+/// Up to 0.64.0 the solid always had its mesh's name and a stored one was ignored: such a design
+/// opens as it was, with the features that use the shown name (#31973).
+#[test]
+fn an_older_design_keeps_its_converted_solids_shown_name() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+    let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["features"][1]["body_names"] = json!(["block"]);
+    let open = |file: &serde_json::Value| Session::new(Document::from_json(&file.to_string()).unwrap());
+    assert_eq!(body_names(&open(&file)), ["block"], "a design of this format uses the stored name");
+    crate::format_test_util::saved_without(&mut file, "mesh-convert-body-name");
+    let older = open(&file);
+    assert_no_errors(&older);
+    assert_eq!(body_names(&older), ["Mesh"]);
+}
+
 #[test]
 fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     let mut doc = Document::default();
@@ -270,6 +382,7 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
                 triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -309,6 +422,7 @@ fn damaged_box() -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -407,6 +521,7 @@ fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1185,6 +1300,7 @@ fn open_in_easyprint_reports_a_host_that_cannot_start_and_a_model_over_the_limit
                 triangles: [0u32, 1, 2].repeat(2_100_000).into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1293,10 +1409,11 @@ fn a_second_placements_mesh_body_converts_by_the_name_the_world_shows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// Preserve perpendicular analytic bores and attached sketches through moves, undo and cache-free reopen.
 #[test]
 fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use cad_values::{Loop2, Plane, Region2, Vec2};
     use solidcraft_kernel::{BoolOp, boolean, box_solid, extrude_planar_regions};
     let base = box_solid(Vec3::ZERO, Vec3::new(20., 16., 2.)).unwrap();
     let wall = box_solid(Vec3::new(4., 0., 2.), Vec3::new(8., 16., 12.)).unwrap();
@@ -1317,6 +1434,7 @@ fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported bracket"),
@@ -1549,6 +1667,10 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     }
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
+    for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
+        let err = s.execute("doc.open", &json!({"path": dir.join(missing_native).to_string_lossy()})).unwrap_err().to_string();
+        assert!(!err.contains("can't open") && !err.contains("Preferences › Plugins"), "{missing_native}: {err}");
+    }
     // A design that was copied under another name opens as it did.
     let mut saved = Session::default();
     let design = dir.join("design.sc");
@@ -1556,6 +1678,27 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     let copy = dir.join("design.sc.bak");
     std::fs::copy(&design, &copy).unwrap();
     assert!(s.execute("doc.open", &json!({"path": copy.to_string_lossy()})).is_ok());
+    // #28160: a path with no file at it is not found, with or without an extension SolidCraft
+    // knows; it is not a kind of file to export from another program.
+    for name in ["gone", "gone.f3d", "gone.sc"] {
+        let missing = dir.join(name).to_string_lossy().into_owned();
+        let error = s.execute("doc.open", &json!({"path": missing})).unwrap_err().to_string();
+        assert_eq!(error, format!("{missing}: file not found"));
+    }
+    // Outside the folders the caller may use, nothing is said of whether the file is there.
+    let outside = dir.join("gone-too").to_string_lossy().into_owned();
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": outside})).unwrap_err().to_string()
+    });
+    assert!(!refused.contains("file not found"), "{refused}");
+    // Inside them, a folder that is not there is named, with or without a design's extension.
+    for name in ["gone.sc", "gone.f3d"] {
+        let deep = dir.join("no-folder").join(name).to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([dir.clone()]);
+        let error =
+            solidcraft_io::vfs::scoped(Some(scope), || Session::default().execute("doc.open", &json!({"path": deep})).unwrap_err().to_string());
+        assert!(error.contains("its folder does not exist") && !error.contains("export STEP"), "{error}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1640,4 +1783,98 @@ fn cut_naming_a_mesh_is_refused_naming_convert_mesh() {
         .to_string();
     assert!(error.contains("Convert Mesh"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A 10 mm block whose top carries a needle: the facet A B M, with M 0.0003 µm off the middle
+/// of the 10 mm side A-B. Flat with the top, the needle joined the facet A M X1, which shares only
+/// half of A-B, and the face's outline ran A to B and back B to M along one line (#18259). Level,
+/// conversion refused the block ("Bad Loop Orient"); tilted, it converted and the first cut was
+/// refused ("Face has partially Coincident Edges"). The needle is now a sliver like a facet of no
+/// area: welding drops it and splits the front facet at M.
+fn needle_block(positions: Vec<f64>) -> Session {
+    let triangles =
+        vec![0, 1, 2, 0, 2, 3, 2, 1, 4, 2, 4, 3, 1, 0, 5, 1, 5, 6, 4, 1, 6, 4, 6, 8, 3, 4, 8, 3, 8, 7, 0, 3, 7, 0, 7, 5, 5, 7, 8, 5, 8, 6];
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "needle-block.obj".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+#[test]
+fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
+    // Corners A B M X1 X2 on top (X2 2 mm lower), then the four bottom corners under A B X1 X2.
+    let level = vec![0., 0., 10., 10., 0., 10., 5., 3e-7, 10., 0., 10., 10., 10., 10., 8., 0., 0., 0., 10., 0., 0., 0., 10., 0., 10., 10., 0.];
+    // The same block turned 17 degrees about (1, 2, 3) and moved, written out in full: the defect
+    // depends on the last bits of the coordinates.
+    let tilted = vec![
+        105.59993716387852,
+        127.40499208254448,
+        15.34394555701084,
+        115.19419561210671,
+        129.81160260686767,
+        13.874785724719311,
+        110.3970663195396,
+        128.6082976353428,
+        14.609365669924923,
+        103.31817019394664,
+        137.09288319656616,
+        16.312607137640345,
+        112.58114360939912,
+        139.61831990438046,
+        12.874658193946646,
+        103.943512,
+        127.999123,
+        5.5,
+        113.53777044822819,
+        130.4057335243232,
+        4.030840167708471,
+        101.66174503006812,
+        137.68701411402168,
+        6.468661580629504,
+        111.25600347829631,
+        140.0936246383449,
+        4.999501748337973,
+    ];
+    // A point on the top facet A M X1: (1.5, 3, 10) in the block's own frame.
+    for (name, positions, hole) in [("level", level, [1.5, 3., 10.]), ("tilted", tilted, [106.35454584, 130.672350995, 15.414170056])] {
+        let mut s = needle_block(positions);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": false}));
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh(), "{name}");
+            assert!(solid.validity().is_empty(), "{name}: {:?}", solid.validity());
+        }
+        // The top is 25 mm² at 10 mm and 75 mm² sloping from 10 to 8 mm with mean height 28/3:
+        // 250 + 700 = 950 mm³. The needle (1.5e-6 mm²) and splitting the front facet at M
+        // (at most the weld distance, 1.8e-6 mm, over 50 mm²) move it by less than 1e-4 mm³.
+        let before = volume(&mut s);
+        assert!((before - 950.).abs() < 1e-4, "{name}: {before}");
+        run(&mut s, "solid.hole", json!({"position": hole, "diameter": "1 mm", "depth": "2 mm", "targets": ["Mesh"]}));
+        let removed = before - volume(&mut s);
+        let drilled = std::f64::consts::PI * 0.25 * 2.;
+        assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
+    }
+}
+
+/// #31200: a Hole placed on a mesh body names it and Convert Mesh, rather than ask for a
+/// `direction` that does not help.
+#[test]
+fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
+    assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }

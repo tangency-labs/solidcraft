@@ -24,10 +24,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::control::ControlResponse;
@@ -407,6 +407,8 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
     if !s.show
+        || app.agent.busy()
+        || crate::control_job::is_read_only_request(req)
         || req.design_guard.is_some()
         || params.get("animate").and_then(Value::as_bool) == Some(false)
         || crate::control::request_scope_for_control(&app.session, req).is_err()
@@ -614,11 +616,16 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
     let (mut req, _rx) = crate::control::ControlRequest::new(job.method, params);
     req.chat_turn = job.chat_turn;
     req.app_only = job.app_only;
-    // What was computed ahead while the pointer glided is found rather than computed again here.
-    let out = app.run_with_kept(job.ahead.map(|a| a.kept), |app| match crate::control::handle(app, ctx, &req) {
+    // What was computed ahead while the pointer glided is found rather than computed again here,
+    // and the readings a batch starts with take the answers computed there.
+    let run = |app: &mut SolveApp| match crate::control::handle(app, ctx, &req) {
         crate::control::Outcome::Done(v) => v,
         crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": false, "error": "not a command"}),
-    });
+    };
+    let out = match job.ahead {
+        Some(ahead) => app.run_with_ahead(ahead.kept, ahead.answers, run),
+        None => run(app),
+    };
     let ran = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if follow && ran {
         if id == "sketch.create" {
@@ -670,10 +677,10 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
-    use solidcraft_engine::Session;
+    use cad_geom::det::DetMath;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut a = SolveApp::new(s, Services::default());
         a.viewport.rect = Some(egui::Rect::from_min_size(pos2(250.0, 120.0), vec2(1100.0, 760.0)));
@@ -683,7 +690,8 @@ mod tests {
 
     #[test]
     fn picks_are_the_places_in_the_parameters() {
-        let a = app();
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         // Points and lists of points, not directions or colours.
         let p = json!({"edges": [[20, 0, 20], [40, 15, 20]], "position": [5, 5, 20], "translate": [1, 2, 3], "color": [255, 0, 0], "radius": 2});
         let w = picks(&a, "solid.fillet", &p);
@@ -712,7 +720,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }
