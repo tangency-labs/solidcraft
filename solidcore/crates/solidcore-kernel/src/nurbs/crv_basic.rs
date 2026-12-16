@@ -211,7 +211,7 @@ pub struct Curve {
 /// curve ([`Curve::written`]), so a digest is never a curve's from before a write. Not part of
 /// what the curve is: equal curves are equal whatever either has worked out.
 #[derive(Debug, Clone, Default)]
-struct DigestMemo(Arc<std::sync::OnceLock<Option<crate::geom::content::ContentId>>>);
+struct DigestMemo(Arc<OnceLock<Option<crate::geom::content::ContentId>>>);
 
 impl PartialEq for DigestMemo {
     fn eq(&self, _: &Self) -> bool {
