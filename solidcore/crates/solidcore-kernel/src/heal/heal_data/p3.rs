@@ -672,7 +672,9 @@ fn squeeze_edge(k: &mut Kernel, b: &mut Brep, e: EdgeId, survivor: VertexId) -> 
 /// changes nothing, so nothing is tracked, and the edge is left.
 fn collapse_edge(k: &mut Kernel, b: &mut Brep, e: EdgeId) -> Result<Changes> {
     let (r, changes) = tracked_edit(k, b, |k, b, env| {
-        crate::heal::tolerance_defects::collapse_short_edge_with_defer(k, b, env, e, None, true)
+        crate::heal::tolerance_defects::collapse_short_edge_with_defer(
+            k, b, env, e, None, true, None,
+        )
     });
     match r? {
         // a refusal changed nothing, so its tracked lists are empty
