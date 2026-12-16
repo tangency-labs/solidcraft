@@ -15058,3 +15058,160 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// solidcraft#33496: subtracting a notch whose side lies along a sheet-metal tear relief's
+/// zero-width slit (where two coplanar, anti-parallel walls share the slit-tip edge with a
+/// 0-degree empty slit and 360-degree solid angle) fails with radial-sector disorder at the
+/// slit edge (`cut_x = 0`) and an open intersection loop 1 um into the flange (`cut_x = +0.001`),
+/// while 1 um inside the cut (`cut_x = -0.001`) succeeds.
+#[test]
+fn issue_33496_cut_along_tear_relief_slit() {
+    use solidcore_ops::stitch::sew;
+    use solidcore_ops::sweep::{planar_faces, Curve};
+
+    all_fixes();
+
+    let face_poly = |pts: &[[f64; 3]]| -> Body {
+        let mut segs = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            segs.push(Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            });
+        }
+        planar_faces(&segs).unwrap()
+    };
+
+    // Plate [-20, 20] x [-8, 10] x [-2, 0] (vol 1440)
+    // + left tab [-20, 0] x [-10, -8] x [-2, 0] (vol 80)
+    // + right sloped flange [0, 20] x [-11, -8], z in [0.75*(y+8)-2, 0.75*(y+8)] (vol 120)
+    // separated at x = 0, y in [-10, -8] by a zero-width tear slit sharing edge (0, -8, -2..0).
+    let make_tear_plate = || -> Body {
+        let faces = vec![
+            // Top of plate + left tab (z = 0, +Z)
+            face_poly(&[
+                [-20.0, -10.0, 0.0],
+                [0.0, -10.0, 0.0],
+                [0.0, -8.0, 0.0],
+                [20.0, -8.0, 0.0],
+                [20.0, 10.0, 0.0],
+                [-20.0, 10.0, 0.0],
+            ]),
+            // Bottom of plate + left tab (z = -2, -Z)
+            face_poly(&[
+                [-20.0, 10.0, -2.0],
+                [20.0, 10.0, -2.0],
+                [20.0, -8.0, -2.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -10.0, -2.0],
+                [-20.0, -10.0, -2.0],
+            ]),
+            // Back wall (y = 10, +Y)
+            face_poly(&[
+                [20.0, 10.0, 0.0],
+                [20.0, 10.0, -2.0],
+                [-20.0, 10.0, -2.0],
+                [-20.0, 10.0, 0.0],
+            ]),
+            // Left wall (x = -20, -X)
+            face_poly(&[
+                [-20.0, 10.0, 0.0],
+                [-20.0, 10.0, -2.0],
+                [-20.0, -10.0, -2.0],
+                [-20.0, -10.0, 0.0],
+            ]),
+            // Left tab front wall (y = -10, -Y)
+            face_poly(&[
+                [-20.0, -10.0, 0.0],
+                [-20.0, -10.0, -2.0],
+                [0.0, -10.0, -2.0],
+                [0.0, -10.0, 0.0],
+            ]),
+            // Left tab slit wall (x = 0, +X)
+            face_poly(&[
+                [0.0, -10.0, 0.0],
+                [0.0, -10.0, -2.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -8.0, 0.0],
+            ]),
+            // Right plate wall (x = 20, +X)
+            face_poly(&[
+                [20.0, -8.0, 0.0],
+                [20.0, -8.0, -2.0],
+                [20.0, 10.0, -2.0],
+                [20.0, 10.0, 0.0],
+            ]),
+            // Right flange top (sloped from y=-8,z=0 to y=-11,z=-2.25)
+            face_poly(&[
+                [0.0, -8.0, 0.0],
+                [0.0, -11.0, -2.25],
+                [20.0, -11.0, -2.25],
+                [20.0, -8.0, 0.0],
+            ]),
+            // Right flange bottom (sloped from y=-8,z=-2 to y=-11,z=-4.25)
+            face_poly(&[
+                [0.0, -8.0, -2.0],
+                [20.0, -8.0, -2.0],
+                [20.0, -11.0, -4.25],
+                [0.0, -11.0, -4.25],
+            ]),
+            // Right flange front (y = -11, -Y)
+            face_poly(&[
+                [0.0, -11.0, -2.25],
+                [0.0, -11.0, -4.25],
+                [20.0, -11.0, -4.25],
+                [20.0, -11.0, -2.25],
+            ]),
+            // Right flange right wall (x = 20, +X)
+            face_poly(&[
+                [20.0, -8.0, 0.0],
+                [20.0, -11.0, -2.25],
+                [20.0, -11.0, -4.25],
+                [20.0, -8.0, -2.0],
+            ]),
+            // Right flange slit wall (x = 0, -X)
+            face_poly(&[
+                [0.0, -8.0, 0.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -11.0, -4.25],
+                [0.0, -11.0, -2.25],
+            ]),
+        ];
+        let refs: Vec<&Body> = faces.iter().collect();
+        let sewn = sew(&refs, 1e-6).unwrap();
+        assert!(
+            sewn.open_edges.is_empty(),
+            "open edges: {:?}",
+            sewn.open_edges
+        );
+        let rep = sewn.body.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "sewn tear plate invalid: {}", rep.text);
+        sewn.body
+    };
+
+    for &(cut_x, want_vol) in &[(-0.001, 1240.02), (0.0, 1240.0), (0.001, 1239.98)] {
+        for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+            let plate = make_tear_plate();
+            let tool = make_box([-20.0, -10.0, -10.0], [20.0 + cut_x, 10.0, 10.0]).unwrap();
+            let (plate, tool) = if use_rt {
+                (round_tripped(&plate), round_tripped(&tool))
+            } else {
+                (plate, tool)
+            };
+            let res = boolean(plate, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{mode} cut_x={cut_x}: boolean failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{mode} cut_x={cut_x}: boolean returned empty"));
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(
+                rep.is_valid(),
+                "{mode} cut_x={cut_x}: result invalid: {}",
+                rep.text
+            );
+            let got = volume(&res);
+            assert!(
+                near(got, want_vol),
+                "{mode} cut_x={cut_x}: volume {got:.6} != expected {want_vol:.6}"
+            );
+        }
+    }
+}
