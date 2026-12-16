@@ -10172,6 +10172,32 @@ mod tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
     }
 
+    /// #33482: the gradient's colours and its Middle color option stood against each other, with
+    /// no space between them. Each part keeps a gap to the next, on one line.
+    #[test]
+    fn the_gradient_colours_and_the_middle_option_stand_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en"}));
+        h.call(
+            "ui.prefs",
+            json!({"viewport_background": [250, 200, 120], "viewport_background_middle": [90, 160, 60], "viewport_background_bottom": [20, 40, 90]}),
+        );
+        h.call("ui.prefs", json!({"open":"Interface"}));
+        h.frames(3);
+        super::reveal_preference(&mut h, "prefs:viewport_gradient:bottom");
+        h.frames(2);
+        let gap = solidcraft_theme::Tokens::get().space_6;
+        let parts =
+            ["top", "middle_option", "middle", "bottom"].map(|name| crate::scenario::rect_of(&format!("prefs:viewport_gradient:{name}")).unwrap());
+        for pair in parts.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y).abs() < pair[0].height() / 2.0, "one line: {parts:?}");
+            assert!(pair[1].left() - pair[0].right() >= gap - 0.5, "a gap of {gap} between the parts: {parts:?}");
+        }
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
     #[test]
     fn appearance_controls_edit_real_fields_and_cancel_restores_them() {
         let mut h = crate::scenario::Harness::new();
