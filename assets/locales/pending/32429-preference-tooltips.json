@@ -35,6 +35,11 @@
     "ui.reverse_zoom_direction_tip": "Turning the wheel forward zooms out. Off: forward zooms in.",
     "update.check_automatically_tip": "Looks for a new version when SolidCraft starts and once a day after that. Off: it looks only when you ask."
   },
+  "en-GB": {
+    "prefs.dimension_rim_tip": "Draws a rim in the theme's halo colour under dimension lines, their arrows and fully constrained sketch lines, so they stay readable on a lit face. Off: they are drawn bare.",
+    "prefs.forms_match_adjacent_tip": "A new Match starts with Neighbouring faces: it follows the faces next to the seam instead of the selected support surface. Each Match can be changed in the Form editor.",
+    "settings.snap_points_tip": "Where a point is picked (Move, Align, Measure), hovering an edge, face or sketch curve shows its centre, middle and end points to snap to. Off: a pick takes only what is under the pointer."
+  },
   "ar": {
     "navbar.custom.show_tip": "يعرض شريط التنقل في العرض. إيقاف: يكون الشريط مخفيًا.",
     "prefs.browser_arrow_keys_tip": "بعد النقر على صف في المستعرض، يحرّك السهمان لأعلى ولأسفل التحديد، ويطوي السهمان الأيمن والأيسر العنصر أو يوسّعه، ولا تدير الأسهم العرض. إيقاف: تدير الأسهم العرض دائمًا.",

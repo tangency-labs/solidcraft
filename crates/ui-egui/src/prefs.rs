@@ -16624,6 +16624,10 @@ mod settings_search_tests {
         (11, "SolidCraft (default)"),
         (12, "Changes per message"),
         (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
         (13, "Search plugins"),
     ];
 
@@ -16639,6 +16643,8 @@ mod settings_search_tests {
             h.app.home.open = false;
             h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
             h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
             crate::prefs::open_at(&mut h.app, page);
             h.frames(6);
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
@@ -16674,7 +16680,9 @@ mod settings_search_tests {
                 assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
                 missing.insert((page, name.to_owned()));
             }
-            assert!(settings > 0, "page {page} drew no settings");
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
         }
         let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
         let new: Vec<_> = missing.difference(&listed).collect();

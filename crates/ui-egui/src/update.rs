@@ -1359,8 +1359,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(mut set) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set)
-                        .backing_on_disabled_hover_text(tr!("update.check_automatically_tip"));
+                    // Switched off by the organization nothing is looked for, asked or not: the tip
+                    // says that, not what the setting would do.
+                    let tip = if set { tr!("update.check_automatically_tip") } else { solidcraft_ui_text::tr_by_id("policy.updates_off") };
+                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set).backing_on_disabled_hover_text(tip);
                     crate::scenario::publish_target("prefs:check_updates", check.rect);
                 });
                 ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
@@ -1368,8 +1370,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.add_enabled_ui(can, |ui| {
+                // Disabled where this build cannot look for updates: the help shows then too.
                 let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates)
-                    .backing_on_hover_text(tr!("update.check_automatically_tip"));
+                    .backing_on_hover_text(tr!("update.check_automatically_tip"))
+                    .backing_on_disabled_hover_text(tr!("update.check_automatically_tip"));
                 crate::scenario::publish_target("prefs:check_updates", check.rect);
             });
         }
