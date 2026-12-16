@@ -4648,7 +4648,7 @@ mod tests {
     #[test]
     fn placements_put_one_part_at_each_pose_inside_the_parent() {
         let mut s = Session::default();
-        let frame = run(&mut s, "component.create", json!({"name": "Frame", "parent": "root", "activate": false}));
+        let frame = run(&mut s, "component.create", json!({"name": "Frame", "parent": "root", "activate": false, "grounded": false}));
         let frame_id = frame["component"].as_u64().unwrap();
         run(&mut s, "occurrence.move", json!({"occurrence": frame["occurrence"], "translate": [100, 0, 0]}));
         let (undo, before, joints) = (s.undo.len(), s.doc.clone(), s.doc.assembly.joints.len());
@@ -4657,7 +4657,7 @@ mod tests {
             "parts.insert",
             json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "parent": "Frame", "placements": [
                 {"point": [0, 0, 10]},
-                {"point": [10, 0, 0], "direction": [2, 0, 0], "x_axis": [0, 1, 0.5]},
+                {"point": [10, 0, 0], "direction": [2, 0, 0], "x_axis": [0.3, 1, 0]},
                 {"matrix": [[0, -1, 0, 5], [1, 0, 0, 6], [0, 0, 1, 7]]},
             ]}),
         );
