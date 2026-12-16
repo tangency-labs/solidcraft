@@ -133,6 +133,9 @@ pub struct Member {
     /// Where a branch's body begins along `dir` (0 at J; negative where it runs past J). Ignored
     /// when `through`.
     pub start: f64,
+    /// Where the body begins and ends along `dir`, which its holes keep inside; `None` where it
+    /// isn't known.
+    pub ends: Option<(f64, f64)>,
     /// Reach L: the plate corner's distance from J along `dir`.
     pub reach: f64,
 }
@@ -492,9 +495,11 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
         // A through member ignores branches.
         let others: Vec<Strip> =
             members.iter().enumerate().filter(|&(qi, q)| qi != mi && (q.through || !m.through)).map(|(_, q)| q.strip()).collect();
-        let r = m.reach + m.width;
+        // Centres keep `edge` from the body's own far ends, as from any edge.
+        let (first, last) = m.ends.map_or((f64::NEG_INFINITY, f64::INFINITY), |(a, b)| (a + edge, b - edge));
+        let r = (m.reach + m.width).min(last);
         // A branch's centres keep `edge` from its own end and never sit before J.
-        let lo = if m.through { -r } else { (m.start + edge).max(0.0) };
+        let lo = if m.through { (-m.reach - m.width).max(first) } else { (m.start + edge).max(0.0) };
         // Runs end on the 0.5 mm grid (the approved prototype's values), so `place` tests every
         // centre again. At most 4·1500/0.5 + 1 samples (validate); none past the far end.
         let samples = if lo > r { 0 } else { ((r - lo) / STEP + SLACK).floor() as usize + 1 };
@@ -592,13 +597,14 @@ const FIT_UPS: usize = 75;
 /// Most steps back: the reach 20 mm down already fell short.
 const FIT_DOWNS: usize = 4;
 
-/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`].
+/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`] and their own
+/// length.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fit {
     /// Each member's reach, in member order.
     pub reaches: Vec<f64>,
     /// The members short of their holes on the plate laid out with `reaches`, ascending: at
-    /// [`MAX_REACH`], or below it where another member's reach took holes the fit had found.
+    /// their cap, or below it where another member's reach took holes the fit had found.
     pub short: Vec<usize>,
 }
 
@@ -606,12 +612,12 @@ pub struct Fit {
 ///
 /// Two passes over the members in order, since a member's reach moves its neighbours' edges.
 /// Each member starts at its width rounded up to 5 mm and climbs 20 mm at a time, capped at
-/// [`MAX_REACH`], until the plate laid out by `outline_spec` and `hole_spec` gives it its count;
-/// it then steps back 5 mm while the count holds and the reach stays at least its width; a member
-/// that never gets its count stays at [`MAX_REACH`]. A later member's climb can take an earlier
-/// member's holes, so each member short on the plate the reaches then give climbs once more, and
+/// [`MAX_REACH`] and at its body's far end ([`Member::ends`]) rounded up to 5 mm, until the plate
+/// laid out by `outline_spec` and `hole_spec` gives it its count; it then steps back 5 mm while
+/// the count holds and the reach stays at least its width; a member that never gets its count
+/// stays at that cap. A later member's climb can take an earlier member's holes, so each member short on the plate the reaches then give climbs once more, and
 /// `short` lists the members short of their count on the plate the returned reaches give (one
-/// may sit below [`MAX_REACH`]). A reach whose plate [`outline`] or [`holes`] refuses gives that
+/// may sit below its cap). A reach whose plate [`outline`] or [`holes`] refuses gives that
 /// member no holes.
 ///
 /// # Errors
@@ -638,13 +644,16 @@ pub fn fit_reaches(members: &[Member], outline_spec: &OutlineSpec, hole_spec: &H
     };
     let climb = |ms: &mut [Member], i: usize, n: usize| {
         let width = ms.get(i).map_or(MAX_REACH, |m| m.width);
-        let mut reach = ((width / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let up = |x: f64| ((x / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let mut reach = up(width);
+        // Past its body's end a member gains no holes, only bare plate.
+        let most = ms.get(i).and_then(|m| m.ends).map_or(MAX_REACH, |(a, b)| up(b.max(-a)).max(reach));
         set(ms, i, reach);
         for _ in 0..FIT_UPS {
-            if reach >= MAX_REACH || count(ms, i) >= n {
+            if reach >= most || count(ms, i) >= n {
                 break;
             }
-            reach = (reach + FIT_UP).min(MAX_REACH);
+            reach = (reach + FIT_UP).min(most);
             set(ms, i, reach);
         }
         if count(ms, i) < n {
@@ -1150,8 +1159,8 @@ const SQUARE: f64 = 1e-6;
 
 /// The layout member from its body's exact bounds `lo`, `hi` in its [`Axes::to_local`] frame:
 /// `side` the middle of y, `width` its span, `flat` the width less two `outer_radius`, `start`
-/// `lo.x` for a branch (0 for a through member), and `top`, `bottom` the bounds' z. `section` is
-/// the tube's stored width and height: the y and z spans must be those sides, in either order,
+/// `lo.x` for a branch (0 for a through member), `ends` the span of x, and `top`, `bottom` the
+/// bounds' z. `section` is the tube's stored width and height: the y and z spans must be those sides, in either order,
 /// to within 1e-6 of their size, or the tube is turned about its axis and its bounds aren't it.
 ///
 /// # Errors
@@ -1184,7 +1193,16 @@ pub fn laid(axes: &Axes, lo: Point3, hi: Point3, section: [f64; 2], outer_radius
         return Err(invalid("an outer corner radius negative or over half the member width"));
     }
     Ok(Laid {
-        member: Member { dir: axes.dir, side: middle.y, width, flat, through: axes.through, start: if axes.through { 0.0 } else { lo.x }, reach },
+        member: Member {
+            dir: axes.dir,
+            side: middle.y,
+            width,
+            flat,
+            through: axes.through,
+            start: if axes.through { 0.0 } else { lo.x },
+            ends: Some((lo.x, hi.x)),
+            reach,
+        },
         along: (lo.x, hi.x),
         top: hi.z,
         bottom: lo.z,

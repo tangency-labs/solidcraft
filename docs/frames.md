@@ -913,7 +913,8 @@ runs from member to member, each corner `reach` from the joint along its member.
 `sides: both` a second plate goes under the lowest face. A member whose face stops 0.5 mm or more
 short of a plate gets a packer filling the gap; a thinner gap gets none and is reported. Hole
 lines along each member (`lines: one|two`) are cut through the plate and the packers, and
-`fit_holes` sets each member's reach to the shortest that fits that many holes. One feature can
+`fit_holes` sets each member's reach to the shortest that fits that many holes. A member's holes
+stop `edge_distance` short of its own end, where the plate reaches past it. One feature can
 plate up to 64 joints; the bodies are named `Joint plate`, `Joint plate (2)`… with each joint's
 packers, `Joint plate packer N`, after its plates.
 
