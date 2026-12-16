@@ -6,7 +6,8 @@
 //!
 //! - an operation budget (counted on QuickJS's interrupt checks, so the same script stops at the
 //!   same place on every machine), a heap limit, a stack limit, a wall time and Stop;
-//! - no file, network, process, module loader, clock (`Date`) or randomness (`Math.random`);
+//! - no file, network, process, module loader, clock (`Date`, `performance`), randomness
+//!   (`Math.random`) or garbage-collector timing (`WeakRef`, `FinalizationRegistry`);
 //! - the transcendental `Math` functions from the host's [`crate::Maths`], or none;
 //! - the caller's functions ([`TsProfile::function`]), JSON in and JSON out, under dotted names
 //!   such as `solid.box`, and its preludes ([`TsProfile::prelude`]), TypeScript run before the
@@ -168,6 +169,12 @@ const TS_RESERVED: &[&str] = &[
     "public",
     // What the bootstrap removes or replaces.
     "Date",
+    "performance",
+    "WeakRef",
+    "FinalizationRegistry",
+    "Atomics",
+    "SharedArrayBuffer",
+    "queueMicrotask",
     "globalThis",
     "Object",
     "Function",

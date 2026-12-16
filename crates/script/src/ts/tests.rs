@@ -335,3 +335,102 @@ fn reserved_words_and_date_cannot_be_function_roots() {
     assert!(TsRuntime::new(TsProfile::new(limits()).function("Date.now", f)).is_err());
     assert!(TsRuntime::new(TsProfile::new(limits()).function("solid.if", f)).is_ok());
 }
+
+#[test]
+fn no_global_can_tell_time_or_the_collector() {
+    let r = plain();
+    for name in [
+        "Date",
+        "performance",
+        "WeakRef",
+        "FinalizationRegistry",
+        "Atomics",
+        "SharedArrayBuffer",
+        "setTimeout",
+        "setInterval",
+        "queueMicrotask",
+        "require",
+        "process",
+        "std",
+        "os",
+        "fetch",
+        "gc",
+    ] {
+        assert_eq!(value(&r, &format!("typeof {name}")), json!("undefined"), "{name}");
+        assert_eq!(value(&r, &format!("Object.getOwnPropertyNames(globalThis).includes('{name}')")), json!(false), "{name}");
+    }
+    assert_eq!(value(&r, "typeof Math.random"), json!("undefined"));
+    // Every global that is left, so an engine update that adds one fails here and gets looked at.
+    let globals = value(&r, "Object.getOwnPropertyNames(globalThis).sort()");
+    let allowed = [
+        "AggregateError",
+        "Array",
+        "ArrayBuffer",
+        "BigInt",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Boolean",
+        "CallSite",
+        "DOMException",
+        "DataView",
+        "Error",
+        "EvalError",
+        "Float16Array",
+        "Float32Array",
+        "Float64Array",
+        "Function",
+        "Infinity",
+        "Int16Array",
+        "Int32Array",
+        "Int8Array",
+        "InternalError",
+        "Iterator",
+        "JSON",
+        "Map",
+        "Math",
+        "NaN",
+        "Number",
+        "Object",
+        "Promise",
+        "Proxy",
+        "RangeError",
+        "ReferenceError",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "String",
+        "SuppressedError",
+        "Symbol",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+        "Uint16Array",
+        "Uint32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "WeakMap",
+        "WeakSet",
+        "atob",
+        "btoa",
+        "console",
+        "decodeURI",
+        "decodeURIComponent",
+        "encodeURI",
+        "encodeURIComponent",
+        "escape",
+        "eval",
+        "globalThis",
+        "isFinite",
+        "isNaN",
+        "parseFloat",
+        "parseInt",
+        "print",
+        "undefined",
+        "unescape",
+        "DisposableStack",
+        "AsyncDisposableStack",
+        "Iterator",
+    ];
+    let unknown: Vec<&str> = globals.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|g| !allowed.contains(g)).collect();
+    assert!(unknown.is_empty(), "globals nobody looked at: {unknown:?} (of {globals})");
+}
