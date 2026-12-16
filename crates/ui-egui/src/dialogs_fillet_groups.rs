@@ -6,11 +6,14 @@
 //! and sends the plain `radius`; with two or more it sends `edge_radii`, one radius per picked edge
 //! in pick order.
 //!
-//! The picks stay in the one input (`inputs[0]`, in pick order), so the list, Delete, the box
-//! selection, the preview and Tangent Chain work as they do without groups. Which group each pick
-//! belongs to is kept here and reconciled with the input ([`FilletGroups::sync`]): a pick that is
-//! new joins the active group, one that is gone leaves its group. The first group's radius is the
-//! window's Radius text (the on-canvas value box edits it); the others keep their own.
+//! The picks stay in the one input (`inputs[0]`, in pick order), so the list, Delete, the preview
+//! and Tangent Chain work as they do without groups. Which group each pick belongs to is kept here
+//! with them: the window's undo keeps both together, Clear and Apply take both away, and
+//! [`FilletGroups::sync`] brings the two in line wherever a pick comes or goes (a click, a box, a
+//! listed row's remove button): a new pick joins the active group, one that is gone leaves its
+//! group. An edge in no group is never guessed at: OK refuses it. The first group's radius is the
+//! window's Radius text; the others keep their own. The canvas value box and arrow are those of the
+//! active group.
 //!
 //! An empty group is allowed: it is what a new group is until an edge is picked into it. It sends
 //! nothing, and its radius is not looked at until it has an edge.
@@ -29,13 +32,13 @@ use solidcraft_theme::Tokens;
 /// A radius as a saved fillet had it: the text the field shows, and the text that was saved. Sent
 /// again while the field still says what it said, so opening a fillet and pressing OK saves it as
 /// it was.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Opened {
     shown: String,
     raw: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Group {
     /// This group's radius as typed. The first group's is the window's Radius text instead.
     radius: String,
@@ -43,7 +46,7 @@ struct Group {
 }
 
 /// The groups of an open Fillet window. No groups listed is one group: the window as it was.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FilletGroups {
     groups: Vec<Group>,
     active: usize,
@@ -52,12 +55,20 @@ pub(crate) struct FilletGroups {
     /// The radius the opened fillet saved beside its per-edge ones, when it is not its first
     /// edge's, and the first group's text then.
     nominal: Option<Opened>,
+    /// Whether Tangent Chain was on before the first group was added (it is switched off while
+    /// groups are on), for going back to one group to give it back.
+    chain_before: Option<bool>,
 }
 
 impl FilletGroups {
     /// Whether the window shows groups (two or more).
     pub(crate) fn on(&self) -> bool {
         self.groups.len() >= 2
+    }
+
+    /// Whether Tangent Chain was on before groups switched it off, while they are on.
+    pub(crate) fn chain_before(&self) -> Option<bool> {
+        self.chain_before.filter(|_| self.on())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -83,6 +94,12 @@ impl FilletGroups {
         if g == 0 { first } else { self.groups.get(g).map_or(first, |x| x.radius.as_str()) }
     }
 
+    /// The text of the active group's radius, given the window's Radius text (the first group's).
+    pub(crate) fn radius_slot<'a>(&'a mut self, first: &'a mut String) -> &'a mut String {
+        let active = self.active();
+        if self.on() && active > 0 { self.groups.get_mut(active).map_or(first, |g| &mut g.radius) } else { first }
+    }
+
     /// Bring the groups in line with the picks: a pick that is gone leaves its group, one that
     /// is new joins the active group.
     pub(crate) fn sync(&mut self, items: &[Sel]) {
@@ -101,7 +118,7 @@ impl FilletGroups {
     }
 
     /// Put `sel` in the active group.
-    fn move_to_active(&mut self, sel: &Sel) {
+    pub(crate) fn move_to_active(&mut self, sel: &Sel) {
         let active = self.active();
         for (x, g) in &mut self.assigned {
             if crate::selection::same_item(x, sel) {
@@ -159,6 +176,7 @@ pub(crate) fn add_group(d: &mut Dialog, s: &Session) -> bool {
     let Kind::Fillet { radius, chain, .. } = &mut d.kind else { return false };
     let first = radius.clone();
     if !d.fillet_groups.on() {
+        d.fillet_groups.chain_before = Some(*chain);
         *chain = false;
         d.sync_fillet_chain(s);
         d.extra.remove("tangent_chain");
@@ -175,6 +193,24 @@ pub(crate) fn add_group(d: &mut Dialog, s: &Session) -> bool {
     }
     d.error = None;
     true
+}
+
+/// Go back to the window as it was before groups: Tangent Chain as it was before the first group
+/// was added. The picks it brings come back on the window's next frame, from the edges picked by hand.
+fn back_to_one(d: &mut Dialog) {
+    let before = d.fillet_groups.chain_before;
+    d.fillet_groups = FilletGroups::default();
+    if let (Some(on), Kind::Fillet { chain, .. }) = (before, &mut d.kind) {
+        *chain = on;
+    }
+}
+
+/// Take away every group, the picks they hold staying where the caller leaves them: Clear and
+/// Apply start the window over.
+pub(crate) fn reset(d: &mut Dialog) {
+    if d.fillet_groups != FilletGroups::default() {
+        back_to_one(d);
+    }
 }
 
 /// Take group `g` out with its edges. With one group left, the window is as it was, at that
@@ -205,7 +241,7 @@ pub(crate) fn remove_group(d: &mut Dialog, g: usize) {
         std::cmp::Ordering::Less => groups.active,
     };
     if groups.groups.len() < 2 {
-        *groups = FilletGroups::default();
+        back_to_one(d);
     } else {
         groups.active = groups.active.min(groups.groups.len() - 1);
     }
@@ -218,20 +254,71 @@ pub(crate) fn remove_group(d: &mut Dialog, g: usize) {
 }
 
 /// A click in the view on `sel` with groups on: an edge that is in another group moves to the
-/// active one, and the click is done (false: it is an ordinary pick).
-pub(crate) fn take_pick(d: &mut Dialog, sel: &Sel) -> bool {
-    if !d.fillet_groups.on() || !matches!(d.kind, Kind::Fillet { chamfer: false, .. }) || d.active != 0 {
+/// active one, with all the pieces a seam splits it into, and the click is done (false: it is an
+/// ordinary pick).
+pub(crate) fn take_pick(d: &mut Dialog, s: &Session, sel: &Sel) -> bool {
+    if !d.fillet_groups.on() || !matches!(d.kind, Kind::Fillet { chamfer: false, .. }) || d.active != 0 || !matches!(sel, Sel::Edge { .. }) {
         return false;
     }
     d.sync_fillet_groups();
-    let groups = &mut d.fillet_groups;
-    if matches!(sel, Sel::Edge { .. }) && groups.group_of(sel).is_some_and(|g| g != groups.active()) {
-        groups.move_to_active(sel);
-        d.error = None;
-        d.focus = true;
-        return true;
+    let mut pieces = if d.picks_whole() { crate::viewport::picked_selection(s, sel) } else { vec![sel.clone()] };
+    if !pieces.iter().any(|x| crate::selection::same_item(x, sel)) {
+        pieces.push(sel.clone());
     }
-    false
+    let groups = &mut d.fillet_groups;
+    let active = groups.active();
+    if !pieces.iter().any(|x| groups.group_of(x).is_some_and(|g| g != active)) {
+        return false;
+    }
+    for x in &pieces {
+        groups.move_to_active(x);
+    }
+    d.error = None;
+    d.focus = true;
+    true
+}
+
+/// The pick a refusal names ("[pick #2/4 at (x, y, z)]", as the engine's hint to the failing edge
+/// puts it): its point.
+fn named_pick(error: &str) -> Option<Vec3> {
+    let rest = error.split_once("[pick #")?.1.split_once(" at (")?.1;
+    let mut numbers = rest.split_once(")]")?.0.split(',').map(|n| n.trim().parse::<f64>().ok());
+    Some(Vec3::new(numbers.next()??, numbers.next()??, numbers.next()??))
+}
+
+/// The group a refusal that names the largest size that fits (`fit_mm`) is about: the group of the
+/// edge it names. Where it names none, the group whose radius is past that size (the active one
+/// if it is one of them, else the largest), else the active group.
+pub(crate) fn refused_group(d: &Dialog, s: &Session, error: &str, fit_mm: Option<f64>) -> usize {
+    let groups = &d.fillet_groups;
+    if !groups.on() {
+        return 0;
+    }
+    if let Some(at) = named_pick(error)
+        && let Some(g) = sels(d, 0).iter().find(|x| matches!(x, Sel::Edge { point, .. } if point.dist(at) < 2e-3)).and_then(|x| groups.group_of(x))
+    {
+        return g;
+    }
+    let Kind::Fillet { radius: first, .. } = &d.kind else { return groups.active() };
+    let size = |g: usize| crate::length_input::eval(&s.doc, groups.radius(g, first), ValueKind::Length).ok().filter(|v| v.is_finite());
+    let over: Vec<(usize, f64)> = (0..groups.groups.len()).filter_map(|g| Some((g, size(g)?))).filter(|(_, v)| fit_mm.is_some_and(|f| *v > f)).collect();
+    if over.iter().any(|(g, _)| *g == groups.active()) {
+        return groups.active();
+    }
+    over.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(groups.active(), |(g, _)| *g)
+}
+
+/// "Use the size that fits": the refused group's radius becomes `text`.
+pub(crate) fn use_fit_size(d: &mut Dialog, s: &Session, error: &str, fit_mm: Option<f64>, text: String) {
+    let g = refused_group(d, s, error, fit_mm);
+    if g == 0 {
+        if let Some(radius) = radius_mut(&mut d.kind) {
+            *radius = text;
+        }
+    } else if let Some(x) = d.fillet_groups.groups.get_mut(g) {
+        x.radius = text;
+        x.opened = None;
+    }
 }
 
 /// The groups of a saved fillet's per-edge radii: each edge with the text of its radius as saved,
@@ -283,16 +370,19 @@ pub(crate) fn apply(d: &Dialog, s: &Session, p: &mut Value, body: Option<&str>) 
     let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
     let edges: Vec<Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(point).collect()).unwrap_or_default();
     let items = sels(d, 0);
-    // The group of each edge `edges` names: the pick at that point (on that body).
+    // The group of each edge `edges` names: the pick at that point (on that body). An edge in no
+    // group is refused: which one it is in is not for the window to guess.
     let of = |at: Vec3| {
         items
             .iter()
             .find(|x| matches!(x, Sel::Edge { body: b, point, .. } if point.dist(at) < 1e-9 && body.is_none_or(|n| n == b)))
             .and_then(|x| groups.group_of(x))
-            .unwrap_or_else(|| groups.active())
-            .min(groups.groups.len() - 1)
+            .filter(|g| *g < groups.groups.len())
     };
-    let per_edge: Vec<usize> = edges.iter().map(|e| of(*e)).collect();
+    let mut per_edge: Vec<usize> = Vec::new();
+    for at in &edges {
+        per_edge.push(of(*at).ok_or_else(|| tr!("ui.fillet_group_unassigned").to_string())?);
+    }
     let mut used: Vec<usize> = Vec::new();
     for g in &per_edge {
         if !used.contains(g) {
@@ -353,6 +443,8 @@ struct Card {
     key: String,
     title: String,
     radius_id: String,
+    radius_label: String,
+    remove_tip: String,
     pick_id: String,
     pick_target: String,
     delete_target: String,
@@ -408,6 +500,8 @@ pub(crate) fn rows(
                     tr!("ui.fillet_group_title", group = &n, edges = &edges).to_string()
                 },
                 radius_id: format!("fillet_group_radius_{n}"),
+                radius_label: tr!("ui.fillet_group_radius_label", group = &n).to_string(),
+                remove_tip: tr!("ui.fillet_group_remove", group = &n).to_string(),
                 pick_id: format!("fillet_group_pick_{n}"),
                 pick_target: format!("dialog:fillet_group_pick_{n}"),
                 delete_target: format!("dialog:fillet_group:{n}:remove"),
@@ -420,16 +514,17 @@ pub(crate) fn rows(
             });
         }
     }
-    let remove_tip = solidcraft_ui_text::tr_label("Remove");
     let note = on.then(|| tr!("ui.fillet_groups_note"));
-    let reason = blocked.filter(|_| !on).map(solidcraft_ui_text::tr_by_id);
+    // With one group the window is the one it always was: why Add Group is disabled is that
+    // button's help, not a line of the window.
+    let help = blocked.filter(|_| !on).map_or_else(|| tip.to_string(), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let mut fields = Vec::new();
     for card in &mut cards {
         let children = vec![
             Field::accessory(
                 &card.radius_id,
                 Accessory::ValidatedExpression {
-                    label: "Radius",
+                    label: &card.radius_label,
                     value: &mut card.radius,
                     placeholder: "",
                     warning: card.warning.as_deref(),
@@ -439,18 +534,15 @@ pub(crate) fn rows(
             Field::action(&card.pick_id, tr!("ui.fillet_group_pick_here"), !card.active, &mut card.activate).target(&card.pick_target),
         ];
         fields.push(Field::reference_card(&card.key, &card.title, "fillet", true, children).with_card_delete(
-            solidcraft_ui_intent::form::CardDelete { tooltip: remove_tip, target: &card.delete_target, clicked: &mut card.removed },
+            solidcraft_ui_intent::form::CardDelete { tooltip: &card.remove_tip, target: &card.delete_target, clicked: &mut card.removed },
         ));
     }
     if let Some(note) = &note {
         fields.push(Field::hint("fillet_groups_note", note));
     }
     fields.push(
-        Field::action("fillet_add_group", tr!("ui.fillet_group_add"), blocked.is_none(), &mut add).with_help(tip).target("dialog:fillet_add_group"),
+        Field::action("fillet_add_group", tr!("ui.fillet_group_add"), blocked.is_none(), &mut add).with_help(&help).target("dialog:fillet_add_group"),
     );
-    if let Some(reason) = &reason {
-        fields.push(Field::hint("fillet_groups_blocked", reason));
-    }
     let enter = render(host, fields);
     let mut asked = Asked { add, ..Asked::default() };
     // A group's radius typed into, or its button, makes it the active one; its remove button takes
@@ -480,6 +572,9 @@ pub(crate) fn finish(d: &mut Dialog, s: &Session, asked: Asked) {
     } else if let Some(g) = asked.activate {
         d.fillet_groups.activate(g);
     }
+    // A pick gives the keyboard to the active group's Radius, never another one's: a field
+    // that has it is the group being picked into.
+    d.value_field_hint = d.fillet_groups.on().then(|| d.fillet_groups.active());
 }
 
 /// Group `g`'s radius text, as the window shows it, for tests.

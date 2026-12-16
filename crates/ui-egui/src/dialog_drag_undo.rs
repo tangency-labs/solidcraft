@@ -31,6 +31,8 @@ struct Values {
     profile_selection_changed: bool,
     /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
     auto: Option<crate::dialogs::Auto>,
+    /// A Fillet's groups: which group each pick is in, and each group's radius (#30473).
+    fillet_groups: crate::dialogs_fillet_groups::FilletGroups,
 }
 
 impl Values {
@@ -44,6 +46,7 @@ impl Values {
             chain_applied: d.chain_applied,
             profile_selection_changed: d.profile_selection_changed,
             auto: d.auto.clone(),
+            fillet_groups: d.fillet_groups.clone(),
         }
     }
 
@@ -58,6 +61,7 @@ impl Values {
             chain_applied: std::mem::replace(&mut d.chain_applied, self.chain_applied),
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
             auto: std::mem::replace(&mut d.auto, self.auto),
+            fillet_groups: std::mem::replace(&mut d.fillet_groups, self.fillet_groups),
         }
     }
 }
@@ -113,7 +117,7 @@ fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs || before.auto != d.auto || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind) {
+            if before.inputs != d.inputs || before.auto != d.auto || before.fillet_groups != d.fillet_groups || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind) {
                 track.keep(before);
             }
         }
