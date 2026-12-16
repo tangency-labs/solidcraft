@@ -5467,34 +5467,6 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.synced(r)
     }
 
-    fn point_on_plane_solve_seeded(
-        &mut self,
-        k: &Kernel,
-        plane_origin: Point3,
-        plane_normal: Vec3,
-        uv_domain1: &Extent2d,
-        uv_domain2: &Extent2d,
-        uv1: Point2,
-        uv2: Point2,
-        seed_u0: Option<f64>,
-        point: &mut TsectPnt,
-    ) -> Result<bool> {
-        self.pre()?;
-        let r = self.ops.point_on_plane_solve_seeded(
-            k,
-            self.brep.as_deref_mut(),
-            plane_origin,
-            plane_normal,
-            uv_domain1,
-            uv_domain2,
-            uv1,
-            uv2,
-            seed_u0,
-            point,
-        );
-        self.synced(r)
-    }
-
     fn set_status(&mut self, status: crate::blend::fillet_intersector::FilStatus) -> Result<()> {
         self.ops.solver_mut().set_status(status);
         Ok(())

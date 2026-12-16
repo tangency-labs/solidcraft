@@ -527,37 +527,6 @@ pub trait FilletSolverOps {
         point: &mut TsectPnt,
     ) -> Result<bool>;
 
-    /// Variant of [`Self::point_on_plane_solve`] that optionally seeds a variable-radius
-    /// solve's curve parameter from the caller's known branch.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Self::point_on_plane_solve`].
-    #[allow(clippy::too_many_arguments)]
-    fn point_on_plane_solve_seeded(
-        &mut self,
-        k: &Kernel,
-        plane_origin: Point3,
-        plane_normal: Vec3,
-        uv_domain1: &Extent2d,
-        uv_domain2: &Extent2d,
-        uv1: Point2,
-        uv2: Point2,
-        _seed_u0: Option<f64>,
-        point: &mut TsectPnt,
-    ) -> Result<bool> {
-        self.point_on_plane_solve(
-            k,
-            plane_origin,
-            plane_normal,
-            uv_domain1,
-            uv_domain2,
-            uv1,
-            uv2,
-            point,
-        )
-    }
-
     /// `SetSurfacesToZeroOffset()`: saves the offsets of the solver's offset surfaces
     /// and sets them to zero (`void` upstream).
     ///
@@ -3043,9 +3012,6 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let curve_trace_direction = self.base.base.curve_trace_direction;
         let mut mid_pnt = TsectPnt::new();
         find_guess_mid_tsect_pnt(pj, pj1, frac, &mut mid_pnt);
-        let seed_u0 = solver
-            .offset_radii_can_change()?
-            .then_some((1.0 - frac) * pj.user_doubles[0] + frac * pj1.user_doubles[0]);
 
         let plane_orig = mid_pnt.crv_pos();
         let uv1 = mid_pnt.uv_pos(SrfIndex::First);
@@ -3054,7 +3020,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
 
         // find filletPoint on given plane satisfying geometry
         //   requirements implemented in derived SmFilletSolver class
-        let found_solution = solver.point_on_plane_solve_seeded(
+        let found_solution = solver.point_on_plane_solve(
             k,
             plane_orig,
             plane_normal,
@@ -3062,7 +3028,6 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             &uv_domains[1],
             uv1,
             uv2,
-            seed_u0,
             &mut mid_pnt,
         )?;
         if !found_solution {

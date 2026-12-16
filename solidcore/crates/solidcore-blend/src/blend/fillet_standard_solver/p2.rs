@@ -2384,21 +2384,10 @@ impl VariableRadiusFs {
             guess_t.push(s2d.y);
         }
 
-        // Compute the curve-parameter search margin from the original curve's span so
-        // repeated extensions of `self.curve_based.extended` do not compound the bound
-        // exponentially across calls.
-        let orig_ivl = self
-            .curve_based
-            .original
-            .as_ref()
-            .map_or(ivl, Curve::natural_interval);
-        let edge_extension = 5.0
-            * self.curve_based.solver.surface_extension_factor
-            * (orig_ivl.max() - orig_ivl.min());
-        *interval_at(intervals, plus(surface2_index, 2, OP)?, OP)? = Extent1d::from_min_max(
-            (orig_ivl.min() - edge_extension).min(ivl.min()),
-            (orig_ivl.max() + edge_extension).max(ivl.max()),
-        );
+        let edge_extension =
+            5.0 * self.curve_based.solver.surface_extension_factor * (ivl.max() - ivl.min());
+        *interval_at(intervals, plus(surface2_index, 2, OP)?, OP)? =
+            Extent1d::from_min_max(ivl.min() - edge_extension, ivl.max() + edge_extension);
         periodicities.push(false);
         guess_t.push(fillet_edge_t);
 
