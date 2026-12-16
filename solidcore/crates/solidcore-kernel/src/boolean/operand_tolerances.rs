@@ -150,8 +150,27 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
 const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
 
-/// Closed circular edges grouped by their exact centre. Open arcs may cross or meet
-/// a trim without producing a full band between the two rims.
+/// A cap on a cylindrical wall. The wall continues at the rim's radius. On a sphere or
+/// another varying-radius support, a radial gap at the cap can close immediately beside it.
+fn is_cylindrical_cap_rim(body: &Brep, id: EdgeId, axis: Point3) -> Result<bool> {
+    let faces = edge::faces(body, id, None)?;
+    let [first, second] = faces.as_slice() else {
+        return Ok(false);
+    };
+    let kind = |face| -> Result<_> { Ok(body.face(face)?.surface.as_ref().map(Surface::kind)) };
+    let ((Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(cylinder)))
+    | (Some(SurfaceKind::Cone(cylinder)), Some(SurfaceKind::Plane(_)))) =
+        (kind(*first)?, kind(*second)?)
+    else {
+        return Ok(false);
+    };
+    // The closed circle already supplies the rim plane. A fitted cap plane need not
+    // reproduce its normal bit for bit. The finer-zone check validates both face trims.
+    let wall_axis = cylinder.rev().position().z_axis();
+    Ok(cylinder.is_cylinder_class() && (wall_axis == axis || wall_axis == -axis))
+}
+
+/// Closed circular ends of cylindrical walls grouped by their exact centre.
 fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
     let mut rims = CircularRims::new();
     for id in body.edges().ids() {
@@ -171,6 +190,10 @@ fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
         if start.is_none() || start != end {
             continue;
         }
+        let axis = circle.position.z_axis();
+        if !is_cylindrical_cap_rim(body, id, axis)? {
+            continue;
+        }
         let Some(radial) = RadialSupport::curve(curve) else {
             continue;
         };
@@ -182,7 +205,7 @@ fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
         let key = coords.map(|x| (x + 0.0).to_bits());
         rims.entry(key)
             .or_default()
-            .push((radial, circle.position.z_axis(), edge.tolerance));
+            .push((radial, axis, edge.tolerance));
     }
     Ok(rims)
 }
