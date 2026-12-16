@@ -240,10 +240,10 @@ fn design_part(bytes: &[u8], file: &str, solid: bool, grouped: bool) -> Result<(
     // Two adjacent planes may split a shared boundary at different vertices.
     // Prefer their closed fill over a sheet only if no relief had to be added.
     let split_edges = !large && polygons.as_ref().is_some_and(|faces| !faces.closed);
-    let prepared = if dense || split_edges { solid::prepare(&mesh).ok().filter(|(_, relief)| *relief == 0) } else { None };
-    // Rounding at a seam can separate edges. Only use the existing seam
-    // repair here when it recovers a single closed shell, as the planes did.
-    let repaired = if dense && prepared.is_none() { repair::shells(&mesh).filter(|parts| parts.len() == 1) } else { None };
+    // Keep source vertices where possible. Snapping the entire drawing to
+    // the preparation grid can merge distinct loops on narrow planar faces.
+    let repaired = if dense { repair::closed_drawing(&mesh).map(|part| vec![part]) } else { None };
+    let prepared = if (dense && repaired.is_none()) || split_edges { solid::prepare(&mesh).ok().filter(|(_, relief)| *relief == 0) } else { None };
     let use_fill = prepared.is_some() || repaired.is_some();
     if !use_fill
         && let Some(faces) = polygons

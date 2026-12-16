@@ -287,6 +287,87 @@ pub fn shells(mesh: &Mesh) -> Option<Vec<Part>> {
     None
 }
 
+// Adjacent planar fills can contain the same sliver with opposite winding.
+// Only cancel exact pairs, never a repeated face with the same orientation.
+fn cancel_pairs(mesh: &Mesh) -> Option<Mesh> {
+    let triangles = mesh.indices.as_chunks::<3>().0;
+    let mut seen = HashMap::new();
+    let mut omit = vec![false; triangles.len()];
+    for (i, &t) in triangles.iter().enumerate() {
+        let mut key = t;
+        key.sort_unstable();
+        if let Some(j) = seen.insert(key, i) {
+            let [a, b, c] = triangles[j];
+            if omit[j] || ![[a, c, b], [c, b, a], [b, a, c]].contains(&t) {
+                return None;
+            }
+            omit[j] = true;
+            omit[i] = true;
+        }
+    }
+    if !omit.contains(&true) {
+        return None;
+    }
+    let mut out = Mesh {
+        points: mesh.points.clone(),
+        ..Mesh::default()
+    };
+    for (i, t) in triangles.iter().enumerate() {
+        if !omit[i] {
+            out.indices.extend_from_slice(t);
+            out.colors.push(*mesh.colors.get(i)?);
+        }
+    }
+    Some(out)
+}
+
+/// Recover a single drawing with verified closed plane boundaries. Preserve
+/// disconnected shells as regions of the same body, with independent indices.
+pub fn closed_drawing(mesh: &Mesh) -> Option<Part> {
+    let parts = shells(mesh).or_else(|| shells(&cancel_pairs(mesh)?))?;
+    let mut joined = Mesh::default();
+    for part in parts {
+        let offset = joined.points.len();
+        joined.points.extend(part.mesh.points);
+        joined
+            .indices
+            .extend(part.mesh.indices.into_iter().map(|j| offset + j));
+        joined.colors.extend(part.mesh.colors);
+    }
+    if joined.indices.is_empty() || joined.indices.len() > 150000 {
+        return None;
+    }
+    Some(Part {
+        paint: attributes::paint(&joined),
+        mesh: joined,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn closed_drawing_keeps_both_shells_and_cancels_only_opposite_pairs() {
+    let mut mesh = Mesh::default();
+    for x in [0., 4.] {
+        let n = mesh.points.len();
+        mesh.points
+            .extend([[x, 0., 0.], [x + 1., 0., 0.], [x, 1., 0.], [x, 0., 1.]]);
+        mesh.indices
+            .extend([0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].map(|i| n + i));
+        mesh.colors.extend([None; 4]);
+    }
+    let original = mesh.indices.clone();
+    mesh.indices.extend([0, 1, 4, 1, 0, 4]);
+    mesh.colors.extend([Some([255, 0, 0]); 2]);
+    assert_eq!(cancel_pairs(&mesh).unwrap().indices, original);
+    let part = closed_drawing(&mesh).unwrap();
+    assert_eq!(part.mesh.indices.len(), 24);
+    assert_eq!(part.mesh.colors, vec![None; 8]);
+    assert!(part.mesh.indices[..12].iter().all(|&i| i < 4));
+    assert!(part.mesh.indices[12..].iter().all(|&i| (4..8).contains(&i)));
+    mesh.indices.swap(27, 28);
+    assert!(cancel_pairs(&mesh).is_none());
+}
+
 pub fn surface_report(mesh: &Mesh, name: &str, reason: &str) -> serde_json::Value {
     // Count exact source edge incidences with one packed key per triangle side.
     // The upper bits hold the lesser vertex index; the low bit holds direction.
