@@ -503,17 +503,21 @@ fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
     if nu < 2 || nv < 2 || net.len() != nu * nv {
         return Ok(false);
     }
-    let at = |i: usize, j: usize| net[i * nv + j].to_euclid();
+    let at = |i: usize, j: usize| {
+        net.get(i * nv + j)
+            .map(|p| p.to_euclid())
+            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a net shorter than its counts"))
+    };
     for (i, j) in [(0, 0), (nu - 1, 0), (0, nv - 1), (nu - 1, nv - 1)] {
         let du = if i == 0 {
-            at(1, j) - at(0, j)
+            at(1, j)? - at(0, j)?
         } else {
-            at(i, j) - at(i - 1, j)
+            at(i, j)? - at(i - 1, j)?
         };
         let dv = if j == 0 {
-            at(i, 1) - at(i, 0)
+            at(i, 1)? - at(i, 0)?
         } else {
-            at(i, j) - at(i, j - 1)
+            at(i, j)? - at(i, j - 1)?
         };
         let along = du.cross(dv).dot(normal);
         // rounding of the differences, the cross product and the dot stays far below this
