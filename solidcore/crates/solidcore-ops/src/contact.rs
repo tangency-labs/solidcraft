@@ -320,5 +320,23 @@ mod tests {
             (x - 5.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
             "cross overlap centroid: {pts:?}"
         );
+
+        // Curved circular face: overlapping cylinder sitting on target top vs disjoint cylinder
+        // grazing only at a tangent point (x = 12, R = 2 -> touches x = 10 at (10, 5, 10)).
+        let overlap_cyl = crate::make_cylinder([11.0, 5.0, 10.0], 2.0, 5.0).unwrap();
+        let pts = flush_contact_points(&target, &overlap_cyl).unwrap();
+        assert_eq!(pts.len(), 1, "overlapping cylinder: {pts:?}");
+        let [x, y, z] = pts[0];
+        assert!(
+            (x - 11.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            "overlapping cylinder centroid: {pts:?}"
+        );
+        let tangent_cyl = crate::make_cylinder([12.0, 5.0, 10.0], 2.0, 5.0).unwrap();
+        assert!(
+            flush_contact_points(&target, &tangent_cyl)
+                .unwrap()
+                .is_empty(),
+            "tangent-only cylinder must have no flush contact"
+        );
     }
 }
