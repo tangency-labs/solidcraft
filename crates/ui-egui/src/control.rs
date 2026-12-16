@@ -754,8 +754,7 @@ pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: 
 /// only methods and commands that neither read nor change the active design, letting the caller
 /// inspect open tabs, switch to an allowed tab, or open a new tab of its own (#26031).
 fn allows_outside_active_design(method: &str, params: &Value) -> bool {
-    // `app.switch_version` names only the designs inside the caller's folders (update::versions).
-    if matches!(method, "mcp.options" | "engine.commands" | "app.switch_version") {
+    if matches!(method, "mcp.options" | "engine.commands") {
         return true;
     }
     if !matches!(method, "engine.execute" | "command") {
@@ -1446,7 +1445,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "ui.render" => with(p, |q| ui_render(app, q)),
         "app.quit" => with(p, |q| app_quit(app, ctx, q)),
         "app.versions" => wrap(crate::update::versions::control_list(app, ctx, p)),
-        "app.switch_version" => wrap(crate::update::versions::control_switch(app, ctx, p, in_chat_turn)),
+        "app.switch_version" => wrap(crate::update::versions::control_switch(app, ctx, p)),
         other => err(format!("unknown method `{other}`")),
     }
 }

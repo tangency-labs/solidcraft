@@ -777,10 +777,7 @@ pub fn control_list(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Resul
 
 /// `app.switch_version {version}`: open Versions with `version` picked and answer what switching
 /// to it does. Nothing starts until the user presses Switch in the window.
-pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value, in_chat_turn: bool) -> Result<Value, String> {
-    // A session confined to folders (`--allow-path`) hears only of its own designs; the window
-    // still lists them all.
-    let scope = crate::control::request_scope_for_request(&app.session, "app.switch_version", p, in_chat_turn)?;
+pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     if app.updater.versions.busy() {
         return Err("a switch is downloading; wait for it or cancel it in Help ▸ Versions".into());
     }
@@ -794,9 +791,10 @@ pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value, in_cha
     }
     let mut plan =
         select(app, version).ok_or_else(|| format!("{version} is not in the release list (app.versions lists them; `more` reads older ones)"))?;
-    if let Some(scope) = &scope
-        && let Some(scoped) = plan_in(app, version, &|path| scope.check(path).is_ok())
-    {
+    // A session confined to folders (`--allow-path`: the request runs under its path scope)
+    // hears only of its own designs, an open one with unsaved changes too, which is named without
+    // being read; the window lists them all.
+    if let Some(scoped) = plan_in(app, version, &|path| solidcraft_engine::io::vfs::check(path).is_ok()) {
         plan = scoped;
     }
     let mut out = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
