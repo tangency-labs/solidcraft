@@ -144,6 +144,8 @@ mod issue_29879_tests;
 #[cfg(test)]
 mod issue_29948_tests;
 #[cfg(test)]
+mod issue_32240_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
