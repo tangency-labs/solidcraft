@@ -11994,7 +11994,7 @@ fn offset_faces_on_strips_between_pattern_copies_follow_a_lower_count() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
-    let (c, sn) = (10f64.to_radians().cos(), 10f64.to_radians().sin());
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
     run(
         &mut s,
         "solid.cylinder",
@@ -12004,7 +12004,7 @@ fn offset_faces_on_strips_between_pattern_copies_follow_a_lower_count() {
     let mut faces: Vec<Value> = (0..18)
         .map(|k| {
             let a = (20.0 + 20.0 * f64::from(k)).to_radians();
-            json!([20.0 * a.cos(), 20.0 * a.sin(), 5])
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
         })
         .collect();
     faces.push(json!([0, 0, 10]));
@@ -12012,7 +12012,7 @@ fn offset_faces_on_strips_between_pattern_copies_follow_a_lower_count() {
     // The area a disk r 2.5 centred on the circle r 20 cuts from a disk of radius r about the axis.
     let lens = |r: f64| {
         let (p, d) = (2.5f64, 20.0f64);
-        p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).acos()
+        p * p * ((d * d + p * p - r * r) / (2.0 * d * p)).det_acos() + r * r * ((d * d + r * r - p * p) / (2.0 * d * r)).det_acos()
             - 0.5 * ((-d + p + r) * (d + p - r) * (d - p + r) * (d + p + r)).sqrt()
     };
     // Every strip and the top moved 0.3 mm in: a cylinder r 19.7, 9.7 high, less `count` pockets.
@@ -12034,7 +12034,7 @@ fn offset_faces_on_some_strips_between_pattern_copies_still_ask_after_a_lower_co
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
-    let (c, sn) = (10f64.to_radians().cos(), 10f64.to_radians().sin());
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
     run(
         &mut s,
         "solid.cylinder",
@@ -12044,7 +12044,7 @@ fn offset_faces_on_some_strips_between_pattern_copies_still_ask_after_a_lower_co
     let faces: Vec<Value> = (0..17)
         .map(|k| {
             let a = (20.0 + 20.0 * f64::from(k)).to_radians();
-            json!([20.0 * a.cos(), 20.0 * a.sin(), 5])
+            json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
         })
         .collect();
     run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": -0.3, "name": "Skin"}));
