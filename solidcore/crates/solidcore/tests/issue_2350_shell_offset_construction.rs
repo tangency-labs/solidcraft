@@ -7735,7 +7735,7 @@ fn s6_tapered_offset_sheet(k: &mut Kernel, d0: f64) -> (Brep, f64, f64) {
     let f = b.face_list()[0];
     let fu = face::p2::outer_faceuse(&b, f)
         .unwrap()
-        .or(b.face(f).unwrap().faceuse)
+        .or_else(|| b.face(f).unwrap().faceuse)
         .unwrap();
     let facing = if b.faceuse(fu).unwrap().orientation == OrientType::Opposite {
         -1.0
