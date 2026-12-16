@@ -319,8 +319,11 @@ pub(super) fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let old = sketch.polygons.iter().find(|polygon| polygon.id == req.polygon).ok_or_else(|| bad(EDIT, "unknown sketch polygon"))?;
     let sides = sides.unwrap_or(old.sides);
     let mode = req.mode.map(PolygonMode::from).unwrap_or(old.mode);
-    let rotation = req.rotation.map_or(old.rotation, SketchPolygon::wrapped_rotation);
-    if (sides, mode, rotation) == (old.sides, old.mode, old.rotation) {
+    // Without one asked for, the polygon stays turned as it is drawn now: a drag or a solve may
+    // have turned it since its rotation was saved.
+    let current = old.current_rotation(&sketch);
+    let rotation = req.rotation.map_or(current, SketchPolygon::wrapped_rotation);
+    if (sides, mode, rotation) == (old.sides, old.mode, current) {
         return reply(old.support_circle.clone(), old.curves.clone(), old.constraints.clone(), Value::Null);
     }
     // The drawing's closed loops as it is solved now: the edit leaves every one it moves its shape.

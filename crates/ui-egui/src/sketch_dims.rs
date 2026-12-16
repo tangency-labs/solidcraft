@@ -911,6 +911,15 @@ pub fn locked_value(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
     locked(app, t, label)
 }
 
+/// Let a locked value box follow its source again, forgetting what was typed into it.
+pub(crate) fn release(t: &mut Tool, label: &str) {
+    t.dim_history.retain(|dimension| dimension.label != label);
+    for dimension in t.dims.iter_mut().filter(|dimension| dimension.label == label) {
+        dimension.locked = false;
+        dimension.value.clear();
+    }
+}
+
 /// The expression typed into a locked value box, kept verbatim for a command parameter.
 pub(crate) fn locked_expression<'a>(t: &'a Tool, label: &str) -> Option<&'a str> {
     t.dims.iter().chain(&t.dim_history).find(|dimension| dimension.label == label && is_typed(dimension)).map(|dimension| dimension.value.as_str())

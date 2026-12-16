@@ -44,16 +44,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Draws the rows. True when the Sides row was edited: its text changed, or Enter took it.
     pub(crate) fn rows(&mut self, ui: &mut egui::Ui, doc: &Document, placement: bool) -> bool {
+        let before = self.sides.clone();
         let eval = |text: &str| doc.eval(text, ValueKind::Unitless).ok();
         let limits = ui_kit::Count { min: SketchPolygon::MIN_SIDES as i64, max: SketchPolygon::MAX_SIDES as i64, eval: &eval };
         let sides = ui_kit::count_row(ui, SIDES, &mut self.sides, &limits);
-        let rotation = if placement {
-            ui_kit::hint_row(ui, ROTATION, &mut self.rotation, crate::tr!("sketch.polygon.rotation_from_pointer"))
+        if placement {
+            ui_kit::hint_row(ui, ROTATION, &mut self.rotation, crate::tr!("sketch.polygon.rotation_from_pointer"));
         } else {
-            ui_kit::expr_row(ui, ROTATION, &mut self.rotation)
-        };
-        sides || rotation
+            ui_kit::expr_row(ui, ROTATION, &mut self.rotation);
+        }
+        sides || self.sides != before
     }
 
     pub(crate) fn sides(&self, doc: &Document) -> Result<usize, String> {
@@ -78,7 +80,7 @@ pub struct Editor {
     id: String,
     mode: usize,
     settings: Settings,
-    /// Keep the stored angle bit-for-bit if the rotation field was untouched.
+    /// The turn the field opened with: it is sent only once the field says something else.
     rotation: f64,
 }
 
@@ -109,13 +111,14 @@ impl Editor {
         }
         let doc = &app.session.doc;
         let sides = self.settings.sides(doc)?;
-        let rotation = if self.settings.rotation == rotation_text(self.rotation) {
-            self.rotation
-        } else {
-            self.settings.rotation(doc)?.ok_or_else(|| crate::tr!("sketch.polygon.invalid_rotation").to_owned())?
-        };
         let (mode, _) = MODES.get(self.mode).ok_or_else(|| crate::tr!("sketch.polygon.invalid_mode").to_owned())?;
-        Ok(json!({"polygon": self.id, "sides": sides, "mode": mode, "rotation": rotation}))
+        let mut params = json!({"polygon": self.id, "sides": sides, "mode": mode});
+        // An untouched field asks for no rotation: the command keeps the turn the corners have.
+        if self.settings.rotation != rotation_text(self.rotation) {
+            let rotation = self.settings.rotation(doc)?.ok_or_else(|| crate::tr!("sketch.polygon.invalid_rotation").to_owned())?;
+            params["rotation"] = json!(rotation);
+        }
+        Ok(params)
     }
 }
 
@@ -133,8 +136,10 @@ fn edit(app: &mut SolveApp, id: &str) {
         PolygonMode::Circumscribed => 1,
         PolygonMode::Edge => 2,
     };
-    let settings = Settings { sides: polygon.sides.to_string(), rotation: rotation_text(polygon.rotation) };
-    let editor = Editor { sketch, id: id.to_owned(), mode, settings, rotation: polygon.rotation };
+    // The turn it is drawn at now, not the one saved before a drag turned it.
+    let rotation = polygon.current_rotation(sk);
+    let settings = Settings { sides: polygon.sides.to_string(), rotation: rotation_text(rotation) };
+    let editor = Editor { sketch, id: id.to_owned(), mode, settings, rotation };
     app.tool = None;
     app.dialog = Some(Dialog::new(Kind::SketchPolygon(editor), Vec::new()));
 }

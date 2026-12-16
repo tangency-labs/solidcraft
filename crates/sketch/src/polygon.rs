@@ -223,6 +223,22 @@ impl SketchPolygon {
         Some((center.into(), radius, angle))
     }
 
+    /// The rotation the outline in `sk` is drawn at, which a drag or a solve can leave apart
+    /// from the saved `rotation`: the saved one while the corners agree with it, else the one
+    /// the first corner gives (also the saved one if the outline cannot be read).
+    pub fn current_rotation(&self, sk: &Sketch) -> f64 {
+        let drawn = || {
+            let center = sk.center(sk.curve_index(&self.support_circle)?)?;
+            let CurveKind::Line { a, .. } = sk.curves.get(sk.curve_index(self.curves.first()?)?)?.kind else { return None };
+            let toward = sk.point(a)? - center;
+            (toward.len() > 0.0).then(|| toward.angle() - Self::first_corner_angle(self.sides, self.mode, 0.0))
+        };
+        match self.turned_as_recorded(sk, 1e-9) {
+            Some(false) => drawn().unwrap_or(self.rotation),
+            _ => self.rotation,
+        }
+    }
+
     /// Whether the outline in `sk` is turned as `rotation` says, within `tolerance`: every corner
     /// lies in the direction from the support circle's centre that the rotation gives it (the
     /// two unit directions at most `tolerance` apart), so corners that fell together fail too.

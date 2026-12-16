@@ -951,6 +951,48 @@ fn editable_polygon_rebuilds_in_place_and_restores_exactly_with_undo() {
     assert_polygon_geometry(&reopened, support, 5, -0.2, false);
 }
 
+/// An edit that asks for no rotation keeps the turn the corners have now, not the one saved
+/// before a corner drag turned the polygon.
+#[test]
+fn polygon_edit_without_a_rotation_keeps_the_turn_a_corner_drag_gave() {
+    use std::f64::consts::{PI, TAU};
+    let near = |a: f64, b: f64| (a - b + PI).rem_euclid(TAU) - PI;
+    for mode in ["inscribed", "circumscribed"] {
+        let mut s = new_sketch();
+        let out = run(&mut s, &format!("sketch.polygon.{mode}"), json!({"center":[30,20],"radius":10,"sides":6,"angle":0,"connect":false}));
+        let polygon = out["created"]["polygons"][0].clone();
+        let (corners, c, _) = polygon_shape(&s, &out);
+        let from = corners[0];
+        let angle = (from - c).angle() + 20.0_f64.to_radians();
+        let to = c + cad_values::Vec2::from_angle(angle) * from.dist(c);
+        drag(&mut s, &format!("{}.start", out["curves"][0].as_str().unwrap()), [from.x, from.y], [to.x, to.y]);
+        run(&mut s, "sketch.drag_end", json!({}));
+        let (corners, c, r) = polygon_shape(&s, &out);
+        let dragged = (corners[0] - c).angle();
+        let turned = near(dragged, (from - cad_values::Vec2::new(30.0, 20.0)).angle());
+        assert!(turned > 0.1, "{mode}: the drag turned the polygon: {turned}");
+
+        let before = s.doc.to_json();
+        run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon}));
+        assert_eq!(s.doc.to_json(), before, "{mode}: an edit that asks for nothing changes nothing");
+
+        let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"sides":8}));
+        let (corners, centre, radius) = polygon_shape(&s, &edited);
+        assert_eq!(corners.len(), 8);
+        assert!(centre.dist(c) < 1e-9 && (radius - r).abs() < 1e-9, "{mode}: centre {centre:?} radius {radius}");
+        // Rotation points at a corner when inscribed, at the middle of the first side when
+        // circumscribed, and that is what stays where it was.
+        let kept = |first: f64, sides: f64| if mode == "inscribed" { first } else { first - PI / sides };
+        let now = (corners[0] - centre).angle();
+        assert!(near(kept(now, 8.0), kept(dragged, 6.0)).abs() < 1e-9, "{mode}: {now} after {dragged}");
+
+        // A rotation that is asked for applies, the saved one included.
+        let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"rotation":0.0}));
+        let (corners, centre, _) = polygon_shape(&s, &edited);
+        assert!(near(kept((corners[0] - centre).angle(), 8.0), 0.0).abs() < 1e-9, "{mode}: turned back");
+    }
+}
+
 #[test]
 fn invalid_polygon_edits_leave_no_changes_and_deleting_a_side_keeps_the_other_relations() {
     let mut s = new_sketch();
