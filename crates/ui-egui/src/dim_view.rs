@@ -1955,7 +1955,7 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(base + 1);
+    solidcraft_engine::fold_undo(&mut app.session.undo, base, None);
     drag.stepped |= app.session.undo.len() > base;
     drag.owned = undo_top(app);
     moved
