@@ -2913,7 +2913,8 @@ mod tests {
     /// without a new ledge or a notch in the next wall: the cone stays the entry, nothing is cut,
     /// and the feature says so. A shaft with a pilot, a bore opened to a wider cylinder and a
     /// two-stage countersink; and a flat shoulder too narrow for the chamfer's foot. A shoulder it
-    /// fits on takes the chamfer from the shoulder's plane.
+    /// fits on takes the chamfer from the shoulder's plane. (A shaft's pilot past the cone leaves
+    /// the end closed: no chamfer there, as before.)
     #[test]
     fn a_cone_the_part_goes_on_past_stays_the_entry_and_a_shoulder_that_fits_takes_the_chamfer() {
         let at = Vec3::new(2.5, 0.0, 5.0);
@@ -2925,7 +2926,8 @@ mod tests {
             Vec3::new(5.0, 0.0, 10.0),
             false,
         );
-        assert!(says(&note), "{note:?}");
+        // the pilot's material past the cone leaves that end closed, not free: no chamfer there
+        assert!(note.is_none(), "{note:?}");
         for z in [19.1, 19.3, 19.45, 19.7, 21.0] {
             assert!((solid_radius(&kept, z, 0.0) - solid_radius(&bare, z, 0.0)).abs() < 2e-3, "pilot at z {z}");
         }

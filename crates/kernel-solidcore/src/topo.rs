@@ -1065,13 +1065,16 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
 }
 
 /// The cone a thread's end runs out into ([`solidcraft_kernel_api::EndOpening`]): a cone about the
-/// axis through `centre` along `axis` (the way out of the part) with one rim the crest's circle
-/// of `radius` at `centre` and the other further out along the axis, wider in a `bore`, narrower
-/// on a shaft. The matches are within a millionth of the radius. Its outer rim lies on a flat
-/// face when the one other face along that rim is a plane square to the axis facing out along it
-/// (with air beyond it); that face stays flat out to the radius of the coaxial circle bounding it
-/// further out (a counterbore's wall), or without limit when it has none (the end of the part).
+/// axis through `centre` along `axis` (the way out of the part) that goes all the way round the
+/// crest's circle of `radius` at `centre` with one rim, the other rim further out along the axis,
+/// wider in a `bore`, narrower on a shaft. The matches are within a millionth of the radius. A
+/// cone that covers only part of the circle (the rest milled flat, say) is none. Its outer rim
+/// lies on a flat face when it too goes all the way round and the one other face along it is a
+/// plane square to the axis facing out along it (with air beyond it); that face stays flat out
+/// to the radius of the coaxial circle bounding it further out (a counterbore's wall), or
+/// without limit when it has none (the end of the part).
 pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+    use std::f64::consts::TAU;
     if b.is_mesh() || !(centre.is_finite() && axis.is_finite() && radius.is_finite() && radius > 0.0) || crate::watch::cancelled() {
         return None;
     }
@@ -1083,36 +1086,58 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
         let d = p - centre;
         (d - *k * d.dot(*k)).len() <= tol
     };
-    // a circle square to the axis about it, `at` along it from `centre`
-    let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius));
+    // a circle square to the axis about it: how far along it lies, its radius, the angle it spans
+    let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius, c.angle));
+    // the angle the edges `of` span in the circle `at` along the axis of `r` radius, and the edges
+    let circle_at = |of: &[usize], at: f64, r: f64| -> (f64, Vec<usize>) {
+        let found: Vec<(usize, f64)> =
+            of.iter().filter_map(|&e| ring(e).filter(|&(u, rr, _)| (u - at).abs() <= tol && (rr - r).abs() <= tol).map(|(_, _, angle)| (e, angle))).collect();
+        (found.iter().map(|f| f.1).sum(), found.into_iter().map(|f| f.0).collect())
+    };
     for face in 0..b.face_count() {
-        let Some((cone, half)) = crate::cone_face(b, face) else { continue };
-        if !parallel(*cone.axis) || !on_axis(cone.axis_point) {
+        // cheap first: only a cone about this axis is read further
+        let Some(crate::FaceSurface::Cone { apex, axis: cone_axis, .. }) = crate::face_surface(b, face) else { continue };
+        if !parallel(*cone_axis) || !on_axis(apex) {
             continue;
         }
+        let Some((cone, half)) = crate::cone_face(b, face) else { continue };
         let rim = |s: f64| (along(cone.axis_point + *cone.axis * s), s * half.det_tan());
         let rims = [rim(cone.start), rim(cone.end)];
+        let edges = crate::face_edge_indices(b, face);
         for (here, far) in [(rims[0], rims[1]), (rims[1], rims[0])] {
             let opens = if bore { far.1 > here.1 + tol } else { far.1 < here.1 - tol };
             if here.0.abs() > tol || (here.1 - radius).abs() > tol || far.0 <= tol || !opens {
                 continue;
             }
+            // the whole way round the crest's circle
+            if circle_at(&edges, here.0, here.1).0 < TAU - 1e-6 {
+                continue;
+            }
             let (rise, rim_radius) = far;
             let slope = (far.1 - here.1).abs() / rise;
-            // the outer rim's edge, and the one face other than the cone along it
+            // the outer rim's edges, and the one face other than the cone along them
             let flat_to = (|| {
-                let edge = crate::face_edge_indices(b, face)
-                    .into_iter()
-                    .find(|&e| ring(e).is_some_and(|(u, r)| (u - rise).abs() <= tol && (r - rim_radius).abs() <= tol))?;
-                let mut beside = (0..b.face_count()).filter(|&g| g != face && crate::face_edge_indices(b, g).contains(&edge));
-                let flat = beside.next().filter(|_| beside.next().is_none())?;
+                let (spans, outer) = circle_at(&edges, rise, rim_radius);
+                if spans < TAU - 1e-6 {
+                    return None;
+                }
+                let mut flat: Option<usize> = None;
+                for &edge in &outer {
+                    let mut beside = (0..b.face_count()).filter(|&g| g != face && crate::face_edge_indices(b, g).contains(&edge));
+                    let g = beside.next().filter(|_| beside.next().is_none())?;
+                    if *flat.get_or_insert(g) != g {
+                        return None;
+                    }
+                }
+                let flat = flat?;
                 let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
                 if !(parallel(*normal) && (*normal).dot(*k) > 0.0 && (along(point) - rise).abs() <= tol) {
                     return None;
                 }
+                // out to the coaxial circle bounding it further out, if any
                 let mut reach = f64::INFINITY;
                 for other in crate::face_edge_indices(b, flat) {
-                    if let Some((_, r)) = ring(other).filter(|&(u, r)| (u - rise).abs() <= tol && r > rim_radius + tol) {
+                    if let Some((_, r, _)) = ring(other).filter(|&(u, r, _)| (u - rise).abs() <= tol && r > rim_radius + tol) {
                         reach = reach.min(r);
                     }
                 }
