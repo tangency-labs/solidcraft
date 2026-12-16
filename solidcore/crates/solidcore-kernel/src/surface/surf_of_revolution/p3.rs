@@ -89,7 +89,7 @@ use crate::error::{ignore_status, ignored, Failure, Result, SolidError, SM_ERR_N
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::geom_utility::p1::line_point_distance;
+use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
 use crate::geom::global_solver::{
     GlobalSolve, GlobalSolver, OperationCategory, SolutionRequested, SolverOperation,
 };
@@ -755,6 +755,22 @@ impl SurfOfRevolution {
             &opts,
         )?;
 
+        // not upstream (SCX catalogue 85): a generator that reaches past the axis (a spindle
+        // torus's tube) puts the points it has there on the far side, at the opposite swing
+        // angle. Upstream drops the point only at its own angle, which misses them: the
+        // surface's points at the opposite angle are the generator's points seen from the
+        // point mirrored across the axis in the start plane, so that point is dropped too.
+        let far_side = self.far_side_drop(
+            k,
+            gen,
+            &gen_nurb_ivl,
+            &sp,
+            operation,
+            distance_tolerance,
+            requested,
+            &opts,
+        )?;
+
         // init a solution object
         let mut sol: Solution<O> = Solution::new();
         sol.solution_type = SolutionType::SingleValue;
@@ -766,10 +782,19 @@ impl SurfOfRevolution {
         let circle = self
             .polar_curve()
             .ok_or_else(|| SolidError::surface(OP_DROP, SurfaceFailure::NoPolarConverter))?;
-        let num_gen = gen_solutions.len();
+        let mut passes: Vec<(f64, &SolutionArray<GenHandle>)> = angles_deg
+            .iter()
+            .take(num_angles)
+            .map(|&angle| (angle, &gen_solutions))
+            .collect();
+        if let Some((angle, solutions)) = &far_side {
+            passes.push((*angle, solutions));
+        }
 
-        // for every rotation angle (normally 1, 2 for points on seams)
-        for &angle in angles_deg.iter().take(num_angles) {
+        // for every rotation angle (normally 1, 2 for points on seams; one more for a
+        // generator past the axis)
+        for (angle, gen_solutions) in passes {
+            let num_gen = gen_solutions.len();
             // convert the angles (degrees) to NURBS parameters
             let (mut u_parameter, exact_conversion) = self
                 .polar
@@ -896,6 +921,71 @@ impl SurfOfRevolution {
 
         // all done
         Ok(gs.set_solutions(SolutionArray::new()))
+    }
+
+    /// Not upstream (SCX catalogue 85): the drops onto the generator of the point `sp`
+    /// mirrored across the axis in the start plane, with the swing angle opposite the
+    /// point's, mapped into the sweep. A generator point past the axis (radial coordinate
+    /// `-rho`) at swing angle `a` is the surface point at radius `rho` on the side of angle
+    /// `a + 180`, so the distance from the point at angle `a + 180` to the surface's
+    /// points on its own side, swung back by 180 degrees, is the distance from the mirrored
+    /// point to the generator. `None` when the generator keeps to the point's side of the
+    /// axis (its hull's radial coordinates are all above `-distance_tolerance`; a
+    /// generator whose hull is not known is solved), when the point is on the axis, or
+    /// when the opposite angle is outside the sweep.
+    #[allow(clippy::too_many_arguments)] // the drop's own arguments
+    fn far_side_drop(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        gen_nurb_ivl: &Extent1d,
+        sp: &StartPlanePoint,
+        operation: SolverOperation,
+        distance_tolerance: f64,
+        requested: SolutionRequested,
+        opts: &GlobalPointSolveOptions<'_, GenHandle>,
+    ) -> Result<Option<(f64, SolutionArray<GenHandle>)>> {
+        let origin = self.position.origin();
+        let x_axis = self.position.x_axis();
+        let z_axis = self.position.z_axis();
+        if sp.dist_to_z_axis <= distance_tolerance {
+            return Ok(None);
+        }
+        let hull = if gen_nurb_ivl.min() <= gen_nurb_ivl.max() {
+            gen.piece_hull_points(gen_nurb_ivl)
+        } else {
+            gen.piece_hull_points(&gen.natural_interval())
+        };
+        if let Some(hull) = hull {
+            let past_axis = hull
+                .iter()
+                .any(|&(p, err)| (p - origin).dot(x_axis) + err < -distance_tolerance);
+            if !past_axis {
+                return Ok(None);
+            }
+        }
+        let Some(&angle) = sp.angles_deg.first() else {
+            return Ok(None);
+        };
+        let opposite =
+            self.anal_uv_domain
+                .u_interval()
+                .contains_periodic_value(angle + 180.0, 360.0, -1.0);
+        if !opposite.contained {
+            return Ok(None);
+        }
+        let foot = origin + z_axis * (sp.point - origin).dot(z_axis);
+        let mirrored = foot * 2.0 - sp.point;
+        let solutions = gen.global_point_solve(
+            k,
+            gen_nurb_ivl,
+            operation,
+            mirrored,
+            distance_tolerance,
+            requested,
+            opts,
+        )?;
+        Ok(Some((opposite.periodic_value, solutions)))
     }
 
     // ---- intersections --------------------------------------------------------------
