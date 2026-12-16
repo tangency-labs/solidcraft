@@ -10264,6 +10264,26 @@ fn press_pull_finds_the_rim_of_a_placed_sheet() {
     assert!((flat_area(&pattern) - 108.0 * 60.0).abs() < 1e-6, "{pattern}");
 }
 
+/// Turning the plate halfway around preserves the rectangle, but the
+/// linked rim must not rebuild the drilled hole from its earlier position.
+#[test]
+fn press_pull_after_an_in_place_move_keeps_the_rotated_hole() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "solid.hole", json!({"position":[20,30,2.5],"diameter":6}));
+    run(&mut s, "solid.move", json!({"bodies":["Body1"],"axis":[0,0,1],"origin":[50,30,0],"angle":"180 deg"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s.refresh();
+    let check = |s: &Session| {
+        assert!(contains(s, [20.0, 30.0, 1.25]));
+        assert!(!contains(s, [80.0, 30.0, 1.25]));
+    };
+    check(&s);
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":8}));
+    assert!(contains(&s, [105.0, 30.0, 1.25]));
+    check(&s);
+}
+
 /// A return can have room in the flat while the other return lies in
 /// its path when folded. Pulling through that wall changes neither part.
 #[test]

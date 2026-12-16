@@ -3394,7 +3394,14 @@ pub(super) fn surface_sheet_join(
             && links.iter().all(|id| ss.sketch.links.iter().any(|link| &link.id == id && link.auto_face && !link.lost)));
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         // A body lookup scans the model. Discard unrelated sheets first.
-        if single.is_some_and(|body| sk.body != body) || !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
+        if single.is_some_and(|body| sk.body != body) {
+            continue;
+        }
+        let Some(mb) = st.body(&sk.body).filter(|mb| takes_part(f, targets, mb)) else { continue };
+        // An in-place Move or Align remakes the solid without carrying the
+        // sheet's panel frames. Its outline can still match while a hole has
+        // moved. Keep the ordinary solid join in that case.
+        if rim_candidate && mb.sketch_frames.is_none() {
             continue;
         }
         let Some((panels, _)) = sk.pieces_in_space() else { continue };
