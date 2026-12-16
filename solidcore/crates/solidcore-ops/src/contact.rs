@@ -88,10 +88,13 @@ impl Body {
     ) -> Result<Option<f64>> {
         poisoned(&[self, other])?;
         const CALL: &str = "contact::penetration";
-        // A surface piece can take many classification and distance polls. The
-        // kernel limits pieces separately, and the caller pays for every poll.
-        const MAX_POLLS: usize = 2_000_000;
-        let token = crate::cancel::CancelToken::with_fuel((*remaining).min(MAX_POLLS) as u64);
+        // The kernel bounds its subdivisions. Charge each poll to the caller's
+        // budget, or just count it when the caller uses a deadline instead.
+        let token = if *remaining == usize::MAX {
+            crate::cancel::CancelToken::after_polls(u64::MAX)
+        } else {
+            crate::cancel::CancelToken::with_fuel(*remaining as u64)
+        };
         let depth = crate::cancel::within(&token, || {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let a = copy_of(k, self)?;
