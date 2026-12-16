@@ -1530,6 +1530,9 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
 
     let brep = body.kernel();
+    assert_eq!(brep.face_list().len(), 19);
+    assert_eq!(brep.edge_list().len(), 55);
+    assert_eq!(brep.vertex_list().len(), 38);
     // Inside and outside of one closed solid.
     assert_eq!(brep.shells().len(), 2);
 
