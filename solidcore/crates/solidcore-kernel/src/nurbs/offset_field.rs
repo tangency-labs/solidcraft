@@ -64,9 +64,13 @@ impl Lock {
 /// `u_max` the last row, `v_min` the first column, `v_max` the last column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Locks {
+    /// The side at the first u knot.
     pub u_min: Lock,
+    /// The side at the last u knot.
     pub u_max: Lock,
+    /// The side at the first v knot.
     pub v_min: Lock,
+    /// The side at the last v knot.
     pub v_max: Lock,
 }
 

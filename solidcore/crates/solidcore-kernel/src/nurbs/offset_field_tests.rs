@@ -1,18 +1,18 @@
 use super::*;
 use crate::nurbs::knots::Side;
 
-/// A wing-like panel: a bicubic sheet, 7 x 5 points, swept along y (span) with an airfoil-like
+/// A wing-like panel: a bicubic sheet, 7 x 7 points, swept along y (span) with an airfoil-like
 /// camber across x (chord) that thins and twists toward the tip, on non-uniform knots each way.
 fn wing() -> Surface {
-    let (rows, cols) = (7, 5);
+    let (rows, cols) = (7_i32, 7_i32);
     let net: Vec<Vec<CPoint>> = (0..rows)
         .map(|i| {
-            let chord = i as f64 / (rows - 1) as f64;
+            let chord = f64::from(i) / f64::from(rows - 1);
             (0..cols)
                 .map(|j| {
-                    let span = j as f64 / (cols - 1) as f64;
+                    let span = f64::from(j) / f64::from(cols - 1);
                     let scale = 1.0 - 0.45 * span;
-                    let camber = 0.12 * (std::f64::consts::PI * chord).sin() * scale;
+                    let camber = 0.12 * crate::math::det::sin(std::f64::consts::PI * chord) * scale;
                     let twist = 0.08 * span * (chord - 0.3);
                     CPoint::new(
                         100.0 * chord * scale + 20.0 * span,
@@ -25,7 +25,7 @@ fn wing() -> Surface {
         })
         .collect();
     let u = vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.45, 0.7, 1.0, 1.0, 1.0, 1.0];
-    let v = vec![0.0, 0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0, 1.0];
+    let v = vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.5, 0.8, 1.0, 1.0, 1.0, 1.0];
     Surface::new(net, 3, 3, u, v).unwrap()
 }
 
@@ -216,7 +216,7 @@ fn moves_of_held_points_rational_surfaces_and_bad_input_are_refused() {
             "{at:?} is held"
         );
     }
-    assert!(OffsetField::from_moves(&s, &[((3, 2), Vec3::new(0.0, 0.0, 1.0))], locks).is_ok());
+    assert!(OffsetField::from_moves(&s, &[((3, 3), Vec3::new(0.0, 0.0, 1.0))], locks).is_ok());
     assert!(
         OffsetField::from_moves(&s, &[((7, 0), Vec3::new(0.0, 0.0, 1.0))], Locks::default())
             .is_err(),
