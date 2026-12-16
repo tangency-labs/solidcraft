@@ -3546,8 +3546,12 @@ fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
     // Canonical widget tag 4 is a button. Optional enabled contains variant 1, a binding.
     let words: [u32; 12] = [4, 4010, 4, 0, 0, 0, 4040, 4, 1, 1, 4200, 7];
     let bytes: String = words.into_iter().flat_map(u32::to_le_bytes).map(|b| format!("\\{b:02x}")).collect();
-    source = source
-        .replace("    (@producers", &format!("    (data (i32.const 3300) \"{bytes}\")\n    (data (i32.const 4200) \"/picked\")\n    (@producers"));
+    // The first core module is the guest, the only one with a memory; the shims after it have none.
+    source = source.replacen(
+        "    (@producers",
+        &format!("    (data (i32.const 3300) \"{bytes}\")\n    (data (i32.const 4200) \"/picked\")\n    (@producers"),
+        1,
+    );
     let component = wat::parse_str(source).unwrap();
     check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
     let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
