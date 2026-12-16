@@ -129,27 +129,6 @@ pub fn triangle_gap_exceeds_clearance(a: [Vec3; 3], b: [Vec3; 3], clearance: f64
         || be.iter().any(|e| separated(bn.cross(*e)))
 }
 
-/// Centroid of the largest supplied triangle, for choosing an interior mesh-facet point.
-pub fn largest_triangle_centroid(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Option<Vec3> {
-    triangles
-        .into_iter()
-        .max_by(|[a, b, c], [x, y, z]| {
-            ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len()))
-        })
-        .map(|[a, b, c]| (a + b + c) / 3.0)
-}
-
-/// Interior point of a mesh facet, chosen from its largest triangle.
-pub fn facet_interior_point(mesh: &cad_mesh::Mesh, facet: u32) -> Option<Vec3> {
-    largest_triangle_centroid(
-        mesh.triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, tf)| **tf == facet)
-            .filter_map(|(t, _)| mesh.tri(t)),
-    )
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -194,29 +173,5 @@ mod tests {
         assert_eq!(normal[2].to_bits(), (99. * f32::EPSILON).to_bits());
         let collapsed = [points[0], points[1], points[1]];
         assert!(stable_packed_winding(collapsed, points.map(widen)).is_none());
-    }
-
-    #[test]
-    fn largest_triangle_centroid_uses_area_instead_of_vertex_order() {
-        let small = [
-            Vec3::ZERO,
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        ];
-        let large = [
-            Vec3::ZERO,
-            Vec3::new(6.0, 0.0, 0.0),
-            Vec3::new(0.0, 3.0, 0.0),
-        ];
-        // Area 9 exceeds 1/2; the vertex mean of the larger triangle is (2, 1, 0).
-        assert_eq!(
-            largest_triangle_centroid([small, large]),
-            Some(Vec3::new(2.0, 1.0, 0.0))
-        );
-        assert_eq!(
-            largest_triangle_centroid([large, small]),
-            Some(Vec3::new(2.0, 1.0, 0.0))
-        );
-        assert_eq!(largest_triangle_centroid([]), None);
     }
 }

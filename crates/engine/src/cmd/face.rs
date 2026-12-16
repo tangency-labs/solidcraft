@@ -515,12 +515,10 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     Ok((id, selected, body))
 }
 
-/// A point inside face `face` of `b`, off its boundary: a B-rep face's from the kernel
-/// ([`solidcraft_kernel::Body::point_inside_face`]), a mesh body's facet's from its triangles.
+/// A point inside face `face` of `b`, off its boundary, from the kernel
+/// ([`solidcraft_kernel::Body::point_inside_face`]): a B-rep face's internal point, or a mesh
+/// body's facet's, the centroid of its largest triangle.
 fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
-    if b.body.is_mesh() {
-        return super::mesh::facet_inside(b, face);
-    }
     b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
@@ -565,7 +563,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
             // A mesh body has no exact faces: its facet is planar when its triangles all face one way.
             let normals = super::mesh::facet_normals(picked, f);
             let n0 = *normals.first().ok_or_else(|| bad(cmd, "degenerate face"))?;
-            (normals.iter().all(|n| n.dot(n0) >= 1.0 - 1e-6), super::mesh::facet_inside(picked, f), super::mesh::facet_edges(picked, f))
+            (normals.iter().all(|n| n.dot(n0) >= 1.0 - 1e-6), point_inside(picked, f), super::mesh::facet_edges(picked, f))
         } else {
             // A B-rep face is planar when the kernel finds its exact surface flat, as New Sketch's
             // picker takes it; its outline is its edges' exact curves.
