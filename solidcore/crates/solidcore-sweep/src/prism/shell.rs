@@ -55,15 +55,27 @@ pub fn prism_shell(
     open: &[FaceId],
     wall: f64,
 ) -> crate::Result<Option<Brep>> {
-    let &[open] = open else { return Ok(None) };
+    Ok(route(k, b, open, wall)?.ok())
+}
+
+/// [`prism_shell`], with why the route is not taken where it is not.
+pub(crate) fn route(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> crate::Result<std::result::Result<Brep, &'static str>> {
+    let &[open] = open else {
+        return Ok(Err("not one opened face"));
+    };
     if !wall.is_finite() || wall <= 0.0 || !is_manifold_solid(b)? {
-        return Ok(None);
+        return Ok(Err("no wall or not a manifold solid"));
     }
     let Some(frame) = frame_of(b, open)? else {
-        return Ok(None);
+        return Ok(Err("the opened face is not planar"));
     };
     let Some(s) = measure::section(k, b, &frame) else {
-        return Ok(None);
+        return Ok(Err("not proved a uniform prism along the opened face"));
     };
     let tol = s.tolerance.max(b.tolerance());
     if !s.region.holes.is_empty()
@@ -71,7 +83,9 @@ pub fn prism_shell(
         || s.region.outer.segs.len() > MAX_SEGMENTS
         || wall.partial_cmp(&(s.hi - s.lo - tol)) != Some(std::cmp::Ordering::Less)
     {
-        return Ok(None);
+        return Ok(Err(
+            "a section with holes, none, or too many segments; or a wall as tall as the prism",
+        ));
     }
     // The opened face lies on the frame's plane: level 0, the section's top or bottom.
     let (from, to, floor) = if s.hi.abs() <= tol {
@@ -79,10 +93,10 @@ pub fn prism_shell(
     } else if s.lo.abs() <= tol {
         (s.lo - wall, s.hi - wall, s.hi)
     } else {
-        return Ok(None);
+        return Ok(Err("the opened face is no end face"));
     };
     let Some(inner) = inset_convex_loop(&s.region.outer, wall, tol) else {
-        return Ok(None);
+        return Ok(Err("the inset does not cover the section"));
     };
     let place = Place { frame: &frame };
     // The faces each section segment and the floor lie on, in the body; none or several for any
@@ -92,12 +106,12 @@ pub fn prism_shell(
     let mut sources = Vec::with_capacity(inner.segs.len() + 1);
     for seg in &s.region.outer.segs {
         let Some(f) = only_face(k, b, place.at(seg.point_at(0.5), mid), tol)? else {
-            return Ok(None);
+            return Ok(Err("a section segment on no one face"));
         };
         sources.push(f);
     }
     let Some(bottom) = only_face(k, b, place.at(inside, floor), tol)? else {
-        return Ok(None);
+        return Ok(Err("the floor on no one face"));
     };
     sources.push(bottom);
     let mut sorted = sources.clone();
@@ -107,7 +121,7 @@ pub fn prism_shell(
         || sorted.contains(&open)
         || sorted.len() + 1 != b.face_list().len()
     {
-        return Ok(None);
+        return Ok(Err("the faces do not match the section one for one"));
     }
     let region = Region2 {
         outer: inner.clone(),
@@ -120,12 +134,12 @@ pub fn prism_shell(
     let mut targets = Vec::with_capacity(sources.len());
     for seg in &inner.segs {
         let Some(g) = only_face(k, &mut tool, place.at(seg.point_at(0.5), level), tol)? else {
-            return Ok(None);
+            return Ok(Err("an inner wall on no one face of the cut prism"));
         };
         targets.push(g);
     }
     let Some(g) = only_face(k, &mut tool, place.at(centre(&inner), inner_floor), tol)? else {
-        return Ok(None);
+        return Ok(Err("the inner floor on no one face of the cut prism"));
     };
     targets.push(g);
     for (&f, &g) in sources.iter().zip(&targets) {
@@ -146,9 +160,9 @@ pub fn prism_shell(
     // The shell has the body's faces but the opened one, an inner wall for each side and the
     // floor: anything else is not the shell this route stands for.
     if made.face_list().len() != 2 * sources.len() || !is_manifold_solid(&made)? {
-        return Ok(None);
+        return Ok(Err("the cut is not the expected shell"));
     }
-    Ok(Some(made))
+    Ok(Ok(made))
 }
 
 /// The frame on the plane of face `f` of `b`, its normal the plane's: `None` for a face that is
@@ -246,4 +260,125 @@ fn only_face(k: &Kernel, b: &mut Brep, p: Vec3, tol: f64) -> crate::Result<Optio
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    fn xy() -> Frame {
+        Frame {
+            origin: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        }
+    }
+
+    fn line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
+        Seg2::Line {
+            a: Point2::new(a.0, a.1),
+            b: Point2::new(b.0, b.1),
+        }
+    }
+
+    fn arc(c: (f64, f64), radius: f64, start: f64) -> Seg2 {
+        Seg2::Arc {
+            center: Point2::new(c.0, c.1),
+            radius,
+            start,
+            sweep: FRAC_PI_2,
+        }
+    }
+
+    /// The rectangle `[0, w] x [0, h]` with its corners rounded to `r` (square at 0).
+    fn section(w: f64, h: f64, r: f64) -> Region2 {
+        let segs = if r == 0.0 {
+            vec![
+                line((0.0, 0.0), (w, 0.0)),
+                line((w, 0.0), (w, h)),
+                line((w, h), (0.0, h)),
+                line((0.0, h), (0.0, 0.0)),
+            ]
+        } else {
+            vec![
+                line((r, 0.0), (w - r, 0.0)),
+                arc((w - r, r), r, -FRAC_PI_2),
+                line((w, r), (w, h - r)),
+                arc((w - r, h - r), r, 0.0),
+                line((w - r, h), (r, h)),
+                arc((r, h - r), r, FRAC_PI_2),
+                line((0.0, h - r), (0.0, r)),
+                arc((r, r), r, PI),
+            ]
+        };
+        Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        }
+    }
+
+    /// A `w x d x h` block, its vertical edges rounded to `r`, shelled with its top open and a
+    /// wall of `t`: the route takes it, with the outer faces, the inner walls and floor, and the
+    /// volume `A(w, d, r) h - A(w - 2t, d - 2t, r - t)(h - t)`, `A` the rounded rectangle's area.
+    fn shelled(w: f64, d: f64, h: f64, r: f64, t: f64) -> (usize, usize, f64) {
+        let mut k = Kernel::default();
+        let mut b = extrude_region(&mut k, &xy(), &section(w, d, r), 0.0, h).unwrap();
+        let faces = b.face_list().len();
+        let top = only_face(&k, &mut b, Vec3::new(w / 2.0, d / 2.0, h), 1e-6)
+            .unwrap()
+            .unwrap();
+        let made = route(&mut k, &mut b, &[top], t).unwrap().unwrap();
+        let mut made = made;
+        let volume = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+        (faces, made.face_list().len(), volume)
+    }
+
+    fn area(w: f64, d: f64, r: f64) -> f64 {
+        w * d - (4.0 - PI) * r * r
+    }
+
+    #[test]
+    fn a_box_opened_at_the_top_is_shelled_by_the_route() {
+        let (w, d, h, t) = (100.0, 100.0, 50.0, 2.0);
+        let (faces, made, volume) = shelled(w, d, h, 0.0, t);
+        assert_eq!((faces, made), (6, 11));
+        let want = area(w, d, 0.0) * h - area(w - 2.0 * t, d - 2.0 * t, 0.0) * (h - t);
+        assert!(
+            (volume - want).abs() < 1e-6 * want,
+            "{volume} against {want}"
+        );
+    }
+
+    #[test]
+    fn a_box_with_rounded_vertical_edges_is_shelled_by_the_route() {
+        let (w, d, h, r, t) = (95.0, 66.0, 24.0, 6.0, 2.0);
+        let (faces, made, volume) = shelled(w, d, h, r, t);
+        assert_eq!((faces, made), (10, 19));
+        let want = area(w, d, r) * h - area(w - 2.0 * t, d - 2.0 * t, r - t) * (h - t);
+        assert!(
+            (volume - want).abs() < 1e-6 * want,
+            "{volume} against {want}"
+        );
+    }
+
+    /// A wall that closes the rounding, or one as tall as the block, is not the route's.
+    #[test]
+    fn a_wall_the_route_does_not_cover_falls_through() {
+        let mut k = Kernel::default();
+        let mut b = extrude_region(&mut k, &xy(), &section(20.0, 20.0, 3.0), 0.0, 10.0).unwrap();
+        let top = only_face(&k, &mut b, Vec3::new(10.0, 10.0, 10.0), 1e-6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            route(&mut k, &mut b, &[top], 3.0).unwrap().err(),
+            Some("the inset does not cover the section")
+        );
+        assert!(route(&mut k, &mut b, &[top], 10.0).unwrap().is_err());
+        let side = only_face(&k, &mut b, Vec3::new(10.0, 0.0, 5.0), 1e-6)
+            .unwrap()
+            .unwrap();
+        assert!(route(&mut k, &mut b, &[side], 1.0).unwrap().is_err());
+    }
 }
