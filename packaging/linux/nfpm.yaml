@@ -76,9 +76,11 @@ contents:
   - src: ${STAGE}/usr/bin/solidcraft-cli
     dst: /usr/bin/solidcraft-cli
     file_info: { mode: 0755 }
-  - src: ${STAGE}/usr/lib/solidcraft/SolidCraft.sym.gz
-    dst: /usr/lib/solidcraft/SolidCraft.sym.gz
-    file_info: { mode: 0644 }
+  # The crash symbol index, and Insert > McMaster-Carr's window (solidcraft-mcmaster) when the
+  # build had WebKitGTK's headers (package.sh): the folder as staged.
+  - src: ${STAGE}/usr/lib/solidcraft/
+    dst: /usr/lib/solidcraft/
+    type: tree
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

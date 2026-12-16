@@ -158,10 +158,6 @@ if has deb || has rpm; then
   export NFPM_ARCH="$DEB_ARCH"
   # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
   sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
-  if [ "$MCMASTER" = 1 ]; then
-    printf '  - src: %s\n    dst: %s\n    file_info: { mode: 0755 }\n' \
-      "$STAGE/usr/lib/solidcraft/solidcraft-mcmaster" /usr/lib/solidcraft/solidcraft-mcmaster >>"$WORK/nfpm.yaml"
-  fi
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
