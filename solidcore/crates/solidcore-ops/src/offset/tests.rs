@@ -16996,8 +16996,12 @@ mod full_round_follow {
         extrude_planar_regions(&Plane::XY, &[region], 0.0, 10.0).unwrap()
     }
 
-    /// Every face of `b` that is no plane, as its cylinder's (axis x, radius), or `None` for a
-    /// face on any other surface.
+    /// Every face of `b` that is no plane, as its cylinder about an axis along z (axis x,
+    /// radius), or `None` for a face on no such cylinder. A round that grows past its old half
+    /// turn is extended by its own net (`surface::extend::analytic`): on its cylinder, but
+    /// carried as a rational B-spline whose extra spans the record's labelling does not read
+    /// back. Such a face counts where 21 × 5 points over its box all lie on the circle through
+    /// three of them at mid-height, within 1e-9 of its radius.
     fn curved(b: &Body) -> Vec<Option<(f64, f64)>> {
         let (record, _) = b.to_record().unwrap();
         record
@@ -17008,7 +17012,30 @@ mod full_round_follow {
                 solidcore_record::brep::Surface::Cylinder { frame, radius } => {
                     Some(Some((frame.origin[0], *radius)))
                 }
-                _ => Some(None),
+                _ => {
+                    let form = f.nurbs.as_ref().unwrap_or(&f.surface);
+                    let net = solidcore_convert::surface(form).unwrap();
+                    let eval = solidcore::eval::SurfaceEval::new(&net).unwrap();
+                    let [[u0, u1], [v0, v1]] = f.domain;
+                    let at = |i: f64, j: f64| {
+                        eval.point([u0 + (u1 - u0) * i, v0 + (v1 - v0) * j])
+                            .unwrap()
+                    };
+                    // the circle through three points at mid-height, in x and y
+                    let (p, q, s) = (at(0.0, 0.5), at(0.5, 0.5), at(1.0, 0.5));
+                    let d = 2.0 * (p.x * (q.y - s.y) + q.x * (s.y - p.y) + s.x * (p.y - q.y));
+                    let sq = |a: Vec3| a.x * a.x + a.y * a.y;
+                    let cx = (sq(p) * (q.y - s.y) + sq(q) * (s.y - p.y) + sq(s) * (p.y - q.y)) / d;
+                    let cy = (sq(p) * (s.x - q.x) + sq(q) * (p.x - s.x) + sq(s) * (q.x - p.x)) / d;
+                    let r = ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt();
+                    let on = (0..=20).all(|i| {
+                        (0..=4).all(|j| {
+                            let a = at(f64::from(i) / 20.0, f64::from(j) / 4.0);
+                            (((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt() - r).abs() < 1e-9 * r
+                        })
+                    });
+                    Some(on.then_some((cx, r)))
+                }
             })
             .collect()
     }
@@ -17037,10 +17064,7 @@ mod full_round_follow {
         assert!(!ends.is_empty());
         for end in ends {
             let Some((x, r)) = end else {
-                panic!(
-                    "an end round is no longer an exact cylinder: {:?}",
-                    curved(b)
-                );
+                panic!("an end round is not on a cylinder along z: {:?}", curved(b));
             };
             let (want_x, want_r) = if x > 0.0 {
                 (TIP_AXIS_X, TIP_RADIUS)
@@ -17054,9 +17078,9 @@ mod full_round_follow {
         }
     }
 
-    /// Both ends of a sketched slot follow its walls, and each stays an exact cylinder.
+    /// Both ends of a sketched slot follow its walls, each exactly on its new cylinder.
     #[test]
-    fn both_ends_of_a_slot_follow_its_drafted_walls_as_exact_cylinders() {
+    fn both_ends_of_a_slot_follow_its_drafted_walls_on_exact_cylinders() {
         all_fixes();
         let b = slot();
         drafted_slot_ends_follow(&b);
