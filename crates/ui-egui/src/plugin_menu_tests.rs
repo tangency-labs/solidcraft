@@ -6218,6 +6218,37 @@ fn entry_number_slider_commits_only_on_release() {
 }
 
 #[test]
+fn entry_number_slider_editor_fits_dialog_content() {
+    for width in [240.0, 270.0, 320.0] {
+        for unit in [None, Some("mm")] {
+            let ctx = crate::fonts::test_context();
+            let mut schema = json!({"type":"number","minimum":0,"maximum":100,"default":10,"x-solidcraft-widget":"slider"});
+            if let Some(unit) = unit {
+                schema["unit"] = json!(unit);
+            }
+            let (field, _) = field(if unit.is_some() { "Width" } else { "Count" }, &schema, true).unwrap();
+            let app = SolveApp::new(Default::default(), Default::default());
+            let plugin = listed("slider", Vec::new());
+            let mut input = Input::Number(10.0);
+            for _ in 0..2 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    let content = ui.available_rect_before_wrap();
+                    form_fields::field_row(&app, ui, &plugin, &field, &mut input);
+                    let editor = crate::scenario::rect_of("dialog:committed_slider_editor").expect("slider editor");
+                    let track = crate::scenario::rect_of("dialog:committed_slider").expect("slider track");
+                    assert!(content.contains_rect(editor), "{unit:?} at {width}: editor {editor:?}, content {content:?}");
+                    assert!(content.contains_rect(track), "{unit:?} at {width}: track {track:?}, content {content:?}");
+                    if unit.is_some() {
+                        assert!(track.right() <= editor.left(), "the track must leave room for the length editor");
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn entry_number_slider_hides_conditionally_hidden_fields() {
     let ctx = crate::fonts::test_context();
     let app = SolveApp::new(Default::default(), Default::default());

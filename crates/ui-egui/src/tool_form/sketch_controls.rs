@@ -165,22 +165,27 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             ui_kit::row(ui, label, |ui| {
                 let has_unit = units.is_some() || !suffix.is_empty();
                 let options = ui_kit::Slider { step, format: |v| v.to_string(), show_value: !has_unit, ..Default::default() };
-                let response = if has_unit {
-                    let size = egui::vec2(ui.available_width() * 0.6, ui_kit::row_height());
-                    ui.allocate_ui(size, |ui| ui_kit::slider(ui, &mut draft, range.clone(), options)).inner
+                let (response, editor) = if has_unit {
+                    // Let the normal numeric field claim its text width first. The track
+                    // uses the remainder, so a unit suffix cannot push the editor out.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let speed = step.unwrap_or(0.1);
+                        let editor = if let Some(units) = units {
+                            ui_kit::bounded_length_field(ui, &mut draft, units, decimals, range.clone(), speed)
+                        } else {
+                            ui_kit::number_field(ui, &mut draft, range.clone(), speed, suffix)
+                        };
+                        let response = ui_kit::slider(ui, &mut draft, range.clone(), options);
+                        (response, Some(editor))
+                    })
+                    .inner
                 } else {
-                    ui_kit::slider(ui, &mut draft, range.clone(), options)
+                    (ui_kit::slider(ui, &mut draft, range.clone(), options), None)
                 };
                 crate::scenario::publish_rect("dialog:committed_slider", response.rect);
+                // The unitless slider owns its inline editor; its response encloses both.
+                crate::scenario::publish_rect("dialog:committed_slider_editor", editor.as_ref().unwrap_or(&response).rect);
                 crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-                let editor = has_unit.then(|| {
-                    let speed = step.unwrap_or(0.1);
-                    if let Some(units) = units {
-                        ui_kit::bounded_length_field(ui, &mut draft, units, decimals, range.clone(), speed)
-                    } else {
-                        ui_kit::number_field(ui, &mut draft, range.clone(), speed, suffix)
-                    }
-                });
                 *changed = false;
                 if !ui.is_enabled() {
                     return;
