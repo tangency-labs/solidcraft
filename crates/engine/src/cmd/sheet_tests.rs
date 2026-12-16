@@ -14894,8 +14894,7 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     assert_eq!(guide, reopened.model.state().sketch(id).unwrap().plane);
     // The guide follows the unique author occurrence even though no sketch solved.
     let mut moved_lost = (*moved.doc).clone();
-    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, .. }, .. } =
-        &mut moved_lost.feature_mut(id).unwrap().kind
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, .. }, .. } = &mut moved_lost.feature_mut(id).unwrap().kind
     else {
         panic!("expected a face sketch");
     };
