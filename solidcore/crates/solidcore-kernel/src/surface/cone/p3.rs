@@ -272,6 +272,12 @@ fn angle_in_sweep(cone: &Cone, axis: Vec3, direction: Vec3, tol: f64) -> Result<
     let mut deg = sweep
         .contains_periodic_value(angle * 180.0 / PI, 360.0, 0.0)
         .periodic_value;
+    // A full turn contains every direction. Tolerant periodic containment can
+    // retain an angle just outside the interval; the exact comparison below
+    // must use its equivalent representative inside that full turn.
+    if end - start >= 360.0 && (deg < start || deg > end) {
+        deg = Extent1d::from_min_max(start, start + 360.0).periodic_wrap(deg);
+    }
     if are_same_to_tol(deg, start, tol) {
         deg = start;
     } else if are_same_to_tol(deg, end, tol) {
@@ -1965,6 +1971,34 @@ mod tests {
         );
         c.make_nurb(k).unwrap();
         c
+    }
+
+    #[test]
+    fn full_turn_sweep_keeps_generators_beside_the_seam() {
+        for end in [450.0, 449.0] {
+            let cone = Cone::new_cylinder_bounded(
+                Vec3::ZERO,
+                Vec3::Z,
+                Vec3::X,
+                4.0,
+                90.0,
+                end,
+                2.0,
+                false,
+                false,
+                false,
+            );
+            for gap in [5e-6, 1e-7, 1e-8] {
+                // x = gap on a radius-four circle gives an angle just below
+                // 90 degrees. Only the full turn contains that generator.
+                let direction = Vec3::new(gap, sqrt(16.0 - gap * gap), 0.0);
+                assert_eq!(
+                    angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
+                    end == 450.0,
+                    "gap={gap}, end={end}"
+                );
+            }
+        }
     }
 
     fn axial_domain(k: &Kernel, c: &Cone, min: f64, max: f64) -> Extent2d {
