@@ -41,9 +41,9 @@ pub fn along_line(p: Vec2, u: Vec2, seg: &Seg2) -> Option<(f64, f64)> {
 /// in pieces counts as one. Its two ends, on that line, the one behind `p` (against `u`) first.
 /// None when no segment holds `p`.
 ///
-/// It reads `lines` in place, one pass for each link of the chain (two for a lone segment), and
-/// keeps nothing: no allocation.
-pub fn in_line_reach<'a, I>(p: Vec2, u: Vec2, lines: I) -> Option<(Vec2, Vec2)>
+/// It reads `lines` in place, a clone of the borrowed iterator for each pass: one pass for each
+/// link of the chain (two for a lone segment). It keeps nothing: no allocation.
+pub fn in_line_reach<'a, I>(p: Vec2, u: Vec2, lines: &I) -> Option<(Vec2, Vec2)>
 where
     I: IntoIterator<Item = &'a Seg2> + Clone,
 {
@@ -109,24 +109,24 @@ mod tests {
             line([0.0, 0.0], [-4.0, 0.0]),
         ];
         let (p, u) = (Vec2::new(5.0, 0.0), Vec2::new(1.0, 0.0));
-        let (behind, ahead) = in_line_reach(p, u, &lines).unwrap();
+        let (behind, ahead) = in_line_reach(p, u, &lines.iter()).unwrap();
         assert!(
             close(behind, Vec2::new(-4.0, 0.0)) && close(ahead, Vec2::new(30.0, 0.0)),
             "{behind:?} {ahead:?}"
         );
         // Against the ray, the same span with its ends the other way round.
-        let (behind, ahead) = in_line_reach(p, -u, &lines).unwrap();
+        let (behind, ahead) = in_line_reach(p, -u, &lines.iter()).unwrap();
         assert!(
             close(behind, Vec2::new(30.0, 0.0)) && close(ahead, Vec2::new(-4.0, 0.0)),
             "{behind:?} {ahead:?}"
         );
         // A point on a segment's end is held by it; a point 5 past the chain's end is held by none.
-        let (_, ahead) = in_line_reach(Vec2::new(40.0, 0.0), u, &lines).unwrap();
+        let (_, ahead) = in_line_reach(Vec2::new(40.0, 0.0), u, &lines.iter()).unwrap();
         assert!(close(ahead, Vec2::new(50.0, 0.0)), "{ahead:?}");
-        assert_eq!(in_line_reach(Vec2::new(35.0, 0.0), u, &lines), None);
+        assert_eq!(in_line_reach(Vec2::new(35.0, 0.0), u, &lines.iter()), None);
         // 0.02 off the line, every segment is off it too.
-        assert_eq!(in_line_reach(Vec2::new(5.0, 0.02), u, &lines), None);
-        assert_eq!(in_line_reach(p, u, &[] as &[Seg2]), None);
+        assert_eq!(in_line_reach(Vec2::new(5.0, 0.02), u, &lines.iter()), None);
+        assert_eq!(in_line_reach(p, u, &std::iter::empty::<&Seg2>()), None);
     }
 
     /// The segment's ends from the point along the ray, in its own order, only for a straight
@@ -178,13 +178,13 @@ mod tests {
         for &x in &bad {
             for &y in &bad {
                 for u in [Vec2::new(1.0, 0.0), Vec2::new(x, y), Vec2::ZERO] {
-                    let _ = in_line_reach(Vec2::new(x, y), u, &lines);
+                    let _ = in_line_reach(Vec2::new(x, y), u, &lines.iter());
                 }
             }
         }
         // A finite point on the finite segment still finds it among them.
         let (behind, ahead) =
-            in_line_reach(Vec2::new(2.0, 0.0), Vec2::new(1.0, 0.0), &lines).unwrap();
+            in_line_reach(Vec2::new(2.0, 0.0), Vec2::new(1.0, 0.0), &lines.iter()).unwrap();
         assert!(behind.x <= 0.0 && ahead.x >= 10.0, "{behind:?} {ahead:?}");
     }
 }

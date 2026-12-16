@@ -157,7 +157,7 @@ impl<'a> Edges<'a> {
             _ => None,
         };
         let strokes = self.lines?.items.iter().filter_map(visible).flatten();
-        let (a, b) = in_line_reach(self.turn.on(p), self.turn.on(across), strokes)?;
+        let (a, b) = in_line_reach(self.turn.on(p), self.turn.on(across), &strokes)?;
         Some((self.turn.back(a), self.turn.back(b)))
     }
 }
