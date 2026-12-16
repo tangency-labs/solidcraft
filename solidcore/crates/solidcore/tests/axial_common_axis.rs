@@ -5,8 +5,8 @@
 //! plane through the axis is its two lines, kept where the face is (T49, #18500).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 use solidcore::geom::axial_section::{
-    axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis, AxialPiece,
-    CommonAxis, Revolved,
+    axial_lines, axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis,
+    AxialPiece, CommonAxis, Revolved,
 };
 use solidcore::geom::vector3d::Vec3;
 use solidcore::math::det;
@@ -388,4 +388,44 @@ fn section_piece_ends_near_each_other_become_one_point() {
         weld_piece_ends(&mut pieces, g);
         assert_eq!(pieces, apart, "gap {g}");
     }
+}
+
+/// A piece of a cone's section shorter than the weld gap is still a line: a level cut a hair from
+/// the end of a cone wall leaves one, and it keeps the cut at each of its ends, not both cuts at
+/// both ends; beside a long piece that shares one of its cuts the two ends stay apart.
+#[test]
+fn a_piece_shorter_than_the_weld_gap_is_a_line_with_one_cut_at_each_end() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let normal = v(1.0, 0.0, 0.0);
+    let gap = 16.0 * 2e-5;
+    for d in [1e-4, 3e-4] {
+        let hair = AxialPiece::Line {
+            start: v(0.0, 2.0, -2.0),
+            end: v(0.0, 2.0 + d, -2.0 - d),
+        };
+        let long = AxialPiece::Line {
+            start: v(0.0, 2.0 + d, -2.0 - d),
+            end: v(0.0, 13.0, -13.0),
+        };
+        let cuts = [hair_start(), v(0.0, 2.0 + d, -2.0 - d)];
+        let lines = axial_lines(&cone, normal, &[hair, long], &cuts, gap)
+            .unwrap_or_else(|| panic!("d = {d}: no lines"));
+        assert_eq!(lines.len(), 2, "d = {d}");
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "d = {d}");
+        assert_eq!(lines[1].cuts, [vec![1], vec![]], "d = {d}");
+    }
+    // A piece of no length is still none.
+    let point = AxialPiece::Line {
+        start: v(0.0, 2.0, -2.0),
+        end: v(0.0, 2.0, -2.0),
+    };
+    assert!(axial_lines(&cone, normal, &[point], &[], gap).is_none());
+}
+
+fn hair_start() -> Vec3 {
+    v(0.0, 2.0, -2.0)
 }

@@ -8689,9 +8689,25 @@ fn assert_whole(s: &Session, cut: u64, what: &str) {
 
 #[test]
 fn a_tilted_shelf_joins_the_section_lines_it_crosses() {
-    for (origin, normal) in [([0.0, 0.0, -8.0], [0.0, 0.3, 1.0]), ([0.0, 0.0, -8.0], [0.0, 0.01, 1.0]), ([0.0, 0.0, -8.0], [0.0, 1e-6, 1.0]), ([0.0, 0.0, -5.0], [0.0, 0.01, 1.0]), ([0.0, 0.0, -5.0], [0.0, 0.3, 1.0])] {
+    for (origin, normal) in [
+        ([0.0, 0.0, -8.0], [0.0, 0.3, 1.0]),
+        ([0.0, 0.0, -8.0], [0.0, 0.01, 1.0]),
+        ([0.0, 0.0, -8.0], [0.0, 1e-6, 1.0]),
+        ([0.0, 0.0, -5.0], [0.0, 0.01, 1.0]),
+        ([0.0, 0.0, -5.0], [0.0, 0.3, 1.0]),
+    ] {
         let (s, cut, old) = shelved_cup(origin, normal);
         assert_whole(&s, cut, &format!("{origin:?} {normal:?} new"));
         assert_whole(&old, cut, &format!("{origin:?} {normal:?} older"));
+    }
+}
+
+#[test]
+fn a_level_shelf_a_hair_from_an_end_keeps_both_section_lines_whole() {
+    // Pieces thinner than the weld gap (16 model tolerances) at either end, and just past it.
+    for z in [-2.0001, -2.0003, -12.9999, -12.9997, -8.0, -2.001, -12.999] {
+        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        assert_whole(&s, cut, &format!("{z} new"));
+        assert_whole(&old, cut, &format!("{z} older"));
     }
 }

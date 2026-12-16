@@ -642,9 +642,10 @@ pub struct AxialLine {
 }
 
 /// Each of `pieces`, a section of the cone or cylinder `on` by a plane through its axis with the
-/// normal `plane_normal`, as an [`AxialLine`] with the `cuts` within `gap` of each end. `None`
-/// for any other surface, a piece that is no line, a line of no length, and a cone's line whose
-/// ends are as far from the axis as each other.
+/// normal `plane_normal`, as an [`AxialLine`] with the `cuts` within `gap` of each end (a cut
+/// nearer another end of a piece is that end's). `None` for any other surface, a piece that is no line, a
+/// line of no length, and a cone's line whose ends are as far from the axis as each other; a
+/// line shorter than `gap` is a line.
 #[must_use]
 pub fn axial_lines(
     on: &Revolved,
@@ -664,10 +665,28 @@ pub fn axial_lines(
         let d = p - on_axis;
         d - along * d.dot(along)
     };
+    // The ends of the line pieces no longer than `gap`: all of a short piece's cuts are within
+    // `gap` of both its ends, and a longer piece beside it, so a cut belongs to the end of such a
+    // piece it is nearest to, and to no other end that is farther from it. Ends of longer pieces
+    // keep every cut within `gap`, as welding their vertices needs.
+    let all_ends: Vec<Point3> = pieces
+        .iter()
+        .filter_map(|piece| match *piece {
+            AxialPiece::Line { start, end } if (end - start).length() <= gap => Some([start, end]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let at = |end: Point3| {
         cuts.iter()
             .enumerate()
-            .filter(|(_, cut)| (**cut - end).length() <= gap)
+            .filter(|(_, cut)| {
+                let here = (**cut - end).length();
+                here <= gap
+                    && all_ends
+                        .iter()
+                        .all(|other| here <= (**cut - *other).length())
+            })
             .map(|(i, _)| i)
             .collect::<Vec<_>>()
     };
@@ -683,7 +702,12 @@ pub fn axial_lines(
             } else {
                 from_axis(end).length() - from_axis(start).length()
             };
-            if past.abs().partial_cmp(&gap) != Some(std::cmp::Ordering::Greater) {
+            // No length is no length at all, as a number: a piece shorter than `gap` is a line.
+            let scale = from_axis(start)
+                .length()
+                .max(from_axis(end).length())
+                .max(1.0);
+            if past.abs().partial_cmp(&(1e-12 * scale)) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             let ends = if past > 0.0 {

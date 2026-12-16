@@ -144,7 +144,12 @@ pub(crate) fn join_lines(lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -
         let mut could = lines.iter().enumerate().filter(|(i, other)| {
             let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
             let across = matches!((line.on.as_slice(), other.on.as_slice()), (&[p], &[q]) if [p, q] == [a, b] || [p, q] == [b, a]);
-            *i != first && across && other.edges[0].iter().any(|e| line.edges[1].contains(e)) && between_pieces(&other.edges[0]).is_some_and(|faces| faces == [a, b] || faces == [b, a]) && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
+            *i != first
+                && across
+                && other.edges[0].iter().any(|e| line.edges[1].contains(e))
+                && between_pieces(&other.edges[0]).is_some_and(|faces| faces == [a, b] || faces == [b, a])
+                && same_point(other.ends[0], line.ends[1], size)
+                && same_side(other.side, line.side)
         });
         let (second, _) = could.next()?;
         if could.next().is_some() || std::mem::replace(goes_on_from.get_mut(second)?, true) {

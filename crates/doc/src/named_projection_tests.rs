@@ -1903,12 +1903,8 @@ fn a_section_line_goes_on_only_from_an_edge_it_ends_on_even_when_others_are_betw
         _ => Some([1, 2]),
     };
     let t = 10_000.0;
-    let lines = vec![
-        part(1, 0.0, t, [8, 9]),
-        part(2, t, t + 0.002, [9, 10]),
-        part(1, t + 0.002, t + 0.004, [10, 11]),
-        part(2, t + 0.004, 2.0 * t, [11, 12]),
-    ];
+    let lines =
+        vec![part(1, 0.0, t, [8, 9]), part(2, t, t + 0.002, [9, 10]), part(1, t + 0.002, t + 0.004, [10, 11]), part(2, t + 0.004, 2.0 * t, [11, 12])];
     let joined = join_lines(lines, &[1, 2], pair).unwrap();
     assert_eq!(joined.len(), 1);
     assert_eq!(joined[0].ends, [Vec2::new(0.0, 0.0), Vec2::new(2.0 * t, 0.0)]);
