@@ -3738,9 +3738,10 @@ mod tests {
 
     #[test]
     fn open_zip_chosen_bytes_use_staged_loading_and_cancel() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-zip-staged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let bytes = solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("Chosen")).unwrap();
-        let zip = dir.path().join("parts.zip");
+        let zip = dir.join("parts.zip");
         std::fs::write(&zip, solidcraft_engine::io::safe_zip::write(&[("chosen.sc", &bytes)]).unwrap()).unwrap();
         let mut request = Request::new(&zip.to_string_lossy(), Kind::Open);
         request.options.insert("entry".into(), json!("chosen.sc"));
@@ -3755,6 +3756,7 @@ mod tests {
         app.file_load.cancel();
         assert!(app.file_load.running.is_none());
         assert!(app.session.doc.links.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
