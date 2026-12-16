@@ -1276,7 +1276,7 @@ mod tests {
             error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
             note: String::new(),
         };
-        let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept) {
+        let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept, 3f64.to_radians()) {
             DocError::Invalid(words) => words,
             other => panic!("{cause:?} {method:?}: {other:?}"),
         };
@@ -1289,7 +1289,7 @@ mod tests {
         for gap in [Cause::LoopGap, Cause::NotManifold] {
             assert!(says(gap, PartingMethod::Enlarge, "").contains("can't close the drafted walls"));
         }
-        assert!(says(Cause::LoopsCross, PartingMethod::Enlarge, "").contains("grown walls run into each other"));
+        assert!(says(Cause::LoopsCross, PartingMethod::Enlarge, "").contains("Part at 3° with Enlarge: enlarged walls would run into each other"));
         // no advice for these: the kernel's own error, unchanged
         for (cause, method) in [
             (Some(Cause::FailsCheck), PartingMethod::Enlarge),
@@ -1298,9 +1298,9 @@ mod tests {
             (Some(Cause::LoopsCross), PartingMethod::Shrink),
             (None, PartingMethod::Enlarge),
         ] {
-            assert!(matches!(refusal(refused(cause), method, "Part", ""), DocError::Kernel(e) if e == refused(cause)), "{cause:?} {method:?}");
+            assert!(matches!(refusal(refused(cause), method, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == refused(cause)), "{cause:?} {method:?}");
         }
         let plain = kernel::KernelError::Failed("draft: refused".into());
-        assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", ""), DocError::Kernel(e) if e == plain));
+        assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == plain));
     }
 }
