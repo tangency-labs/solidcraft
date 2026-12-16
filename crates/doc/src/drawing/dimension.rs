@@ -2349,10 +2349,10 @@ impl<'a> Lookup<'a> {
             }
             CentreEnd::LineEnd { line: id, end } => {
                 let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
-                let (ends, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
-                let at = ends.get(usize::from(*end)).copied().ok_or_else(|| Status::Unmeasurable("a centre line has two ends".into()))?;
-                // A line between edges lies in the view's plane: its ends are met only on paper.
-                Ended::At { at, in_3d: matches!(line.runs, super::centre_line::LineEnds::Points { .. }), exact }
+                let (ends, in_3d, exact) = super::centre_line::ends_found(self, &line.runs, basis)?;
+                let end = usize::from(*end);
+                let (at, in_3d) = ends.get(end).zip(in_3d.get(end)).ok_or_else(|| Status::Unmeasurable("a centre line has two ends".into()))?;
+                Ended::At { at: *at, in_3d: *in_3d, exact }
             }
             CentreEnd::Line(id) => {
                 let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
@@ -2361,8 +2361,8 @@ impl<'a> Lookup<'a> {
             }
             CentreEnd::Circle(id) => {
                 let circle = drawing.centre_circle(*id).ok_or_else(|| no_longer("pitch circle", *id))?;
-                let (_, [centre, ..], exact) = super::centre_circle::whole_circle(self, circle, basis)?;
-                Ended::At { at: centre, in_3d: true, exact }
+                let (at, in_3d, exact) = super::centre_circle::centre_on_part(self, circle, basis)?;
+                Ended::At { at, in_3d, exact }
             }
             CentreEnd::Point(point) => {
                 let found = self.point(point, Some(basis))?;
@@ -2436,7 +2436,10 @@ impl<'a> Lookup<'a> {
                 }
                 let (_, [centre, ..], circle_exact) = super::centre_circle::whole_circle(self, circle, basis)?;
                 let (_, [at, ..], hole_exact) = self.whole_arc(hole, basis)?;
-                Ok(([centre, at], circle_exact && hole_exact))
+                // The circle's centre lies in the view's plane and its holes face the view: the
+                // radius runs in that plane, so its true direction is the one the view draws.
+                let normal = basis.x.cross(basis.y);
+                Ok(([centre, at - normal * (at - centre).dot(normal)], circle_exact && hole_exact))
             }
         }
     }

@@ -505,7 +505,9 @@ pub(crate) fn placed(
         read
     };
     let mut read = resolve(&dimension)?;
-    if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
+    // A new dimension measures what is there now: one a stale centre annotation leaves lost would
+    // save with no value.
+    if let Some(Status::Unmeasurable(why) | Status::Lost(why, _)) = read.first().map(|r| &r.status) {
         return Ok(Err(Refused::Unmeasurable(bad(cmd, why.clone()))));
     }
     let fit_sheet =
@@ -959,7 +961,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             let read = crate::drawing_view::ViewSessions::new(s)
                 .read_on(&staged, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
                 .map_err(|e| bad(EDIT, e.to_string()))?;
-            if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
+            // New targets read as add reads them: a lost one would take the set's value away.
+            if let Some(Status::Unmeasurable(why) | Status::Lost(why, _)) = read.first().map(|r| &r.status) {
                 return Err(bad(EDIT, why.clone()));
             }
         }

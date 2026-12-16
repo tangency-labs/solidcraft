@@ -155,6 +155,19 @@ pub(super) fn whole_circle(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis
     Ok((radius, [found.centre, rim(1.0), rim(-1.0), rim(1.0)], exact))
 }
 
+/// The pitch circle's centre as a point of the part, for a distance from it, whether it is one,
+/// and whether every hole was found exactly. Found in the view's plane, it is carried out to its
+/// holes' depth when every hole lies at one depth (a bolt circle on one face); holes at different
+/// depths have no one centre on the part, so the plane's is given, met only on paper.
+pub(super) fn centre_on_part(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(Vec3, bool, bool), Status> {
+    let (found, exact) = resolve(lookup, circle, basis)?;
+    let normal = basis.x.cross(basis.y);
+    let mut depths = found.holes.iter().map(|(at, _)| (*at - found.centre).dot(normal));
+    let first = depths.next().unwrap_or(0.0);
+    let level = depths.all(|depth| (depth - first).abs() <= solidcraft_geom::LINEAR_TOL);
+    Ok(if level { (found.centre + normal * first, true, exact) } else { (found.centre, false, exact) })
+}
+
 /// Why points have no one circle through them.
 #[derive(Debug, PartialEq)]
 enum Off {

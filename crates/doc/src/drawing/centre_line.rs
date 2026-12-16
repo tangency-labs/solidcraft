@@ -167,11 +167,19 @@ impl Document {
 /// edges share there, within the larger of their bodies' tolerances. A dimension to the line or one
 /// of its ends reads it here too.
 pub(super) fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+    ends_found(lookup, runs, basis).map(|(ends, _, exact)| (ends, exact))
+}
+
+/// [`ends_in_view`]'s two ends, with whether each is a point of the model in 3D: a projected
+/// crossing of two skew edges is met only on paper, and so is each end of a line between edges,
+/// which lies in the view's plane. A dimension to one end measures true distances only from one
+/// that is.
+pub(super) fn ends_found(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], [bool; 2], bool), Status> {
     match runs {
         LineEnds::Points { a, b } => {
             let a = lookup.point(a, Some(basis))?;
             let b = lookup.point(b, Some(basis))?;
-            Ok(([a.at, b.at], a.exact && b.exact))
+            Ok(([a.at, b.at], [a.in_3d, b.in_3d], a.exact && b.exact))
         }
         LineEnds::Between { a, b } => {
             let (line_a, exact_a) = lookup.line(a, basis)?;
@@ -188,7 +196,7 @@ pub(super) fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Pla
                     NoCentre::MiddleOnCrossing(edge) => format!("edge `{}` has its middle where the edges cross", named(edge)),
                 })
             })?;
-            Ok((found.map(|p| basis.to_world(p)), exact_a && exact_b))
+            Ok((found.map(|p| basis.to_world(p)), [false; 2], exact_a && exact_b))
         }
     }
 }
