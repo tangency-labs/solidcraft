@@ -1127,18 +1127,34 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
 fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
     for (distance, flip) in [(0.4, false), (0.005, false), (0.4, true)] {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20,
-            "corner": [-20, 0, 0], "operation": "new", "body_name": "Block"}));
-        run(&mut s, "sketch.create", json!({"plane": {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 40, "width": 40, "height": 20,
+            "corner": [-20, 0, 0], "operation": "new", "body_name": "Block"}),
+        );
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {
             "origin": [0, 17.025885, -4.019285], "x_dir": [1, 0, 0],
-            "y_dir": [0, 0.803857, -0.594823]}}));
-        run(&mut s, "sketch.rectangle.rounded", json!({
-            "p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}));
+            "y_dir": [0, 0.803857, -0.594823]}}),
+        );
+        run(
+            &mut s,
+            "sketch.rectangle.rounded",
+            json!({
+            "p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}),
+        );
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "cut", "targets": ["Block"]}));
         let before = volume(&mut s);
-        run(&mut s, "solid.chamfer", json!({"edges": [[7.5, 20, 0]],
-            "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}));
+        run(
+            &mut s,
+            "solid.chamfer",
+            json!({"edges": [[7.5, 20, 0]],
+            "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}),
+        );
         assert_eq!(chamfer_error(&s), None, "distance {distance}, flip {flip}");
         {
             let state = s.model.state();
@@ -1161,9 +1177,8 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             let rails = [Vec3::new(7.5 + distance, y, 0.0), Vec3::new(7.5, y, distance)];
             let middle = Vec3::new(7.5 + distance / 2.0, y, distance / 2.0);
             let tolerance = distance * 1e-9;
-            let face = (0..query.face_count())
-                .find(|&f| query.face_contains(f, middle, tolerance))
-                .expect("chamfer face at the picked edge's section");
+            let face =
+                (0..query.face_count()).find(|&f| query.face_contains(f, middle, tolerance)).expect("chamfer face at the picked edge's section");
             for rail in rails {
                 assert!(query.face_contains(face, rail, tolerance));
                 // A rail is also on an original support, so it is a trim
@@ -1177,7 +1192,7 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             let uv = query.face_uv(face, middle, tolerance).unwrap();
             let normal = query.face_normal(face, uv).unwrap();
             // Dot with either reference normal (x or z); cos(pi/4).
-            let cosine = (PI / 4.0).cos();
+            let cosine = (PI / 4.0).det_cos();
             assert!((normal.x.abs() - cosine).abs() <= cosine * 1e-9);
             assert!((normal.z.abs() - cosine).abs() <= cosine * 1e-9);
         }

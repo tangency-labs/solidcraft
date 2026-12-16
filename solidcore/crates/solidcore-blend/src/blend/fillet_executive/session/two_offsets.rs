@@ -1100,8 +1100,7 @@ impl FilletSession<'_> {
             // is the first pick on this chain, even on a rounded corner. Use
             // that pick's parameter midpoint, never a traversal-chosen planar wall.
             if uniform && matches!(size, ChamferSize::DistanceAngle { .. }) {
-                if let Some(&reference) = on_chain.first()
-                {
+                if let Some(&reference) = on_chain.first() {
                     wedge = wedges
                         .get(reference)
                         .copied()
