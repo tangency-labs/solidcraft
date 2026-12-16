@@ -213,7 +213,26 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(sketch) = params.get("sketch") {
             dimension["sketch"] = sketch.clone();
         }
-        match value {
+        // A 3-Point Arc drawn clockwise is stored reversed, and a sweep dimension's sign is the
+        // way the arc runs: the typed sweep, always positive, goes on it negated, or the solve
+        // turns the arc over onto the other side of its chord (#33770). A typed `name =
+        // expression` still defines `name` as typed, and the dimension is `-name`.
+        let reversed_sweep = role == "sweep" && create == "sketch.arc.three_point" && drawn_reversed(&scratch, &params, &entities);
+        let value = match value {
+            Some(value) if reversed_sweep => {
+                let e = expr(&json!({"value": value}), "value").unwrap_or_default();
+                match definition(&e) {
+                    Some((name, rhs)) => {
+                        let added = scratch.execute("parameters.add", &json!({"name": name, "expression": rhs, "unit": "deg"}))?;
+                        defined.push(added.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+                        Some(json!(format!("-({name})")))
+                    }
+                    None => Some(json!(format!("-({e})"))),
+                }
+            }
+            value => value.cloned(),
+        };
+        match value.as_ref() {
             // A typed size the sketch already has (a rectangle drawn onto another's side, the
             // same height) is placed as a driven (reference) dimension rather than refused. A
             // typed `name = expression` defines the parameter `name` (the reply's `defined`).
@@ -262,6 +281,14 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The solve of the target sketch as it is now (what `sketch.dimension` reports after an edit), or
 /// None when the sketch cannot be read or solved.
+/// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.
+fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool {
+    let Ok(id) = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned") else { return false };
+    let Ok(sketch) = super::sketch_store::read(&scratch.doc, id) else { return false };
+    let [curve] = entities else { return false };
+    curve.as_str().and_then(|c| sketch.curve_index(c)).and_then(|c| sketch.curves.get(c)).is_some_and(|c| c.reversed)
+}
+
 fn solve_now(scratch: &Session, params: &Value) -> Option<SketchSolve> {
     let id = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned").ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
