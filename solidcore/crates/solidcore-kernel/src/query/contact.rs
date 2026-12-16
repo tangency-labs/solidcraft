@@ -2430,6 +2430,27 @@ mod tests {
     }
 
     #[test]
+    fn cylindrical_enclosure_polls_inside_the_face_hulls() {
+        let mut k = Kernel::default();
+        let body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let prepared = Prepared::new(&k, &body, Point3::ZERO).unwrap();
+        assert_eq!(prepared.faces.len(), 6);
+        let cylinder = CylSpec {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            u: Vec3::X,
+            v: Vec3::Y,
+            radius: 100.0,
+            eps: 0.0,
+        };
+        // Its large cylinder encloses every face's piece. Counting only faces
+        // leaves this budget unspent. Counting the pieces reaches cancellation.
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(7));
+        let error = body_inside_cylinder(&k, &body, &prepared, &cylinder, None).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
+
+    #[test]
     fn depth_at_a_point_stops_projecting_at_the_work_limit() {
         let mut k = Kernel::default();
         let origin = Point3::new(0.0, 0.0, 0.0);
