@@ -15104,6 +15104,17 @@ fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
         assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
         assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
     }
+    // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
+    // over its whole extent, though its rim is: the rule must not delete it, so the common
+    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    for h in [1.2e-5, 1.5e-5] {
+        let (a, b, _) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect);
+        assert!(
+            !matches!(common, Ok(None)),
+            "h {h:e}: a cap off the other ball at its middle was deleted"
+        );
+    }
     for h in [2e-5, 5e-5, 1e-4, 1e-3] {
         let (a, b, lens) = thin_lens(h);
         let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
