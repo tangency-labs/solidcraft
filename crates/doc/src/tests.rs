@@ -4617,6 +4617,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
             FeatureKind::Split {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                square_sheet_edges: false,
                 keep_name_at: None,
                 tool: None,
                 tool_plane: false,

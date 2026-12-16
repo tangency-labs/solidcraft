@@ -7003,6 +7003,12 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
+    // Preserve the saved geometry before evaluating an edit. A stored
+    // keep_name_at pick can lie in the clearance a new square split leaves.
+    let square_sheet_edges = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Split { body: previous, square_sheet_edges, .. }) if &body == previous => *square_sheet_edges,
+        _ => s.model.state().surface_sheets.iter().any(|sheet| sheet.body == body),
+    };
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     // More surface bodies cut only with a face tool's whole surface body (#13303): a plane or a
     // sketch line would drop them.
@@ -7064,6 +7070,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                square_sheet_edges,
                 keep_name_at,
                 tool: None,
                 tool_plane: false,
@@ -7166,6 +7173,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                square_sheet_edges,
                 keep_name_at,
                 tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
                 tool_plane,
@@ -7187,6 +7195,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Split {
             body: BodyName(body),
             plane,
+            square_sheet_edges,
             keep_name_at,
             tool: None,
             tool_plane: false,

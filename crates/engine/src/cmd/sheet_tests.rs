@@ -5041,6 +5041,146 @@ fn crossing_only_disconnecting_cut_preserves_all_material_states() {
     assert!((volume(&mut s) - 13500.0).abs() < 1e-6);
 }
 
+/// The plane x + z = 50 meets the two skins at x = 50 and x = 47.5.
+/// The two square cuts must leave that clearance through the whole gauge.
+#[test]
+fn split_body_sheet_oblique_edges_are_square_and_both_take_flanges() {
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    let plane = json!({"origin":[50,0,0],"normal":[1,0,1]});
+    let before = s.doc.to_json();
+    let gap = s.execute("solid.split_body", &json!({"body":"Body1","plane":plane,"keep_name_at":[49,20,1.5]}));
+    assert!(gap.unwrap_err().to_string().contains("outside every split piece"));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":plane}));
+    assert!(last_warning(&s).contains("2.5 mm gap"), "{}", last_warning(&s));
+    assert_eq!(s.model.state().surface_sheets.len(), 2);
+    for (name, lo, hi, edge) in [("Body1", 50., 100., 50.), ("Body1 (1)", 0., 47.5, 47.5)] {
+        let state = s.model.state();
+        let body = &state.body(name).unwrap().body;
+        let area = (hi - lo) * 40.;
+        assert!(body.validity().is_empty());
+        assert!(body.record().vertices.iter().all(|v| (v.point[0] - lo).abs() < 1e-7 || (v.point[0] - hi).abs() < 1e-7));
+        assert!((body.volume_at(0.02).unwrap() - 2.5 * area).abs() < 1e-6);
+        let f = run(&mut s, "sheet.flat_pattern", json!({"body":name}));
+        assert!((flat_area(&f) - area).abs() < 1e-6);
+        let dxf = run(&mut s, "sheet.export_dxf", json!({"body":name}));
+        let edges = solidcraft_io::read_dxf(dxf["dxf"].as_str().unwrap()).unwrap();
+        for length in [hi - lo, 40.] {
+            let count = edges.iter().filter(|edge| matches!(edge, solidcraft_io::Geom2::Line(a, b) if (a.dist(*b) - length).abs() < 1e-6)).count();
+            assert_eq!(count, 2, "{name}, length {length}");
+        }
+        for command in ["sheet.unfold", "sheet.refold"] {
+            run(&mut s, command, json!({"body":name}));
+        }
+        run(&mut s, "sheet.flange", json!({"body":name,"edges":[[edge,20,2.5]],"height":8}));
+        assert_eq!(run(&mut s, "sheet.flat_pattern", json!({"body":name}))["bends"].as_array().unwrap().len(), 1);
+    }
+    run(&mut s, "solid.remove", json!({"bodies":["Body1 (1)"]}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    assert_eq!(run(&mut s, "sheet.flat_pattern", json!({"body":"Body1"}))["bends"].as_array().unwrap().len(), 1);
+    assert!(s.execute("sheet.flat_pattern", &json!({"body":"Body1 (1)"})).is_err());
+}
+
+/// A perpendicular split wastes no material. Keeping the negative side
+/// first must swap the sheets as well as the solids, even on replay.
+#[test]
+fn split_body_sheet_keep_name_preserves_the_hole_on_reopen() {
+    let mut s = Session::default();
+    base(&mut s, 100., 60.);
+    run(&mut s, "solid.hole", json!({"position":[20,30,2.5],"diameter":6}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[40,0,0],"normal":[1,0,0]},"keep_name_at":[5,10,1]}));
+    assert!(last_warning(&s).is_empty(), "{}", last_warning(&s));
+    assert!((volume(&mut s) - before).abs() < 1e-5);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(no_errors_or_warnings(&reopened), "{:?}", reopened.model.results);
+    for (name, holes, area) in [("Body1", 1, 2400. - 9. * PI), ("Body1 (1)", 0, 3600.)] {
+        let f = run(&mut reopened, "sheet.flat_pattern", json!({"body":name}));
+        assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(holes));
+        let state = reopened.model.state();
+        let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
+        sheet.flat_matches_body().unwrap();
+        assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - area).abs() < 1e-6);
+    }
+}
+
+/// The original solid split keeps the section through both skins. Its saved
+/// point is inside the left-hand bevel and outside both new square blanks.
+#[test]
+fn split_body_sheet_legacy_bevel_and_name_pick_survive_open_and_redefine() {
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    let plane = |x| json!({"origin":[x,0,0],"normal":[1,0,1]});
+    let id = run(&mut s, "solid.split_body", json!({"body":"Body1","plane":plane(50)}))["feature"].as_u64().unwrap();
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = old["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(feature.as_object_mut().unwrap().remove("square_sheet_edges"), Some(json!(true)));
+    feature["keep_name_at"] = json!(Vec3::new(49., 20., 0.25));
+
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let check = |s: &Session, x: f64| {
+        let state = s.model.state();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert_eq!(state.bodies.len(), 2);
+        let named = &state.body("Body1").unwrap().body;
+        let other = &state.body("Body1 (1)").unwrap().body;
+        // The left blank is x wide at z=0 and x - 2.5 wide at z=2.5.
+        let left = named.volume_at(0.02).unwrap();
+        assert!((left - (x - 1.25) * 40. * 2.5).abs() < 1e-5);
+        assert!((left + other.volume_at(0.02).unwrap() - 10_000.).abs() < 1e-5);
+        assert!(!last_warning(s).contains("mm gap"));
+    };
+    check(&legacy, 50.);
+    run(&mut legacy, "timeline.redefine", json!({"feature":id,"command":"solid.split_body","params":{"body":"Body1","plane":plane(51)}}));
+    check(&legacy, 51.);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&legacy.doc.to_json()).unwrap());
+    check(&reopened, 51.);
+}
+
+/// A new split keeps both blanks when the normal points in the other direction.
+#[test]
+fn split_body_sheet_reversed_normal_keeps_order_and_cached_blanks() {
+    use solidcraft_doc::Model;
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[65,0,0],"normal":[-1,0,0]}}));
+    let cache = s.model.saved(&s.doc).unwrap();
+    let rebuilt = Model::adopt(&s.doc, &cache).unwrap();
+    assert_eq!(rebuilt.last_recomputed, 0);
+    let state = rebuilt.state();
+    assert_eq!(state.surface_sheets.len(), 2);
+    for (name, width) in [("Body1", 65.), ("Body1 (1)", 35.)] {
+        let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
+        assert!((sheet.regions[0].area() - width * 40.).abs() < 1e-6);
+    }
+}
+
+/// The discarded side cannot remain as a cutting tool in either flat.
+#[test]
+fn split_body_sheet_across_a_bend_allows_new_material_beyond_the_split() {
+    let mut s = Session::default();
+    base(&mut s, 100., 60.);
+    run(&mut s, "sheet.flange", json!({"edges":[[50,0,2.5]],"height":25}));
+    let full = volume(&mut s);
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[50,0,0],"normal":[1,0,0]}}));
+    assert_eq!(s.model.state().surface_sheets.len(), 2);
+    for name in ["Body1", "Body1 (1)"] {
+        let before = s.model.state().body(name).unwrap().body.volume_at(0.02).unwrap();
+        assert!(rel(before, full / 2.) < 1e-5);
+        run(&mut s, "sheet.flange", json!({"body":name,"edges":[[50,30,2.5]],"height":12}));
+        let state = s.model.state();
+        let body = &state.body(name).unwrap().body;
+        let formed = body.volume_at(0.02).unwrap();
+        assert!(formed > before + 500.);
+        assert!(body.validity().is_empty() && body.shell_count() == 1);
+        run(&mut s, "sheet.unfold", json!({"body":name}));
+        assert_eq!(s.model.state().body(name).unwrap().body.shell_count(), 1);
+        run(&mut s, "sheet.refold", json!({"body":name}));
+        assert!((s.model.state().body(name).unwrap().body.volume_at(0.02).unwrap() - formed).abs() < 1e-5);
+    }
+}
+
 #[test]
 fn splitting_an_unfolded_flanged_sheet_preserves_both_bent_pieces() {
     let mut s = Session::default();

@@ -156,6 +156,7 @@ mod sheet_surface_jog;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
