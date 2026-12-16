@@ -460,6 +460,15 @@ delete Math.random;
 // queueMicrotask's jobs would never run: a run ends when its script does.
 var nondeterministic = ['Date', 'performance', 'WeakRef', 'FinalizationRegistry', 'Atomics', 'SharedArrayBuffer', 'queueMicrotask'];
 for (var d = 0; d < nondeterministic.length; d++) delete g[nondeterministic[d]];
+// No code from strings: eval and the Function constructors would run source the stripper never
+// saw (its refusals, `**` among them, would not hold). Every function kind's constructor throws.
+var noStrings = function () {{ throw new TypeError('code from strings (eval, new Function) is not allowed in a script: write the code itself'); }};
+var kinds = [function () {{}}, function* () {{}}, async function () {{}}, async function* () {{}}];
+for (var k = 0; k < kinds.length; k++) {{
+  Object.defineProperty(Object.getPrototypeOf(kinds[k]), 'constructor', {{ value: noStrings, writable: false, configurable: false }});
+}}
+delete g.eval;
+delete g.Function;
 }})();
 "#
     )

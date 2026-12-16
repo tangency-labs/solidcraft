@@ -378,7 +378,6 @@ fn no_global_can_tell_time_or_the_collector() {
         "Float16Array",
         "Float32Array",
         "Float64Array",
-        "Function",
         "Infinity",
         "Int16Array",
         "Int32Array",
@@ -418,7 +417,6 @@ fn no_global_can_tell_time_or_the_collector() {
         "encodeURI",
         "encodeURIComponent",
         "escape",
-        "eval",
         "globalThis",
         "isFinite",
         "isNaN",
@@ -433,4 +431,37 @@ fn no_global_can_tell_time_or_the_collector() {
     ];
     let unknown: Vec<&str> = globals.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|g| !allowed.contains(g)).collect();
     assert!(unknown.is_empty(), "globals nobody looked at: {unknown:?} (of {globals})");
+}
+
+#[test]
+fn no_code_from_strings() {
+    let r = plain();
+    assert_eq!(value(&r, "[typeof eval, typeof Function]"), json!(["undefined", "undefined"]));
+    for src in [
+        "eval('2 ** 3')",
+        "(0, globalThis as any).eval('2 ** 3')",
+        "new (globalThis as any).Function('return 2 ** 3')()",
+        "(function () {}).constructor('return 2 ** 3')()",
+        "Object.getPrototypeOf(function () {}).constructor('return 2 ** 3')()",
+        "(function* () {}).constructor('yield 2 ** 3')().next().value",
+        "(async function () {}).constructor('return 2 ** 3')",
+        "(async function* () {}).constructor('yield 2 ** 3')",
+        "((() => 0) as any).constructor('return 2 ** 3')()",
+        "Reflect.construct((function () {}).constructor, ['return 2 ** 3'])()",
+    ] {
+        match error(&r, src) {
+            ScriptError::Runtime { message, .. } => {
+                assert!(
+                    message.contains("code from strings") || message.contains("not defined") || message.contains("not a function"),
+                    "{src}: {message}"
+                )
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    // A refused constructor stays refused: it can't be put back.
+    match error(&r, "'use strict'; Object.defineProperty(Object.getPrototypeOf(function () {}), 'constructor', { value: 1 })") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("TypeError"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }
