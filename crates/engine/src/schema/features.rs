@@ -266,7 +266,8 @@ pub struct ExtrudeParams {
     /// that body, and the body a Join To Object runs to.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -404,7 +405,8 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -831,7 +833,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that

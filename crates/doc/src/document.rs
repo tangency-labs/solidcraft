@@ -6465,6 +6465,7 @@ pub struct Feature {
     /// What a join of this feature makes of pieces that share no face: those that touch along an
     /// edge or at a point become separate bodies and those that touch nothing stay one body (the
     /// default), or every piece stays one body.
+    /// On a new extrude, revolve, sweep, or loft, OneBody unites the profiles in one body.
     #[serde(default, skip_serializing_if = "Touching::is_separate")]
     pub touching: Touching,
     /// A cut that keeps the material it removes (#29393): each body the cut takes material from

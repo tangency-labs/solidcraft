@@ -1202,7 +1202,8 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// Whether a join keeps pieces that share no face separate (the default) or in one body.
+    /// For a new loft, one_body unites all profiles under body_name; separate keeps
+    /// one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// For a cut, keep the material removed from each body as a new body. Defaults to false.

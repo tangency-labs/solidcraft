@@ -14747,6 +14747,19 @@ fn apply_traced_with(
         if op == Operation::Cut || op == Operation::Intersect {
             return Err(empty_boolean_targets(doc, state, f, &tools, targets.is_empty()));
         }
+        // New profile features use the same union as a one-target Combine join. Keep
+        // the first profile's name and all face lineage, without involving existing bodies.
+        let tools = if op == Operation::NewBody
+            && f.touching == crate::Touching::OneBody
+            && matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. } | FeatureKind::Sweep { .. } | FeatureKind::Loft { .. })
+        {
+            match tools.split_first() {
+                Some((base, others)) => vec![join_union_batch(base, others, true)?.0],
+                None => tools,
+            }
+        } else {
+            tools
+        };
         // A feature pattern's copies of a feature that made a new body are named after that body,
         // as a body pattern names its copies (#30356): the name stored for the copy, else the
         // seed's next free `seed (n)`. A seed whose only name is a counted `BodyN` keeps counted
