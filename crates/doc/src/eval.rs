@@ -7985,6 +7985,14 @@ fn with_overlapping_bodies(
     Some(read)
 }
 
+/// The names of the bodies other than a thread's `targets` that stand in the box its face naming
+/// looks at (see [`with_overlapping_bodies`]); `None` when a target is missing or a box can't be told.
+fn thread_neighbours(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<Vec<String>> {
+    let read: Vec<usize> = targets.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
+    let all = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?;
+    Some(all.into_iter().filter(|j| !read.contains(j)).filter_map(|j| st.bodies.get(j).map(|b| b.name.clone())).collect())
+}
+
 /// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
 fn unread_bodies_clear<'a>(bodies: impl Iterator<Item = &'a ModelBody>, clear_of: &[solidcraft_geom::Aabb3]) -> bool {
     if clear_of.is_empty() {
@@ -9501,6 +9509,20 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
             if *operation != Operation::NewBody {
                 reads.drawn_targets(st, f);
+            }
+        }
+        // A thread's face naming looks at the bodies that stand in its target's box
+        // ([`Feature::reads`]): each is read where it is placed from the target's frame, so a
+        // neighbour that moves with the target leaves the thread alone, and one that moves
+        // against it builds it again.
+        FeatureKind::Thread { target_bodies, modeled: true, .. } if !target_bodies.is_empty() => {
+            if let Some(st) = st
+                && let Some(near) = thread_neighbours(st, f, target_bodies)
+            {
+                frame = st.body(&target_bodies[0]).map(|b| body_world(doc, b));
+                for name in near {
+                    reads.placed_body(Some(st), &name);
+                }
             }
         }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
