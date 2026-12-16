@@ -4024,6 +4024,13 @@ fn crossings_past_of(
             .or_default()
             .push(c);
     }
+    // Each curve's largest chord sag, read by every pair of crossings tested below: worked out
+    // once here instead of over all its chords for each pair.
+    let max_sag: Vec<f64> = tracks_ro
+        .iter()
+        .map(|t| t.sags.iter().fold(0., |m: f64, v| m.max(*v)))
+        .collect();
+    let sag = |t: usize| max_sag.get(t).copied().unwrap_or(0.);
     let mut found = Vec::new();
     for (_, mut list) in by_pair {
         if list.len() > 8 {
@@ -4045,8 +4052,7 @@ fn crossings_past_of(
                     return false;
                 };
                 let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
-                let sag = |t: &Track| t.sags.iter().fold(0., |m: f64, v| m.max(*v));
-                let reach = 4. * (sag(ta) + sag(tb)) + tol;
+                let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
                 // Only the other curve's chords between its two crossings (and one either side).
                 let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
                 tb.samples
