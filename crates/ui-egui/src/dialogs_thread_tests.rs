@@ -1956,3 +1956,26 @@ fn the_thread_and_hole_dialogs_offer_camera_filter() {
     assert_eq!(hp["thread"], "M52x0.75");
     assert!(hole.widget("51.2 mm").is_some(), "ISO 2306 drill 51.2 mm for M52x0.75");
 }
+
+/// Picking the saved thread size already picked brings its rows back after a failed row edit
+/// (#6134 review): with `Ten` picked, the Diameter row is given an unknown parameter, which leaves
+/// the designation as it was; picking `Ten` again must put `10 mm` back in the row. Before the fix
+/// a pick of the size already picked was ignored, and the broken text stayed.
+#[test]
+fn picking_a_saved_size_restores_rows_a_failed_edit_left_broken() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    type_in(&mut h, "thread.diameter", "no_such_parameter");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "no_such_parameter", "the failed edit is in the row");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("10 mm", "1.5 mm"), "the saved size's rows are back");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+}
