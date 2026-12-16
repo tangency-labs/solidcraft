@@ -219,7 +219,9 @@ fn edge_loops_build_the_source_cache_again_only_after_a_write() {
 }
 
 /// These sections are single interpolated curves, with no drawn interior vertices.
-/// Their fitted span joints must leave one wall, just as the ordinary skin builder did.
+/// The ordinary continuity rule (a wall ends at a knot that is no better than G1) makes two
+/// walls of them. Their fitted span joints are not drawn vertices, so the finer rule for
+/// vertices between lines must leave those two and add none.
 #[test]
 fn elliptic_skin_fitted_joints_do_not_add_walls() {
     let mut k = kernel(true);
@@ -231,7 +233,7 @@ fn elliptic_skin_fitted_joints_do_not_add_walls() {
         .collect::<Vec<_>>();
     let refs = cs.iter().map(Some).collect::<Vec<_>>();
     let made = create_skin_primitive(&mut k, &[1; 5], &refs, 1, true).unwrap();
-    assert_eq!(made.side_faces.len(), 1);
+    assert_eq!(made.side_faces.len(), 2);
 }
 
 #[test]
