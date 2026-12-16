@@ -6245,10 +6245,11 @@ fn removing_a_junction_relief_keeps_the_surviving_dimensions_names() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+    // Different heights make each pair of segments meet at a junction.
     let mut params = json!({"type":"edge","edges":[{"point":[100,0,2],"segments":[
-        {"from":0,"to":0.3,"relief":{"shape":"rectangular","width":"3 mm","depth":"3 mm"}},
-        {"from":0.3,"to":0.7,"relief":{"shape":"rectangular","width":"4 mm","depth":"4 mm"}},
-        {"from":0.7,"to":1}]}],"height":"20 mm","angle":"90 deg","name":"Lip"});
+        {"from":0,"to":0.3,"height":"20 mm","relief":{"shape":"rectangular","width":"3 mm","depth":"3 mm"}},
+        {"from":0.3,"to":0.7,"height":"15 mm","relief":{"shape":"rectangular","width":"4 mm","depth":"4 mm"}},
+        {"from":0.7,"to":1,"height":"20 mm"}]}],"height":"20 mm","angle":"90 deg","name":"Lip"});
     run(&mut s, "sheet.flange", params.clone());
     let names = |s: &Session| {
         let f = s.doc.find_feature("Lip").unwrap();
