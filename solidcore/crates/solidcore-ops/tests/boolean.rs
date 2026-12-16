@@ -15058,3 +15058,33 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// A plate drilled by a tube leaning 30 degrees: the intersection edges lie on the tube's
+/// cylinder, where the merge carries the tube face's own trims (the intersector's UV curves)
+/// only where their gap from the edge at equal parameters is proved within the edge's
+/// tolerance. The result passes the full check, and its volume is the plate's less the leaning
+/// hole's: a cylinder of radius r cut by two parallel planes t apart at 30 degrees from its
+/// normal section is pi r^2 t / cos 30.
+#[test]
+fn a_leaning_drill_keeps_its_carried_trims_within_tolerance() {
+    let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
+    let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
+    let drill = solidcore_ops::make_cylinder([0.0, 0.0, -40.0], r, 80.0).unwrap();
+    drill
+        .transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [30.0, 30.0, 0.5 * t, 1.0],
+        ])
+        .unwrap();
+    let cut = boolean(plate, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let chk = cut.check(CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "{}", chk.text);
+    let v = cut.volume(1e-10).unwrap();
+    let want = 60.0 * 60.0 * t - PI * r * r * t / lean.cos();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}

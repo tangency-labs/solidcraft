@@ -1212,7 +1212,10 @@ fn copy_uv_trim_curves_of_other_face(
         // of a cut of a weld bead by a tube. There the carried trim may lie a little farther
         // from the exact curve than a fresh drop through the analytic parameterisation
         // (#17896: 9.6e-7 against 7.1e-8 off a box's plane), well within the edge's
-        // tolerance, which the gates below require. A plane's drop is its exact projection,
+        // tolerance, which the gates below require: the edge as tolerant as the other's, the
+        // same interval and curve, and the trim's gap from the edge at equal parameters
+        // proved within the edge's tolerance (`trim_same_parameter_deviation_bound`; a pair
+        // with no exact data to bound keeps the drop). A plane's drop is its exact projection,
         // as cheap as the copy, and the mesher's crescents rely on it. On a surface with a
         // pole (a sphere, a cone) the two trims differ in how the face's loops pass the pole,
         // which decides the face's pole vertex: there the edge keeps the drop, unless the
@@ -1222,6 +1225,10 @@ fn copy_uv_trim_curves_of_other_face(
             continue;
         };
         let made = !relations.copied_edges.contains(&new_edge);
+        // (an intersection edge on a pole-free curved analytic surface, whose trim is carried
+        // only on the proved gap below)
+        let newly_carried =
+            made && surface.is_analytic()? && !plane && !has_singular_side(k, surface)?;
         // (an edge ending at a pole of a face of either operand passes where the faces' loops
         // decide their pole vertices: it keeps the drop, as before; the near-tangent band of
         // a cylinder through a ball's poles left a ball's face without its pole vertex)
@@ -1310,7 +1317,7 @@ fn copy_uv_trim_curves_of_other_face(
         // traces lie up to 1.07e-5 from their edges at equal parameters, at the fit's
         // tolerance 1e-5, and MakeFace's re-fit of them is the cusped trim the carry is there
         // to avoid)
-        if relations.copied_edges.contains(&new_edge) {
+        if !made || newly_carried {
             let tol = new_record.tolerance;
             let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
                 k,
@@ -1327,6 +1334,11 @@ fn copy_uv_trim_curves_of_other_face(
             // is carried only on a bound within the tolerance: one not enclosed is
             // `Some(INFINITY)`, and a NaN bound proves nothing)
             if gap.is_some_and(|g| g.is_nan() || g > tol) {
+                continue;
+            }
+            // (an intersection edge's trim carried on a cylinder or a torus is carried only on
+            // a bound: a pair with no exact data keeps the drop, as before)
+            if newly_carried && gap.is_none() {
                 continue;
             }
         }
