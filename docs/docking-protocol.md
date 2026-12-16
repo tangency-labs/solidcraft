@@ -412,8 +412,11 @@ guest  note     undock.closed  {}
   holds the guest's Dock and Close. SolidCraft: Workspace › Simulation docks FieldCraft back, and
   Workspace › Dock FieldCraft and Close FieldCraft sit under it; docked, the Simulation ribbon ends
   with "Open FieldCraft in its own window".
-- **Closing the undocked window** sends `undock.closed`: the guest goes back into the host, not
-  away, because its life is the host's. The host sends `undock.in`.
+- **Closing the undocked window** closes the guest, as closing any app's window does, on both
+  platforms: on the desktop the guest says `undock.closed` and the host closes it (`session.close`,
+  the guest keeping its work as when it closes alone); on the web the page is gone with its window
+  (below). The host stays in its own workspace, with none of the guest's surfaces; choosing the
+  guest's workspace again starts it afresh.
 - **Desktop.** The guest process is the same before and after: it opens a window of its own and
   moves its drawing there, its GPU device and state untouched.
 - **Web.** A page cannot move to another window, so the session moves, with the same messages:
@@ -439,15 +442,27 @@ guest  note     undock.closed  {}
      minute: the new page loads the whole app first) is undone: the new window closes, the host
      sends `core.cancel`, and the `iframe` shows again.
 
+  The new page does not download or compile the app again: the host names its window (or, docking
+  back, its `iframe`) `craft-dock-move`, and the page asks its host, before it loads its app, for
+  the app compiled already: `{ craftDock: 2, compiled: "ask" }`. The host makes a channel and posts
+  one end to the old page (`{ craftDock: 2, compiled: "give" }`) and the other to the new one
+  (`{ craftDock: 2, compiled: "port" }`); with no old page it answers `{ craftDock: 2, compiled:
+  "none" }`. The old page posts `{ module, wasm }` over its end: its `WebAssembly.Module` and the
+  address of the app's file it was compiled from. The new page starts the app from that module
+  when the address is its own app's file, and loads its own otherwise: a module from another build
+  is not its app. The two pages are of one origin, so the browser lets the module pass between
+  them; a page that cannot take it hears `messageerror` and loads its own. A page that took a move
+  clears its window's name, so loaded again it loads its own app.
+
   Docking back is the same move the other way: a new hidden `iframe`, bootstrapped from its
   parent with `resume` and the move's port, `undock.in` over the window's session; at its answer
   the host closes the window and shows the `iframe`. Work in progress that cannot move (a solve
   running in the page) makes the guest refuse the move with the reason (`undock.refused`). A page
   a session moved to is not docked again by itself when it loads again.
 - **Closing the undocked window on the web** ends the session, as any page that goes: its
-  `session.goodbye` from `pagehide`, or its pings unanswered (`window.closed`, which the host may
-  read, is only a hint). The state cannot leave a page that is closing, so the host shows that the
-  guest left and offers to open it again; the guest's own autosave keeps the work for recovery.
+  `session.goodbye` from `pagehide`, or its pings unanswered (`window.closed`, which the host
+  reads at once). The state cannot leave a page that is closing; the guest's own autosave keeps
+  the work for recovery.
 - The session's id is the host's answer to `session.hello`'s request id, joined to the app's id
   (`"fieldcraft-1"`); the host keeps it for as long as the session lives.
 - **Known limits (web).** The undo history does not move with the state: the new page starts with
@@ -1104,7 +1119,10 @@ it takes over the view (SolidCraft's Simulation workspace), and the style the la
   about to show and whenever the host changes the view while it shows. The guest sends
   `view.changed` when the user changes the view in its viewport, at most once a frame; the host
   takes it as its own view.
-- No echoes: a side never answers a `view.set` or `view.changed` with one of its own.
+- No echoes: a side never answers a `view.set` or `view.changed` with one of its own. A host
+  that takes a `view.changed` sends no `view.set` until its own view is the guest's: a view it
+  had before would put the guest's camera back where it was, a round trip ago, while the user
+  drags (on the web the message arrives between the host's frames, before the host has drawn it).
   `view.changed` names the last `view.set` the guest took; one naming an older one than the host's
   last is dropped.
 - Each app keeps its own navigation: how a drag orbits is the user's navigation preference.

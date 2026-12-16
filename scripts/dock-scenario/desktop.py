@@ -112,7 +112,20 @@ class Desktop:
         return self.start()
 
     def host(self, method, params):
-        return self.host_channel.request(method, params)
+        reply = self.host_channel.request(method, params)
+        # A request SolidCraft hands to the app inside (`app.dock.*`) answers when the app does: past
+        # the channel's wait it says so, and its answer comes from `control.pending`.
+        if not reply.get("ok") and str(reply.get("error", "")).startswith("timeout:") and "control.pending" in reply["error"]:
+            end = time.time() + REQUEST_WAIT
+            while time.time() < end:
+                pending = self.host_channel.request("control.pending", {})
+                result = pending.get("result") or {}
+                if result.get("done"):
+                    return result["reply"]
+                if result.get("pending") is None:
+                    break
+                time.sleep(0.1)
+        return reply
 
     def guest(self, method, params):
         return self.guest_channel.request(method, params)
@@ -126,6 +139,25 @@ class Desktop:
             raise RuntimeError(f"ui.screenshot: {reply.get('error')}")
         with open(path, "rb") as f:
             return f.read()
+
+    def drag(self, x0, y0, x1, y1):
+        """A middle drag from (x0, y0) to (x1, y1) in the host's window points, as the user's
+        mouse makes it (the host's control channel's `ui.drag`)."""
+        reply = self.host("ui.drag", {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "button": "middle", "steps": 20})
+        if not reply.get("ok"):
+            raise RuntimeError(f"ui.drag: {reply.get('error')}")
+        # The window takes the queued input a frame at a time: the drag is over once it has all.
+        end = time.time() + REQUEST_WAIT
+        while (self.host("ui.inspect", {}).get("result") or {}).get("input_pending", 0) > 0:
+            if time.time() > end:
+                raise RuntimeError("the window did not take the drag")
+            time.sleep(0.1)
+
+    def close_guest_window(self):
+        """Close the guest's window of its own as its user does (its title bar's close)."""
+        reply = self.guest("app.quit", {})
+        if not reply.get("ok"):
+            raise RuntimeError(f"app.quit: {reply.get('error')}")
 
     def logged(self):
         """Every line the apps logged so far: SolidCraft's, and FieldCraft's, which it started."""

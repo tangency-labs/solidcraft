@@ -179,6 +179,11 @@ impl Host {
         &mut self.session
     }
 
+    /// Read the session, as [`Host::with_session`] gives it.
+    pub fn with_session_ref<T>(&self, act: impl FnOnce(&HostSession<Sender>) -> T) -> Option<T> {
+        Some(act(&self.session))
+    }
+
     /// Act through the session, as on the web, where a page may have none yet.
     pub fn with_session<T>(&mut self, act: impl FnOnce(&mut HostSession<Sender>) -> T) -> Option<T> {
         Some(act(&mut self.session))

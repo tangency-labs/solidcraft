@@ -254,6 +254,8 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
 fn started(app: &SolveApp) -> Value {
     json!({
         "tool": app.tool.as_ref().map(|t| t.cmd),
+        // Input the control channel queued (`ui.drag`, `ui.key`) that the window has not taken yet.
+        "input_pending": app.synthetic.len(),
         "dialog": dialog_state(app),
         "windows": open_windows(app),
         "pending": app.pending_feature_edit.is_some() || app.start_after_roll.is_some() || app.sketch_refreshes.contains_key(&app.session.uid),

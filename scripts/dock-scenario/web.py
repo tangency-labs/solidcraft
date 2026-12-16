@@ -129,6 +129,14 @@ class Chrome:
         elif method == "Runtime.consoleAPICalled":
             text = " ".join(str(a.get("value", a.get("description", ""))) for a in params.get("args", []))
             self.record(f"[{where}] console.{params.get('type')}: {text}")
+        elif method == "Page.javascriptDialogOpening":
+            # The user answers a page's question (leave with unsaved changes?) as asked: yes.
+            self.record(f"[{where}] dialog {params.get('type')}: {params.get('message')}")
+            self.send("Page.handleJavaScriptDialog", {"accept": True}, session)
+        elif method == "Debugger.paused":
+            frames = [f"{f.get('functionName') or '?'} ({f.get('url', '').rsplit('/', 1)[-1]})" for f in params.get("callFrames", [])[:40]]
+            self.record(f"[{where}] stopped in: " + " <- ".join(frames))
+            self.send("Debugger.resume", {}, session)
         elif method == "Runtime.exceptionThrown":
             d = params.get("exceptionDetails", {})
             self.record(f"[{where}] exception: {d.get('text')} {d.get('exception', {}).get('description', '')}")
@@ -184,7 +192,14 @@ class Chrome:
         params = {"expression": expression, "returnByValue": True, "awaitPromise": True}
         if context is not None:
             params["contextId"] = context
-        reply = self.call("Runtime.evaluate", params, session, timeout)
+        try:
+            reply = self.call("Runtime.evaluate", params, session, timeout)
+        except TimeoutError:
+            # A page that does not answer is busy: say where its script is, then fail.
+            self.send("Debugger.enable", {}, session)
+            self.send("Debugger.pause", {}, session)
+            time.sleep(5)
+            raise
         result = reply.get("result", {})
         if "exceptionDetails" in result:
             return {"ok": False, "error": "exception: " + json.dumps(result["exceptionDetails"].get("exception", {}).get("description", ""))[:400]}
@@ -247,6 +262,30 @@ class Web:
         self.chrome.screenshot(self.chrome.page, path)
         with open(path, "rb") as f:
             return f.read()
+
+    def drag(self, x0, y0, x1, y1):
+        """A middle drag from (x0, y0) to (x1, y1) in the host's points, as the browser's mouse
+        makes it: it goes to whatever the page shows there."""
+        # A point is the host's zoom in CSS pixels: its pixels per point over the device's ratio.
+        inspect = self.host("ui.inspect", {})
+        ratio = self.chrome.evaluate(self.chrome.page, "window.devicePixelRatio", 60) or 1
+        zoom = ((inspect.get("result") or {}).get("dock", {}).get("pixels_per_point") or ratio) / ratio
+        steps = 20
+        mouse = lambda kind, x, y, **more: self.chrome.call(
+            "Input.dispatchMouseEvent", {"type": kind, "x": x * zoom, "y": y * zoom, "button": "middle", **more}, self.chrome.page)
+        mouse("mouseMoved", x0, y0, buttons=0)
+        mouse("mousePressed", x0, y0, buttons=4, clickCount=1)
+        for i in range(1, steps + 1):
+            mouse("mouseMoved", x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps, buttons=4)
+            time.sleep(1 / 60)
+        mouse("mouseReleased", x1, y1, buttons=0, clickCount=1)
+
+    def close_guest_window(self):
+        """Close the guest's window of its own as its user does."""
+        target = self.chrome.popup["target"]
+        if target is None:
+            raise RuntimeError("the guest has no window of its own")
+        self.chrome.call("Target.closeTarget", {"targetId": target})
 
     def restart(self):
         """Load the host page again (it keeps its preferences in the page's storage); whether it
