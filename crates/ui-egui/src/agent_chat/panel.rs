@@ -1819,7 +1819,7 @@ fn append_running_models_note(items: &mut Vec<ui_kit::Item>, catalog: &super::Co
     if agent_id == catalog.current_agent_id
         && let Some(note) = catalog.running_models_note.as_deref()
     {
-        items.push(ui_kit::Item::action("composer_models_note", compact_text(note, 120), "").on(false));
+        items.push(ui_kit::Item::action("composer_models_note", &compact_text(note, 120), "").on(false));
     }
 }
 
@@ -1847,7 +1847,7 @@ fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_ki
         } else {
             tr!("ui.ai_visible_models_empty").to_string()
         };
-        let mut items = vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", note, "").on(false)];
+        let mut items = vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", &note, "").on(false)];
         append_composer_search_item(&mut items, catalog);
         append_composer_trailing_items(&mut items);
         return items;
