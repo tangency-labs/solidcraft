@@ -29,9 +29,10 @@ use crate::{Result, Session, Vec3};
 pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm, round?: true: the \
      cable may round past this corner at its radius, instead of passing through it (only a corner between two spans, and it needs a radius: the \
      anchor's own or the call's)}…] (2…64, in order along the route) — one of the two, not both; radius?: the bend radius every anchor \
-     without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0), \
-     only with against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
-     checked for overlap. With either, a saved route's own diameter stands in \
+     without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0): \
+     it sizes the fold check of the turns and the rounded corners (a radius under half of it folds the cable), and with \
+     against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
+     checked for overlap. A saved route's own diameter stands in \
      when `od` is left out (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); against: [parts] the tube around the anchor polyline is checked \
      against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
@@ -51,9 +52,9 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
      rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
      length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
-     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
+     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?, folds?: true when the anchor's radius is less than half the cable's outside diameter (the call's `od` or the saved route's own), so the cable cannot bend there without folding its inner side}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
-     samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
+     samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: folds, sample, corner, radius_mm, min_radius_mm: the arcs fit but this corner's radius is under half the cable's outside diameter (min_radius_mm), so the cable would fold there} | {result: short_span, sample, span, \
      deficit_mm} | {result: unrounded_corner, sample, corner, reason: fold_back|coincident} | {result: unresolved_span, sample, span, within_mm: \
      the span's straight is within this of what the arcs need} | {result: unresolved_corner, sample, corner, reason: reversal|coincident}] (each pose the motion \
      reached; an arc takes its straight off each span it joins, and a span between two rounded corners holds both), length? {min_mm, max_mm, \
@@ -264,12 +265,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
             Some(Clearance { radius, chord, bodies, sets, verts, deadline })
         }
-        None if explicit_od.is_some() && p.get("solved_against").is_none() && params.wall.is_none() => {
-            return Err(bad(
-                cmd,
-                "give `od` with `against`, `solved_against` or `wall`: the check's size, and what it is checked against or leans on",
-            ));
-        }
+        // `od` alone sizes the fold check of the turns and rounded corners (#32658).
         None => None,
     };
     // A wall the cable leans on: its plane read where its part places it now, kept in that
@@ -489,10 +485,17 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-    let turns = measured
+    // A bend tighter than half the cable's outside diameter would fold its inner side on itself
+    // (#32658): flagged wherever the diameter is known, the call's or the saved route's. A turn
+    // whose arc at the anchor's radius is shorter than this is straight: anchors in line give a
+    // turn of rounding noise, not a bend (mm).
+    const STRAIGHT_ARC_MM: f64 = 1e-6;
+    let half_od = explicit_od.or(saved.and_then(|route| route.od)).map(|od| od / 2.0);
+    let turns: Vec<RouteTurn> = measured
         .turns
         .into_iter()
         .map(|turn| RouteTurn {
+            folds: turn.arc_mm.is_some_and(|arc| arc > STRAIGHT_ARC_MM) && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
             anchor: turn.anchor,
             max_deg: turn.max_deg,
             at_sample: turn.at_sample,
@@ -501,6 +504,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             bulge_mm: turn.bulge_mm,
         })
         .collect();
+    let folding: Vec<usize> = turns.iter().filter(|t| t.folds).map(|t| t.anchor).collect();
 
     // The shapes the motion's poses solve: the reply's `shape` block, and the same solved shapes
     // for the overlap check, so both speak about one cable a pose.
@@ -572,7 +576,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
-            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners)).transpose()?,
+            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners, &folding, half_od)).transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
@@ -935,13 +939,19 @@ fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3
 }
 
 /// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,
-/// and the length envelope over the poses where the arcs fit.
-fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)]) -> Result<RouteRounded> {
+/// and the length envelope over the poses where the arcs fit. Where the arcs fit but a rounded
+/// corner is one of `folding` (its turn folds the cable: tighter than half its outside diameter,
+/// `half_od`, #32658), the pose is `folds`, not `fits`, and has no length.
+fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)], folding: &[usize], half_od: Option<f64>) -> Result<RouteRounded> {
+    let folds = corners.iter().find(|(anchor, _)| folding.contains(anchor)).copied().zip(half_od);
     let mut out = Vec::with_capacity(samples.len());
     let mut lengths = Vec::with_capacity(samples.len());
     for sample in samples {
         let at = sample.sample;
         match sample.outcome {
+            RoundedOutcome::Fits(_) if let Some(((corner, radius_mm), half)) = folds => {
+                out.push(RouteRoundedSample::Folds { sample: at, corner, radius_mm, min_radius_mm: half });
+            }
             RoundedOutcome::Fits(length_mm) => {
                 lengths.push(length_mm);
                 out.push(RouteRoundedSample::Fits { sample: at, length_mm });

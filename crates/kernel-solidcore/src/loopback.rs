@@ -996,6 +996,27 @@ impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
             .cylinder_axial_extent(usize::try_from(face).ok()?, tolerance)
             .map(|e| solidcraft_kernel_api::query::AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
     }
+
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.0.face_point(usize::try_from(face).ok()?, uv).map(arr3)
+    }
+
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+        let (closest, untested) = self.0.closest_in_ball_known(v3(center), radius, accept);
+        (closest.map(|(d, f, p)| (d, f as u64, arr3(p))), untested.into_iter().map(|f| f as u64).collect())
+    }
+
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+        self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+    }
+
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+        let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((usize::try_from(e).ok()?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.0.point_near_edges(&mapped, v3(p), margin)
+    }
 }
 
 fn v3(a: [f64; 3]) -> solidcore_record::Vec3 {
@@ -1791,6 +1812,21 @@ mod tests {
             let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
             assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
         }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// What List Faces reads ([`Body::face_area`]) of a held body is its kernel's integration, the
+    /// same as solidcore's on its own body, with no record made; past the faces it is none.
+    #[test]
+    fn list_faces_areas_of_a_held_body_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = drilled.face_area(f).unwrap().unwrap();
+            assert_eq!(held.face_area(f).unwrap().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.face_area(drilled.face_count()).unwrap(), None);
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 

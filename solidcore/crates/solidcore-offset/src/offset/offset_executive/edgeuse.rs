@@ -1182,6 +1182,16 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, false, true)
     }
 
+    fn edgeuse_is_coincident_tangent_sector(
+        &mut self,
+        k: &Kernel,
+        u: Handle,
+        tol_deg: f64,
+    ) -> Result<bool> {
+        let (arena, u) = u.edgeuse()?;
+        eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, true, true)
+    }
+
     fn edgeuse_is_convex_radial_sector(
         &mut self,
         k: &Kernel,
@@ -1780,7 +1790,10 @@ struct MateAhead<'a> {
 /// not made yet is made on the worker for its mate only ([`super::p1::extension_of`]), and
 /// the faces' surfaces are only read. Pairs of one face, faces whose extension is their
 /// own surface (whose mate solves on the face's own cache), faces met again and a
-/// thread's offsets are left to their mates. `offset_key_of` names
+/// thread's offsets are left to their mates. A kept edge's pair is not worked out at all
+/// ([`OffsetExecutive::keeps_edgeuse`]): its mate keeps the faces' own curves and
+/// intersects nothing (#27064: a hole wall moved in a body of earlier threads mated 2 of
+/// up to 174 pairs, and the other 168 intersections were made for nothing). `offset_key_of` names
 /// the offset faces as the mates' executive does.
 ///
 /// # Errors
@@ -1795,10 +1808,7 @@ pub(super) fn work_out_mates_ahead(
 ) -> Result<()> {
     executive.mate_ssis_ahead.clear();
     // (a thread's supports are extended and marched otherwise: left to their mates)
-    if !executive.extend_convex_edges()
-        || executive.has_thread_reach()
-        || solidcore_kernel::works_alone(kernel)
-    {
+    if !executive.extend_convex_edges() || executive.has_thread_reach() {
         return Ok(());
     }
     let tangency = executive.geometry_creator().tangency_tol_radians();
@@ -1809,6 +1819,11 @@ pub(super) fn work_out_mates_ahead(
         let mut seen = BTreeSet::new();
         let mut mates = Vec::new();
         for &(edgeuse, radial) in pairs {
+            // (a kept edge's mate returns before it intersects: `EdgeuseOffset` in
+            // offset_geometry_creation.rs; every use of a kept edge is kept)
+            if exec.keeps_edgeuse(edgeuse) {
+                continue;
+            }
             let (Some(off1), Some(off2)) =
                 (exec.offset_edgeuse(edgeuse), exec.offset_edgeuse(radial))
             else {
@@ -1848,6 +1863,12 @@ pub(super) fn work_out_mates_ahead(
             }
         }
         if mates.len() < 2 {
+            return Ok(());
+        }
+        // counted as listed, before the machine decides whether a worker takes them, so the
+        // count is the offset's on any machine (the work counters do not follow the load)
+        kernel.work_counters.add_mates_worked_ahead(mates.len());
+        if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {

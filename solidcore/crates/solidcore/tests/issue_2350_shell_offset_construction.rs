@@ -285,25 +285,50 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
     b
 }
 
-/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
-/// must be under, a true bound however loose, without searching the other faces for a smaller
-/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
-/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
-/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+/// T-5017: a fold refusal names the least largest wall over every face the offset offsets, not
+/// the first folding face's. Two strips fold at t11 towards their centres, the first found (apex
+/// radius 10, the `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5): the
+/// wall that works on both is under 2.5, and the refusal names that face. Under the bound it names
+/// the wall builds (2.4), and a wall under the first strip's 10 but over 2.5 (3) folds the
+/// second: naming 10 would send the user to a wall that is refused again.
 #[test]
-fn a_fold_names_the_first_folding_faces_bound() {
-    let mut k = Kernel::default();
-    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
-    let faces = sheet.face_list().to_vec();
-    assert_eq!(faces.len(), 2);
-    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
-    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
-        err.failure().map(|f| &f.reason)
-    else {
-        panic!("t11 towards the centres: {err:?}");
-    };
-    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
-    assert_eq!(face, faces[0]);
+fn a_fold_names_the_least_wall_over_every_face() {
+    for heights in [[5.0, 20.0], [20.0, 5.0]] {
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let faces = sheet.face_list().to_vec();
+        assert_eq!(faces.len(), 2);
+        let tight = if heights[0] > heights[1] {
+            faces[0]
+        } else {
+            faces[1]
+        };
+        let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+        let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+            err.failure().map(|f| &f.reason)
+        else {
+            panic!("t11 towards the centres: {err:?}");
+        };
+        // the second strip's apex radius, 50 / 20 = 2.5, as the sampled least radius finds it
+        assert!((largest - 2.5).abs() < 1e-9, "{heights:?}: {largest}");
+        assert_eq!(face, tight, "{heights:?}");
+        // a wall of 3, under the first strip's 10, still folds on the second
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let err = thicken(&mut k, sheet, 3.0).unwrap_err();
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (largest - 2.5).abs() < 1e-9
+            ),
+            "{heights:?}: t3 {err:?}"
+        );
+        // a wall under the bound named builds
+        let mut k = Kernel::default();
+        let sheet = two_parabola_sheet(&mut k, heights);
+        let thick = thicken(&mut k, sheet, 2.4);
+        assert!(thick.is_ok(), "{heights:?}: t2.4 {:?}", thick.err());
+    }
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
@@ -5109,7 +5134,7 @@ fn s4_thin_floor_545_and_crossing_plate_labels() {
 fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
     use solidcore::boolean::api_brep::{boolean_difference, piecewise_merge};
     use solidcore::error::offset::{OffsetFailure, WallContact};
-    use solidcore::error::{ErrorKind, Reason, SM_ERR_OFFSET_WALLS_TOUCH};
+    use solidcore::error::{ErrorKind, SM_ERR_OFFSET_WALLS_TOUCH};
     use solidcore::math::Point3;
     use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use solidcore::offset::construction::arrangement::{
@@ -5336,5 +5361,784 @@ fn s4_thicken_parabolic_sheet_and_solid_offset_labels() {
         assert_eq!(lbl.cavity_components.len(), 0, "d={distance}");
         assert_eq!(lbl.boundary_shells.len(), 1, "d={distance}");
         assert_eq!(lbl.material_boundary_pieces().count(), 6, "d={distance}");
+    }
+}
+
+#[test]
+fn s5_shell_box_closed_open_top_outward_and_solid_offset() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::query::api_queries::brep_material_census;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let opts = ConstructionOptions::default();
+
+    // 1. Closed box 40 x 30 x 20 shelled -2: (1, 1), V = 24000 - 36*26*16 = 9024, 12 faces.
+    let mut b_closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+    b_closed.refresh_cached_topology();
+    let mut out_closed = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_closed).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_closed, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_closed).unwrap(), (1, 1));
+    assert_eq!(bp1::faces(&out_closed, None).unwrap().len(), 12);
+    let vol_closed = volume(&k, &mut out_closed).unwrap();
+    assert!(
+        (vol_closed - 9024.0).abs() <= 1e-6,
+        "closed box shell vol {vol_closed} vs 9024"
+    );
+
+    // 2. Open-top box 40 x 30 x 20 shelled -2: (1, 0), V = 24000 - 36*26*18 = 7152, 11 faces.
+    let top = planar_faces_at(&k, &b_closed, 2, 20.0);
+    assert_eq!(top.len(), 1);
+    let mut out_open = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: top.iter().copied().collect(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_open).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_open, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_open).unwrap(), (1, 0));
+    assert_eq!(bp1::faces(&out_open, None).unwrap().len(), 11);
+    let vol_open = volume(&k, &mut out_open).unwrap();
+    assert!(
+        (vol_open - 7152.0).abs() <= 1e-6,
+        "open box shell vol {vol_open} vs 7152"
+    );
+
+    // 3. Outward closed box 40 x 30 x 20 shelled +2: (1, 1), V = 44*34*24 - 24000 = 11904.
+    let mut out_outward = construct_offset_solid(
+        &mut k,
+        &mut b_closed,
+        &OffsetSpec::Shell {
+            thickness: 2.0,
+            open_faces: BTreeSet::new(),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(brep_is_manifold_solid(&out_outward).unwrap());
+    assert_eq!(
+        check_brep(&mut k, &mut out_outward, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0
+    );
+    assert_eq!(brep_material_census(&out_outward).unwrap(), (1, 1));
+    assert_eq!(bp1::faces(&out_outward, None).unwrap().len(), 12);
+    let vol_outward = volume(&k, &mut out_outward).unwrap();
+    assert!(
+        (vol_outward - 11904.0).abs() <= 1e-6,
+        "outward box shell vol {vol_outward} vs 11904"
+    );
+
+    // 4. SolidOffset inward (-2) and outward (+2) on [0, 20]^3 -> (1, 0), 6 faces, exact cubes.
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    cube.refresh_cached_topology();
+    for (d, want) in [(-2.0, 4096.0), (2.0, 13824.0)] {
+        let mut solid = construct_offset_solid(
+            &mut k,
+            &mut cube,
+            &OffsetSpec::SolidOffset { distance: d },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&solid).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut solid, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&solid).unwrap(), (1, 0));
+        assert_eq!(bp1::faces(&solid, None).unwrap().len(), 6);
+        let got = volume(&k, &mut solid).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6,
+            "SolidOffset d={d}: {got} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn s5_analytic_solids_cup_sphere_torus_and_disc_rounds() {
+    use offset_fixture::planar_faces_at;
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::error::{ErrorKind, Reason, SM_ERR_INVALID_INPUT};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::{
+        create_box, create_cylinder, create_sphere, create_torus,
+    };
+    use solidcore::query::api_queries::brep_material_census;
+    use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. cov-shell-cylinder-cup: r=10, h=20, t=-2 open top -> pi*(100*20 - 64*18) = 2664.070570.
+    {
+        let mut k = Kernel::default();
+        let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        cyl.refresh_cached_topology();
+        let top = planar_faces_at(&k, &cyl, 2, 20.0);
+        assert_eq!(top.len(), 1);
+        let mut cup = construct_offset_solid(
+            &mut k,
+            &mut cyl,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: top.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&cup).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut cup, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&cup).unwrap(), (1, 0));
+        let want = PI * (100.0 * 20.0 - 64.0 * 18.0);
+        let got = volume(&k, &mut cup).unwrap();
+        assert!((got - want).abs() <= 1e-4, "cup vol {got} vs {want}");
+    }
+
+    // 2. cov-shell-closed-sphere: R=10, t=-2 closed -> 4/3*pi*(1000 - 512) = 2044.129620, (1, 1).
+    {
+        let mut k = Kernel::default();
+        let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+        sph.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut sph,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let want = (4.0 / 3.0) * PI * (1000.0 - 512.0);
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - want).abs() <= 1e-4, "sphere vol {got} vs {want}");
+    }
+
+    // 3. cov-shell-closed-torus: R=20, r=5, t=-1 closed -> 2*pi^2*20*(25 - 16) = 3553.057584, (1, 1).
+    //    At t=-5 (r + d = 0), refused with ShellLeavesNoCavity.
+    {
+        let mut k = Kernel::default();
+        let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        tor.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -1.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let want = 2.0 * PI * PI * 20.0 * (25.0 - 16.0);
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - want).abs() <= 1e-3, "torus vol {got} vs {want}");
+
+        let err = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -5.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::Collapses { radius, .. }))
+                    if (*radius - 5.0).abs() <= 1e-9
+            ),
+            "expected torus t=-5 Collapses naming radius 5, got {err:?}"
+        );
+
+        let err_over = construct_offset_solid(
+            &mut k,
+            &mut tor,
+            &OffsetSpec::Shell {
+                thickness: -7.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err_over.kind(), ErrorKind::OffsetCollapses, "{err_over:?}");
+        assert_eq!(
+            err_over.sm_status(),
+            Some(SM_ERR_INVALID_INPUT),
+            "{err_over:?}"
+        );
+        assert!(matches!(
+            err_over.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
+        ));
+    }
+
+    // 4. cov-shell-disc-top-round-r3 (4212.755217) & r1.5 (4363.701718): cylinder R=20, h=10,
+    //    top rim filleted r, shelled t=-2 open at bottom z=0.
+    for (r, want) in [(3.0_f64, 4_212.755_217_f64), (1.5_f64, 4_363.701_718_f64)] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut disc = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 10.0).unwrap();
+        let top_edges: Vec<_> = disc
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                matches!(c.kind(), CurveKind::Ellipse(_))
+                    && c.evaluate_point(&k, e.interval.mid()).unwrap().z > 9.9
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(top_edges.len(), 1, "disc r={r} must find 1 top rim edge");
+        fillet_edges(&mut k, &mut disc, &top_edges, r, 1, 1, 1.0).unwrap();
+        disc.refresh_cached_topology();
+        let bottom = planar_faces_at(&k, &disc, 2, 0.0);
+        assert_eq!(bottom.len(), 1);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut disc,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: bottom.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("disc r={r}: {e:?}"));
+        assert!(brep_is_manifold_solid(&out).unwrap(), "disc r={r}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "disc r={r}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "disc r={r}");
+        let got = volume(&k, &mut out).unwrap();
+        assert!(
+            (got - want).abs() <= 5e-4,
+            "disc top round r={r}: got {got} vs want {want}"
+        );
+    }
+
+    // Silence unused warning if create_box isn't needed in this block.
+    let _ = create_box;
+}
+
+#[test]
+fn s5_thicken_parabolic_sheet_one_sided_symmetric_two_spans_and_fold() {
+    use solidcore::error::{ErrorKind, Reason};
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::query::api_queries::brep_material_census;
+    use solidcore::topology::brep::p1 as bp1;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. One-sided thicken toward centre (+2 -> 855.403007, +5 -> 1902.888068), away (-2 -> 981.066713),
+    //    symmetric (-1, 1 -> 918.234860), and two-span sheet (D3 -> 6 faces, 855.403007).
+    let cases = [
+        (false, 0.0, 2.0, tube(2.0, true)),
+        (false, 0.0, 5.0, tube(5.0, true)),
+        (false, -2.0, 0.0, tube(2.0, false)),
+        (false, -1.0, 1.0, 20.0 * 2.0 * arc_length()),
+        (true, 0.0, 2.0, tube(2.0, true)),
+    ];
+    for (two_spans, d1, d2, want) in cases {
+        let mut k = Kernel::default();
+        let mut sheet = parabola_sheet(&mut k, two_spans);
+        let input_tol = sheet.tolerance();
+        let mut solid =
+            construct_offset_solid(&mut k, &mut sheet, &OffsetSpec::Thicken { d1, d2 }, &opts)
+                .unwrap_or_else(|e| panic!("parabola ({d1}, {d2}, two_spans={two_spans}): {e:?}"));
+        assert!(brep_is_manifold_solid(&solid).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut solid, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&solid).unwrap(), (1, 0));
+        assert_eq!(
+            bp1::faces(&solid, None).unwrap().len(),
+            6,
+            "parabola thicken ({d1}, {d2}, two_spans={two_spans}) must produce 6 faces"
+        );
+        assert!(
+            (solid.tolerance() - input_tol).abs() <= 1e-12,
+            "parabola thicken ({d1}, {d2}, two_spans={two_spans}) widened tolerance: {} vs {}",
+            solid.tolerance(),
+            input_tol
+        );
+        let got = volume(&k, &mut solid).unwrap();
+        let vol_tol = input_tol * 1500.0;
+        assert!(
+            (got - want).abs() <= vol_tol,
+            "parabola ({d1}, {d2}, two_spans={two_spans}): got {got} vs want {want} (tol {vol_tol})"
+        );
+    }
+
+    // 2. Fold refusal at d=11 toward the centre names largest working wall 10 (D5).
+    let mut k = Kernel::default();
+    let mut sheet = parabola_sheet(&mut k, false);
+    let err = construct_offset_solid(
+        &mut k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
+        &opts,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::OffsetFolds, "{err:?}");
+    assert!(
+        matches!(
+            err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (*largest - 10.0).abs() <= 1e-2
+        ),
+        "expected Folds naming ~10.0, got {err:?}"
+    );
+}
+
+#[test]
+fn s5_rigs_545_4711_316_cov_shell_again_and_crossing_plate() {
+    use offset_fixture::{planar_faces_at, shell};
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::error::{ErrorKind, SM_ERR_OFFSET_WALLS_TOUCH};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::query::api_queries::{brep_material_census, face_bounding_box};
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+
+    let opts = ConstructionOptions::default();
+
+    // 1. Rig 545-style thin-floor closed shell: 30x20x10 minus 20x10x6 pocket at (5,5,4), t=-2.
+    //    Bottom floor cancels to solid material while side/top walls form a 480 mm^3 sealed void:
+    //    (1, 1) census and V = 4800 - 480 = 4320.
+    {
+        let mut k = Kernel::default();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+        let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+        let mut block = boolean_difference(&mut k, outer, pocket).unwrap();
+        block.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut block,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 1));
+        let got = volume(&k, &mut out).unwrap();
+        assert!((got - 4320.0).abs() <= 1e-4, "thin-floor vol {got} vs 4320");
+    }
+
+    // 2. Rig 4711: -2.0 refused WallsTouch; -1.5 and -2.5 succeed as open manifold solids.
+    let make_4711 = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+        let pin = create_cylinder(k, Point3::new(22.5, 7.0, -5.0), 3.0, 20.0).unwrap();
+        let notch = create_box(k, Point3::new(25.0, -5.0, -5.0), 10.0, 10.0, 20.0).unwrap();
+        let holed = boolean_difference(k, block, pin).unwrap();
+        let mut part = boolean_difference(k, holed, notch).unwrap();
+        part.refresh_cached_topology();
+        let mut open = BTreeSet::new();
+        for f in bp1::faces(&part, None).unwrap() {
+            let bb = face_bounding_box(k, &part, f, true).unwrap();
+            if bb.min().z.abs() < 1e-6 && bb.max().z.abs() < 1e-6 {
+                open.insert(f);
+            }
+        }
+        (part, open)
+    };
+    {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let err = construct_offset_solid(
+            &mut k,
+            &mut part,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: open,
+            },
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetWallsTouch, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_OFFSET_WALLS_TOUCH), "{err:?}");
+    }
+    for t in [-1.5_f64, -2.5_f64] {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut part,
+            &OffsetSpec::Shell {
+                thickness: t,
+                open_faces: open,
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "4711 t={t}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "4711 t={t}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "4711 t={t}");
+        let got = volume(&k, &mut out).unwrap();
+        assert!(got > 0.0, "4711 t={t} volume must be positive: {got}");
+    }
+
+    // 3. Rig cov-shell-again (D2 revised): 70x50x30 box with R6 vertical rounds shelled -2 open
+    //    on top, then shelled -0.5 open at inner wall y=-23 -> (1, 0), V = 9026.8074.
+    {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut box_body =
+            create_box(&mut k, Point3::new(-35.0, -25.0, 0.0), 70.0, 50.0, 30.0).unwrap();
+        let vertical_edges: Vec<_> = box_body
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+                let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+                (p0.x - p1.x).abs() < 1e-9
+                    && (p0.y - p1.y).abs() < 1e-9
+                    && (p0.z - p1.z).abs() > 1.0
+            })
+            .map(|(id, _)| id)
+            .collect();
+        fillet_edges(&mut k, &mut box_body, &vertical_edges, 6.0, 1, 1, 1.0).unwrap();
+        box_body.refresh_cached_topology();
+        let top = planar_faces_at(&k, &box_body, 2, 30.0);
+        let mut shelled = shell(&mut k, box_body, -2.0, &top).unwrap();
+        shelled.refresh_cached_topology();
+        let inner_wall = planar_faces_at(&k, &shelled, 1, -23.0);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut shelled,
+            &OffsetSpec::Shell {
+                thickness: -0.5,
+                open_faces: inner_wall.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "cov-shell-again");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "cov-shell-again"
+        );
+        assert_eq!(
+            brep_material_census(&out).unwrap(),
+            (1, 0),
+            "cov-shell-again"
+        );
+        let got = volume(&k, &mut out).unwrap();
+        assert!(
+            (got - 9026.8074).abs() <= 1e-3,
+            "cov-shell-again: vol {got} vs 9026.8074"
+        );
+    }
+
+    // 4. Plate with hole & crossing offsets: 40x30x12 minus r=4 hole at (10, 15), t=-4.0 closed
+    //    -> (1, 1) sealed void with crossed crescent retained as solid material.
+    {
+        let mut k = Kernel::default();
+        let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+        let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+        let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+        plate.refresh_cached_topology();
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut plate,
+            &OffsetSpec::Shell {
+                thickness: -4.0,
+                open_faces: BTreeSet::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "crossing_plate");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "crossing_plate"
+        );
+        assert_eq!(
+            brep_material_census(&out).unwrap(),
+            (1, 1),
+            "crossing_plate"
+        );
+        let got = volume(&k, &mut out).unwrap();
+        let plate_vol = 40.0 * 30.0 * 12.0 - PI * 16.0 * 12.0;
+        assert!(
+            got > 0.0 && got < plate_vol,
+            "crossing_plate: unexpected vol {got}"
+        );
+    }
+
+    // 5. Rig 316 (r=2.0 -> 4394.890822, r=2.4 -> 4446.399483,
+    //    r=1.5 -> inverted quarter-cylinders joining step walls to vertical walls).
+    for (r, want_opt) in [
+        (2.0_f64, Some(4_394.890_822_f64)),
+        (2.4_f64, Some(4_446.399_483_f64)),
+        (1.5_f64, None),
+    ] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+        let bottom_edges: Vec<_> = body
+            .edges()
+            .iter()
+            .filter(|(_, e)| {
+                let c = e.curve.as_ref().unwrap();
+                [e.interval.min(), e.interval.max()].into_iter().all(|u| {
+                    let p = c.evaluate_point(&k, u).unwrap();
+                    p.z.abs() < 1e-9
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        fillet_edges(&mut k, &mut body, &bottom_edges, r, 1, 1, 1.0).unwrap();
+        body.refresh_cached_topology();
+        let v_in = volume(&k, &mut body).unwrap();
+        let bottom = planar_faces_at(&k, &body, 2, 0.0);
+        let mut out = construct_offset_solid(
+            &mut k,
+            &mut body,
+            &OffsetSpec::Shell {
+                thickness: -2.0,
+                open_faces: bottom.into_iter().collect(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap(), "316 r={r}");
+        assert_eq!(
+            check_brep(&mut k, &mut out, CheckLevel::Level2)
+                .unwrap()
+                .failures()
+                .count(),
+            0,
+            "316 r={r}"
+        );
+        assert_eq!(brep_material_census(&out).unwrap(), (1, 0), "316 r={r}");
+        let got = volume(&k, &mut out).unwrap();
+        let want = want_opt.unwrap_or_else(|| {
+            let v_cavity = 36.0 * 26.0 * 8.0
+                + (37.0 * 27.0 - 36.0 * 26.0) * 1.5
+                + 2.0 * (36.0 + 26.0) * (PI / 4.0) * 0.25
+                + 4.0 * (PI / 2.0 - 2.0 / 3.0) * 0.125;
+            v_in - v_cavity
+        });
+        assert!((got - want).abs() <= 5e-4, "316 r={r}: got {got} vs {want}");
+    }
+}
+
+#[test]
+fn s5_ring_torus_outward_offset_refuses_fold_past_major_radius() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::error::{ErrorKind, Reason};
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::create_torus;
+    use solidcore::surface::surf_of_revolution::SurfOfRevolution;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::p1 as bp1;
+
+    let check_body = |k: &mut Kernel, body: &mut Brep| {
+        let faces = bp1::faces(body, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        let torus_face = faces[0];
+
+        // Outward offset within r_major - r_minor = 20 - 5 = 15 builds a Regular exact torus.
+        let plan = build_offset_sheets(
+            k,
+            body,
+            &OffsetSpec::SolidOffset { distance: 14.0 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.sheets.len(), 1);
+        assert_eq!(plan.sheets[0].class, SheetClass::Regular);
+        assert_eq!(plan.sheets[0].tolerance, 0.0);
+        match plan.sheets[0].base_surface.kind() {
+            SurfaceKind::Torus(tor) => {
+                assert!(
+                    (tor.major_radius() - 20.0).abs() <= 1e-9
+                        && (tor.minor_radius() - 19.0).abs() <= 1e-9,
+                    "unexpected torus radii: R={}, r={}",
+                    tor.major_radius(),
+                    tor.minor_radius()
+                );
+            }
+            other => panic!("expected exact Torus offset sheet, got {other:?}"),
+        }
+
+        // At and past d = r_major - r_minor = 15, outward offset is refused naming 15.
+        for bad_d in [15.0_f64, 16.0_f64] {
+            let err = build_offset_sheets(
+                k,
+                body,
+                &OffsetSpec::SolidOffset { distance: bad_d },
+                &MitreOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::OffsetFolds, "d={bad_d}: {err:?}");
+            assert!(
+                matches!(
+                    err.failure().map(|f| &f.reason),
+                    Some(Reason::Offset(OffsetFailure::Folds {
+                        face,
+                        distance,
+                        largest,
+                        ..
+                    })) if *face == torus_face
+                        && (*distance - bad_d).abs() <= 1e-9
+                        && (*largest - 15.0).abs() <= 1e-9
+                ),
+                "d={bad_d}: expected Folds naming face {torus_face:?} and largest 15, got {err:?}"
+            );
+        }
+    };
+
+    // 1. Canonical ring torus (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        tor.refresh_cached_topology();
+        check_body(&mut k, &mut tor);
+    }
+
+    // 2. SurfOfRevolution with a circular generator (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let gen = Ellipse::new_circle(
+            &k,
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let rev = SurfOfRevolution::create_canonical(
+            &k,
+            Curve::from(gen),
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            false,
+        )
+        .unwrap();
+        let surf = Surface::from(rev);
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut rev_brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        {
+            let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+            let mut state = ArenaNotifyState::new(&rev_brep);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(&mut k, &mut rev_brep, Some(surf), &dom, &mut fenv).unwrap();
+        }
+        rev_brep.refresh_cached_topology();
+        check_body(&mut k, &mut rev_brep);
     }
 }
