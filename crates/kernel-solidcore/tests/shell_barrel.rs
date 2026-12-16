@@ -736,6 +736,24 @@ fn issue_30027_shell_one_round_a_hair_larger_than_the_wall() {
     assert!(failures.is_empty(), "#30027 one edge, {} of {} refused or wrong:\n{}", failures.len(), INSIDE_ROUNDS_30027.len(), failures.join("\n"));
 }
 
+/// Volume barely distinguishes a sharp inside edge from a tiny round. At the smallest
+/// supported fillet radius (eight body tolerances) the cylinder itself must survive.
+#[test]
+fn issue_30027_shell_keeps_a_supported_inside_round() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+    for d in [8e-5, 1e-4] {
+        let rounded = fillet(&block, &[Vec3::new(30.0, 0.0, 25.0)], 3.0 + d).unwrap();
+        let body = shell(&rounded, &[Vec3::new(30.0, 20.0, 0.0)], 3.0).unwrap();
+        for expected in [d, 3.0 + d] {
+            assert!(
+                (0..body.face_count())
+                    .any(|i| matches!(face_surface(&body, i), Some(FaceSurface::Cylinder { radius, .. }) if (radius - expected).abs() < 1e-9)),
+                "missing cylinder of radius {expected} for d={d:e}"
+            );
+        }
+    }
+}
+
 /// Issue #30027's corpus parts (cads-last-stand `chain.tray`, `chain.cup`, `chain.cone_cap`,
 /// `chain.crown` with the round `eps` over the wall), shelled with the inside round of radius d.
 /// Each closed form is checked against the corpus's exact volume at d = 2e-5 (the tray's less
