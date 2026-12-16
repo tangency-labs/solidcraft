@@ -341,6 +341,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.history_layout"
             | "timeline.play"
             | "browser.expand_all"
+            | "browser.expand_visible"
             | "browser.collapse_all"
             | "select.mode"
             | "select.dimensions_on_click"

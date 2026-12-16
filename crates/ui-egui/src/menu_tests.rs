@@ -1205,6 +1205,7 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     let n = app.session.undo.len();
     let root = Target::Component { id: 0 };
     assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All" && i.id == "browser.expand_all"));
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All Visible" && i.id == "browser.expand_visible"));
     act(&mut app, &root, "Collapse All");
     assert!(app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
@@ -1212,6 +1213,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     act(&mut app, &root, "Expand All");
     assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(app.tree.expanded.contains("origin") && app.tree.expanded.contains("c0/features"), "{:?}", app.tree.expanded);
+    assert_eq!(app.session.undo.len(), n);
+
+    act(&mut app, &root, "Expand All Visible");
+    assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains("docsettings") && app.tree.collapsed.contains("namedviews") && app.tree.collapsed.contains("c0/features"));
     assert_eq!(app.session.undo.len(), n);
 
     let created = app.run("component.create", json!({"name": "Part"})).unwrap();
@@ -1224,6 +1230,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     assert!(!app.tree.collapsed.contains("c0/bodies"), "a placement's collapse leaves the rest of the tree: {:?}", app.tree.collapsed);
     act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Below");
     assert!(!app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "{:?}", app.tree.collapsed);
+
+    app.run("browser.visibility", json!({"paths": [[occ, child]], "visible": false})).unwrap();
+    act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Visible Below");
+    assert!(!app.tree.collapsed.contains(&format!("o:{occ}")), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "hidden child placement collapses: {:?}", app.tree.collapsed);
 
     // #11866: Collapse All on a nested placement rolls up the whole tree, every placement at every
     // level, as it does from the design row; the design row stays open.

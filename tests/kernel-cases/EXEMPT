@@ -60,6 +60,7 @@ body.rename                       a body name
 body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
+browser.expand_visible            the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests

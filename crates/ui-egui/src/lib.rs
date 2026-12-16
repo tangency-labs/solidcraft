@@ -2870,18 +2870,29 @@ impl SolveApp {
                 self.preferences.layout = layout;
                 self.ui.layout = layout;
             }
-            if matches!(id, "browser.expand_all" | "browser.collapse_all") {
+            if matches!(id, "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all") {
                 let strings = |key: &str| -> Vec<String> {
                     v.get(key)
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
                         .unwrap_or_default()
                 };
+                let open_by_default = strings("open_by_default");
+                let mut closed_by_default = strings("closed_by_default");
+                let mut close = strings("close");
+                if id == "browser.expand_visible" && !self.origin_shown() {
+                    let before = closed_by_default.len();
+                    closed_by_default.retain(|k| k != "origin");
+                    if closed_by_default.len() != before && !close.iter().any(|k| k == "origin") {
+                        close.push("origin".into());
+                    }
+                }
                 browser::apply_fold(
                     self,
-                    v.get("open").and_then(Value::as_bool).unwrap_or(id == "browser.expand_all"),
-                    &strings("open_by_default"),
-                    &strings("closed_by_default"),
+                    v.get("open").and_then(Value::as_bool).unwrap_or(id != "browser.collapse_all"),
+                    &open_by_default,
+                    &closed_by_default,
+                    &close,
                 );
             }
             if id == "view.render_focus"
@@ -3748,6 +3759,7 @@ impl SolveApp {
                 | "tab.view.open"
                 | "tab.view.reopen"
                 | "browser.expand_all"
+                | "browser.expand_visible"
                 | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
