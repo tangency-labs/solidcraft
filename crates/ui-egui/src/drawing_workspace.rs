@@ -510,8 +510,39 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
                 n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
             };
             app.set_status(text, false);
+            app.drawing_check_report = Some(answer);
         }
         Ok(_) => {}
+    }
+}
+
+/// Command search and the ribbon both retain the command's findings for the report.
+pub(crate) fn open_check_report(app: &mut SolveApp) {
+    if let Ok(answer) = app.run("drawing.check", serde_json::json!({})) {
+        app.drawing_check_report = Some(answer);
+    }
+}
+
+/// Present every finding, rather than discarding the list after counting it.
+pub(crate) fn show_check_report(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(result) = app.drawing_check_report.take() else { return };
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_drawing_check"), "inspect", tr!("cmd.drawing_check"))
+        .fields()
+        .actions("", tr!("ui.close"), None)
+        .show(ctx, true, |ui| {
+            let findings = result["findings"].as_array();
+            if findings.is_none_or(Vec::is_empty) {
+                ui_kit::text(ui, tr!("ui.drawing_ribbon.check_clean"), ui_kit::Text::Note("drawing_check_clean"));
+            }
+            for (index, finding) in findings.into_iter().flatten().enumerate() {
+                ui.push_id(index, |ui| {
+                    let why = crate::i18n::tr_diagnostic(finding["why"].as_str().unwrap_or_default());
+                    ui_kit::text(ui, &why, ui_kit::Text::Report("drawing_check_finding", false));
+                });
+            }
+        });
+    if !closed && action == ui_kit::Action::None {
+        app.drawing_check_report = Some(result);
     }
 }
 
@@ -5071,4 +5102,58 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), features);
         assert_eq!(h.app.session.open_drawing, drawing);
     }
+    #[test]
+    fn check_drawing_lists_both_title_block_findings() {
+        use serde_json::json;
+        use solidcraft_engine::geom::cell::{Content, Format, Part, Source};
+        use solidcraft_engine::geom::title_block::{CellKind, default_block};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        let made = h.app.run("drawing.create", json!({})).unwrap();
+        let sheet = made["sheets"][0]["id"].clone();
+        let mut block = default_block();
+        let mut fields = ["name", "organization"].into_iter();
+        let mut title = None;
+        for cell in &mut block.cells {
+            if let CellKind::Text(text) = &mut cell.kind {
+                text.content = Content(vec![match fields.next() {
+                    Some(key) => {
+                        if key == "name" {
+                            title = Some(cell.name.clone());
+                        }
+                        Part::Field { source: Source::Drawing, key: key.into(), format: Format::default() }
+                    }
+                    None => Part::Text("Filled".into()),
+                }]);
+            }
+        }
+        let title = title.unwrap();
+        h.app
+            .run("drawing.sheet.set", json!({"sheet":sheet,"title_block":block,"title_block_overrides":{title:"Typed title"}}))
+            .unwrap();
+        let checked = h.app.run("drawing.check", json!({})).unwrap();
+        let findings = checked["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2, "{checked}");
+        assert!(findings.iter().any(|f| f["kind"] == "overridden"));
+        assert!(findings.iter().any(|f| f["kind"] == "empty_field"));
+        for ribbon in [false, true] {
+            h.app.drawing_check_report = None;
+            if ribbon {
+                h.app.ui.tab = "DRAWING REVIEW".into();
+                h.frames(2);
+                crate::test_support::click(&mut h, "button:drawing.check.planned");
+            } else {
+                h.app.start("drawing.check");
+            }
+            h.frames(3);
+            for finding in findings {
+                let text = crate::i18n::tr_diagnostic(finding["why"].as_str().unwrap());
+                assert!(h.widget(&text).is_some(), "the report must show {text}");
+            }
+        }
+    }
+
 }
