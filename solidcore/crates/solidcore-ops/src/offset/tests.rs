@@ -18484,4 +18484,133 @@ mod full_round_follow {
         }
         assert_eq!(found, [0, 1]);
     }
+
+    /// A rib on a plate with a hole down through its round top: the plate 60 × 40 × 10
+    /// (z −10 to 0), the rib 40 long (x ±20), its walls y = ±5 from z = 0 to 25 and its round
+    /// top r 5 about the x axis at z = 25 (tip z = 30), and a hole r 2 along z through both.
+    fn rib_with_a_tip_hole() -> Body {
+        let v = Vec2::new;
+        // the rib's outline in its section (u across it, v up), along w = x from −20 to 20
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: v(-5.0, -5.0),
+                        b: v(5.0, -5.0),
+                    },
+                    Seg2::Line {
+                        a: v(5.0, -5.0),
+                        b: v(5.0, 25.0),
+                    },
+                    Seg2::Arc {
+                        center: v(0.0, 25.0),
+                        radius: 5.0,
+                        start: 0.0,
+                        sweep: PI,
+                    },
+                    Seg2::Line {
+                        a: v(-5.0, 25.0),
+                        b: v(-5.0, -5.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let rib = extrude_planar_regions(&Plane::XY, &[region], -20.0, 20.0).unwrap();
+        // u onto y, v onto z, w onto x
+        rib.transform(&[
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+        let b = crate::boolean::boolean(plate, rib, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let hole = make_cylinder([0.0, 0.0, -20.0], 2.0, 60.0).unwrap();
+        crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// 6°, 6.5° and 9°, radians.
+    const SIX: f64 = 0.104_719_755_119_659_78;
+    const SIX_AND_A_HALF: f64 = 0.113_446_401_379_631_43;
+    const NINE: f64 = 0.157_079_632_679_489_66;
+
+    /// The rib drafted 6° about z = 0 (pull +z), its round following: r' = (5 − 30 tan 6°) /
+    /// (sec 6° − tan 6°) = 2.051160 about z = 30 − r', whose half-width at its tangent lines,
+    /// r' cos 6° = 2.039924, is more than the hole's r 2, so the hole stays inside it. The
+    /// plate less the hole, 24000 − 40π, plus 40 times the rib's section, 2 (5 h − tan 6° h²/2)
+    /// up to the tangent lines at height h = 30 − r' + r' sin 6° and the new circle's segment
+    /// above them, r'² (α − sin α cos α) with α = 90° − 6°, less the hole through it,
+    /// ∫ 2√(4 − y²) (30 − r' + √(r'² − y²)) dy over |y| ≤ 2 (Simpson on y = 2 sin φ, in Python).
+    const RIB_FOLLOWED: f64 = 31_660.901_734_119_7;
+
+    /// The rib drafted 6.5° and 9° as main builds it, the round kept at r 5: each section of the
+    /// rib is the old one cut to the drafted walls, |y| ≤ 5 − z tan θ, so the walls cut into the
+    /// round with a crease, and the hole takes out ∫ 2√(4 − y²) min((5 − |y|) / tan θ,
+    /// 25 + √(25 − y²)) dy over |y| ≤ 2 (it breaks out through the walls where they are
+    /// narrower than it); Simpson between the kinks, in Python.
+    const RIB_CREASED: [f64; 2] = [31_387.555_534_875_715, 29_844.658_479_287_17];
+
+    /// The rib's walls drafted about z = 0 with the pull +z: at 6° the new round (half-width
+    /// 2.039924 at its tangent lines) keeps the r 2 hole inside it and follows; at 6.5° (1.761012)
+    /// and 9° (0.287336) the hole would have to break out through the drafted walls as the round
+    /// moves, which the local operation does not build, so the round is no follower and the
+    /// draft builds as main does, the round kept and creased (tangency-labs/solidcore#3754).
+    #[test]
+    fn a_round_whose_tip_hole_is_wider_than_its_drafted_self_is_no_follower() {
+        use solidcore::offset::draft::full_round_followers;
+        all_fixes();
+        let probe = rib_with_a_tip_hole();
+        let o = order(&probe);
+        let walls: Vec<FaceId> = [[0.0, 5.0, 12.0], [0.0, -5.0, 12.0]]
+            .iter()
+            .map(|&p| o.faces[through(&probe, &o, p)])
+            .collect();
+        let mut found = Vec::new();
+        for angle in [SIX, SIX_AND_A_HALF, NINE] {
+            let draft = Draft::new(Vec3::ZERO, Vec3::Z, Vec3::Z, angle).unwrap();
+            with_body("LocalOperation", &probe, |k, brep| {
+                let drafted: Vec<Surface> = walls
+                    .iter()
+                    .map(|&f| draft_surface(k, brep, f, &draft).unwrap().unwrap())
+                    .collect();
+                found.push(
+                    full_round_followers(k, brep, &walls, &drafted, &draft)
+                        .unwrap()
+                        .len(),
+                );
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert_eq!(found, [1, 0, 0]);
+        let want = [RIB_FOLLOWED, RIB_CREASED[0], RIB_CREASED[1]];
+        for (angle, want) in [SIX, SIX_AND_A_HALF, NINE].into_iter().zip(want) {
+            let b = rib_with_a_tip_hole();
+            let o = order(&b);
+            let walls: Vec<usize> = [[0.0, 5.0, 12.0], [0.0, -5.0, 12.0]]
+                .iter()
+                .map(|&p| through(&b, &o, p))
+                .collect();
+            crate::offset::draft(
+                &b,
+                &o,
+                &walls,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                angle,
+            )
+            .unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{angle}: {}", report.text);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{angle}: {got} vs {want}");
+        }
+    }
 }

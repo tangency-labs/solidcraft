@@ -820,8 +820,9 @@ type Piece<'a> = (FaceId, &'a Surface, f64);
 /// that cylinder made from its own surface: offset along its net's normal by the change of
 /// radius times the net's proved sense ([`net_sense`]), then moved, so its UV trims keep their
 /// parameters. A round whose walls are not two such planes, whose drafted walls leave its axis,
-/// or whose equations have no positive finite radius (the walls meet before the tip, or a
-/// singular system) is not a follower and stays as the draft finds it.
+/// whose equations have no positive finite radius (the walls meet before the tip, or a
+/// singular system), or with a hole through its tip wider than the new round ([`holes_fit`])
+/// is not a follower and stays as the draft finds it.
 ///
 /// # Errors
 ///
@@ -1000,12 +1001,12 @@ fn follow_round(
     // the tip faces away from the walls
     let e1 = if s1 < 0.0 { pull } else { pull * -1.0 };
     let e2 = axis.cross(e1);
-    let row = |o: Point3, n: Vec3| {
-        let n = if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
-        ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n))
-    };
-    let (r1, b1) = row(o1, n1);
-    let (r2, b2) = row(o2, n2);
+    // each drafted wall's normal facing away from the axis, and its row of the system
+    let away = |o: Point3, n: Vec3| if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
+    let row = |o: Point3, n: Vec3| ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n));
+    let (m1, m2) = (away(o1, n1), away(o2, n2));
+    let (r1, b1) = row(o1, m1);
+    let (r2, b2) = row(o2, m2);
     let m = [r1, r2, [1.0, 0.0, 1.0]];
     let rhs = [b1, b2, radius];
     let det3 = |m: &[[f64; 3]; 3]| {
@@ -1025,6 +1026,19 @@ fn follow_round(
     };
     let (x, y, grown_radius) = (solve(0), solve(1), solve(2));
     if !(grown_radius > 0.0 && grown_radius.is_finite() && x.is_finite() && y.is_finite()) {
+        return Ok(None);
+    }
+    if !holes_fit(
+        b,
+        picked,
+        drafted,
+        pull,
+        round,
+        (a0, e1, e2),
+        (x, y, grown_radius),
+        (m1, m2),
+        tol,
+    )? {
         return Ok(None);
     }
     let mut moved = Axis2Placement::IDENTITY;
@@ -1057,6 +1071,97 @@ fn follow_round(
         grown_faces.push((f, grown));
     }
     Ok(Some(grown_faces))
+}
+
+/// Whether every hole through the tip of `round` (a face across one of its edges, not one of
+/// its pieces nor a wall, on a cylinder or cone whose axis runs along `pull`) stays inside the
+/// new round, between its tangent lines: across the round's axis, in the section's frame
+/// (`a0`, `e1`, `e2`) of [`follow_round`], the hole's axis at `c` and its largest radius `ρ`
+/// over the new round's reach along the pull (at its tangent lines and its tip, the ends of a
+/// cone's linear radius) span `c ± ρ`, which must lie within the tangent points'
+/// `y + r' (m·e2)` (`y` the new axis across, `r'` its radius, `m` each drafted wall's normal
+/// away from the axis), by more than `tol`. A wider hole would have to break out through the
+/// drafted walls as the round moves, which the local operation does not build: the round is
+/// then no follower, and the draft builds as it would without it. A hole that is picked is
+/// read on its drafted surface (`drafted[i]` is `picked[i]`'s). Any other neighbour is left
+/// to the draft.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the round, its walls' drafted surfaces and the solved section, as follow_round has them"
+)]
+fn holes_fit(
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    pull: Vec3,
+    round: &[Piece<'_>],
+    (a0, e1, e2): (Point3, Vec3, Vec3),
+    (x, y, grown_radius): (f64, f64, f64),
+    (m1, m2): (Vec3, Vec3),
+    tol: f64,
+) -> Result<bool> {
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::topology::topology_traverser::face_edges;
+    let (t1, t2) = (y + grown_radius * m1.dot(e2), y + grown_radius * m2.dot(e2));
+    let (low, high) = (t1.min(t2), t1.max(t2));
+    // where the new round reaches along the pull: its two tangent lines and its tip
+    let at =
+        |m: Vec3| a0 + e1 * (x + grown_radius * m.dot(e1)) + e2 * (y + grown_radius * m.dot(e2));
+    let reach = [at(m1), at(m2), a0 + e1 * (x + grown_radius) + e2 * y];
+    for &(f, ..) in round {
+        for e in face_edges(b, f)? {
+            for g in crate::topology::edge::faces(b, e, None)? {
+                if round.iter().any(|&(r, ..)| r == g) {
+                    continue;
+                }
+                let surface = match picked.iter().position(|&p| p == g) {
+                    Some(i) => drafted.get(i),
+                    None => b.face(g)?.surface.as_ref(),
+                };
+                let Some(support) = surface.and_then(AnalyticSupport::of) else {
+                    continue;
+                };
+                let (placement, base, slope) = match support {
+                    AnalyticSupport::Cylinder { placement, radius } => (placement, radius, 0.0),
+                    AnalyticSupport::Cone {
+                        placement,
+                        base_radius,
+                        semi_angle_deg,
+                    } => (
+                        placement,
+                        base_radius,
+                        det::tan(semi_angle_deg.to_radians()),
+                    ),
+                    _ => continue,
+                };
+                let Some((_, u)) = placement
+                    .x_axis()
+                    .cross(placement.y_axis())
+                    .length_and_unit()
+                else {
+                    continue;
+                };
+                // a hole along the pull: its axis's tilt off it, over the round's diameter
+                if u.cross(pull).length() * 2.0 * grown_radius > tol {
+                    continue;
+                }
+                let o = placement.origin();
+                let c = (o - a0).dot(e2);
+                let rho = reach
+                    .iter()
+                    .map(|&p| base + (p - o).dot(u) * slope)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if !(c - rho > low + tol && c + rho < high - tol) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
