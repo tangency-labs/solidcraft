@@ -768,6 +768,7 @@ fn an_edit_keeps_the_default_profile_rule_section_by_section() {
     ];
     let low = sketch_at(&mut h, "Low", 0, &holed);
     let high = sketch_at(&mut h, "High", 30, &holed);
+    let top = sketch_at(&mut h, "Top", 60, &holed);
     h.app.run("solid.loft", json!({"sections": [{"sketch": low}, {"sketch": high}]})).unwrap();
     let name = h.app.session.doc.features.last().unwrap().name.clone();
     let sections = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
@@ -780,11 +781,22 @@ fn an_edit_keeps_the_default_profile_rule_section_by_section() {
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let rule = json!({"type": "drawn_material"});
     assert_eq!(commands[0].1["params"]["sections"], json!([{"sketch": low, "profiles": rule}, {"sketch": high, "profiles": rule}]));
-    // Box the High plate it already has: a pick of that section alone.
-    let plate = h.app.session.model.state().sketch(high).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap();
+    let plate = |h: &Harness, sketch: u64| {
+        h.app.session.model.state().sketch(sketch).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap()
+    };
+    // A third section added from Top: the other two keep the rule.
+    let top_plate = plate(&h, top);
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 0;
-    d.take_box(&h.app.session, vec![Sel::Profile { sketch: high, index: plate }], true);
+    d.take_box(&h.app.session, vec![Sel::Profile { sketch: top, index: top_plate }], true);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let sent = &commands[0].1["params"]["sections"];
+    assert_eq!((&sent[0]["profiles"], &sent[1]["profiles"]), (&rule, &rule), "{sent}");
+    assert!(sent[2]["profiles"].is_array(), "{sent}");
+    // Box the High plate it already has: a pick of that section alone.
+    let high_plate = plate(&h, high);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.take_box(&h.app.session, vec![Sel::Profile { sketch: high, index: high_plate }], true);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let sent = &commands[0].1["params"]["sections"];
     assert_eq!(sent[0]["profiles"], rule, "{sent}");

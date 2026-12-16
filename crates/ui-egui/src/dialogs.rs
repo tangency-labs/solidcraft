@@ -10095,17 +10095,38 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
             {
                 let world = crate::open_meshing::session_world(&app.session);
                 for (sec, out) in sections.iter().zip(edited.iter_mut()) {
-                    let default = sec.profiles == ProfileSel::All
-                        || (sec.profiles == ProfileSel::DrawnMaterial && !d.profiles_picked_in.contains(&sec.sketch.0));
-                    let Some(ss) = world.sketch(sec.sketch.0).filter(|_| default && sec.point.is_none()) else { continue };
-                    let mut taken = profile_indices(ss, &sec.profiles);
+                    let Some(ss) = world.sketch(sec.sketch.0).filter(|_| sec.profiles == ProfileSel::All && sec.point.is_none()) else { continue };
+                    let all: Vec<Value> = (0..ss.profiles.len()).map(|i| json!(i)).collect();
+                    if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && out.get("profiles").and_then(Value::as_array) == Some(&all)
+                    {
+                        out["profiles"] = json!("all");
+                    }
+                }
+            }
+            // A section left with the default pick (`drawn_material`, #33362) keeps it while no
+            // profile of its sketch was picked, also when other sections were added or taken
+            // away: the n-th section of a sketch is matched with the n-th one sent.
+            if let FeatureKind::Loft { sections, .. } = &feature.kind
+                && !d.profile_selection_changed
+                && let Some(edited) = params.get_mut("sections").and_then(Value::as_array_mut)
+            {
+                let world = crate::open_meshing::session_world(&app.session);
+                for (k, sec) in sections.iter().enumerate() {
+                    if sec.profiles != ProfileSel::DrawnMaterial || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
+                        continue;
+                    }
+                    let Some(ss) = world.sketch(sec.sketch.0) else { continue };
+                    let nth = sections[..k].iter().filter(|other| other.sketch == sec.sketch).count();
+                    let Some(out) = edited.iter_mut().filter(|out| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0)).nth(nth) else {
+                        continue;
+                    };
+                    let mut taken: Vec<u64> = profile_indices(ss, &sec.profiles).into_iter().map(|i| i as u64).collect();
                     taken.sort_unstable();
-                    let mut sent: Vec<u64> = out.get("profiles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+                    let Some(list) = out.get("profiles").and_then(Value::as_array) else { continue };
+                    let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
                     sent.sort_unstable();
-                    let same = out.get("profiles").and_then(Value::as_array).is_some_and(|list| list.len() == taken.len())
-                        && sent.iter().copied().eq(taken.iter().map(|i| *i as u64));
-                    if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && same {
-                        out["profiles"] = if sec.profiles == ProfileSel::All { json!("all") } else { json!({"type": "drawn_material"}) };
+                    if sent.len() == list.len() && sent == taken {
+                        out["profiles"] = json!({"type": "drawn_material"});
                     }
                 }
             }

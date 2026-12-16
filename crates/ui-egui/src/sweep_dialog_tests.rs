@@ -750,7 +750,7 @@ fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
     h.app.run("sketch.create", json!({"plane":"XZ","name":"P"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[0,0],[0,-40]],"ids":["up"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    h.app.run("solid.sweep", json!({"sketch":"Q","path_sketch":"P","path":["l1"],"operation":"new","name":"Swept"})).unwrap();
+    h.app.run("solid.sweep", json!({"sketch":"Q","path_sketch":"P","path":["up"],"operation":"new","name":"Swept"})).unwrap();
     let profiles = |h: &Harness| match &h.app.session.doc.find_feature("Swept").unwrap().kind {
         FeatureKind::Sweep { profiles, .. } => profiles.clone(),
         k => panic!("{k:?}"),
