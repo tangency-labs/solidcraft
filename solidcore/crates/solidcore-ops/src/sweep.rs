@@ -2481,7 +2481,6 @@ fn section_points(section: &[Curve]) -> Option<Vec<[f64; 3]>> {
             Curve::Nurbs { points: net, .. } => {
                 points.extend(net.iter().map(|p| [p[0], p[1], p[2]]));
             }
-            _ => return None,
         }
     }
     points
