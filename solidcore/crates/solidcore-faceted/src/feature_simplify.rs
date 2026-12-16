@@ -183,14 +183,14 @@ fn release_start(pts: &[P3], keep: &mut [bool], tolerance: f64) -> f64 {
         return 0.0;
     };
     let mut worst = 0.0_f64;
-    let mut i = (prev + 1) % n;
+    let mut i = if prev + 1 == n { 0 } else { prev + 1 };
     for _ in 0..n {
         if i == next {
             break;
         }
         let Some(&p) = pts.get(i) else { return 0.0 };
         worst = worst.max(point_segment(p, a, b));
-        i = (i + 1) % n;
+        i = if i + 1 == n { 0 } else { i + 1 };
     }
     if worst > tolerance {
         return 0.0;
@@ -301,12 +301,8 @@ fn within_triangle(p: Vec3, triangle: &[Vec3; 3], tol: f64) -> bool {
 
 /// The area of a ring (positive counter-clockwise).
 fn ring_area(ring: &[P2]) -> f64 {
-    let n = ring.len();
     let mut twice = 0.0;
-    for i in 0..n {
-        let (Some(a), Some(b)) = (ring.get(i), ring.get((i + 1) % n)) else {
-            continue;
-        };
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
         twice += a[0] * b[1] - b[0] * a[1];
     }
     twice * 0.5
@@ -314,12 +310,8 @@ fn ring_area(ring: &[P2]) -> f64 {
 
 /// Whether `pt` is inside `poly` (crossing number).
 fn inside(pt: P2, poly: &[P2]) -> bool {
-    let n = poly.len();
     let mut c = false;
-    for i in 0..n {
-        let (Some(a), Some(b)) = (poly.get(i), poly.get((i + 1) % n)) else {
-            continue;
-        };
+    for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
         if (a[1] > pt[1]) != (b[1] > pt[1])
             && pt[0] < (b[0] - a[0]) * (pt[1] - a[1]) / (b[1] - a[1]) + a[0]
         {
@@ -382,10 +374,7 @@ fn loops_clear(loops: &[Vec<P2>], clearance: f64, eps: f64) -> bool {
     let mut segs: Vec<Seg> = Vec::new();
     for (lp, ring) in loops.iter().enumerate() {
         let n = ring.len();
-        for ix in 0..n {
-            let (Some(&a), Some(&b)) = (ring.get(ix), ring.get((ix + 1) % n)) else {
-                return false;
-            };
+        for (ix, (&a, &b)) in ring.iter().zip(ring.iter().cycle().skip(1)).enumerate() {
             segs.push(Seg {
                 a,
                 b,
@@ -411,7 +400,8 @@ fn loops_clear(loops: &[Vec<P2>], clearance: f64, eps: f64) -> bool {
                 let gap = s.ix.abs_diff(t.ix);
                 if gap == 1 || gap + 1 == s.n {
                     // Neighbours share a vertex; they must not run back over each other.
-                    let (first, second) = if (s.ix + 1) % s.n == t.ix {
+                    let next = if s.ix + 1 == s.n { 0 } else { s.ix + 1 };
+                    let (first, second) = if next == t.ix {
                         (s, t)
                     } else {
                         (t, s)
@@ -622,11 +612,18 @@ impl FaceChains {
         }
         let mut edge_at: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
         for (ci, c) in chains.iter().enumerate() {
-            let n = c.seq.len();
-            let m = if c.closed { n } else { n - 1 };
-            for i in 0..m {
-                let a = *c.seq.get(i)?;
-                let b = *c.seq.get((i + 1) % n)?;
+            let m = if c.closed {
+                c.seq.len()
+            } else {
+                c.seq.len().checked_sub(1)?
+            };
+            for (i, (&a, &b)) in c
+                .seq
+                .iter()
+                .zip(c.seq.iter().cycle().skip(1))
+                .take(m)
+                .enumerate()
+            {
                 edge_at.insert(ekey(a, b), (ci, i));
             }
         }
@@ -905,11 +902,9 @@ impl FaceChains {
         let perimeter: f64 = rings
             .iter()
             .map(|r| {
-                (0..r.len())
-                    .filter_map(|i| {
-                        let (a, b) = (r.get(i)?, r.get((i + 1) % r.len())?);
-                        Some(length_2d(b[0] - a[0], b[1] - a[1]))
-                    })
+                r.iter()
+                    .zip(r.iter().cycle().skip(1))
+                    .map(|(a, b)| length_2d(b[0] - a[0], b[1] - a[1]))
                     .sum::<f64>()
             })
             .sum();
@@ -1046,10 +1041,10 @@ impl FaceChains {
         let out = match loops {
             [lp] => {
                 let n = lp.len();
-                let shade = |i: usize| lp.get(i % n).and_then(|v| row.get(v).copied());
+                let shade = |i: usize| lp.get(i.checked_rem(n)?).and_then(|v| row.get(v).copied());
                 let start = (0..n).find(|i| shade(*i) != shade(i + n - 1))?;
                 let turned: Vec<u32> = (0..n)
-                    .filter_map(|i| lp.get((start + i) % n).copied())
+                    .filter_map(|i| lp.get((start + i).checked_rem(n)?).copied())
                     .collect();
                 let first = row.get(turned.first()?).copied()?;
                 let split = turned
@@ -1083,7 +1078,7 @@ impl FaceChains {
                 let mut top: Vec<u32> = a.clone();
                 top.push(*a.first()?);
                 let mut bottom: Vec<u32> = (0..b.len())
-                    .filter_map(|i| b.get((near + i) % b.len()).copied())
+                    .filter_map(|i| b.get((near + i).checked_rem(b.len())?).copied())
                     .collect();
                 bottom.push(*bottom.first()?);
                 bottom.reverse();
@@ -1139,7 +1134,7 @@ impl FaceChains {
             .min_by(|p, q| p.0.total_cmp(&q.0))?
             .1;
         let bottom: Vec<u32> = (0..b.len())
-            .filter_map(|i| b.get((near + b.len() - i) % b.len()).copied())
+            .filter_map(|i| b.get((near + b.len() - i).checked_rem(b.len())?).copied())
             .collect();
         let shift = sub(self.point(*bottom.first()?)?, anchor);
         let tiny = self.size * WELD;
@@ -1167,7 +1162,7 @@ impl FaceChains {
         let mut panels = Vec::new();
         let mut out = Vec::new();
         for i in 0..a.len() {
-            let j = (i + 1) % a.len();
+            let j = (i + 1).checked_rem(a.len())?;
             let (u, v, w, x) = (*a.get(i)?, *a.get(j)?, *bottom.get(j)?, *bottom.get(i)?);
             let p = self.point(u)?;
             let edge = sub(self.point(v)?, p);
@@ -1325,6 +1320,55 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_loops_and_chains_do_not_panic() {
+        let planar = |_: u32| Some(true);
+        let fill = |_: &[Vec<P2>]| None;
+        let empty = cad_mesh::Mesh::default();
+        assert!(FaceChains::new(&FaceMesh {
+            positions: &[],
+            triangles: &[],
+            tri_face: &[],
+        })
+        .is_none());
+        assert!(thin_mesh_to_fit(&empty, 0, &[0.0], &planar, &fill, &|_| true).is_none());
+
+        let positions = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let triangles = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let mut chains = FaceChains::new(&FaceMesh {
+            positions: &positions,
+            triangles: &triangles,
+            tri_face: &[0, 1, 2, 3],
+        })
+        .unwrap();
+        let baseline = chains.simplify(0.0, &planar, &fill).unwrap();
+        for closed in [false, true] {
+            chains.chains.push(Chain {
+                seq: Vec::new(),
+                closed,
+                pinned: false,
+            });
+            let result = chains.simplify(0.0, &planar, &fill).unwrap();
+            assert_eq!(result.positions, baseline.positions);
+            assert_eq!(result.triangles, baseline.triangles);
+            assert_eq!(result.tri_face, baseline.tri_face);
+            assert_eq!(result.deviation, baseline.deviation);
+        }
+        for loops in [vec![], vec![vec![]], vec![vec![], vec![]]] {
+            assert!(chains
+                .rebuild_planar(&triangles, &loops, &loops, 0.0, &fill)
+                .is_none());
+            assert!(chains.rebuild_wall(0, &triangles, &loops, 0.0).is_none());
+            assert!(chains.rebuild_ruled_wall(&triangles, &loops, 0.0).is_none());
+            assert!(chains.translated_rims(&loops).is_none());
+        }
+        assert_eq!(ring_area(&[]), 0.0);
+        assert!(!inside([0.0; 2], &[]));
+        assert!(loops_clear(&[vec![]], 0.0, 0.0));
+        assert_eq!(release_start(&[], &mut [], 0.0), 0.0);
+        assert_eq!(chain_indices(&[], 0.0, true), (vec![], 0.0));
+    }
 
     #[test]
     fn rebuilt_mesh_normals_follow_the_faces() {
