@@ -72,7 +72,7 @@ impl solidcraft_engine::script_api::ScriptHost for ChannelHost {
 
 /// Commands a script can't run. Leaving the tab or touching the checkpoints would take the design
 /// out from under the rollback; in a dry run, anything outside the open design.
-fn refusal(id: &str, dry_run: bool) -> Option<String> {
+fn refusal(id: &str, params: &Value, dry_run: bool) -> Option<String> {
     let c = solidcraft_engine::find_command(id)?.id;
     if matches!(c, "component.edit_in_place" | "component.finish_edit" | "edit.checkpoint" | "edit.restore_checkpoint") {
         return Some(format!("`{c}` can't run inside a script"));
@@ -86,8 +86,15 @@ fn refusal(id: &str, dry_run: bool) -> Option<String> {
     {
         return Some(format!("`{c}` changes tabs or the window's layout, which a rollback can't undo: run it on its own"));
     }
-    if dry_run && let Some(group) = solidcraft_engine::plugin::command_group(c) {
-        return Some(format!("`{c}` reaches outside the open design ({group}), which a dry run never does: run the script without dry_run"));
+    if dry_run {
+        // batch's own list of what writes files or acts outside the design, so the two dry runs
+        // refuse the same commands; then whole families a plugin needs a permission for.
+        if let Some(why) = crate::tools::dry_run_refusal(c, Some(params)) {
+            return Some(format!("{why}: a dry run never writes; run the script without dry_run"));
+        }
+        if let Some(group) = solidcraft_engine::plugin::command_group(c) {
+            return Some(format!("`{c}` reaches outside the open design ({group}), which a dry run never does: run the script without dry_run"));
+        }
     }
     None
 }
@@ -175,7 +182,7 @@ fn command(
     let id = id.as_str();
     let step = steps.ran.len() + 1;
     let fail_row = |why: Value| json!({"step": step, "line": line, "command": id, "params": params, "why": why});
-    if let Some(why) = refusal(id, mode.dry_run) {
+    if let Some(why) = refusal(id, &params, mode.dry_run) {
         steps.failed = Some(fail_row(json!(why)));
         return Err(command_error(id, why));
     }

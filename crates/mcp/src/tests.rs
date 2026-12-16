@@ -10187,3 +10187,44 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
         assert!(r.get("error").is_some() || r["result"]["isError"] == json!(true), "{r}");
     }
 }
+
+/// A dry run never writes a file (review of #33429): every command that writes one, by batch's
+/// shared list or by its effect given a path, is refused inside a `run_script` dry run before it
+/// runs, and no file appears. `drawing.save_file` is on the list, for `batch` too.
+#[test]
+fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
+    let dir = std::env::temp_dir().join(format!("run-script-dry-writes-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("never.out").to_string_lossy().into_owned();
+    let with_path = json!({"path": path, "output_path": path, "overlay": path});
+    let writers: Vec<&str> = solidcraft_engine::command_specs()
+        .into_iter()
+        .filter(|s| s.planned.is_none())
+        .map(|s| s.id)
+        .filter(|id| {
+            solidcraft_engine::control_pending::command_effect(id, &with_path) == solidcraft_control::Effect::WritesFile
+                || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
+        })
+        .collect();
+    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
+    {
+        assert!(writers.contains(&id), "{id} is not seen as writing a file");
+    }
+    let mut s = server();
+    for id in &writers {
+        let source = format!("cmd({}, {})", json!(id), with_path);
+        let r = raw_tool(&mut s, "run_script", json!({"dry_run": true, "source": source}));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(r["result"]["isError"], json!(true), "{id} ran in a dry run: {text}");
+        let reply: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        // Refused as a dry-run write, or earlier as never allowed in a script at all.
+        let refused = |m: &str| ["dry run", "dry_run", "can't run inside a script", "changes tabs"].iter().any(|w| m.contains(w));
+        assert!(reply["error"]["message"].as_str().is_some_and(refused), "{id}: {text}");
+        assert_eq!(reply["steps"].as_array().map(Vec::len), Some(0), "{id} ran a step: {text}");
+        assert!(!std::path::Path::new(&path).exists(), "{id} wrote {path}");
+    }
+    let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [{"command": "drawing.save_file", "params": {"path": path}}]}));
+    assert!(r.to_string().contains("dry_run"), "{r}");
+    assert!(!std::path::Path::new(&path).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

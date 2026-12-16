@@ -2699,7 +2699,7 @@ impl BatchOutcome {
 
 /// Commands that write to disk, trigger external actions, or mutate state outside a document
 /// checkpoint, and therefore cannot run inside a `batch` with `dry_run: true`.
-fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
+pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
     let Some(spec) = solidcraft_engine::find_command(id) else {
         if id.eq_ignore_ascii_case("view.pick") {
             return None;
@@ -2741,6 +2741,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
+            | "drawing.save_file"
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
