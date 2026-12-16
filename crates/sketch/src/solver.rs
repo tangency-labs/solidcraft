@@ -774,7 +774,11 @@ impl State<'_> {
     fn curvature_at(&self, c: usize, p: usize) -> Vec2 {
         let Some(kind) = self.sk.curves.get(c).map(|c| &c.kind) else { return Vec2::ZERO };
         match kind {
-            CurveKind::Line { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => Vec2::ZERO,
+            CurveKind::Line { .. } => Vec2::ZERO,
+            CurveKind::Ellipse { c: center, m, .. } | CurveKind::EllipticalArc { c: center, m, .. } => {
+                cad_geom::sketch::ellipse_directions(self.p(*center), self.p(*m), self.radius_of(c), self.p(p))
+                    .map_or(Vec2::ZERO, |(_, curvature)| curvature)
+            }
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)

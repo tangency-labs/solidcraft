@@ -720,3 +720,18 @@ fn an_infinite_line_through_the_origin_is_fully_constrained_and_its_point_can_st
         assert_eq!(solved["dof"], 0, "{at:?}: {solved}");
     }
 }
+
+#[test]
+fn elliptical_arc_endpoint_has_a_construction_tangent() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+    let arc = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
+    // The CCW quarter leaves its start downwards and its end to the left.
+    let start = super::sketch_create::leaving_dir(&sk, arc, a).unwrap();
+    let end = super::sketch_create::leaving_dir(&sk, arc, b).unwrap();
+    assert!((start - Vec2::new(0.0, -1.0)).len() < 1e-12);
+    assert!((end - Vec2::new(-1.0, 0.0)).len() < 1e-12);
+}

@@ -11908,3 +11908,17 @@ mod dropped_view_jobs {
         println!("| 41 bodies, front and top | {old} | {new} | {} | {} |", prepared[1], prepared[0]);
     }
 }
+
+#[test]
+fn sheet_sketch_elliptical_arc_keeps_its_actual_span_count() {
+    let (s, owner, id) = stroke_editor();
+    let mut solved = s.doc.solve_sheet_sketch(owner, id).unwrap();
+    let sk = &mut solved.sketch;
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+    sk.add_curve(solidcraft_sketch::CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
+    // One quarter turn is one rational quadratic; the full ellipse is four.
+    assert_eq!(sketch::paper_group(&solved, 0.35).unwrap().items.len(), 1);
+}

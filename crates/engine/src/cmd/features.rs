@@ -8176,8 +8176,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         .iter()
         .filter_map(|c| match &c.kind {
             solidcraft_sketch::CurveKind::Circle { c, .. }
-            | solidcraft_sketch::CurveKind::Ellipse { c, .. }
-            | solidcraft_sketch::CurveKind::EllipticalArc { c, .. } => Some(*c),
+            | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
             _ => None,
         })
         .collect();
@@ -8191,7 +8190,13 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
                 }
             }
             solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
-            solidcraft_sketch::CurveKind::Ellipse { m, .. } | solidcraft_sketch::CurveKind::EllipticalArc { m, .. } => ends.push(*m),
+            solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
+            solidcraft_sketch::CurveKind::EllipticalArc { c, m, a, b, .. } => {
+                ends.extend([*m, *a, *b]);
+                if !closed_centres.contains(c) {
+                    ends.push(*c);
+                }
+            }
             solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
             solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
         }
@@ -8255,7 +8260,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
                 && cu.link.is_none()
                 && matches!(
                     &cu.kind,
-                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } | solidcraft_sketch::CurveKind::EllipticalArc { c: cc, .. } if *cc == pt
+                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
                 )
         })
     };
@@ -8264,7 +8269,7 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
             cu.construction
                 && matches!(
                     &cu.kind,
-                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } | solidcraft_sketch::CurveKind::EllipticalArc { c: cc, .. } if *cc == pt
+                    solidcraft_sketch::CurveKind::Circle { c: cc, .. } | solidcraft_sketch::CurveKind::Ellipse { c: cc, .. } if *cc == pt
                 )
         })
     };

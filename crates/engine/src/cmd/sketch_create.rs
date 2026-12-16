@@ -1361,6 +1361,16 @@ pub(super) fn leaving_dir(sk: &Sketch, ci: usize, pi: usize) -> Option<Vec2> {
                 None
             }
         }
+        CurveKind::EllipticalArc { c, m, r, a, b } => {
+            let (tangent, _) = cad_geom::sketch::ellipse_directions(sk.point(c)?, sk.point(m)?, r, sk.point(pi)?)?;
+            if pi == b {
+                Some(tangent)
+            } else if pi == a {
+                Some(-tangent)
+            } else {
+                None
+            }
+        }
         CurveKind::Spline { ref pts, control, periodic, ref handles, .. } => {
             let q: Vec<Vec2> = pts.iter().filter_map(|i| sk.point(*i)).collect();
             let tangent_handles: Vec<Vec2> = handles.iter().filter_map(|i| sk.point(*i)).collect();

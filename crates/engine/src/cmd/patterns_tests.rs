@@ -11760,3 +11760,22 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
         check(&mut reopened, "reopened");
     }
 }
+
+#[test]
+fn elliptical_arc_reference_points_are_not_automatic_hole_sites() {
+    use solidcraft_sketch::CurveKind;
+    use cad_values::Vec2;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let sid = s.active_sketch.unwrap();
+    let sk = s.doc.sketch_mut(sid).unwrap();
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+    sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
+    let free = sk.add_point(Vec2::new(30.0, 30.0), None).unwrap();
+    let free_id = sk.points[free].id.clone();
+    s.evaluate_in_place();
+    assert_eq!(super::sketch_hole_points(&s, sid), vec![free_id]);
+}

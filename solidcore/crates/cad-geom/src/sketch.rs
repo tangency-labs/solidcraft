@@ -943,6 +943,9 @@ pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<
 /// The major-axis endpoint encodes both its radius and rotation.
 #[must_use]
 pub fn ellipse_interval(c: Vec2, m: Vec2, r: f64, a: Vec2, b: Vec2) -> Option<[f64; 2]> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
     let u = m - c;
     let length = len2d(u);
     if !length.is_finite() || length <= 0.0 || !r.is_finite() || r <= 0.0 {
@@ -957,12 +960,36 @@ pub fn ellipse_interval(c: Vec2, m: Vec2, r: f64, a: Vec2, b: Vec2) -> Option<[f
     };
     let start = angle(a).rem_euclid(std::f64::consts::TAU);
     let sweep = (angle(b) - start).rem_euclid(std::f64::consts::TAU);
+    if !start.is_finite() || !sweep.is_finite() {
+        return None;
+    }
     let sweep = if sweep == 0.0 {
         std::f64::consts::TAU
     } else {
         sweep
     };
     Some([start, start + sweep])
+}
+
+/// Counter-clockwise unit tangent and inward curvature vector on a support ellipse.
+/// Returns `None` for non-finite or degenerate input or arithmetic overflow.
+#[must_use]
+pub fn ellipse_directions(c: Vec2, m: Vec2, r: f64, p: Vec2) -> Option<(Vec2, Vec2)> {
+    let [t, _] = ellipse_interval(c, m, r, p, p)?;
+    let u = m - c;
+    let major = len2d(u);
+    let v = perp(u) * (r / major);
+    let (sin, cos) = crate::det::sin_cos(t);
+    let first = u * -sin + v * cos;
+    let second = u * -cos - v * sin;
+    let speed2 = first.x * first.x + first.y * first.y;
+    if !speed2.is_finite() || speed2 <= 0.0 {
+        return None;
+    }
+    // Removing the tangential acceleration and dividing by speed squared gives dT/ds.
+    let curvature = (second - first * ((second.x * first.x + second.y * first.y) / speed2)) / speed2;
+    let tangent = first / crate::det::sqrt(speed2);
+    (tangent.is_finite() && curvature.is_finite()).then_some((tangent, curvature))
 }
 
 /// Exact rational quadratic spans of an ellipse interval. Splitting at quarter turns
@@ -1349,6 +1376,22 @@ mod tests {
         assert!(!far(o, left, None) && !far(o, right, None));
         let below = Vec2::new(0.0, -20.0);
         assert!(far(below, left, Some(Vec2::X)) && !far(below, right, Some(Vec2::X)));
+    }
+
+    #[test]
+    fn elliptical_arc_directions_and_invalid_endpoints() {
+        // At the major endpoint x=A, curvature is A/B² towards the centre.
+        // A=15 gives 0.15 for B=10 and 0.6 for B=5; both tangents are +Y.
+        for (minor, expected) in [(10.0, 0.15), (5.0, 0.6)] {
+            let (t, k) = ellipse_directions(Vec2::ZERO, Vec2::new(15.0, 0.0), minor, Vec2::new(15.0, 0.0)).unwrap();
+            assert!((t.x).abs() < 1e-12 && (t.y - 1.0).abs() < 1e-12);
+            assert!((k.x + expected).abs() < 1e-12 && k.y.abs() < 1e-12);
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = Vec2::new(bad, 0.0);
+            assert!(ellipse_interval(Vec2::ZERO, Vec2::X, 1.0, q, Vec2::Y).is_none());
+            assert!(ellipse_interval(Vec2::ZERO, Vec2::X, 1.0, Vec2::Y, q).is_none());
+        }
     }
 
     /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and

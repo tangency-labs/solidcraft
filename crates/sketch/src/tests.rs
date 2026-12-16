@@ -6420,3 +6420,17 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+#[test]
+fn elliptical_arcs_with_unequal_curvature_are_not_smooth() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let joint = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let top = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let bottom = sk.add_point(v(0.0, -5.0), None).unwrap();
+    let a = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 10.0, a: joint, b: top }, None).unwrap();
+    let b = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a: bottom, b: joint }, None).unwrap();
+    // The major endpoint has curvature A/B²: 15/100 versus 15/25.
+    assert!(kind_residual(&sk, &ConstraintKind::Smooth { a, b }) > CONSISTENT);
+}

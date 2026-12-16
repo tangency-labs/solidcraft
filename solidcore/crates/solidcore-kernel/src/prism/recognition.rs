@@ -12,15 +12,22 @@ use crate::math::det;
 use crate::math::Vec2;
 use std::f64::consts::{PI, TAU};
 
-// Keep hypot's overflow behaviour and the operation order of the original construction.
+/// Vector operations shared by recognition and its sweep consumers. Length uses hypot
+/// to preserve overflow behaviour and the original construction's operation order.
 #[doc(hidden)]
 pub trait RecognitionVector {
+    /// Whether both coordinates are finite.
     fn is_finite(&self) -> bool;
+    /// Signed planar cross product.
     fn cross(self, rhs: Self) -> f64;
+    /// Euclidean length computed with overflow-safe hypot.
     fn length_hypot(self) -> f64;
     #[must_use]
+    /// Counter-clockwise perpendicular.
     fn perp(self) -> Self;
+    /// Direction in radians from the positive x axis.
     fn angle(self) -> f64;
+    /// Euclidean distance to another vector.
     fn dist(self, rhs: Self) -> f64;
 }
 impl RecognitionVector for Vec2 {
@@ -262,14 +269,17 @@ impl AngleResolution {
     }
 }
 
-// Fixed precision for whole-ellipse reconstruction. The exact expression is enclosed by
-// hi + lo +/- radius; no operation is allowed to enlarge the geometric acceptance cell.
-// Crate-private visibility lets the existing area tests inspect the arithmetic certificate.
+/// Fixed-precision enclosure for whole-ellipse reconstruction and sweep certification.
+/// The exact expression lies in `hi + lo ± radius`. Components must be finite and
+/// `radius` non-negative; arithmetic returns `None` when it cannot preserve the enclosure.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub struct EllipseScalar {
+    /// Leading component of the centre.
     pub hi: f64,
+    /// Low component of the centre.
     pub lo: f64,
+    /// Outward absolute error bound about the two-component centre.
     pub radius: f64,
 }
 
@@ -326,10 +336,12 @@ impl EllipseScalar {
         })
     }
 
+    /// Enclose a finite binary64 value without error.
     pub fn exact(value: f64) -> Option<Self> {
         Self::checked(value, 0.0, 0.0)
     }
 
+    /// Enclose the sum, including rounding.
     pub fn plus(self, rhs: Self) -> Option<Self> {
         let (s, e) = ellipse_two_sum(self.hi, rhs.hi)?;
         let (t, f) = ellipse_two_sum(self.lo, rhs.lo)?;
@@ -353,10 +365,12 @@ impl EllipseScalar {
         }
     }
 
+    /// Enclose the difference, including rounding.
     pub fn minus(self, rhs: Self) -> Option<Self> {
         self.plus(rhs.negated())
     }
 
+    /// Enclose the product, including rounding.
     pub fn times(self, rhs: Self) -> Option<Self> {
         let mut product = Self::ZERO;
         for (a, b) in [
@@ -392,10 +406,12 @@ impl EllipseScalar {
         next_down(next_down(self.hi - self.lo.abs()) - self.radius)
     }
 
+    /// Outward upper bound on the absolute value of the enclosure.
     pub fn magnitude_bound(self) -> f64 {
         ellipse_bound_add(ellipse_bound_add(self.hi.abs(), self.lo.abs()), self.radius)
     }
 
+    /// Certified sign, or `None` when the enclosure straddles zero.
     pub fn sign(self) -> Option<i8> {
         if self.hi == 0.0 && self.lo == 0.0 && self.radius == 0.0 {
             Some(0)
@@ -408,6 +424,7 @@ impl EllipseScalar {
         }
     }
 
+    /// Enclose division, refusing a denominator whose enclosure contains zero.
     pub fn divided_by(self, rhs: Self) -> Option<Self> {
         let denominator = next_down(next_down(rhs.hi.abs() - rhs.lo.abs()) - rhs.radius);
         if denominator <= 0.0 || !denominator.is_finite() {
@@ -423,6 +440,7 @@ impl EllipseScalar {
         Self::checked(hi, lo, next_up(residual.magnitude_bound() / denominator))
     }
 
+    /// Enclose the positive square root, refusing a non-positive lower bound.
     pub fn square_root(self) -> Option<Self> {
         if self.lower() <= 0.0 {
             return None;
@@ -454,10 +472,12 @@ impl EllipseScalar {
         Self::checked(hi, lo, 0.0)
     }
 
+    /// Whether the whole enclosure lies within the given absolute radius of zero.
     pub fn fits(self, radius: f64) -> bool {
         radius.is_finite() && radius >= 0.0 && self.magnitude_bound() <= radius
     }
 
+    /// Whether the enclosure lies strictly within the rounding cell of `value`.
     pub fn rounds_to(self, value: f64) -> Option<bool> {
         let value = Self::exact(value)?;
         let lower = value
@@ -469,6 +489,8 @@ impl EllipseScalar {
     }
 }
 
+/// Local coordinate resolution derived from the extent, independent of translation.
+/// Returns `None` for non-finite, empty or unrepresentable extents.
 #[doc(hidden)]
 pub fn ellipse_local_resolution(min: f64, max: f64) -> Option<f64> {
     let extent = EllipseScalar::exact(max)?

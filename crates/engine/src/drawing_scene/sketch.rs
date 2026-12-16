@@ -267,7 +267,16 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
                 return Err(fail("curve radius is nonfinite or out of range"));
             }
             // Loop2::circle is one exact full-turn arc on the current record model.
-            Ok(if matches!(curve.kind, CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) { 4 } else { 1 })
+            if matches!(curve.kind, CurveKind::EllipticalArc { .. }) {
+                let index = sk.curve_index(&curve.id).ok_or_else(|| fail("unknown elliptical arc"))?;
+                let spans = sk.exact_segs(index).ok_or_else(|| fail("invalid elliptical arc interval"))?;
+                if spans.is_empty() {
+                    return Err(fail("empty elliptical arc interval"));
+                }
+                Ok(spans.len())
+            } else {
+                Ok(if matches!(curve.kind, CurveKind::Ellipse { .. }) { 4 } else { 1 })
+            }
         }
         CurveKind::Arc { .. } => Ok(1),
         CurveKind::Conic { rho, .. } => {
