@@ -1077,7 +1077,11 @@ fn curve_crossings(
             while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
                 left.push(first);
                 right.push(last);
-                row = row.windows(2).map(|p| (p[0] + p[1]) * half).collect();
+                row = row
+                    .iter()
+                    .zip(row.iter().skip(1))
+                    .map(|(a, b)| (*a + *b) * half)
+                    .collect();
             }
             right.reverse();
             (left, right)
@@ -1114,7 +1118,11 @@ fn curve_crossings(
                 bands.push((s0, s1));
                 continue;
             }
-            let derivative: Vec<Ivl> = v.windows(2).map(|p| p[1] - p[0]).collect();
+            let derivative: Vec<Ivl> = v
+                .iter()
+                .zip(v.iter().skip(1))
+                .map(|(a, b)| *b - *a)
+                .collect();
             let (Some(&f0), Some(&f1)) = (v.first(), v.last()) else {
                 return Ok(None);
             };
