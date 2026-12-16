@@ -3175,9 +3175,10 @@ fn turnable(b: &Brep, attributes: &PropertyAttributes<'_>) -> Result<bool> {
 
 /// The properties of the body in `bbox` about `origin` ([`brep_properties_in_box`]), its
 /// summands recorded on `terms`. Not upstream (#33013): where its face summands' volumes
-/// cancel ([`cancelling_turn`]), the body is measured again on a copy turned so it is thin
-/// along z ([`turned_pass`]), and that measure, turned back, is kept where its summands
-/// cancel less.
+/// cancel ([`cancelling_turn`]), the body is measured on a copy turned so it is thin along z
+/// ([`turned_pass`]), and that measure, turned back, is the body's: the first pass only
+/// decides that the body is measured turned. A failure of the turned measure is the body's
+/// failure.
 #[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
 fn properties_in_box(
     k: &Kernel,
@@ -3200,32 +3201,29 @@ fn properties_in_box(
         bbox,
         first.as_mut(),
     )?;
-    let mut kept = (total, first);
-    let turn = if spread > CANCELLING * kept.0.volume.abs() && turnable(b, attributes)? {
-        cancelling_turn(&kept.0, spread, &face_axes(b)?)
+    let turn = if spread > CANCELLING * total.volume.abs() && turnable(b, attributes)? {
+        cancelling_turn(&total, spread, &face_axes(b)?)
     } else {
         None
     };
-    if let Some(turn) = turn {
-        let mut second = terms.as_ref().map(|_| Vec::new());
-        match turned_pass(
-            k,
-            b,
-            turn,
-            accuracy,
-            origin,
-            behavior,
-            attributes,
-            bbox,
-            second.as_mut(),
-        ) {
-            Ok((turned, turned_spread)) if turned_spread < spread => kept = (turned, second),
-            Err(e) if e.is_cancelled() => return Err(e),
-            // (a turn that fails, or whose summands cancel no less: the world's measure)
-            Ok(_) | Err(_) => {}
+    let (total, recorded) = match turn {
+        Some(turn) => {
+            let mut second = terms.as_ref().map(|_| Vec::new());
+            let turned = turned_pass(
+                k,
+                b,
+                turn,
+                accuracy,
+                origin,
+                behavior,
+                attributes,
+                bbox,
+                second.as_mut(),
+            )?;
+            (turned, second)
         }
-    }
-    let (total, recorded) = kept;
+        None => (total, first),
+    };
     if let (Some(terms), Some(recorded)) = (terms, recorded) {
         terms.extend(recorded);
     }
@@ -3245,13 +3243,13 @@ fn turned_pass(
     attributes: &PropertyAttributes<'_>,
     bbox: &Extent3d,
     terms: Option<&mut Vec<PreciseProperties>>,
-) -> Result<(PreciseProperties, f64)> {
+) -> Result<PreciseProperties> {
     let mut wk = k.metadata_view(&k.context);
     let mut copy = brep_copy(&mut wk, b)?;
     transform_matrix(&mut wk, &mut copy, &turn.about(origin), false)?;
     let mut recorded = terms.as_ref().map(|_| Vec::new());
     // (the box sets only the error scales, by its size, which the turn keeps)
-    let (total, spread) = properties_pass(
+    let (total, _) = properties_pass(
         k,
         &mut QueryTopology::Mutable((&mut copy).into()),
         accuracy,
@@ -3264,7 +3262,7 @@ fn turned_pass(
     if let (Some(terms), Some(recorded)) = (terms, recorded) {
         terms.extend(recorded.iter().map(|t| turn.back(t)));
     }
-    Ok((turn.back(&total), spread))
+    Ok(turn.back(&total))
 }
 
 /// One measure of the body ([`properties_in_box`]): the total and its face summands'

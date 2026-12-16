@@ -118,8 +118,10 @@ fn a_thin_ring_measures_the_same_turned_off_its_axis() {
             let m = ring
                 .mass_properties(1e-8)
                 .unwrap_or_else(|e| panic!("d {d} turned {rows:?}: {e:?}"));
+            // (relative to the volume itself: `near` floors its scale at 1, which for the
+            // smaller ring, 5e-5, would let a percent through)
             assert!(
-                near(m.volume, exact, 1e-6),
+                (m.volume - exact).abs() <= 1e-6 * exact,
                 "d {d} turned {rows:?}: volume {} where it is {exact}",
                 m.volume
             );
