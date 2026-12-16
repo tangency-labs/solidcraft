@@ -626,7 +626,11 @@ pub fn canal_clear(
             return Err(Refusal::Unproved);
         }
         target = 0.5 * near;
-        stack = leaves.drain(..).rev().map(|(c, _)| c).collect();
+        stack = std::mem::take(&mut leaves)
+            .into_iter()
+            .rev()
+            .map(|(c, _)| c)
+            .collect();
     }
 }
 
