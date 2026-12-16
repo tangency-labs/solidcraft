@@ -10540,6 +10540,45 @@ mod glass_tests {
         }
     }
 
+    /// A section caps the cut of a closed see-through body the live preview draws as it caps the
+    /// applied body's (#20870): the preview's `cut_glass` is in the crossing count, the fill and
+    /// the cap. Left out of it, as an open body is, the cut shows the far wall see-through.
+    #[test]
+    fn a_section_caps_closed_preview_glass_as_after_apply() {
+        // The wall of a body towards the eye (z = 5) and the one away from it (z = -5), both
+        // wound outwards, seen down -Z.
+        let walls = |closed: bool| {
+            let mut sc = GpuScene::default();
+            let amber = sc.color([245, 158, 11, 89]);
+            let near = ([[-9.0, -9.0, 5.0], [9.0, -9.0, 5.0], [0.0, 9.0, 5.0]], [0.0, 0.0, 1.0]);
+            let far = ([[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]], [0.0, 0.0, -1.0]);
+            for (corners, normal) in [near, far] {
+                for p in corners {
+                    if closed {
+                        sc.closed_glass_tri(p, normal, amber, None);
+                    } else {
+                        sc.glass_tri(p, normal, amber);
+                    }
+                }
+            }
+            sc
+        };
+        // Hides everything with z > 0, the near wall with it: the middle pixel looks into the body.
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        for oit in [true, false] {
+            let pixel = |model: GpuScene, preview: Option<GpuScene>| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [None, preview], oit, 1, cut)
+            };
+            let Some(applied) = pixel(walls(true), None) else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            let uncapped = pixel(GpuScene::default(), Some(walls(false)));
+            assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
+            assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
+        }
+    }
+
     /// Order-independent transparency: the same see-through layers give the same picture in
     /// whichever order they come, the same as sorting them where they share a colour, and close to
     /// it where they do not (the weighted average of their colours, by how much they cover).

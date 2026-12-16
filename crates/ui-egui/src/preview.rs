@@ -2374,6 +2374,9 @@ fn build_scene(
         } else {
             (new_body, c.glass_new)
         };
+        // A closed body in a see-through look of its own is material, as it is once applied:
+        // a section caps its cut (#20870). The ghosts in the New Body colour have no cut face.
+        let capped = glass && a.is_closed() && looks.contains_key(&a.name);
         for (t, f) in am.triangles.iter().zip(&am.tri_face) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
@@ -2386,7 +2389,9 @@ fn build_scene(
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
-                    if glass {
+                    if capped {
+                        sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, None);
+                    } else if glass {
                         sc.glass_tri(p.to_f32(), n.to_f32(), col);
                     } else {
                         sc.tri(p.to_f32(), n.to_f32(), col);
@@ -4406,6 +4411,34 @@ mod tests {
         assert!(vertices(&b.scene.tris, stop) > 0);
         assert_eq!(vertices(&b.scene.glass, stop), 0);
         assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
+    }
+
+    /// Section Analysis caps the cut of a closed see-through body (#20870), and the stock a run
+    /// makes is one once applied: its preview's triangles are in the section's stream as well,
+    /// so the preview's cut is capped too. An open see-through body (four walls and no ends) has
+    /// no cut face and stays out of it.
+    #[test]
+    fn a_closed_see_through_new_body_is_in_the_sections_cap_and_an_open_one_is_not() {
+        let s = solidcraft_engine_app::session();
+        let cmds = [
+            ("solid.box".to_owned(), json!({"length": 36, "width": 26, "height": 16, "body_name": "Stock"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stock"], "color": "#f59e0b", "opacity": 0.35})),
+            ("sketch.create".to_owned(), json!({"plane": "XY", "name": "Square"})),
+            ("sketch.rectangle.two_point".to_owned(), json!({"p0": [60, 0], "p1": [70, 10]})),
+            ("sketch.finish".to_owned(), json!({})),
+            ("surface.extrude".to_owned(), json!({"sketch": "Square", "distance": "10 mm", "body_name": "Tube"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Tube"], "color": "#2563eb", "opacity": 0.5})),
+        ];
+        let p = s.preview_world(&cmds).unwrap();
+        assert!(p.after.body("Stock").unwrap().is_closed() && !p.after.body("Tube").unwrap().is_closed());
+        let looks = new_body_looks(&p);
+        let (stock, tube) = (looks["Stock"], looks["Tube"]);
+        assert!(stock[3] < 255 && tube[3] < 255 && stock != tube, "{stock:?} {tube:?}");
+        let b = build_as(&p.before, &p.after, colors(), None, &looks);
+        let vertices = |bytes: &[u8], color| count(&b.scene, bytes, crate::gpu::TRI_SIZE, color);
+        assert!(vertices(&b.scene.glass, stock) > 0 && vertices(&b.scene.glass, tube) > 0, "both are drawn see-through");
+        assert_eq!(vertices(&b.scene.cut_glass, stock), vertices(&b.scene.glass, stock), "the whole stock is in the section's stream");
+        assert_eq!(vertices(&b.scene.cut_glass, tube), 0, "the open tube is not");
     }
 
     fn session_of(cmds: &[(&str, Value)]) -> Session {
