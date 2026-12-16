@@ -1295,7 +1295,15 @@ fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
         .clone();
     let point = state.sketch(sketch).unwrap().sketch.wire_constraints.iter().find(|c| c.id == id).unwrap().kind.points()[0].clone();
     h.app.ui.constraint_glyphs_selected_only = true;
-    h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{}@{}", point.wire, point.index) }];
+    let at = state.sketch(sketch).unwrap().sketch.wire_point_at(&point).unwrap();
+    h.app.session.selection.clear();
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    assert!(
+        h.app.session.selection.iter().any(|s| matches!(s,
+            solidcraft_engine::Sel::SketchPoint { id } if id == &format!("{sketch}:{}:{}", point.wire, point.index)
+        )),
+        "the endpoint click stores a scoped point selection"
+    );
     h.frames(3);
     let glyphs = crate::sketch_tools::glyph_positions();
     let positions: Vec<_> = glyphs.iter().filter(|(c, _)| c == &id).collect();
