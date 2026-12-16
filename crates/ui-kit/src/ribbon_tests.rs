@@ -705,3 +705,31 @@ fn a_group_name_wider_than_its_group_is_shortened_inside_the_group() {
     let (_, at) = texts.iter().find(|(text, _)| text == "FIT").expect("a name that fits is drawn whole");
     assert!(at.left() >= group_rect.left() && at.right() <= group_rect.right());
 }
+
+/// #9083: a one-word button may be up to [`BUTTON_WORD_MAX_WIDTH`] wide. When room is short it
+/// still narrows all the way to its minimum before any button goes into a drop-down, as buttons
+/// up to [`BUTTON_MAX_WIDTH`] always did.
+#[test]
+fn a_one_word_button_narrows_to_its_minimum_before_buttons_drop() {
+    let wide = ButtonSize { width: BUTTON_WORD_MAX_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let small = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let panels = [PanelSize { buttons: vec![wide, small, small], gallery: false }];
+    let minimum = panel_width(&[BUTTON_MIN_WIDTH; 3]) + PANEL_GAP;
+    let plans = fit(&panels, minimum);
+    assert_eq!(plans[0].fit, Fit::Buttons);
+    assert_eq!(plans[0].shown, 3, "all three buttons stay on the panel");
+    assert_eq!(plans[0].widths, [BUTTON_MIN_WIDTH; 3]);
+    // With room to spare it keeps its full width.
+    let roomy = fit(&panels, panel_width(&[BUTTON_WORD_MAX_WIDTH, BUTTON_MIN_WIDTH, BUTTON_MIN_WIDTH]) + PANEL_GAP);
+    assert_eq!(roomy[0].widths, [BUTTON_WORD_MAX_WIDTH, BUTTON_MIN_WIDTH, BUTTON_MIN_WIDTH]);
+}
+
+#[test]
+fn only_a_one_word_label_may_grow_past_the_wrap_width() {
+    for label in ["Interference", "Perpendicular", "Schnittansicht", "新規コンポーネント"] {
+        assert_eq!(button_max_width(label), BUTTON_WORD_MAX_WIDTH, "{label}");
+    }
+    for label in ["Finish Sketch", "Move/Copy", "Two\nLines", " Rectangular Pattern "] {
+        assert_eq!(button_max_width(label), BUTTON_MAX_WIDTH, "{label}");
+    }
+}
