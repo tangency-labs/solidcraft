@@ -15007,7 +15007,7 @@ fn apply_traced_with(
                     let mut met = false;
                     if !named && !target.body.is_mesh() {
                         for t in local_tools {
-                            if target.body.meets(&t.body)? {
+                            if meets_for_modelling(&target.body, &t.body)? {
                                 met = true;
                                 break;
                             }
@@ -15196,6 +15196,15 @@ struct PendingJoin {
     all_missed: bool,
 }
 
+/// Keep undecided pairs as candidates for modelling operations. The boolean still decides
+/// which material to keep.
+fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
+    match target.meets(tool) {
+        Err(kernel::KernelError::ContactUndecided(_)) => Ok(true),
+        result => result,
+    }
+}
+
 /// Whether `tool` (in the feature's tool frame) meets any tool already queued in `batch`.
 /// Used after `tool` misses the target's base body so chains of touching tools are never missed.
 fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Option<solidcraft_geom::Aabb3>>, batch: &PendingJoin) -> Result<bool> {
@@ -15212,7 +15221,7 @@ fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Opt
         }
         #[cfg(test)]
         cost_tests::count(|c| c.contact_tests += 1);
-        if queued.body.meets(&tool.body)? {
+        if meets_for_modelling(&queued.body, &tool.body)? {
             return Ok(true);
         }
     }
@@ -15268,10 +15277,9 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         record_grown(state, keep, base.body, &placed);
         return Ok(Joined { names: vec![keep.clone()], all_apart });
     }
+    // Contact can change the set of boolean operands before the router sees a union.
+    kernel::result_versions::mark_family(kernel::result_versions::Family::Boolean);
     let mut joined = Vec::new();
-    // Retain fine contact meshes per unchanged live target across tools (invalidated whenever a
-    // target is remade or absorbed), so overlapping pairs don't re-mesh the same target per tool.
-    let mut target_meshes: std::collections::HashMap<String, Body> = std::collections::HashMap::new();
     let mut pending: Vec<PendingJoin> = Vec::new();
     let mut target_boxes: std::collections::HashMap<String, Option<solidcraft_geom::Aabb3>> = std::collections::HashMap::new();
     let mut rest = tools.into_iter();
@@ -15301,14 +15309,11 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         let mut met: Vec<String> = Vec::new();
         let mut tool_box: Option<Option<solidcraft_geom::Aabb3>> = None;
-        let mut world_tool: Option<Body> = None;
         let by_name = state.bodies_by_name();
         let sheet_names: Option<std::collections::HashSet<&str>> =
             (!state.surface_sheets.is_empty()).then(|| state.surface_sheets.iter().map(|s| s.body.as_str()).collect());
-        // Which bodies the tool meets picks the one it joins and those joined with it. A single
-        // body takes the tool whether it meets it or not, so it is not asked: the test meshes
-        // the body finely, and that took longer than the join itself on a part of a few hundred
-        // faces.
+        // Contact picks the target and the other bodies that join with it. A sole target
+        // takes the tool without a contact test.
         for name in &live {
             let Some(mb) = by_name.get(name.as_str()).copied() else { continue };
             let sheet = sheet_names.as_ref().is_some_and(|s| s.contains(name.as_str()));
@@ -15322,13 +15327,9 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
                     placed_storage = tool_in(&tool, Some(m))?;
                     (&placed_storage.body, join_tool_bounds(&placed_storage.body))
                 }
-                None => (
-                    world_tool.get_or_insert_with(|| tool.body.keeping_meshes()) as &Body,
-                    *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body)),
-                ),
+                None => (&tool.body, *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body))),
             };
-            // Distant targets whose inflated exact boxes cannot reach the tool never pay for
-            // `Body::meets`'s fine (`1e-4` chord) contact tessellation.
+            // An inflated exact box can rule out contact before the kernel prepares both bodies.
             let mb_box = *target_boxes.entry(name.clone()).or_insert_with(|| join_tool_bounds(&mb.body));
             let apart = match (placed_box, mb_box) {
                 (Some(tb), Some(bb)) => {
@@ -15343,8 +15344,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             } else {
                 #[cfg(test)]
                 cost_tests::count(|c| c.contact_tests += 1);
-                let target_body = target_meshes.entry(name.clone()).or_insert_with(|| mb.body.keeping_meshes());
-                target_body.meets(placed_body)?
+                meets_for_modelling(&mb.body, placed_body)?
             };
             if !hit && let Some(batch) = pending.iter().find(|p| p.keep == *name) {
                 hit = tool_meets_pending(mb.body.size(), &tool, &mut tool_box, batch)?;
@@ -15402,10 +15402,6 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         let (acc, _) = join_union_batch(&base, &operands, false)?;
         let absorbed: std::collections::BTreeSet<String> = met.into_iter().skip(1).collect();
-        target_meshes.remove(&keep);
-        for name in &absorbed {
-            target_meshes.remove(name);
-        }
         if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == keep) {
             *mb = mb.remade(acc);
         }
