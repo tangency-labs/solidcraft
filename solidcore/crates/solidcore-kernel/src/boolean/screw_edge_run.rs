@@ -141,11 +141,14 @@ fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Res
                 domain.v_min() + fv * (domain.v_max() - domain.v_min()),
             );
             let p = wall.evaluate_point(k, uv)?;
-            match crate::query::api_queries::surface_closest_point(k, partner, p) {
-                Ok(c) if c.closest.distance <= band => {}
-                Ok(_) => return Ok(false),
+            // a point that drops onto no point of the partner is off it
+            let on = match crate::query::api_queries::surface_closest_point(k, partner, p) {
+                Ok(c) => c.closest.distance <= band,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(false),
+                Err(_) => false,
+            };
+            if !on {
+                return Ok(false);
             }
         }
     }
