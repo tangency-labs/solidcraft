@@ -4,7 +4,8 @@
 //! here; the record adds what operations say of a region's boundaries.
 pub use cad_values::profile::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2};
 
-pub mod line_family;
+/// Families of parallel dashed lines: plain data in `cad-values`, under the record's path.
+pub use cad_values::profile::line_family;
 
 /// Which loop of an input region supplied a boundary segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -146,7 +146,18 @@ preserves its physical size; an existing millimetre expression can still show `m
 an unchanged field cannot reinterpret it. Computed sizes and tolerances keep their full
 precision when written back into editable fields, independently of display precision.
 
-Parameters export to and import from CSV or JSON (`parameters.export`, `parameters.import`).
+By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
+call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
+Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
+sketch or feature name) and its `input` label where applicable. The value uses the row's unit.
+A driven dimension shows `(driven)` as its expression and gives its measured value.
+
+Use this report for inspection. For import, use the default export or keep only rows whose
+`source` is `user`. `parameters.import` ignores the `source` column and processes every row.
+A matching feature parameter name can change an existing input, and a read-only driven dimension
+can cause the entire import to fail.
+
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.
@@ -177,7 +188,10 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 
