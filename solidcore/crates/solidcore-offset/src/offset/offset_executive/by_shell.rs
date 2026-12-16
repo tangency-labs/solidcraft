@@ -14,21 +14,29 @@
 //! [`shell_by_shell`]): the executive's inset of every face at once kept the region between the
 //! outer shell's inset and the cavity's, and the cavity's own walls were not in the result, so
 //! the cavity came back full of material.
+//!
+//! A shell with a wall outward is taken shell by shell for the same reason (solidcraft#33622):
+//! the executive's merged offset kept every finite region and deleted the shrunk cavity's walls
+//! before `shell_difference`, so each sealed void came back filled solid instead of hollowed by
+//! the wall thickness grown inward into the void.
 
 use crate::boolean::api_brep::boolean;
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Reason};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
 use crate::topology::brep::p1::{faces, regions};
-use crate::topology::brep::p3::{brep_copy, delete_face, with_kernel_callbacks, DeleteFaceOptions};
+use crate::topology::brep::p3::{
+    brep_copy, brep_copy_mapped, delete_face, with_kernel_callbacks, DeleteFaceOptions,
+};
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{Brep, FaceId, RegionId};
 use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
-use crate::error::EntityRef;
 use crate::offset::thin_features::shell_brep;
-use crate::topology::brep::p3::brep_copy_mapped;
+use crate::offset::wall_room::{shell_wall_room, WallRoom};
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -156,26 +164,30 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
     Ok(Some(grown))
 }
 
-/// `b` shelled with a wall inward (`options.offset.distance` < 0) shell by shell
-/// ([module](self)), `open` its faces left open. The material that stays is what lies within
-/// the wall of a face that stays: the outer shell's solid shelled by itself, and round each
-/// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
-/// empty. `None` for a wall outward, a sheet's shell, a body without cavities or with cavities
-/// this does not take ([`cavities`]), and an open face that is a cavity's wall: those shell as
-/// before.
+/// `b` shelled shell by shell ([module](self)), `open` its faces left open:
+/// - **Inward (`options.offset.distance < 0`, solidcraft#32524):** the outer shell's solid shelled
+///   by itself, plus a skin of thickness `wall = -distance` grown around each cavity clipped to
+///   the outer solid, with every cavity then emptied.
+/// - **Outward (`options.offset.distance > 0`, solidcraft#33622):** the outer shell's solid
+///   shelled outward by itself, united with each cavity shelled inward by `wall = distance` (or
+///   filled solid when the cavity has no room left for a `wall`-thick inward shell).
+///
+/// `None` for a zero distance, a sheet's shell (`!options.create_offset_solid`), a body without
+/// cavities or with cavities this does not take ([`cavities`]), and an open face that is a
+/// cavity's wall: those shell as before.
 ///
 /// # Errors
 ///
-/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep`]), the
-/// cavities' offsets and the booleans.
+/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep`]), the room
+/// check, the cavities' offsets/shells and the booleans.
 pub fn shell_by_shell(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Option<Brep>> {
-    let wall = -options.offset.distance;
-    if wall <= 0.0 || !options.create_offset_solid {
+    let distance = options.offset.distance;
+    if distance == 0.0 || !distance.is_finite() || !options.create_offset_solid {
         return Ok(None);
     }
     let voids = cavities(b)?;
@@ -211,6 +223,50 @@ pub fn shell_by_shell(
         return Ok(None);
     }
     let mut made = shell_brep(k, &outer, options, &open_in_outer)?;
+    if distance > 0.0 {
+        let wall = distance;
+        let inward = ShellOptions {
+            offset: OffsetOptions {
+                distance: -wall,
+                ..options.offset
+            },
+            ..options
+        };
+        for i in 0..voids.len() {
+            // the cavity as a solid: every face but its walls deleted
+            let mut cavity = without_faces(k, b, |c, voids, f| {
+                Ok(!borders(c, f, voids.get(i..=i).unwrap_or_default())?)
+            })?;
+            // A wall grown outward from the solid's cavity faces grows inward into the cavity
+            // solid: if the cavity has room for an inward shell of thickness `wall`, hollow it;
+            // otherwise the walls meet across the cavity and fill it solid.
+            let piece = match shell_wall_room(k, &mut cavity, &[], wall)? {
+                WallRoom::NotShown {
+                    unproved: false, ..
+                } => cavity,
+                WallRoom::Room { .. }
+                | WallRoom::NoWalls
+                | WallRoom::NotShown { unproved: true, .. }
+                | WallRoom::Unmeasurable { .. } => match shell_brep(k, &cavity, inward, &[]) {
+                    Ok(hollow) => hollow,
+                    Err(e)
+                        if matches!(
+                            e.failure().map(|f| &f.reason),
+                            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
+                        ) =>
+                    {
+                        cavity
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            if !faces(&piece, None)?.is_empty() {
+                made = boolean(k, made, piece, BooleanOperation::Union)?.result;
+            }
+        }
+        return Ok(Some(made));
+    }
+    let wall = -distance;
     let mut emptied = Vec::new();
     for i in 0..voids.len() {
         // the cavity as a solid: every face but its walls deleted

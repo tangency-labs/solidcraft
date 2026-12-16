@@ -17865,10 +17865,18 @@ fn issue_33622_outward_shell_keeps_existing_sealed_void() {
         })
     };
 
-    // Exact #33622 case (+1.0), smaller wall (+0.5), and void-filling wall (+4.0).
+    // Exact #33622 case (+1.0), smaller wall (+0.5), thin remaining void (+2.99), exact
+    // half-width (+3.0), and void-filling wall (+4.0).
     for &(t, want_vol, want_counts) in &[
         (1.0, 2316.0, [23, 48, 32]),
         (0.5, 1131.5, [23, 48, 32]),
+        (
+            2.99,
+            (20.0 + 2.0 * 2.99) * (20.0 + 2.0 * 2.99) * (20.0 + 2.99) - 8000.0
+                + (216.0 - 0.02 * 0.02 * 0.02),
+            [23, 48, 32],
+        ),
+        (3.0, 7764.0, [17, 36, 24]),
         (4.0, 11032.0, [17, 36, 24]),
     ] {
         let b = hollow_box();
@@ -17927,6 +17935,7 @@ fn issue_33622_outward_shell_keeps_existing_sealed_void() {
     }
 
     // Curved spherical sealed void (R = 4): outward +1.0 leaves a concentric R = 3 void.
+    // Outer cup [11, 24, 16] + two sphere shells (each 1 face, 1 seam edge, 2 pole vertices) = [13, 26, 20].
     {
         let outer = make_box([0.0; 3], [20.0; 3]).unwrap();
         let void = make_sphere([10.0; 3], 4.0).unwrap();
@@ -17939,6 +17948,7 @@ fn issue_33622_outward_shell_keeps_existing_sealed_void() {
         let rep = b.check(crate::CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "sphere void invalid: {}", rep.text);
         assert_eq!(b.solid_count().unwrap(), 2, "sphere void solid count");
+        assert_eq!(b.counts().unwrap(), [13, 26, 20], "sphere void [F, E, V]");
         let want = 2164.0 + (4.0 / 3.0) * PI * (64.0 - 27.0);
         assert!(
             rel(volume(&b), want) < 1e-6,
@@ -17947,7 +17957,29 @@ fn issue_33622_outward_shell_keeps_existing_sealed_void() {
         );
     }
 
-    // Inward shell control (-1.0) still keeps the sealed void empty (2140 = 1924 + 216 -> 2140).
+    // Closed outward shell (no open faces, +1.0): outer closed shell (22^3 - 20^3 = 2648) plus
+    // hollow void shell (6^3 - 4^3 = 152) nested inside its sealed cavity = 2800, [24, 48, 32].
+    {
+        let b = hollow_box();
+        let o = order(&b);
+        shell(&b, &o, &[], 1.0).unwrap();
+        let rep = b.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "closed outward invalid: {}", rep.text);
+        assert_eq!(b.solid_count().unwrap(), 2, "closed outward solid count");
+        assert_eq!(
+            b.counts().unwrap(),
+            [24, 48, 32],
+            "closed outward [F, E, V]"
+        );
+        assert!(
+            rel(volume(&b), 2800.0) < 1e-9,
+            "closed outward volume {} != 2800",
+            volume(&b)
+        );
+    }
+
+    // Inward shell control (-1.0) still keeps the sealed void empty: outer inward cup
+    // (20^3 - 18*18*19 = 1844) + disjoint cavity skin (8^3 - 6^3 = 296) = 2140, 2 solids.
     {
         let b = hollow_box();
         let o = order(&b);
@@ -17955,13 +17987,12 @@ fn issue_33622_outward_shell_keeps_existing_sealed_void() {
         shell(&b, &o, &[top], -1.0).unwrap();
         let rep = b.check(crate::CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "inward control invalid: {}", rep.text);
-        assert_eq!(b.solid_count().unwrap(), 1, "inward control solid count");
+        assert_eq!(b.solid_count().unwrap(), 2, "inward control solid count");
         assert_eq!(
             b.counts().unwrap(),
             [23, 48, 32],
             "inward control [F, E, V]"
         );
-        // Outer inward cup (20^3 - 18*18*19 = 8000 - 6156 = 1844) + cavity skin (8^3 - 6^3 = 296) = 2140.
         assert!(
             rel(volume(&b), 2140.0) < 1e-9,
             "inward control volume {}",
