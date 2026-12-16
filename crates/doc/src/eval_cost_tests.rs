@@ -18799,11 +18799,13 @@ fn a_preview_takes_checked_builds_and_a_checked_evaluation_never_takes_unchecked
         assert_eq!((work.blends, preview.last_recomputed), (0, 0), "{checked:?}: the preview built again what the window built");
         assert_eq!(preview.state().digest(), window.state().digest(), "{checked:?}");
 
-        // The other way round: unchecked first, then checked on the same cache.
+        // The other way round: unchecked first, then a checked model sharing its cache (a model
+        // keeps its own results when its mode changes, so another model asks the cache).
         let mut unchecked = Model::new();
         unchecked.set_validation(kernel::Validation::Off);
         unchecked.evaluate(&rounded);
-        let mut later = unchecked.clone();
+        let mut later = Model::new();
+        later.cache = unchecked.cache.clone();
         later.set_validation(checked);
         let work = counted(|| later.evaluate(&rounded));
         assert_eq!((work.blends, later.last_recomputed), (1, 2), "{checked:?}: a checked evaluation took an unchecked build");
