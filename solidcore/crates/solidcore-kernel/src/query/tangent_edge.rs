@@ -1652,7 +1652,8 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// once (found by bisection to rounding), otherwise those of each half. Out of depth or work,
 /// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
 /// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
-/// Crate-visible for `sweep::stations`' rail crossings.
+/// Crate-visible for `sweep::stations`' rail crossings. Each root is given once: a root where
+/// two halves meet is the left half's end, not also the right half's start.
 pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
@@ -1661,10 +1662,24 @@ pub fn bernstein_roots(
     work: &mut usize,
     out: &mut Vec<f64>,
 ) -> bool {
+    roots_from(c, lo, hi, depth, work, out, true)
+}
+
+/// [`bernstein_roots`], giving a root at `lo` only `with_lo` (the right half of a halving
+/// leaves its start, the point the halves share, to the left half's end).
+fn roots_from(
+    c: &[f64],
+    lo: f64,
+    hi: f64,
+    depth: u32,
+    work: &mut usize,
+    out: &mut Vec<f64>,
+    with_lo: bool,
+) -> bool {
     let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
         return true;
     };
-    if first == 0.0 {
+    if first == 0.0 && with_lo {
         out.push(lo);
     }
     if last == 0.0 {
@@ -1698,14 +1713,19 @@ pub fn bernstein_roots(
         return true;
     }
     if depth == 0 || *work == 0 {
-        out.extend([lo, hi]);
+        if with_lo && first != 0.0 {
+            out.push(lo);
+        }
+        if last != 0.0 {
+            out.push(hi);
+        }
         return false;
     }
     *work -= 1;
     let mid = 0.5 * (lo + hi);
     let (l, r) = bernstein_halves(c);
-    let left = bernstein_roots(&l, lo, mid, depth - 1, work, out);
-    let right = bernstein_roots(&r, mid, hi, depth - 1, work, out);
+    let left = roots_from(&l, lo, mid, depth - 1, work, out, with_lo);
+    let right = roots_from(&r, mid, hi, depth - 1, work, out, false);
     left && right
 }
 
@@ -5019,6 +5039,16 @@ mod tests {
             &mut touch,
         );
         assert!(touch.iter().all(|&x| x == 0.5), "{touch:?}");
+        // SCX's truth catalogue (brett19), entry 162: (s - 1/2)(s - 3/4) = s^2 - 5/4 s + 3/8 has
+        // its roots where halvings meet; each is given once, and they are isolated
+        let mut two = Vec::new();
+        let mut work = MAX_SUBDIVISIONS;
+        let c = [0.375, 0.375 - 0.625, 0.375 - 1.25 + 1.0];
+        assert!(bernstein_roots(
+            &c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut two
+        ));
+        two.sort_by(f64::total_cmp);
+        assert_eq!(two, vec![0.5, 0.75]);
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of
