@@ -3654,45 +3654,6 @@ impl Sketch {
     pub fn driving_values(&self) -> DrivingValues {
         self.constraints.iter().filter_map(|c| Some((c.id.clone(), c.kind.value()?))).collect()
     }
-
-    /// Whether the line `line` is swung from the direction it has here to the one it has in
-    /// `after`, the same sketch with other driving values: the values are stepped from these to
-    /// `after`'s, each step solved from the one before, and the line is never taken to nothing
-    /// nor turned a quarter round or more between two steps (a size that makes its ends pass
-    /// through each other does both). `Some(false)` where it is, or where the last step does not
-    /// end where `after` has the line; `None` where a step does not solve. A diameter of a
-    /// circle has no point off it to say which half it takes: the way it went says.
-    pub fn line_swings_to(&self, after: &Sketch, line: &str) -> Option<bool> {
-        /// Steps from the old values to the new ones: a half turn is under three degrees a step.
-        const STEPS: u32 = 64;
-        let direction = |sk: &Sketch| match sk.curves.iter().find(|c| c.id == line)?.kind {
-            CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
-            _ => None,
-        };
-        let (from, to) = (self.driving_values(), after.driving_values());
-        let mut sk = self.clone();
-        let mut was = direction(&sk)?;
-        let mut old = from.clone();
-        for i in 1..=STEPS {
-            let t = f64::from(i) / f64::from(STEPS);
-            let now: DrivingValues = from.iter().map(|(id, v)| (id.clone(), to.get(id).map_or(*v, |w| v + (w - v) * t))).collect();
-            for c in sk.constraints.iter_mut().filter(|c| !c.driven) {
-                if let Some(v) = now.get(&c.id) {
-                    c.kind.set_value(*v);
-                }
-            }
-            if !solve_after_value_edit(&mut sk, &old).ok() {
-                return None;
-            }
-            old = now;
-            let Some(now) = direction(&sk) else { return Some(false) };
-            if was.dot(now) <= 0.0 {
-                return Some(false);
-            }
-            was = now;
-        }
-        Some(direction(after).is_some_and(|end| end.dot(was) > 0.5))
-    }
 }
 
 /// The variables' values where the sketch is now.

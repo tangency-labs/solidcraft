@@ -1514,6 +1514,48 @@ impl Sketch {
         seen.then_some(false)
     }
 
+    /// Whether a size ties the line `line` to another line of `turned` (curve ids of lines that point
+    /// the other way in the finished sketch) that no size swings: an angle between the two, where
+    /// the other line has no angle of its own from the sketch's +X, nor from a line that stayed.
+    /// Such a line is turned by the other's ends passing through each other, and the angle takes it
+    /// round with them. A line an angle from +X holds, or one angled to a line that stayed or that a
+    /// size swings, turns by being swung round.
+    pub fn line_follows_a_turned_line(&self, line: &str, turned: &[String]) -> bool {
+        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
+        let mut seen = vec![l];
+        self.angled_to_a_turned_line(l, turned, &mut seen)
+    }
+
+    /// The other line of each angle size on the line at index `l`, as an index.
+    fn angled_to(&self, l: usize) -> impl Iterator<Item = usize> + '_ {
+        self.constraints.iter().filter(|c| !c.driven).filter_map(move |c| match c.kind {
+            ConstraintKind::Angle { a, b, .. } if a == l => Some(b),
+            ConstraintKind::Angle { a, b, .. } if b == l => Some(a),
+            _ => None,
+        })
+    }
+
+    fn angled_to_a_turned_line(&self, l: usize, turned: &[String], seen: &mut Vec<usize>) -> bool {
+        self.angled_to(l).any(|m| {
+            let named = self.curves.get(m).is_some_and(|c| turned.contains(&c.id));
+            named && !self.swung_by_a_size(m, turned, seen)
+        })
+    }
+
+    /// Whether a size swings the line at index `l`: an angle from +X, or an angle to a line that
+    /// stayed or is itself swung.
+    fn swung_by_a_size(&self, l: usize, turned: &[String], seen: &mut Vec<usize>) -> bool {
+        if seen.contains(&l) {
+            return false;
+        }
+        seen.push(l);
+        self.constraints.iter().any(|c| !c.driven && matches!(c.kind, ConstraintKind::LineAngle { l: m, .. } if m == l))
+            || self.angled_to(l).collect::<Vec<_>>().into_iter().any(|m| {
+                let named = self.curves.get(m).is_some_and(|c| turned.contains(&c.id));
+                !named || self.swung_by_a_size(m, turned, seen)
+            })
+    }
+
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
         if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
     }

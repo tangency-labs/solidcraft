@@ -1346,16 +1346,19 @@ pub fn pick_shows_turn_of(
         // A line only the finished sketches say turned counts when it turned against the other
         // curves of the loop: a figure that turns as a whole (a size that swings it round) has
         // every point on the side it was. Where no point of them stands off the line (a diameter
-        // of a circle), the line is a rotation only when the values stepped from the old to the new
-        // keep it pointing on without ever shrinking to nothing; a line whose ends pass through
-        // each other (sizes along an axis) does not.
+        // of a circle) the finished sketches cannot tell a line swung round from one whose ends
+        // passed through each other, and the edit goes through as it did before this rule, unless
+        // an angle size ties the line to a line that turned and that no size swings: that line's
+        // ends passed through each other and the angle took this one round with them, which an
+        // edit before this build's solver refused as a conflict, so it is not built as the other
+        // half unseen.
         let turned_here = |s: &&SidedCurve| {
             turned.contains(&s.curve)
                 && (!read_off.contains(&s.curve) || {
                     let others: Vec<&str> = sided.iter().map(|o| o.curve.as_str()).filter(|o| *o != s.curve).collect();
                     match before.line_turned_against(after, &s.curve, &others) {
                         Some(against) => against,
-                        None => !before.line_swings_to(after, &s.curve).unwrap_or(false),
+                        None => before.line_follows_a_turned_line(&s.curve, turned),
                     }
                 })
         };

@@ -1908,64 +1908,6 @@ fn middle(s: &Session) -> (f64, f64) {
     (c.x, c.y)
 }
 
-/// A circle (centre (100, 100), radius 30) cut through its middle by the chord `l1`, which is held
-/// level and by sizes along x from the origin: `A` to its start and `200 mm - A` to its end. The
-/// pick is the circle's inside with the `piece` side of the line, `right` or `left`, extruded
-/// 10 mm. The two halves have the same volume; only the middle of the body says which one it is.
-fn diameter_held_by_distances(piece: &str) -> Session {
-    let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
-    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
-    run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": "A"}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": "100 mm"}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.end"], "type": "distance_x", "value": "200 mm - A"}));
-    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
-    run(&mut s, "sketch.finish", json!({}));
-    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
-    run(
-        &mut s,
-        "solid.extrude",
-        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
-    );
-    s
-}
-
-/// A size that reverses a diameter held by sizes along x turns the line round about the circle's
-/// middle, which is on it, so no point of the circle is on the other side of it to show it: the
-/// picked half is the other half once the line points the other way. The edit is refused and the
-/// body stays, from either side, in one step or over a size already taken.
-#[test]
-fn a_size_that_reverses_a_diameter_held_by_distances_is_refused() {
-    let paths: [&[(&str, bool)]; 3] = [&[("140", false)], &[("95", true), ("140", false)], &[("95", true), ("70", true), ("140", false)]];
-    for piece in ["right", "left"] {
-        for path in paths {
-            let mut s = diameter_held_by_distances(piece);
-            let mut was = middle(&s);
-            let mut shown = result(&s, "E1");
-            let down = if piece == "right" { -1.0 } else { 1.0 };
-            let name = format!("{piece} {path:?}");
-            assert!((was.1 - (100.0 + down * 40.0 / std::f64::consts::PI)).abs() < 1e-3, "{name}: drawn, the half is at {was:?}");
-            for (size, taken) in path {
-                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
-                if *taken {
-                    outcome.unwrap_or_else(|e| panic!("{name}: {size} was refused: {e}"));
-                    was = middle(&s);
-                    shown = result(&s, "E1");
-                } else {
-                    let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
-                    assert!(error.contains("the values were not changed"), "{name}: {size} was accepted: {error:?}, the half is at {:?}", middle(&s));
-                    let now = middle(&s);
-                    assert!((now.0 - was.0).abs() < 1e-6 && (now.1 - was.1).abs() < 1e-6, "{name}: {size}: the body moved to {now:?} from {was:?}");
-                    assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
-                }
-            }
-        }
-    }
-}
-
 /// The same diameter swung round the circle's middle by an angle size from a fixed line (its length
 /// kept, its middle on the circle's) is not reversed through itself: the half it picks turns with
 /// it, at any angle, over the half turn and back. Nothing is refused.
@@ -2055,6 +1997,162 @@ fn a_diameter_swung_round_the_middle_by_coordinates_takes_its_half_with_it() {
                 let now = middle(&s);
                 assert!((now.0 - x).abs() < 1e-2 && (now.1 - y).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}, not ({x}, {y})");
             }
+        }
+    }
+}
+
+/// The same diameter swung round the middle by sizes along the axes whose formula,
+/// `H = sqrt((A - 60 mm) * (139 mm - A) + (0.25 mm)^2)`, keeps the line long all the way (about 78 to
+/// 80 mm) but gives it a different length at every size: from `A` = 60 to 139 mm the line turns a
+/// half turn about the middle. The half it picks turns with it, in one step or over a size already
+/// taken; nothing is refused. Nothing in the finished sketch tells this from a line whose ends pass
+/// through each other, so it is the edit as it was before the turned-line rule: let through.
+#[test]
+fn a_diameter_swung_round_the_middle_by_a_formula_that_never_shrinks_it_takes_its_half_with_it() {
+    let paths: [&[&str]; 3] = [&["139"], &["100", "139"], &["80", "139"]];
+    for piece in ["right", "left"] {
+        for path in paths {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "H", "expression": "sqrt((A - 60 mm) * (139 mm - A) + (0.25 mm)^2)"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 99.75], [140, 100.25]]}));
+            for (point, kind, value) in [
+                ("l1.start", "distance_x", "A"),
+                ("l1.start", "distance_y", "100 mm - H"),
+                ("l1.end", "distance_x", "200 mm - A"),
+                ("l1.end", "distance_y", "100 mm + H"),
+            ] {
+                run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": kind, "value": value}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let half = volume(&s);
+            assert!((half - 4500.0 * std::f64::consts::PI).abs() < 1.0, "{piece} {path:?}: the half is {half}");
+            for size in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                outcome.unwrap_or_else(|e| panic!("{piece} {path:?}: {size} was refused: {e}"));
+                assert!((volume(&s) - half).abs() < 1e-3, "{piece} {path:?}: {size}: the body is {}", volume(&s));
+                assert_eq!(result(&s, "E1"), (None, None), "{piece} {path:?}: {size}: the feature says nothing");
+                // The line runs from (A, 100 - H) to (200 - A, 100 + H); the half lies on the right-hand
+                // normal of that for `right`, on the other side for `left`.
+                let a: f64 = size.parse().expect("a number");
+                let h = ((a - 60.0) * (139.0 - a) + 0.0625).sqrt();
+                let (dx, dy) = (200.0 - 2.0 * a, 2.0 * h);
+                let reach = if piece == "right" { 1.0 } else { -1.0 } * 40.0 / std::f64::consts::PI / dx.det_hypot(dy);
+                let (x, y) = (100.0 + reach * dy, 100.0 - reach * dx);
+                let now = middle(&s);
+                assert!((now.0 - x).abs() < 1e-2 && (now.1 - y).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}, not ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// A diameter of a circle held at an angle to a construction line, `l2`, whose own ends are held by
+/// sizes along x from the origin (`A` to its start, `200 mm - A` to its end, on a level line): the
+/// pick is the circle's inside with the `piece` side of `l1`. A size that makes `l2`'s ends pass
+/// through each other turns `l2` round and `l1` with it, as a size does that turns the diameter
+/// itself round: its picked half would be the other half. An angle size from a line that turns round
+/// is no swing of the line, so the edit is refused and the body stays; the angle reference's own
+/// size, `A`, taken short of the crossing, is no turn and is let through.
+#[test]
+fn a_size_that_turns_round_the_line_a_diameter_is_angled_to_is_refused() {
+    let paths: [&[(&str, bool)]; 3] = [&[("140", false)], &[("95", true), ("140", false)], &[("95", true), ("70", true), ("140", false)]];
+    for piece in ["right", "left"] {
+        for path in paths {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "P", "expression": "10 deg"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 20], [140, 20]], "construction": true, "connect": false}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_x", "value": "A"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_y", "value": "20 mm"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_x", "value": "200 mm - A"}));
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "P"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let mut was = middle(&s);
+            let mut shown = result(&s, "E1");
+            let name = format!("{piece} {path:?}");
+            for (size, taken) in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                if *taken {
+                    outcome.unwrap_or_else(|e| panic!("{name}: {size} was refused: {e}"));
+                    was = middle(&s);
+                    shown = result(&s, "E1");
+                } else {
+                    let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
+                    assert!(error.contains("the values were not changed"), "{name}: {size} was accepted: {error:?}, the half is at {:?}", middle(&s));
+                    let now = middle(&s);
+                    assert!((now.0 - was.0).abs() < 1e-6 && (now.1 - was.1).abs() < 1e-6, "{name}: {size}: the body moved to {now:?} from {was:?}");
+                    assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
+                }
+            }
+        }
+    }
+}
+
+/// The diameter angled to a line that a size of its own swings round (an angle from the sketch's
+/// +X) is swung with it: `R` from 10 to 190 degrees turns the construction line `l2` a half turn
+/// and the diameter, kept at 30 degrees to it, with it, about the circle's middle. Whichever half
+/// the pick names, its half is the point opposite where it was, and nothing is refused.
+#[test]
+fn a_diameter_angled_to_a_line_that_an_angle_size_swings_round_takes_its_half_with_it() {
+    for piece in ["right", "left"] {
+        for path in [&["190"][..], &["100", "190"][..], &["170", "10", "190"][..]] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "R", "expression": "10 deg"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"line": "l1", "point": "c1.center"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "80 mm"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]], "construction": true, "connect": false}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_x", "value": "10 mm"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.start"], "type": "distance_y", "value": "10 mm"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "40 mm"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "angle", "value": "R"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l1"], "type": "angle", "value": "30 deg"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let half = volume(&s);
+            assert!((half - 4500.0 * std::f64::consts::PI).abs() < 1.0, "{piece} {path:?}: the half is {half}");
+            let start = middle(&s);
+            for size in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "R", "expression": format!("{size} deg")}));
+                outcome.unwrap_or_else(|e| panic!("{piece} {path:?}: {size} deg was refused: {e}"));
+                assert!((volume(&s) - half).abs() < 1e-3, "{piece} {path:?}: {size} deg: the body is {}", volume(&s));
+                assert_eq!(result(&s, "E1"), (None, None), "{piece} {path:?}: {size} deg: the feature says nothing");
+            }
+            let end = middle(&s);
+            assert!(
+                (end.0 - (200.0 - start.0)).abs() < 1e-2 && (end.1 - (200.0 - start.1)).abs() < 1e-2,
+                "{piece} {path:?}: the half is at {end:?}, not opposite {start:?}"
+            );
         }
     }
 }
