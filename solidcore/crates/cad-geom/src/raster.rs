@@ -93,7 +93,7 @@ mod tests {
     fn covered(corners: [[f32; 2]; 3], size: usize) -> Vec<(usize, usize, [f32; 3], f32)> {
         let mut out = Vec::new();
         cover_triangle(corners, size, size, |x, y, w, area| {
-            out.push((x, y, w, area))
+            out.push((x, y, w, area));
         });
         out
     }
