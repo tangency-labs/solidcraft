@@ -293,10 +293,12 @@ impl Canvas<'_> {
     /// worked out once, here, from the boxes the sheet already drew ([`crate::dim_view::snap_drag`]).
     fn snap_table(&self, object: u64) {
         let Some(moving) = self.objects.iter().find(|o| o.object == object && o.kind.is_table()).map(|o| o.bounds_mm) else { return };
-        let space = self.drawing.sheets.iter().find(|record| record.id == self.sheet).and_then(|record| record.drawing_space().ok());
-        let others =
-            self.objects.iter().filter(|o| o.object != object && (o.kind == ObjectKind::TitleBlock || o.kind.is_table())).map(|o| o.bounds_mm);
-        let lines = cad_geom::EdgeSnap::new(space.into_iter().chain(others));
+        let record = self.drawing.sheets.iter().find(|record| record.id == self.sheet);
+        let space = record.and_then(|record| record.drawing_space().ok());
+        // The title block is drawn with the border, not as an object of its own, so its box comes from the sheet.
+        let block = record.and_then(|record| record.title_block_outline().ok().flatten());
+        let tables = self.objects.iter().filter(|o| o.object != object && o.kind.is_table()).map(|o| o.bounds_mm);
+        let lines = cad_geom::EdgeSnap::new(space.into_iter().chain(block).chain(tables));
         crate::dim_view::snap_drag(lines, moving, super::TABLE_SNAP_BAND / self.at.scale);
     }
 

@@ -5839,6 +5839,13 @@ fn table_in_the_middle(kind: &str) -> (Harness, String, solidcraft_engine::geom:
     (h, table, border)
 }
 
+/// The active sheet's title block on paper, as drawing it lays it out (none without one).
+fn title_block_of(h: &Harness) -> Option<solidcraft_engine::geom::Aabb2> {
+    let sheet = active_sheet(&h.app)?;
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    drawing.sheets.iter().find(|record| record.id == sheet).unwrap().title_block_outline().unwrap()
+}
+
 /// A table's outline on paper, `[left, bottom, right, top]` (`drawing.table.inspect`).
 fn outline_of(h: &mut Harness, table: &str) -> Vec<f64> {
     let inspected = h.app.run("drawing.table.inspect", json!({"table": table})).unwrap();
@@ -5903,9 +5910,7 @@ fn a_table_snap_step_measures_four_distances_per_target_box() {
     use solidcraft_engine::geom::Aabb2;
 
     let (mut h, table, border) = table_in_the_middle("parts_list");
-    let sheet = active_sheet(&h.app).unwrap();
-    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
-    let title = objects.iter().find(|o| o.kind == ObjectKind::TitleBlock).map(|o| o.bounds_mm);
+    let title = title_block_of(&h);
     let o = outline_of(&mut h, &table);
     let moving = Aabb2 { min: Vec2::new(o[0], o[1]), max: Vec2::new(o[2], o[3]) };
     let tables = (0..48).map(|i| {
@@ -5977,6 +5982,30 @@ fn a_dragged_table_snaps_into_the_drawing_borders_corner() {
         let [x, y] = sides;
         assert!((snapped[x] - at[0]).abs() < 1e-9 && (snapped[y] - at[1]).abs() < 1e-9, "{kind}: {snapped:?} into {at:?}");
     }
+}
+
+/// A table dragged to a little above the title block lies on the block's top edge, as one let go
+/// near the border does: the block is a snap target although the sheet draws it with its border.
+#[test]
+fn a_dragged_table_snaps_onto_the_title_blocks_top() {
+    let (mut h, table, _) = table_in_the_middle("parts_list");
+    let size = sheet_size(&mut h);
+    let block = title_block_of(&h).expect("the sheet has a title block");
+    let before = outline_of(&mut h, &table);
+    let grab = Vec2::new((before[0] + before[2]) * 0.5, (before[1] + before[3]) * 0.5);
+    let (_, per_point) = paper_point(&mut h, grab);
+    // The table's left 20 mm in from the block's, well off its sides, and its bottom 4 points above
+    // the block's top: a third of the snap band.
+    let by = Vec2::new(block.min.x + 20.0 - before[0], block.max.y + 4.0 * per_point - before[1]);
+    let release = on_sheet(size, grab.x + by.x, grab.y + by.y);
+    assert!(!crate::shell::covered(&h.app, pos2(release[0], release[1])), "the drop point is on the open sheet");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [on_sheet(size, grab.x, grab.y), release], "steps": 6})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    let dropped = outline_of(&mut h, &table);
+    assert!((dropped[1] - block.max.y).abs() < 1e-9, "on the block's top: {dropped:?} against {block:?}");
+    assert!((dropped[0] - (before[0] + by.x)).abs() < per_point, "its left follows the pointer: {dropped:?}");
 }
 
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
