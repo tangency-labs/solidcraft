@@ -4,8 +4,9 @@
 use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
-use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused, SurfacePoint};
+use solidcore_record::brep::{Brep, Surface};
+use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, Queries, QueryRefused, SurfacePoint};
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use super::Solidcore;
 
@@ -84,6 +85,10 @@ impl Queries for Solidcore {
         query.face_normal(f, uv)
     }
 
+    fn query_face_point(&self, query: &Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        query.face_point(f, uv)
+    }
+
     fn query_face_contains(&self, query: &Query<'_>, f: usize, p: Vec3, accept: f64) -> bool {
         query.face_contains(f, p, accept)
     }
@@ -107,11 +112,68 @@ impl Queries for Solidcore {
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
     }
+
+    fn query_closest_in_ball_known(&self, query: &Query<'_>, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        query.closest_in_ball_known(center, radius, accept)
+    }
+
+    fn query_sharp_convex_edges(&self, query: &Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        query.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    fn query_point_near_edges(&self, query: &Query<'_>, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        query.point_near_edges(edges, p, margin)
+    }
+
+    fn subdivide_flat_edges(&self, source: &solidcore_tess::Mesh, record: &Brep, max_edge: f64, max_verts: usize) -> Option<solidcore_tess::Mesh> {
+        solidcore_tess::subdivide_flat_edges(source, record, max_edge, max_verts)
+    }
+
+    fn query_cylinder_angle_in_v(&self, query: &Query<'_>, f: usize) -> Option<bool> {
+        query.cylinder_angle_in_v(f)
+    }
+
+    fn query_cylinder_axial_extent(&self, query: &Query<'_>, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        query.cylinder_axial_extent(f, tolerance).map(|e| AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
+    }
+
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused> {
+        let eval = SurfaceEval::new(surface).map_err(|e| QueryRefused(e.to_string()))?;
+        Ok(eval.point(uv))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_record::brep::Frame;
+
+    /// The adapter's surface evaluation is the services' `SurfaceEval`, bit for bit; a record it
+    /// cannot evaluate is refused in its words.
+    #[test]
+    fn the_adapters_surface_at_is_surface_eval() {
+        let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.6, 0.8] };
+        let surfaces = [
+            Surface::Plane { origin: [0.0, 0.0, 1.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            Surface::Cylinder { frame: frame.clone(), radius: 2.5 },
+            Surface::Sphere { frame: frame.clone(), radius: 1.5 },
+            Surface::Torus { frame, major_radius: 4.0, minor_radius: 1.0, tube_start: 0.0 },
+            Surface::Spline {
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.5], [0.0, 2.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 2.0, 0.0]]],
+            },
+        ];
+        for surface in &surfaces {
+            let eval = SurfaceEval::new(surface).unwrap();
+            for uv in [[0.0, 0.0], [0.25, 0.75], [0.5, 0.4], [1.0, 1.0], [2.5, -0.5], [f64::NAN, 0.5]] {
+                assert_eq!(Solidcore.surface_at(surface, uv), Ok(eval.point(uv)));
+            }
+        }
+        let bad = Surface::Spline { u_knots: vec![0.0, 1.0], v_knots: vec![0.0, 1.0], points: vec![vec![[0.0; 3]; 3]; 3] };
+        let words = SurfaceEval::new(&bad).unwrap_err().to_string();
+        assert_eq!(Solidcore.surface_at(&bad, [0.5, 0.5]), Err(QueryRefused(words)));
+    }
 
     #[test]
     fn the_query_is_solidcore_ops_query() {

@@ -3,6 +3,8 @@ frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_end_plate
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
+frame_end_plate_mating
+  remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
 form
@@ -88,6 +90,7 @@ hole_series_sketch
 hole_series_faces
   remap_bodies: source.faces[0].body, stages[0].body
 thread
+thread_with_clearance
 shaft_spline
 loft
   sketches: [4, 5, 6, 7]
@@ -141,9 +144,10 @@ pipe
   sketches: [1]
   remap_refs: path_sketch
   remap_bodies: targets[0]
+cable_body
 frame_member
   sketches: [1]
-  remap_refs: pairs[0].a.name, path_sketch
+  remap_refs: pairs[0].a.feature, path_sketch
 frame_member_sketch
   sketches: [1, 2]
   remap_refs: path_sketch, profile.sketch
@@ -171,6 +175,10 @@ coil_profile
   sketches: [1]
   remap_refs: sketch
 cell_grid
+  sketches: [1]
+  remap_refs: sketch
+  remap_bodies: targets[0]
+living_hinge
   sketches: [1]
   remap_refs: sketch
   remap_bodies: targets[0]
@@ -283,6 +291,8 @@ surface_network
 surface_match
   remap_bodies: body
 surface_fair
+  remap_bodies: body
+surface_rebuild
   remap_bodies: body
 surface_morph
   remap_bodies: base, body, control

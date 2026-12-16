@@ -31,12 +31,14 @@ pub mod label;
 pub mod normal_section;
 pub mod outline;
 pub mod pcurve;
-#[rustfmt::skip]
-pub mod plan;
+/// The plan evaluator, `solidcore-nurbs`' (it takes and gives the plain value vector,
+/// `cad_values::Vec3`; the kernel's [`crate::Vec3`] converts with `From`).
+pub use solidcore_nurbs::plan;
 pub mod planar_tensor;
 pub mod pole;
 pub mod projected_wall;
 pub mod query;
+pub mod radial;
 pub mod ray_spline;
 pub mod ray_tensor;
 pub mod ruling;

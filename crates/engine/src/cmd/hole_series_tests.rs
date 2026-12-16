@@ -272,3 +272,70 @@ fn a_body_with_the_followed_hole_cannot_be_a_stage_and_a_shaft_is_no_hole() {
     let e = refused(&mut s, json!({"faces": [{"point": [10, 10, 46], "body": "LinearRail"}], "stages": [{"body": "BaseBlock", "diameter": 4}]}));
     assert!(e.contains("round hole"), "{e}");
 }
+
+#[test]
+fn two_tilted_holes_within_1e_4_at_pick_stay_two_axes_over_stage_span() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 40], "length": 60, "width": 20, "height": 6, "body_name": "RailA", "operation": "new"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, 46], "direction": [0, 0, -1], "diameter": 6}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 40], "length": 60, "width": 20, "height": 6, "body_name": "RailB", "operation": "new"}));
+    // Tilt by 5e-5 rad around (30, 10, 43) so midpoint coincides within SAME_AXIS but stage depth diverges (>0.15 mm at z = -3005).
+    run(&mut s, "solid.hole", json!({"position": [30.0 - 3.0 * 5e-5, 10, 46], "direction": [5e-5, 0, -1], "diameter": 6, "targets": ["RailB"]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -3010], "length": 60, "width": 20, "height": 10, "body_name": "DeepBlock", "operation": "new"}));
+
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({
+            "faces": [{"point": [33, 10, 43], "body": "RailA"}, {"point": [33, 10, 43], "body": "RailB"}],
+            "stages": [{"body": "DeepBlock", "diameter": 4}],
+        }),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    let one_hole = 12000.0 - PI * 4.0 * 10.0;
+    assert!(
+        volume(&s, "DeepBlock") < one_hole - 1.0,
+        "expected two tilted axes to remove extra volume (got {}, one_hole={one_hole})",
+        volume(&s, "DeepBlock")
+    );
+}
+
+#[test]
+fn timeline_edit_hole_series_with_marker_before_stage_body_edits_diameter_and_refuses_new_body() {
+    let mut s = stack(0.0, 0.0);
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({"sketch": "Pts", "stages": [{"body": "TopPlate", "diameter": 6}, {"body": "MidSpacer", "diameter": 6}], "name": "Series"}),
+    );
+    let id = reply["feature"].as_u64().unwrap();
+
+    // Roll marker just after BaseBlock so MidSpacer, TopPlate, and Pts sit unbuilt ahead of Series.
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let err = s.execute("timeline.edit", &json!({"feature": id, "set": {"stages": [{"body": "BaseBlock", "diameter": 8}]}})).unwrap_err().to_string();
+    assert!(err.contains("is past the history marker"), "{err}");
+
+    run(
+        &mut s,
+        "timeline.edit",
+        json!({"feature": id, "set": {"stages": [{"body": "TopPlate", "diameter": 8}, {"body": "MidSpacer", "diameter": 6}]}}),
+    );
+    run(&mut s, "timeline.roll_to", json!({}));
+    close(volume(&s, "TopPlate"), 7200.0 - 2.0 * PI * 16.0 * 6.0, "TopPlate");
+    close(volume(&s, "MidSpacer"), 9600.0 - 2.0 * PI * 9.0 * 8.0, "MidSpacer");
+}
+
+#[test]
+fn modeled_thread_stage_builds_thread_without_short_warning() {
+    let mut s = stack(0.0, 0.0);
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({
+            "sketch": "Pts",
+            "stages": [{"body": "BaseBlock", "thread": "M6", "depth": 12, "modeled": true}],
+        }),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    assert!(!s.model.state().modelled_threads.is_empty(), "expected modelled threads on BaseBlock");
+}

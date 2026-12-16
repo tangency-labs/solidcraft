@@ -206,6 +206,131 @@ fn a_boolean_result_after_its_input_checks_the_same() {
     assert_eq!(on(&mut k, &holed_block), full(&holed_block));
 }
 
+#[test]
+fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
+    let mut builder = Kernel::default();
+    let first = primitives::create_sphere(&mut builder, Point3::ZERO, 5.0).unwrap();
+    let second = primitives::create_sphere(&mut builder, Point3::new(6.0, 0.0, 0.0), 5.0).unwrap();
+    let joined = solidcore::boolean::api_brep::boolean_union(&mut builder, first, second).unwrap();
+    let make = || joined.clone_standing_for_self().unwrap();
+
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    // Measure the real gap on every use. Normally only one use per vertex and
+    // face keeps its gap, since the surface parameters can jump across a seam.
+    let with_gaps = || {
+        use solidcore::topology::vertexuse::{calc_vertex_face_gap, has_vertex_face_gap};
+
+        let mut b = make();
+        for v in b.vertex_list().to_vec() {
+            for vu in b.vertex(v).unwrap().vertexuses.clone() {
+                if has_vertex_face_gap(&b, vu).unwrap() {
+                    let gap = calc_vertex_face_gap(&builder, &mut b, vu, true, false)
+                        .unwrap()
+                        .unwrap();
+                    b.vertexuse_mut(vu).unwrap().vertex_face_gap = gap;
+                }
+            }
+        }
+        b
+    };
+    let full_check = check_brep_full(
+        &mut Kernel::default(),
+        &mut with_gaps(),
+        CheckLevel::Level2,
+        ValidityScope::Body,
+    )
+    .unwrap();
+    let checked = check_brep(&mut k, &mut with_gaps(), CheckLevel::Level2).unwrap();
+    assert!(full_check.is_valid(), "{:?}", full_check.lines());
+    assert!(checked.is_valid(), "{:?}", checked.lines());
+    assert_eq!(checked.lines(), full_check.lines());
+    assert_eq!(checked.warnings().count(), full_check.warnings().count());
+    // Each sphere contributes one connected part of its surface to the union.
+    assert_eq!(joined.face_list().len(), 2);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+
+    let with_excessive_gap = || {
+        let mut b = make();
+        for vu in b.vertex(b.vertex_list()[0]).unwrap().vertexuses.clone() {
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    let want = full(&with_excessive_gap);
+    assert!(!want.is_empty(), "the excessive gap passed");
+    assert_eq!(on(&mut k, &with_excessive_gap), want);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+}
+
+#[test]
+fn a_sphere_seam_is_checked_again_after_a_vertex_face_gap_changes() {
+    use solidcore::topology::vertex;
+
+    let sphere = primitives::create_sphere(&mut Kernel::default(), Point3::ZERO, 5.0).unwrap();
+    let face = sphere.face_list()[0];
+    let v = sphere.vertex_list()[0];
+    let seam_use = vertex::vertexuse_of_face(&sphere, v, Some(face))
+        .unwrap()
+        .unwrap();
+    let make = || sphere.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let unchanged = k.work_counters.vertex_drops();
+    assert!(on(&mut k, &make).is_empty());
+    let reused = k.work_counters.vertex_drops() - unchanged;
+    let changed = || {
+        let mut b = make();
+        // Stay below the tolerance pass's half-vertex-tolerance limit.
+        let length = b.vertex(v).unwrap().tolerance / 4.0;
+        let gap = &mut b.vertexuse_mut(seam_use).unwrap().vertex_face_gap;
+        gap.vertexuse = Some(seam_use);
+        gap.gap_3d = length;
+        b
+    };
+    let before = k.work_counters.vertex_drops();
+    assert_eq!(on(&mut k, &changed), full(&changed));
+    assert!(
+        k.work_counters.vertex_drops() - before > reused,
+        "the seam classification was reused after its input gap changed"
+    );
+}
+
+#[test]
+fn a_missing_trim_still_clears_its_stale_vertex_face_gap() {
+    use solidcore::topology::edgeuse::p1::{mate, set_uv_trim_curve, UvTrimCurveArg};
+
+    let mut b = plate(1);
+    let eu = b.edge(b.edge_list()[0]).unwrap().edgeuses[0];
+    let mate = mate(&b, eu).unwrap().unwrap();
+    set_uv_trim_curve(&mut b, eu, UvTrimCurveArg::Null, 0.0, true, None).unwrap();
+    let make = || b.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let stale = || {
+        let mut b = make();
+        for eu in [eu, mate] {
+            let vu = b.edgeuse(eu).unwrap().vertexuse.unwrap();
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    // Building the missing trim replaces these gaps before the tolerance pass.
+    let want = full(&stale);
+    assert!(
+        want.is_empty(),
+        "the trim must clear the stale gaps: {want:?}"
+    );
+    assert_eq!(on(&mut k, &stale), want);
+}
+
 /// Moves vertex `v` of `b` by `dx` along x as a modelling step does (`SetPoint`), which
 /// resets the gaps its uses cached; writing the point alone would leave the check reading
 /// the gaps measured before the move.
@@ -671,4 +796,113 @@ fn the_tolerance_update_grows_a_vertex_whose_cached_gap_is_wide() {
         "the wide cached gap grew nothing"
     );
     update_same("stale plate", &stale, &mut k);
+}
+
+/// Everything `b` holds, as its `Debug` text prints it (every `f64` so that it reads back to
+/// the same bits): its entities, their tolerances, trims and UV points and the gaps cached on
+/// their uses.
+fn whole(b: &Brep) -> String {
+    without_cache_slots(&format!("{b:?}"))
+}
+
+/// `text` without the trim caches its surfaces' cache slots hold (`cache_slot: CacheSlot(..)`):
+/// a surface's cache is built from the surface and its face as they stand, whoever builds it.
+fn without_cache_slots(text: &str) -> String {
+    const SLOT: &str = "cache_slot: CacheSlot(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SLOT) {
+        out.push_str(&rest[..at + SLOT.len()]);
+        let mut depth = 1;
+        let mut end = rest.len();
+        for (i, c) in rest[at + SLOT.len()..].char_indices() {
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                end = at + SLOT.len() + i;
+                break;
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A check that skips what an earlier check found clean leaves its body bit for bit as a
+/// check that runs every test leaves it: tolerances, trims, UV points and cached gaps alike.
+/// A check of a body whose trims are present runs on the body itself and fills what it
+/// measures; a later check that skipped those tests and left its body otherwise made every
+/// operation after it depend on whether, and when, another check had met the same
+/// neighbourhood (a design's checks run beside its evaluation and share one memo, so the same
+/// design came out with other last bits from one run to the next). The primitives, a boolean
+/// result, plates with holes and every vendored body.
+#[test]
+fn a_check_that_skips_leaves_its_body_as_a_check_that_runs_every_test() {
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let mut makers: Vec<(String, Maker)> = vec![
+        (
+            "box".into(),
+            Box::new(move || {
+                primitives::create_box(&mut Kernel::default(), o, 2.0, 3.0, 4.0).unwrap()
+            }),
+        ),
+        (
+            "cylinder".into(),
+            Box::new(move || {
+                primitives::create_cylinder(&mut Kernel::default(), o, 1.5, 4.0).unwrap()
+            }),
+        ),
+        (
+            "sphere".into(),
+            Box::new(move || primitives::create_sphere(&mut Kernel::default(), o, 2.5).unwrap()),
+        ),
+        (
+            "torus".into(),
+            Box::new(move || {
+                primitives::create_torus(&mut Kernel::default(), o, 5.0, 1.5).unwrap()
+            }),
+        ),
+        ("box less cylinder".into(), Box::new(holed_block)),
+        ("2 by 2 holes".into(), Box::new(|| plate(2))),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_some() {
+                makers.push((
+                    path.display().to_string(),
+                    Box::new(move || read_smb(bytes.clone()).unwrap()),
+                ));
+            }
+        }
+    }
+    let mut skipped = 0;
+    for (label, make) in &makers {
+        // every test run: a kernel whose memo has met nothing
+        let mut ran = make();
+        let ran_lines =
+            check_brep(&mut Kernel::default(), &mut ran, CheckLevel::Level2).map(|c| c.lines());
+        // the same body after a check of another build of it filled the memo
+        let mut k = Kernel::default();
+        let _ = check_brep(&mut k, &mut make(), CheckLevel::Level2);
+        let mut skipping = make();
+        let skipping_lines =
+            check_brep(&mut k, &mut skipping, CheckLevel::Level2).map(|c| c.lines());
+        skipped += usize::from(k.check_memo.borrow().last_clean().iter().any(|&n| n > 0));
+        assert_eq!(
+            skipping_lines.is_ok(),
+            ran_lines.is_ok(),
+            "{label}: one check failed"
+        );
+        assert!(
+            whole(&skipping) == whole(&ran),
+            "{label}: the check that skipped left its body otherwise"
+        );
+    }
+    assert!(skipped >= 5, "only {skipped} checks skipped anything");
 }

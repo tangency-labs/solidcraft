@@ -34,6 +34,11 @@ pub struct HoleSeries {
     pub stages: Vec<Stage>,
 }
 
+/// Modelled threads run synchronously on wasm32 window frames, so skip live web previews when any stage uses one.
+pub(crate) fn heavy_on_web(k: &HoleSeries) -> bool {
+    k.stages.iter().any(|s| s.modeled)
+}
+
 /// One stage's rows. An empty depth is through its body; with a thread, an empty diameter is the
 /// thread's tap drill.
 #[derive(Clone, Debug, Default)]
@@ -557,5 +562,14 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(h.stages.iter().map(|s| s.body.as_str()).collect::<Vec<_>>(), ["TopPlate", "MidSpacer"]);
         assert_eq!(inputs.len(), 1);
+    }
+
+    #[test]
+    fn heavy_on_web_tracks_modeled_stage_threads() {
+        let app = new_app();
+        let (mut h, _) = new_series(&app);
+        assert!(!heavy_on_web(&h));
+        h.stages.push(Stage { body: "MidSpacer".into(), thread: "M6".into(), modeled: true, ..Stage::default() });
+        assert!(heavy_on_web(&h));
     }
 }

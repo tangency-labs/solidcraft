@@ -23,7 +23,7 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// from `Start`'s middle to `End`'s round a corner at (20, 20). In `Side` on a plane through the
 /// circles' outlines: the line `rail` from `Start`'s outermost point.
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, origin, x_dir) in [("Start", [20, 0, 0], [1, 0, 0]), ("End", [0, 20, 0], [0, 1, 0]), ("Far", [-20, 0, 0], [1, 0, 0])] {
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"}));
@@ -71,7 +71,7 @@ fn circles_lofted_along_a_quarter_circle_make_a_quarter_torus() {
         }
         k => panic!("{k:?}"),
     }
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
 }
 
@@ -137,11 +137,29 @@ fn a_single_rail_through_the_sections_middles_is_followed_as_the_centerline() {
         }
         k => panic!("{k:?}"),
     }
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
     // A rail that starts on Start's outline guides the loft: it is not a centerline.
     let guided = loft(&mut s, ["Start", "End"], "Guided", json!({"rails": [{"sketch": "Side", "curves": ["rail"]}]}));
     assert!(guided.is_ok(), "{guided:?}");
     let guided_volume = volume(&s, "Guided");
     assert!((guided_volume - want).abs() > 1e-2 * want, "the guide rail was followed as a centerline: {guided_volume}");
+}
+
+/// Breaking the centerline's curve keeps the loft along the whole of it.
+#[test]
+fn a_broken_centerline_curve_is_still_followed_whole() {
+    let mut s = setup();
+    loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "name": "Bent"})).unwrap();
+    let want = 250.0 * PI * PI;
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.break", json!({"curve": "quarter", "points": [[h, h]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    match &s.doc.find_feature("Bent").unwrap().kind {
+        FeatureKind::Loft { centerline: Some(line), .. } => assert_eq!(line.curves.len(), 2),
+        k => panic!("{k:?}"),
+    }
+    let built = volume(&s, "Elbow");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
 }

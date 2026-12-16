@@ -12,9 +12,6 @@ const MAX_STAGES: usize = 64;
 /// The most axes one series follows.
 const MAX_AXES: usize = 1000;
 
-/// How far the line of an axis reaches when two picked round faces are told to share one (mm).
-const AXIS_SPAN: f64 = 1e7;
-
 /// How far two axes may lie apart and still be one (mm).
 const SAME_AXIS: f64 = 1e-4;
 
@@ -128,11 +125,28 @@ fn sketch_axes(shown: &ModelState, points: &crate::SketchPoints, stages: &[crate
     Ok((axes, notes))
 }
 
+/// Furthest distance from `at` to any bounding-box corner of `bodies`, floored at 1 mm so nearly
+/// collinear picked axes still stay distinguished across every stage body they drill.
+fn stage_span(bodies: &[&ModelBody], at: Vec3) -> f64 {
+    let mut far = 1.0_f64;
+    for b in bodies {
+        let box_b = b.body.exact_bounds().unwrap_or_else(|_| b.body.outline_bounds());
+        for x in [box_b.min.x, box_b.max.x] {
+            for y in [box_b.min.y, box_b.max.y] {
+                for z in [box_b.min.z, box_b.max.z] {
+                    far = far.max((Vec3::new(x, y, z) - at).len());
+                }
+            }
+        }
+    }
+    far
+}
+
 /// Whether the axis through `at` along `dir` and the one through `other_at` along `other_dir` are
-/// one line.
-fn same_axis(at: Vec3, dir: Vec3, other_at: Vec3, other_dir: Vec3) -> bool {
-    let on = |p: Vec3| p.dist_to_segment(at - dir * AXIS_SPAN, at + dir * AXIS_SPAN) <= SAME_AXIS;
-    on(other_at) && on(other_at + other_dir)
+/// one line over `span`.
+fn same_axis(at: Vec3, dir: Vec3, other_at: Vec3, other_dir: Vec3, span: f64) -> bool {
+    let on = |p: Vec3| kernel::distance_to_line([at.x, at.y, at.z], [dir.x, dir.y, dir.z], [p.x, p.y, p.z]) <= SAME_AXIS;
+    on(other_at - other_dir * span) && on(other_at + other_dir * span)
 }
 
 /// The axis of the round hole picked at `pick`, as a point in the middle of its wall, the unit
@@ -196,17 +210,18 @@ fn face_axes(shown: &ModelState, faces: &[crate::HoleSeriesFace], flip: bool, st
     if faces.is_empty() || faces.len() > MAX_AXES {
         return Err(DocError::Invalid(format!("a hole series follows 1…{MAX_AXES} round holes")));
     }
+    let bodies: Vec<&ModelBody> = stages.iter().filter_map(|s| shown.body(&s.body.0)).collect();
     let mut found: Vec<(Vec3, Vec3, usize)> = Vec::new();
     for (i, pick) in faces.iter().enumerate() {
         let (at, axis, held) = round_hole(shown, pick, i)?;
         if stages.iter().any(|s| s.body.0 == held) {
             return Err(DocError::Invalid(format!("`{held}` is a stage and holds a hole the series follows: a series drills the other bodies")));
         }
-        if !found.iter().any(|(a, d, _)| same_axis(*a, *d, at, axis)) {
+        let span = stage_span(&bodies, at);
+        if !found.iter().any(|(a, d, _)| same_axis(*a, *d, at, axis, span)) {
             found.push((at, axis, i));
         }
     }
-    let bodies: Vec<&ModelBody> = stages.iter().filter_map(|s| shown.body(&s.body.0)).collect();
     Ok(found
         .into_iter()
         .map(|(at, axis, i)| {
@@ -241,6 +256,7 @@ fn entry_point(body: &Body, at: Vec3, dir: Vec3) -> Option<Vec3> {
 fn plan_stages(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
+    f: &Feature,
     shown: &ModelState,
     stages: &[crate::HoleSeriesStage],
     axes: &[Axis],
@@ -254,14 +270,15 @@ fn plan_stages(
         }
         let solo = ModelState { bodies: vec![mb.clone()], ..ModelState::default() };
         let diameter = stage_diameter(doc, vals, stage)?;
+        let bore = tapped_bore(doc, vals, &stage_feature(f, stage), &diameter);
         let mut plan = StagePlan { tools: Vec::new(), entries: Vec::new(), missed: 0 };
         for axis in axes {
             let Some(entry) = entry_point(&mb.body, axis.at, axis.dir) else {
                 plan.missed += 1;
                 continue;
             };
-            let reach = hole_reach(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, false, &[], None, false)?;
-            let built = hole_tools_reaching(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, &reach)?;
+            let reach = hole_reach(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, false, &[], None, false, bore, &[])?;
+            let built = hole_tools_reaching(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, &reach, bore)?;
             let prefix = format!("s{k}:{}", axis.role);
             plan.tools.extend(built.into_iter().map(|(tool, _)| tool.with_part_prefix(Some(prefix.as_str()))));
             plan.entries.push((entry, axis.dir));
@@ -293,8 +310,12 @@ fn stage_feature(f: &Feature, stage: &crate::HoleSeriesStage) -> Feature {
             thread_class: stage.thread_class.clone(),
             modeled: stage.modeled,
             ease_out: stage.ease_out.clone(),
+            half_turn_flanks: false,
+            drilled_then_sized: false,
             face_as_drawn: false,
             to: None,
+            to_ref: None,
+            clearance: None,
             references: Vec::new(),
             old_surface_start: false,
             mirror_outward: false,
@@ -340,7 +361,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             crate::HoleSeriesSource::SketchPoints { points } => sketch_axes(shown, points, stages)?,
             crate::HoleSeriesSource::CylinderFaces { faces, flip } => (face_axes(shown, faces, *flip, stages)?, Vec::new()),
         };
-        (plan_stages(doc, vals, shown, stages, &axes)?, notes)
+        (plan_stages(doc, vals, f, shown, stages, &axes)?, notes)
     };
     for note in notes {
         append_warning(warning, note);
@@ -390,10 +411,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             None => f64::INFINITY,
         };
         let synthetic = stage_feature(f, stage);
+        let short = std::cell::Cell::new(None);
         for (dir, spots) in groups {
             let reaches = vec![reach; spots.len()];
-            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, removed_nothing, None, Some(name))?;
+            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, removed_nothing, None, Some(name), Some(&short))?;
         }
+        warn_short_thread(warning, short.get());
     }
     Ok(())
 }

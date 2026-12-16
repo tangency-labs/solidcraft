@@ -394,6 +394,7 @@ impl BallPatch {
                     },
                 ));
         }
+        let mut edit = net.edit_control_points(Some(&k.work_counters));
         for ii in 0..u_count {
             for jj in 0..v_count {
                 let at = ii * v_count + jj;
@@ -406,7 +407,7 @@ impl BallPatch {
                         ));
                 };
                 let scaled = self.centre + (p - self.centre) * scale;
-                net.set_control_point(ControlPointForm::EuclideanRational, ii, jj, scaled, w)?;
+                edit.set_control_point(ControlPointForm::EuclideanRational, ii, jj, scaled, w)?;
             }
         }
         Self::create(&net, self.centre, new_radius)

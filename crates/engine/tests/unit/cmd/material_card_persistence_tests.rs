@@ -13,7 +13,7 @@ fn card() -> Value {
 }
 
 fn fixture() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"body_name":"Specimen","length":10,"width":20,"height":5})).unwrap();
     s.execute(
         "material.create",
@@ -47,7 +47,7 @@ fn card_edits_preserve_mass_optics_and_geometry_and_survive_undo_reopen() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc.user_materials[0].physical_card.is_none());
     s.execute("edit.redo", &json!({})).unwrap();
-    let mut reopened = Session::new(Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&saved).unwrap());
     assert_eq!(reopened.execute("component.properties", &json!({})).unwrap(), mass);
     assert_eq!(reopened.doc.user_materials, s.doc.user_materials);
     let modulus = reopened.doc.user_materials[0].physical_card.as_ref().unwrap().card().directional_modulus([1., 2., 3.]).unwrap();
@@ -120,7 +120,7 @@ fn hostile_cards_refuse_atomically_and_saved_card_admission_is_not_bypassed() {
 
 #[test]
 fn configurations_rename_and_paste_new_keep_design_owned_material_semantics() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let part = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
     s.execute("solid.box", &json!({"body_name":"Specimen","length":10,"width":10,"height":10})).unwrap();
     s.execute("material.create", &json!({"name":"Synthetic","density_g_cm3":0.8,"physical_card":card()})).unwrap();
@@ -167,7 +167,7 @@ fn scalar_catalog_refuses_card_export_without_creating_or_replacing_files_or_his
     }
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let file = ProbeFile(std::env::temp_dir().join(format!("solidcraft-card-refusal-{}-{unique}.json", std::process::id())));
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("material.create", &json!({"name":"Card only","density_g_cm3":0.8,"physical_card":card()})).unwrap();
     s.mark_saved();
     let doc = s.doc.clone();
@@ -206,7 +206,7 @@ fn native_container_keeps_large_si_card_values_sources_conditions_and_density_se
     let loaded = solidcraft_io::read_design(&native).unwrap();
     assert_eq!(loaded.format, solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT));
     assert_eq!(loaded.user_materials, s.doc.user_materials);
-    let mut reopened = Session::new(loaded);
+    let mut reopened = crate::session_new(loaded);
     assert_eq!(reopened.execute("component.properties", &json!({})).unwrap(), before);
     assert_eq!(product_scene::extract(&reopened).unwrap().meshes[0].surface, scene.meshes[0].surface);
     let list = reopened.execute("material.list", &json!({})).unwrap();

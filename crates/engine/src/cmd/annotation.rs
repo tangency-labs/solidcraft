@@ -33,6 +33,10 @@ use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, PickKind, standard
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+#[path = "annotation_import.rs"]
+mod import;
+pub(super) use import::add_step_pmi;
+
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
 const PLANE_DELETE: &str = "annotation.plane.delete";

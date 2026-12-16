@@ -1,10 +1,11 @@
 //! solidcore's runtime ([`Runtime`]): its cancel token, the one its work polls, and the failure
-//! code solidcore-ops' session leaves for the last call that failed on a thread.
+//! code solidcore-ops' session leaves for the last call that failed on a thread, which is
+//! kernel-api's own type (solidcore-failure's), so it passes unchanged.
 
 use solidcore_ops::cancel::CancelToken;
-use solidcore_ops::{ErrorClass as OpsClass, FailureCode as OpsCode, session};
-use solidcraft_kernel_api::Rigor;
-use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode, Runtime};
+use solidcore_ops::session;
+use solidcraft_kernel_api::runtime::{FailureCode, Runtime};
+use solidcraft_kernel_api::{ErrorCode, Rigor};
 
 use super::Solidcore;
 
@@ -55,7 +56,27 @@ impl Runtime for Solidcore {
     }
 
     fn take_failure_code(&self) -> Option<FailureCode> {
-        session::take_failure_code().map(failure_code)
+        session::take_failure_code()
+    }
+
+    fn clear_failures(&self) {
+        crate::failure::clear();
+    }
+
+    fn last_failure(&self) -> Option<ErrorCode> {
+        crate::failure::last()
+    }
+
+    fn failure_code_in(&self, error: &str) -> Option<ErrorCode> {
+        crate::failure::code_in(error)
+    }
+
+    fn failure_code_for(&self, error: &crate::KernelError) -> Option<ErrorCode> {
+        crate::failure::code_for(error)
+    }
+
+    fn corner_edges_not_computed(&self, code: &ErrorCode) -> bool {
+        crate::failure::corner_edges_not_computed(code)
     }
 
     /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
@@ -64,32 +85,10 @@ impl Runtime for Solidcore {
     }
 }
 
-/// solidcore-ops' code, field for field.
-pub(crate) fn failure_code(c: OpsCode) -> FailureCode {
-    FailureCode { call: c.call, kind: c.kind, operation: c.operation, class: error_class(c.class) }
-}
-
-/// solidcore's class; a class solidcore adds later claims nothing here (`Unclassed`).
-fn error_class(c: OpsClass) -> ErrorClass {
-    match c {
-        OpsClass::Refusal => ErrorClass::Refusal,
-        OpsClass::Defect => ErrorClass::Defect,
-        OpsClass::PortFailure => ErrorClass::PortFailure,
-        _ => ErrorClass::Unclassed,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every class solidcore has keeps its name across the interface.
-    #[test]
-    fn classes_keep_their_names() {
-        for c in [OpsClass::Refusal, OpsClass::Defect, OpsClass::PortFailure, OpsClass::Unclassed] {
-            assert_eq!(error_class(c).name(), c.name());
-        }
-    }
+    use solidcraft_kernel_api::runtime::ErrorClass;
 
     /// Guarded work gives its value, and a panic in it comes back as the internal error naming it.
     #[test]
@@ -100,8 +99,8 @@ mod tests {
         assert_eq!(e, crate::KernelError::Internal("probe: boom".into()));
     }
 
-    /// Refusable work gives its answer; a refusal is the call's failure code, named by its kind,
-    /// and a success leaves none.
+    /// Refusable work gives its answer; a refusal is the call's failure code, named by its kind
+    /// and unclassed (ops decided it, with no kernel error behind it), and a success leaves none.
     #[test]
     fn refusable_work_records_its_refusal_as_the_calls_failure() {
         let k = Solidcore;
@@ -111,6 +110,6 @@ mod tests {
         let refused = k.guarded_refusable("sum", "Sum", || Err::<u8, _>("no sum".to_string()));
         assert_eq!(refused, Ok(Err("no sum".to_string())));
         let code = k.take_failure_code().unwrap();
-        assert_eq!((code.call, code.kind, code.operation), ("sum", FailureCode::OPS, "Sum"));
+        assert_eq!(code, FailureCode { call: "sum", kind: FailureCode::OPS, operation: "Sum", class: ErrorClass::Unclassed });
     }
 }

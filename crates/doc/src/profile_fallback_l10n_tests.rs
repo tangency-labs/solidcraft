@@ -217,3 +217,48 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
         assert!(profile_fallback_parts(other).is_none(), "{other}");
     }
 }
+
+#[test]
+fn a_left_out_loop_note_reads_back_beside_its_neighbours() {
+    const GONE: &str = "any more (each of those curves deleted or made construction); leaving it out of the feature";
+    let gone = format!("no profile of Holes is bounded by exactly `c1`, `c2` {GONE}");
+    let read = read_back(&gone);
+    assert_eq!(read.kind, ProfileFallbackKind::Gone);
+    assert_eq!((read.before, read.after), ("", ""));
+    assert_eq!((read.sketch, read.curves), ("Holes", "`c1`, `c2`"));
+
+    // The wording inside the sketch name: the last structural clause is the note's.
+    let named = format!("no profile of Plate is bounded by exactly rim {GONE} is bounded by exactly `c1` {GONE}");
+    let read = read_back(&named);
+    assert_eq!(read.kind, ProfileFallbackKind::Gone);
+    assert_eq!(read.sketch, format!("Plate is bounded by exactly rim {GONE}"));
+    assert_eq!(read.curves, "`c1`");
+
+    // Joined before a shared-curves note: the shared note's tail is not taken for this one.
+    let then_shared = format!(
+        "an earlier warning; no profile of First is bounded by exactly `c1` {GONE}; {}",
+        "no profile of Second is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves"
+    );
+    let read = read_back(&then_shared);
+    assert_eq!(read.kind, ProfileFallbackKind::Gone);
+    assert_eq!((read.before, read.sketch, read.curves), ("an earlier warning; ", "First", "`c1`"));
+    let next = read_back(read.after);
+    assert_eq!((next.kind, next.before, next.sketch), (ProfileFallbackKind::SharedCurves, "; ", "Second"));
+
+    // And after one: both are read, in order.
+    let after_hairline = format!(
+        "{}; no profile of Second is bounded by exactly `c3` {GONE}",
+        "no profile of Quarter is bounded by exactly `s1`, `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves"
+    );
+    let read = read_back(&after_hairline);
+    assert_eq!(read.kind, ProfileFallbackKind::Hairline);
+    let next = read_back(read.after);
+    assert_eq!((next.kind, next.sketch, next.curves, next.after), (ProfileFallbackKind::Gone, "Second", "`c3`", ""));
+
+    for other in [
+        "no profile of Holes is bounded by exactly `c1` any more (each of those curves deleted); leaving it out of the feature".to_string(),
+        format!("no profile of Holes is bounded by exactly the curves [\"c1\"] {GONE}"),
+    ] {
+        assert!(profile_fallback_parts(&other).is_none(), "{other}");
+    }
+}

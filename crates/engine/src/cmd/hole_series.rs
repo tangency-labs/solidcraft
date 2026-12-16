@@ -305,6 +305,12 @@ fn length_now(s: &Session, e: &Expr, what: &str, cmd: &str) -> Result<f64> {
 /// be added to (the command: the model now; `timeline.edit`: the state before the feature).
 /// Changes nothing.
 pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<()> {
+    check_with_model(s, st, kind, true)
+}
+
+/// Validates a Hole Series feature, optionally skipping `st` body/sketch lookups when the history
+/// marker is rolled back ahead of dependencies whose names are not changing during an edit.
+pub(crate) fn check_with_model(s: &Session, st: &ModelState, kind: &FeatureKind, check_model: bool) -> Result<()> {
     let cmd = "solid.hole_series";
     let FeatureKind::HoleSeries { source, stages } = kind else { return Ok(()) };
     if stages.is_empty() || stages.len() > MAX_STAGES {
@@ -315,12 +321,14 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
         if stages[..n].iter().any(|q| q.body == stage.body) {
             return Err(bad(cmd, format!("`{name}` is a stage twice: each body takes one stage")));
         }
-        let Some(body) = st.body(name) else { return Err(bad(cmd, format!("no body named {name}"))) };
-        if body.body.is_mesh() {
-            return Err(bad(cmd, format!("{name} is a mesh body: a hole series needs a solid")));
-        }
-        if st.surface_sheets.iter().any(|sheet| sheet.body == name) {
-            return Err(bad(cmd, format!("{name} is a sheet metal body: a hole series works on solid bodies")));
+        if check_model {
+            let Some(body) = st.body(name) else { return Err(bad(cmd, format!("no body named {name}"))) };
+            if body.body.is_mesh() {
+                return Err(bad(cmd, format!("{name} is a mesh body: a hole series needs a solid")));
+            }
+            if st.surface_sheets.iter().any(|sheet| sheet.body == name) {
+                return Err(bad(cmd, format!("{name} is a sheet metal body: a hole series works on solid bodies")));
+            }
         }
         let d = length_now(s, &stage.diameter, &format!("stages[{n}] diameter"), cmd)?;
         if d <= 0.0 {
@@ -329,7 +337,7 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     }
     match source {
         HoleSeriesSource::SketchPoints { points } => {
-            if st.sketch(points.sketch.0).is_none() {
+            if check_model && st.sketch(points.sketch.0).is_none() {
                 return Err(bad(cmd, format!("sketch {} must come earlier in the timeline", points.sketch)));
             }
             if points.ids.is_empty() || points.ids.len() > MAX_AXES {
@@ -342,7 +350,7 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
             }
             for face in faces {
                 let Some(held) = &face.body else { continue };
-                if st.body(&held.0).is_none() {
+                if check_model && st.body(&held.0).is_none() {
                     return Err(bad(cmd, format!("no body named {}", held.0)));
                 }
                 if stages.iter().any(|stage| stage.body == *held) {
