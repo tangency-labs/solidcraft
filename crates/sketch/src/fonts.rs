@@ -571,6 +571,16 @@ fn override_dirs(dirs: Option<std::ffi::OsString>, pack: Option<std::ffi::OsStri
 /// The folders and system-registered files searched for installed fonts, in order: none in the browser, which has only the
 /// font the web app fetches ([`fallback::provide_web_font`]).
 pub fn font_dirs() -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut dirs = font_folders();
+    #[cfg(windows)]
+    dirs.extend(registry_font_files().iter().cloned());
+    dirs
+}
+
+/// The places of [`font_dirs`] without the single files the system registers: what an agent's
+/// font reads may use, cheap to ask for on every read.
+pub fn font_folders() -> Vec<PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
@@ -604,8 +614,6 @@ pub fn font_dirs() -> Vec<PathBuf> {
             dirs.push(fontconfig_source());
         }
     }
-    #[cfg(windows)]
-    dirs.extend(registry_font_files().iter().cloned());
     dirs
 }
 
