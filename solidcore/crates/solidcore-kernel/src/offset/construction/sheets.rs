@@ -2844,7 +2844,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             let &u = gu
                 .get(i)
                 .ok_or_else(|| invalid("offset u Greville point"))?;
-            let mut row = Vec::with_capacity(nv_g);
+            let mut row = Vec::new();
             for (j, &v) in gv.iter().enumerate() {
                 let clamped = pole_clamps.iter().find_map(|&(side, q)| {
                     let on = match side {
@@ -2877,7 +2877,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 return Err(invalid("offset u breakpoint"));
             };
             wk.check_cancelled(OP)?;
-            let mut out = Vec::with_capacity(row.len());
+            let mut out = Vec::new();
             for (iv, gpatch) in row.iter().enumerate() {
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     return Err(invalid("offset v breakpoint"));
@@ -3789,6 +3789,27 @@ type RegularityEntry = (
     Option<usize>,
 );
 
+/// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
+/// [`each_beside`].
+///
+/// # Errors
+///
+/// `InvalidInput` where a run is not a part of `patches` (never).
+fn runs_of(patches: &[Patch]) -> Result<Vec<&[Patch]>> {
+    let mut runs = Vec::new();
+    let mut first = 0;
+    while first < patches.len() {
+        let last = first.saturating_add(REGULARITY_RUN).min(patches.len());
+        runs.push(
+            patches
+                .get(first..last)
+                .ok_or_else(|| invalid("a run of patches"))?,
+        );
+        first = last;
+    }
+    Ok(runs)
+}
+
 /// A patch of the surface's own as [`certify_regular_counted`] first takes it: its forms, its
 /// local net, its geometry, and whether its forms certify it.
 type PreparedPatch = (
@@ -3866,13 +3887,9 @@ fn certify_regular_counted(
     let patches = patches_in(s, uv_box)?;
     // each patch's forms, its local net, its geometry and whether its forms certify it, a run
     // of patches per item (on threads beside each other: a big net has hundreds of thousands)
-    let runs = patches.len().div_ceil(REGULARITY_RUN);
-    let prepared = each_beside(k, runs, |wk, run| -> Result<Vec<PreparedPatch>> {
-        let first = run.saturating_mul(REGULARITY_RUN);
-        let last = first.saturating_add(REGULARITY_RUN).min(patches.len());
-        let mine = patches
-            .get(first..last)
-            .ok_or_else(|| invalid("a run of patches"))?;
+    let runs = runs_of(&patches)?;
+    let prepared = each_beside(k, runs.len(), |wk, run| -> Result<Vec<PreparedPatch>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         mine.iter()
             .map(|patch| {
                 wk.check_cancelled(OP)?;
@@ -4383,13 +4400,9 @@ impl Derivatives {
 fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<f64> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
-    let runs = region.len().div_ceil(REGULARITY_RUN);
-    let sampled = each_beside(k, runs, |_, run| -> Result<Vec<(f64, f64, f64)>> {
-        let first = run.saturating_mul(REGULARITY_RUN);
-        let last = first.saturating_add(REGULARITY_RUN).min(region.len());
-        let mine = region
-            .get(first..last)
-            .ok_or_else(|| invalid("a run of patches"))?;
+    let runs = runs_of(region)?;
+    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         Ok(mine
             .iter()
             .map(|patch| sampled_least(&Derivatives::of(patch), side, |_, _| true))
