@@ -3598,7 +3598,8 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
-    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+    // the walls' profile curves are not asked for: the body is not read back for them
+    screw_swept(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
 }
 
 /// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
@@ -3616,6 +3617,32 @@ pub fn screw_sweep_faces_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<(Body, Vec<Option<usize>>)> {
+    let (body, walls) = screw_swept(profile, origin, axis, pitch, turns, options)?;
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(screw_call(options), |_, _, order| {
+        Ok(wall_curves(&order.faces, &walls))
+    })??;
+    Ok((body, curves))
+}
+
+/// The call's name: the radial sweep's with a law, the screw sweep's without.
+fn screw_call(options: &ScrewSweepOptions<'_>) -> &'static str {
+    if options.law.is_some() {
+        "screw_sweep_radial"
+    } else {
+        "screw_sweep"
+    }
+}
+
+/// [`screw_sweep_with`]'s body and its walls' faces, each with its profile curve's index.
+fn screw_swept(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, Vec<(FaceId, usize)>)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -3646,11 +3673,7 @@ pub fn screw_sweep_faces_with(
             }
         }
     }
-    let call = if law.is_some() {
-        "screw_sweep_radial"
-    } else {
-        "screw_sweep"
-    };
+    let call = screw_call(options);
     let walls = match walls {
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
@@ -3674,10 +3697,7 @@ pub fn screw_sweep_faces_with(
         }
     })?;
     let (brep, walls) = built?;
-    let body = Body::new(brep);
-    // The faces in the order the record lists them, which is the order a body's record reads.
-    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
-    Ok((body, curves))
+    Ok((Body::new(brep), walls))
 }
 
 /// Whether the section's curves lie in one half-plane through the axis (through `origin` along

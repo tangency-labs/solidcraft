@@ -261,6 +261,7 @@ edit.restore_checkpoint           undo, redo and checkpoints: an earlier state r
 edit.undo                         undo, redo and checkpoints: an earlier state restored, no new geometry
 engine.commands                   the command registry itself
 engine.describe                   the command registry itself
+engine.script_types               the command registry itself, as TypeScript declarations: crates/engine/src/script_api_tests.rs::script_types_answers_for_named_commands_and_refuses_unknown_ones
 explode.delete                    exploded views: display offsets
 explode.list                      exploded views: display offsets
 expr.evaluate                     expression evaluation
