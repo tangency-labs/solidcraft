@@ -5643,11 +5643,19 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
     let bodies = crate::preview::by_name(&world);
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
+    let mut all_meshed = true;
     for (name, _, path, _) in s.doc.body_frames(&model) {
         let Some(b) = bodies.get(name.as_str()) else { continue };
         // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
-        // this runs while a frame is drawn, after each click.
-        let bb = b.mesh_bounds();
+        // this runs while a frame is drawn, after each click. Never trigger cold tessellation on
+        // the window thread: fall back to outline bounds until the body is meshed, and cache only
+        // once every body has its mesh bounds ready.
+        let bb = if b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some() {
+            b.mesh_bounds()
+        } else {
+            all_meshed = false;
+            b.outline_bounds()
+        };
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
         for o in owners {
             let e = boxes.entry(o).or_default();
@@ -5655,7 +5663,9 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
         }
     }
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
-    OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+    if all_meshed {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+    }
     v
 }
 
@@ -5687,8 +5697,9 @@ pub(crate) struct JointGlyph {
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     // Sizing joint markers needs the bounds of every occurrence. Wait until
-    // the editable design lands so this draw never tessellates pending parts.
-    if crate::file_load::browser_preview(app) {
+    // the editable design lands and background open meshing finishes so this
+    // draw never tessellates pending parts on the window thread.
+    if crate::file_load::browser_preview(app) || crate::open_meshing::framing(app) {
         return Vec::new();
     }
     let drawn = drawn_joints(app);
