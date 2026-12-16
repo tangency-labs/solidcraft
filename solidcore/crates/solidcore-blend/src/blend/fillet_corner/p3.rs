@@ -3084,7 +3084,9 @@ pub fn walls_touch_beside_closing_face(
                 }
                 // the walls touch along another edge through the vertex: one they share, or an
                 // edge of one whose middle lies on the other (a boolean may leave the touch as two
-                // coincident edges, the boss's seam and the line splitting the rib's end)
+                // coincident edges, the boss's seam and the line splitting the rib's end), and
+                // they are tangent there (their normals parallel at its middle). Walls that cross
+                // along a sharp edge are not touching: they keep the plain refusal.
                 let mut touch = false;
                 for x in vertex_of::edges(b, vertex, None)? {
                     if x == e0 || x == e1 {
@@ -3092,16 +3094,14 @@ pub fn walls_touch_beside_closing_face(
                     }
                     let on = edge::faces(b, x, None)?;
                     let (on0, on1) = (on.contains(&wall0), on.contains(&wall1));
-                    if on0 && on1 {
+                    let meets = (on0 && on1)
+                        || ((on0 || on1)
+                            && edge_middle_on_face(k, b, x, if on0 { wall1 } else { wall0 })?);
+                    if meets
+                        && walls_tangent_at_middle(k, b, x, [wall0, wall1], tangency_tol_radians)?
+                    {
                         touch = true;
                         break;
-                    }
-                    if on0 || on1 {
-                        let other = if on0 { wall1 } else { wall0 };
-                        if edge_middle_on_face(k, b, x, other)? {
-                            touch = true;
-                            break;
-                        }
                     }
                 }
                 if !touch {
@@ -3136,6 +3136,38 @@ pub fn walls_touch_beside_closing_face(
             return Ok(None);
         }
     }
+}
+
+/// Whether faces `walls` are tangent at the middle of edge `e` (on both): their unit normals there
+/// are parallel or opposite within `tangency_tol_radians`. `false` where a normal cannot be read
+/// (a pole).
+///
+/// # Errors
+///
+/// Those of the evaluation and the curvature reads.
+fn walls_tangent_at_middle(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    walls: [FaceId; 2],
+    tangency_tol_radians: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, b.edge(e)?.interval.evaluate(0.5))?;
+    let mut normals = Vec::new();
+    for f in walls {
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, f, middle)? else {
+            return Ok(false);
+        };
+        normals.push(p.normal);
+    }
+    let [n0, n1] = normals.as_slice() else {
+        return Ok(false);
+    };
+    let sine = n0.cross(*n1).length() / (n0.length() * n1.length());
+    Ok(sine.is_finite() && sine <= crate::math::det::sin(tangency_tol_radians))
 }
 
 /// Whether the middle of edge `e` lies on face `f` (on it, its edges or vertices, within the
