@@ -1031,7 +1031,17 @@ fn mesh_out_of_range(o: &MeshObject, mm_per_unit: f64) -> Option<String> {
         return None;
     }
     let unit = UNITS.iter().find(|(_, mm)| *mm == mm_per_unit).map_or_else(|| format!("{mm_per_unit} mm per unit"), |(name, _)| (*name).to_string());
-    let reach_text = if reach_mm.is_finite() { format!("{reach_mm:.0} mm") } else { "beyond any number".to_string() };
+    // The fewest decimals that still print the reach past the limit: a reach a hair past it
+    // rounds to the limit itself in whole millimetres. Shortest round-trip digits otherwise.
+    let reach_text = if reach_mm.is_finite() {
+        let digits = (0..=9)
+            .map(|decimals| format!("{reach_mm:.decimals$}"))
+            .find(|text| text.parse::<f64>().is_ok_and(|shown| shown > MAX_COORD))
+            .unwrap_or_else(|| format!("{reach_mm}"));
+        format!("{digits} mm")
+    } else {
+        "beyond any number".to_string()
+    };
     let fits: Vec<&str> = UNITS.iter().filter(|(_, mm)| reach * mm <= MAX_COORD).map(|(name, _)| *name).collect();
     let way_forward = if fits.is_empty() {
         "no unit brings it within the limit; move it nearer the origin in the file".to_string()
@@ -3278,6 +3288,14 @@ mod tests {
         assert!(e.to_string().ends_with("no unit brings it within the limit; move it nearer the origin in the file"), "{e}");
         assert!(mesh_import_feature_in(obj, "far.obj", 1.0).is_ok());
         assert!(mesh_import_feature_in(obj, "far.obj", 25.4).is_ok());
+        // A reach a hair past the limit prints past it, not rounded down to the limit itself:
+        // 1000000.0001 m is 1000000000.0999999 mm in f64, shown with the one decimal it needs.
+        let hair = b"o hair\nv 1000000.0001 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+        let Err(e) = mesh_import_feature_in(hair, "hair.obj", 1000.0) else { panic!("a reach past 1e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `hair` reaches 1000000.0001 from the origin, which at m is 1000000000.1 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in, ft"
+        );
     }
 
     /// An STL holding `triangles` as a binary file.
