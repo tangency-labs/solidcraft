@@ -955,7 +955,9 @@ impl Document {
                     return Err(DocError::Invalid("an outline's `toward` is a direction, three finite numbers that are not all zero".into()));
                 }
                 if size < MIN_TOWARD {
-                    return Err(DocError::Invalid(format!("an outline's `toward` is too small to give a direction: its largest part is at least {MIN_TOWARD}")));
+                    return Err(DocError::Invalid(format!(
+                        "an outline's `toward` is too small to give a direction: its largest part is at least {MIN_TOWARD}"
+                    )));
                 }
                 let toward = way.normalized().ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
                 (toward, Lookup::new(self, model).surface_axis(&face).map_err(as_error)?)
@@ -2830,12 +2832,13 @@ impl<'a> Lookup<'a> {
         match self.on_cylinder(face) {
             Ok(on) => on.local_cylinder.axis.normalized().ok_or_else(zero),
             Err(Status::Unmeasurable(_)) => {
-                let (_, cone) = self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
-                    Status::Unmeasurable(_) => {
-                        Status::Unmeasurable(format!("face `{}` isn't on a cylinder or a cone: only their outlines are lines", face.name))
-                    }
-                    other => other,
-                })?;
+                let (_, cone) =
+                    self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
+                        Status::Unmeasurable(_) => {
+                            Status::Unmeasurable(format!("face `{}` isn't on a cylinder or a cone: only their outlines are lines", face.name))
+                        }
+                        other => other,
+                    })?;
                 cone.axis.normalized().ok_or_else(zero)
             }
             Err(other) => Err(other),
@@ -2887,7 +2890,8 @@ impl<'a> Lookup<'a> {
     fn outline_ends(&mut self, outline: &ModelOutline, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
         let sides = self.outline_sides(&outline.face, basis)?;
         // The shape turned inside its body (a move or rotate feature): which line was picked can't be told.
-        let saved = Vec3::from(outline.axis).normalized().ok_or_else(|| Status::Unmeasurable("this outline's saved axis is not a direction".into()))?;
+        let saved =
+            Vec3::from(outline.axis).normalized().ok_or_else(|| Status::Unmeasurable("this outline's saved axis is not a direction".into()))?;
         if saved.dot(sides.axis) < 1.0 - AXIS_SAME {
             return Err(Status::Unmeasurable(
                 "the shape was turned inside its body since this outline was picked (a move or rotate feature, or a sketch edit), so which of its \

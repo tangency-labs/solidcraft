@@ -282,7 +282,8 @@ fn an_outline_is_saved_as_a_face_a_direction_and_an_axis_and_a_damaged_one_is_re
     let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0]}}));
     assert_ne!(why, "read", "an outline keeps its axis");
     let why = refused(&d, |v| {
-        dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0], "side": "left"}});
+        dim(v, &angle_id)["kind"]["angle"]["a"] =
+            json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0], "side": "left"}});
     });
     assert_ne!(why, "read", "an outline has no `side` in a file");
     let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0]}}));

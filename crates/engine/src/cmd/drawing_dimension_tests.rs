@@ -2092,7 +2092,10 @@ fn an_outline_and_an_angled_edge_read_the_angle_between_them_in_either_order() {
             let up = if side == "left" { 1.0 } else { -1.0 };
             assert!(toward[0].abs() < 1e-9 && toward[1].abs() < 1e-9 && (toward[2] - up).abs() < 1e-9, "{side}: {saved}");
             assert!((axis[0].abs() - 1.0).abs() < 1e-9 && axis[1].abs() < 1e-9 && axis[2].abs() < 1e-9, "{side}: {saved}");
-            assert!(added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant", "an edge is saved as it was: {added}");
+            assert!(
+                added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant",
+                "an edge is saved as it was: {added}"
+            );
         }
     }
 }
@@ -2157,7 +2160,8 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
 fn an_outline_keeps_its_side_when_the_cone_is_resized() {
     let (mut s, view, ends, face, edge) = cone_and_slant();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let on =
+        |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
     let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
     let edit = |s: &mut Session, set: Value| {
         run(s, "drawing.close", json!({}));
@@ -2167,7 +2171,11 @@ fn an_outline_keeps_its_side_when_the_cone_is_resized() {
     for (set, radius, height) in [(json!({"radius": 8}), 8.0, 100.0), (json!({"height": 120}), 8.0, 120.0)] {
         edit(&mut s, set);
         for (id, side) in [(&left, "left"), (&right, "right")] {
-            reads_angle(&run(&mut s, INSPECT, json!({"dimension": id})), cone_angle(radius, height, side, ends), &format!("{side} at r{radius} h{height}"));
+            reads_angle(
+                &run(&mut s, INSPECT, json!({"dimension": id})),
+                cone_angle(radius, height, side, ends),
+                &format!("{side} at r{radius} h{height}"),
+            );
         }
     }
 }
@@ -2180,7 +2188,8 @@ fn an_outline_keeps_its_side_when_the_cone_is_resized() {
 fn an_outline_of_a_cylinder_is_not_asked_to_be_picked_again_by_an_ordinary_rebuild() {
     let (mut s, view, rod, edge) = rod_and_slant();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(rod.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let on =
+        |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(rod.clone(), side), "b": edge.clone()}}))["dimension"].clone();
     let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
     let edit = |s: &mut Session, set: Value| {
         run(s, "drawing.close", json!({}));
@@ -2206,7 +2215,11 @@ fn an_outline_of_a_cylinder_is_not_asked_to_be_picked_again_by_an_ordinary_rebui
 fn an_outline_follows_a_part_that_is_moved_and_turned() {
     let mut s = Session::default();
     let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].clone();
-    run(&mut s, "solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Cone"}));
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Cone"}),
+    );
     let (p, q, _) = add_a_slant(&mut s);
     run(&mut s, "component.activate", json!({"component": 0}));
     let (mut s, view) = drawn_from_the_front(s);
@@ -2235,12 +2248,17 @@ fn an_outline_follows_a_part_that_is_moved_and_turned() {
 #[test]
 fn an_outline_dimension_reads_the_same_on_a_view_turned_on_the_sheet() {
     let (mut s, view, ends, face, edge) = cone_and_slant();
-    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let on =
+        |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
     let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
     for turn in [37.0, 90.0, 180.0] {
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turn}}));
         for (id, side) in [(&left, "left"), (&right, "right")] {
-            reads_angle(&run(&mut s, INSPECT, json!({"dimension": id})), cone_angle(6.0, 100.0, side, ends), &format!("{side} on a view turned {turn}"));
+            reads_angle(
+                &run(&mut s, INSPECT, json!({"dimension": id})),
+                cone_angle(6.0, 100.0, side, ends),
+                &format!("{side} on a view turned {turn}"),
+            );
         }
     }
 }

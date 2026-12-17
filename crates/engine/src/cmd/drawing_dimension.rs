@@ -36,8 +36,8 @@ use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, AngleLineParam, ArrowResult, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
-    EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OutlineParam, OverallAxis,
-    PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams,
+    SilhouetteParam, SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
