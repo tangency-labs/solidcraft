@@ -251,17 +251,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut tools = Vec::new();
             for (index, n) in bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-                // A slab that cuts or joins is a drawn tool: it is built in the feature's component
-                // frame, as the targets are then moved to meet it, so a sheet kept in another
+                // The slab is made in the feature's component frame (a new body is kept there, and
+                // the targets of a cut or join are moved to meet it), so a sheet kept in another
                 // component's frame is brought into it first.
-                let b = if *operation == crate::Operation::NewBody {
-                    b
-                } else {
+                let b = {
                     let frame = doc.component_transform(f.component);
                     let inverse = crate::mat_inverse(&frame)
                         .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
                     let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
-                    st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?
+                    let mut framed =
+                        st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?;
+                    // A closed surface is a sheet only by this flag, which a move keeps. It is kept
+                    // here and not in `body_in_frame`, which other features read bodies through.
+                    framed.sheet = b.sheet;
+                    framed
                 };
                 let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
                     FeatureKind::Form { definition, .. } => Some(definition),
@@ -751,9 +754,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let base_body = in_dest(&base_mb)?;
             let control_body = in_dest(&control_mb)?;
 
-            let opts = kernel::services::morph::MorphOptions {
+            let opts = kernel::MorphOptions {
                 projection: match *projection {
-                    crate::MorphProjection::Normal => kernel::services::morph::MorphProjection::Normal,
+                    crate::MorphProjection::Normal => kernel::MorphProjection::Normal,
                     crate::MorphProjection::Direction { dir } => {
                         // Stored in the feature's frame; the bodies are in the destination's.
                         let from = doc.component_transform(f.component);
@@ -762,12 +765,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         } else {
                             crate::apply_vector(&crate::mat_mul(&inv_dest, &from), cad_values::Vec3::new(dir.x, dir.y, dir.z))
                         };
-                        kernel::services::morph::MorphProjection::Direction([dir.x, dir.y, dir.z])
+                        kernel::MorphProjection::Direction([dir.x, dir.y, dir.z])
                     }
                 },
                 map_mode: match *map_mode {
-                    crate::MorphMapMode::NormalToNormal => kernel::services::morph::MorphMapMode::NormalToNormal,
-                    crate::MorphMapMode::Translate => kernel::services::morph::MorphMapMode::Translate,
+                    crate::MorphMapMode::NormalToNormal => kernel::MorphMapMode::NormalToNormal,
+                    crate::MorphMapMode::Translate => kernel::MorphMapMode::Translate,
                 },
                 scale: scale_val,
                 flip_u: *flip_u,
@@ -1362,7 +1365,7 @@ fn sheet_swept(
     ss: &SolvedSketch,
     chains: &[Vec<Seg2>],
     path: &[kernel::PathSeg],
-    ctl: &kernel::SweepControl,
+    ctl: &kernel::SweepOptions,
     whole_curves: bool,
 ) -> Result<kernel::Body> {
     if !whole_curves {

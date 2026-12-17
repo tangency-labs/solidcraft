@@ -2529,10 +2529,160 @@ fn split_face_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
+/// A shared cut crosses each picked face where the body is placed. The root block spans
+/// x = 0..20 and the moved block x = 5..25. At x = 10 the tops become 100 + 100 and 50 + 150.
+#[test]
+fn split_face_uses_the_same_shown_tool_for_bodies_in_different_frames() {
+    for tool_face in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":10,"height":10,"body_name":"RootBlock"}));
+        run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+        run(&mut s, "solid.box", json!({"corner":[0,12,0],"length":20,"width":10,"height":10,"body_name":"MovedBlock"}));
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[5,0,0]}));
+        run(&mut s, "solid.box", json!({"corner":[5,24,0],"length":5,"width":5,"height":5,"body_name":"Cutter","name":"CutterBlock"}));
+
+        let mut params = json!({"faces":[[9,15,10],[4,5,10]],"face_bodies":["MovedBlock","RootBlock"],"name":"Cut"});
+        if tool_face {
+            params["tool"] = json!({"body":"Cutter","point":[10,25,2]});
+        } else {
+            params["plane"] = json!({"origin":[10,0,0],"normal":[1,0,0]});
+        }
+        run(&mut s, "solid.split_face", params);
+        let root = face_areas(&mut s, "RootBlock");
+        let moved = face_areas(&mut s, "MovedBlock");
+        assert_eq!(root.len(), 7, "{root:?}");
+        assert_eq!(moved.len(), 7, "{moved:?}");
+        assert_eq!(root.iter().filter(|area| (**area - 100.0).abs() < 1e-6).count(), 4, "{root:?}");
+        assert!(moved.iter().any(|area| (*area - 50.0).abs() < 1e-6), "{moved:?}");
+        assert!(moved.iter().any(|area| (*area - 150.0).abs() < 1e-6), "{moved:?}");
+        assert!(has_edge_at(&mut s, "RootBlock", Vec3::new(10.0, 5.0, 10.0)));
+        assert!(has_edge_at(&mut s, "MovedBlock", Vec3::new(10.0, 17.0, 10.0)));
+        if tool_face {
+            let cut = s.doc.find_feature("Cut").unwrap();
+            assert_eq!(cut.face_names.len(), 3, "the cutter follows both target picks");
+            assert!(!cut.face_names[2].is_empty(), "the cutter face keeps its name");
+            run(&mut s, "timeline.edit", json!({"feature":"CutterBlock","set":{"length":"7 mm"}}));
+            for (body, y) in [("RootBlock", 5.0), ("MovedBlock", 17.0)] {
+                assert_eq!(face_areas(&mut s, body).len(), 7);
+                assert!(has_edge_at(&mut s, body, Vec3::new(12.0, y, 10.0)));
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_body_split_face_refuses_a_later_target_or_cutter_occurrence() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Repeated"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[20,0,0]}));
+    for (name, y) in [("A", 15), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"corner":[20,y,0],"length":10,"width":10,"height":10,"body_name":name}));
+    }
+    let before = s.doc.features.len();
+    let later = "Repeated (Part:2)";
+    for params in [
+        json!({"faces":[[24,5,10],[24,18,10]],"face_bodies":[later,"A"],"plane":{"origin":[25,0,0],"normal":[1,0,0]}}),
+        json!({"faces":[[24,18,10],[24,34,10]],"face_bodies":["A","B"],"tool":{"body":later,"point":[20,5,5]}}),
+    ] {
+        let error = s.execute("solid.split_face", &params).unwrap_err().to_string();
+        assert!(error.contains("select `Repeated` instead"), "{error}");
+        assert_eq!(s.doc.features.len(), before);
+        for body in ["Repeated", later, "A", "B"] {
+            assert_eq!(face_areas(&mut s, body).len(), 6);
+        }
+        assert!(!has_edge_at(&mut s, later, Vec3::new(25.0, 5.0, 10.0)));
+    }
+}
+
+#[test]
+fn multi_body_split_face_uses_the_canonical_path_for_a_nested_component() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name":"Parent","grounded":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name":"Child","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Nested"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.copy", json!({"component":parent,"translate":[20,0,0]}));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "solid.box", json!({"corner":[x,15,0],"length":10,"width":10,"height":10,"body_name":name}));
+    }
+    let later = s.body_frames().iter().find(|(world, own, _)| own == "Nested" && world != own).unwrap().0.clone();
+    let params = json!({"faces":[[24,5,10],[24,18,10]],"face_bodies":[later,"B"],"plane":{"origin":[25,0,0],"normal":[1,0,0]}});
+    let error = s.execute("solid.split_face", &params).unwrap_err().to_string();
+    assert!(error.contains("select `Nested` instead"), "{error}");
+    assert_eq!(face_areas(&mut s, &later).len(), 6);
+    assert!(!has_edge_at(&mut s, &later, Vec3::new(25.0, 5.0, 10.0)));
+
+    run(&mut s, "solid.split_face", json!({"faces":[[4,5,10],[4,18,10]],"face_bodies":["Nested","A"],"plane":{"origin":[5,0,0],"normal":[1,0,0]}}));
+    for (body, y) in [("Nested", 5.0), ("A", 20.0)] {
+        assert_eq!(face_areas(&mut s, body).len(), 7);
+        assert!(has_edge_at(&mut s, body, Vec3::new(5.0, y, 10.0)));
+    }
+}
+
+#[test]
+fn multi_body_split_face_refuses_the_whole_feature_if_it_misses_one_body() {
+    let mut s = Session::default();
+    for (name, x) in [("Crossed", 0), ("Missed", 20)] {
+        run(&mut s, "solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name}));
+    }
+    let before = s.doc.features.len();
+    let params = json!({"faces":[[4,5,10],[24,5,10]],"face_bodies":["Crossed","Missed"],"plane":{"origin":[5,0,0],"normal":[1,0,0]}});
+    for bad_bodies in [json!([]), json!("Crossed")] {
+        let mut bad = params.clone();
+        bad["face_bodies"] = bad_bodies;
+        let error = s.execute("solid.split_face", &bad).unwrap_err().to_string();
+        assert!(error.contains("`face_bodies` must be a non-empty list"), "{error}");
+    }
+    let mut conflicting = params.clone();
+    conflicting["faces"][0] = json!({"point":[4,5,10],"body":"Missed"});
+    let error = s.execute("solid.split_face", &conflicting).unwrap_err().to_string();
+    assert!(error.contains("a face pick's body must match its entry"), "{error}");
+    let error = s.execute("solid.split_face", &params).unwrap_err().to_string();
+    assert!(error.contains("the tool does not cross the selected faces"), "{error}");
+    assert_eq!(s.doc.features.len(), before);
+    assert_eq!(face_areas(&mut s, "Crossed").len(), 6);
+    assert_eq!(face_areas(&mut s, "Missed").len(), 6);
+    assert!(!has_edge_at(&mut s, "Crossed", Vec3::new(5.0, 5.0, 10.0)));
+}
+
+#[test]
+fn multi_body_split_face_follows_a_foreign_construction_plane() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 15)] {
+        run(&mut s, "solid.box", json!({"corner":[0,y,0],"length":20,"width":10,"height":10,"body_name":name}));
+    }
+    run(&mut s, "component.create", json!({"name":"PlanePart","grounded":false}));
+    run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":5,"name":"CutPlane"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "solid.split_face", json!({"faces":[[4,5,10],[4,20,10]],"face_bodies":["A","B"],"plane":"CutPlane"}));
+    for body in ["A", "B"] {
+        let areas = face_areas(&mut s, body);
+        assert!(areas.iter().any(|area| (*area - 50.0).abs() < 1e-6), "{areas:?}");
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence":"PlanePart:1","translate":[2,0,0],"capture":true}));
+    for body in ["A", "B"] {
+        let areas = face_areas(&mut s, body);
+        assert_eq!(areas.len(), 7, "{areas:?}");
+        assert!(areas.iter().any(|area| (*area - 70.0).abs() < 1e-6), "{areas:?}");
+        assert!(areas.iter().any(|area| (*area - 130.0).abs() < 1e-6), "{areas:?}");
+    }
+}
+
 /// The areas of `body`'s faces.
 fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
     let faces = run(s, "model.faces", json!({"body": body}));
     faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect()
+}
+
+fn has_edge_at(s: &mut Session, body: &str, midpoint: Vec3) -> bool {
+    let edges = run(s, "model.edges", json!({"body": body}));
+    edges["edges"].as_array().unwrap().iter().any(|edge| {
+        let [x, y, z] = serde_json::from_value::<[f64; 3]>(edge["mid"].clone()).unwrap();
+        near(Vec3::new(x, y, z), midpoint)
+    })
 }
 
 /// Split Face with a tool face on a part placed apart from the faces it splits cuts where the

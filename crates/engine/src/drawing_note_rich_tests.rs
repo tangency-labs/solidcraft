@@ -74,8 +74,8 @@ fn an_unstyled_note_draws_the_same_through_the_rich_path() {
     ];
     for (text, cap, wrap, align, tip) in shapes {
         let n = note([100.0, 80.0], cap, wrap, align);
-        let plain = note_group(&n, text, tip.as_slice(), LINE_MM, &fonts());
-        let rich = note_group_rich(&n, &Rich::plain(text), tip.as_slice(), LINE_MM, &fonts());
+        let plain = note_group(&n, text, tip.as_slice(), LINE_MM, EndStyle::default(), &fonts());
+        let rich = note_group_rich(&n, &Rich::plain(text), tip.as_slice(), LINE_MM, EndStyle::default(), &fonts());
         assert_eq!(rich.group, plain.group, "{text:?}");
         assert_eq!(rich.layout, plain.layout, "{text:?}");
         assert_eq!(rich.why, plain.why, "{text:?}");
@@ -98,7 +98,7 @@ fn a_styled_note_draws_its_styles() {
         ("Zz ", RunStyle { size_mm: Some(7.0), ..plain }),
         ("2", RunStyle { baseline: Baseline::Super, ..plain }),
     ]);
-    let on = note_group_rich(&n, &rich, &[], LINE_MM, &fonts());
+    let on = note_group_rich(&n, &rich, &[], LINE_MM, EndStyle::default(), &fonts());
     assert!(on.why.is_none(), "{:?}", on.why);
     let all = runs(&on.group);
     let run = |start: &str| *all.iter().find(|r| r.text.starts_with(start)).unwrap_or_else(|| panic!("a run {start:?}: {all:?}"));
@@ -121,9 +121,9 @@ fn a_styled_note_draws_its_styles() {
 fn a_leader_notes_landing_follows_its_rich_box() {
     let n = note([100.0, 80.0], Some(3.5), None, None);
     let tip = [Vec2::new(40.0, 40.0)];
-    let plain = note_group_rich(&n, &Rich::plain("ROUND"), &tip, LINE_MM, &fonts());
+    let plain = note_group_rich(&n, &Rich::plain("ROUND"), &tip, LINE_MM, EndStyle::default(), &fonts());
     let big = one_paragraph(vec![("ROUND", RunStyle { size_mm: Some(7.0), ..RunStyle::default() })]);
-    let styled = note_group_rich(&n, &big, &tip, LINE_MM, &fonts());
+    let styled = note_group_rich(&n, &big, &tip, LINE_MM, EndStyle::default(), &fonts());
     let height = |on: &OnPaper| {
         let b = on.layout.text_boxes[0];
         b.iter().map(|p| p.y).fold(f64::MIN, f64::max) - b.iter().map(|p| p.y).fold(f64::MAX, f64::min)
@@ -141,7 +141,7 @@ fn a_leader_notes_landing_follows_its_rich_box() {
 fn a_bold_run_the_font_cant_set_draws_nothing_and_says_why() {
     let n = note([100.0, 80.0], None, None, None);
     let rich = one_paragraph(vec![("Steel ", RunStyle::default()), ("stock", RunStyle { bold: true, ..RunStyle::default() })]);
-    let on = note_group_rich(&n, &rich, &[Vec2::new(40.0, 40.0)], LINE_MM, &fonts());
+    let on = note_group_rich(&n, &rich, &[Vec2::new(40.0, 40.0)], LINE_MM, EndStyle::default(), &fonts());
     let why = on.why.expect("a reason");
     assert!(why.contains("stock") && why.contains("no bold face"), "{why}");
     assert!(on.group.items.is_empty(), "nothing is drawn: {:?}", on.group.items.len());
@@ -153,7 +153,7 @@ fn a_bold_run_the_font_cant_set_draws_nothing_and_says_why() {
 fn a_styled_notes_text_box_is_the_box_it_draws() {
     let n = note([100.0, 80.0], Some(3.5), None, None);
     let big = one_paragraph(vec![("ROUND", RunStyle { size_mm: Some(7.0), ..RunStyle::default() })]);
-    let drawn = note_group_rich(&n, &big, &[Vec2::new(40.0, 40.0)], LINE_MM, &fonts()).layout.text_boxes[0];
+    let drawn = note_group_rich(&n, &big, &[Vec2::new(40.0, 40.0)], LINE_MM, EndStyle::default(), &fonts()).layout.text_boxes[0];
     let b = text_box(&n, &big, &fonts()).expect("a box");
     let along = |f: fn(&Vec2) -> f64| (drawn.iter().map(f).fold(f64::MAX, f64::min), drawn.iter().map(f).fold(f64::MIN, f64::max));
     let ((x0, x1), (y0, y1)) = (along(|p| p.x), along(|p| p.y));
