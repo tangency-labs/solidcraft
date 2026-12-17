@@ -1837,10 +1837,14 @@ fn across_line(w: &Wall, f: f64, q: Point3, n: Vec3) -> f64 {
 /// not beside it, within that stretch's extent: there the section touches itself and splits
 /// into two loops. This is the straight skeleton's split event (Aichholzer and Aurenhammer
 /// 1995; Felkel and Obdrzalek 1998), the walls moving in at their own speeds. A corner is
-/// reflex where its walls turn against the profile's `winding`. Its point is followed up in
-/// [`SECTION_STEPS`] steps; where its side of the stretch's section changes, the height is
-/// halved to the root, and taken where the point lies within the stretch's extent there (its
-/// crossings with the stretches beside it), to `tol`. `None` for no split below `below`.
+/// reflex where its walls turn against the profile's `winding`. A corner of two lines moves
+/// straight, and the stretch's line moves at a constant speed, so the corner's signed distance
+/// from it is affine in the height: its sign at the top of the range decides whether they meet
+/// there, two evaluations a pair (an ordinary drafted extrude, with no split, pays only these).
+/// A corner with an arc is followed up in [`SECTION_STEPS`] steps. Where the corner's side of
+/// the stretch's section changes, the height is halved to the root, and taken where the point
+/// lies within the stretch's extent there (its crossings with the stretches beside it), to
+/// `tol`. `None` for no split below `below`.
 /// Arc stretches are not reached this way: a corner meeting an arc across the section is
 /// left to the walk as before.
 #[allow(clippy::too_many_arguments)] // the walk's state, read only
@@ -1878,6 +1882,11 @@ fn split_event(
         if !(turn * winding < -EFF_ZERO_SQRT) {
             continue;
         }
+        // a corner of two lines moves on a straight line as the height grows (two lines
+        // moving in at constant speeds cross at a point moving at constant velocity)
+        let piece = at_ref(&sections.pieces, corner)?;
+        let lines = |w: usize| at_ref(sections.walls, w).map(|w| !w.arc && !w.point);
+        let straight_corner = lines(piece.a)? && lines(piece.b)?;
         let in_loop = loop_of(live, next, c)?;
         for (s, &member) in in_loop.iter().enumerate() {
             if !member || s == c || s == before {
@@ -1899,17 +1908,27 @@ fn split_event(
             let top = best.map_or(below, |b| b.f);
             let (mut f_lo, mut f_hi) = (from, from);
             let mut crosses = false;
-            for k in 1..=SECTION_STEPS {
-                let f = from + (top - from) * f64::from(k) / f64::from(SECTION_STEPS);
-                let Some(g) = side(f)? else {
-                    break;
-                };
-                if g * g0 <= 0.0 {
-                    f_hi = f;
+            if straight_corner {
+                // the corner and the stretch's line both move straight: the side is affine in
+                // the height, so its sign at `top` decides, and the root is bracketed by the
+                // whole range
+                if side(top)?.is_some_and(|g| g * g0 <= 0.0) {
+                    f_hi = top;
                     crosses = true;
-                    break;
                 }
-                f_lo = f;
+            } else {
+                for k in 1..=SECTION_STEPS {
+                    let f = from + (top - from) * f64::from(k) / f64::from(SECTION_STEPS);
+                    let Some(g) = side(f)? else {
+                        break;
+                    };
+                    if g * g0 <= 0.0 {
+                        f_hi = f;
+                        crosses = true;
+                        break;
+                    }
+                    f_lo = f;
+                }
             }
             if !crosses {
                 continue;
