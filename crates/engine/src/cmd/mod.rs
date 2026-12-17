@@ -296,6 +296,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod intent;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
@@ -992,6 +993,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
+    v.extend(intent::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());

@@ -181,6 +181,7 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
         ),
         ("scale_bar", "view.scale_bar", "measure", "view.scale_bar", json!({"enabled":!state.scale_bar}), state.scale_bar, "view.scale_bar_help"),
         ("browser_tree", "cmd.view_browser", "list", "view.browser", json!({}), state.browser, "help.view.browser"),
+        ("intent_shown", "ui.intent.show", "select", "intent.show", json!({}), app.intent_shown.get(), "ui.intent.show_help"),
         ("timeline", "cmd.view_timeline", "list", "view.timeline", json!({}), state.timeline, "help.view.timeline"),
     ] {
         let mut a = choice(label, icon, command(cmd, params), on);
