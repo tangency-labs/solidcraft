@@ -457,6 +457,20 @@ fn step_component_export_keeps_shared_parts_and_placements_across_round_trips() 
         let reply = run(&mut s, "file.export_step", json!({"path": path, "structure": "component", "stamp": true}));
         assert!(reply["stamp"]["design_hash"].is_string());
         check(&path, 4);
+        if round == 1 {
+            // #31153's `instance_suffix: false` applies to this export too: no occurrence name
+            // keeps its `:n` index.
+            let indexed = |path: &std::path::Path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let index = |name: &str| name.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                text.split("NEXT_ASSEMBLY_USAGE_OCCURRENCE('").skip(1).filter(|rest| rest.split('\'').next().is_some_and(index)).count()
+            };
+            let clean = dir.path().join("clean.step");
+            run(&mut s, "file.export_step", json!({"path": clean, "structure": "component", "instance_suffix": false}));
+            check(&clean, 4);
+            assert!(indexed(&path) > 0, "the default keeps the index");
+            assert_eq!(indexed(&clean), 0);
+        }
     }
     assert_eq!(file_boxes(&path.to_string_lossy()), boxes);
 }
