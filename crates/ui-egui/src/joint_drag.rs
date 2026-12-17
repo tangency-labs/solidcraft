@@ -79,7 +79,8 @@ enum Frames {
     /// Each frame runs `joint.reach` on the design, as before #6325 ([`on_the_design`]).
     /// `pushed`: the drag's undo step is on top of the history (it went in with the first frame
     /// that moved). `behind`: the last frame moved the part but ran out of its contact checks short
-    /// of the pointer ([`FRAME_CHECKS`]): the next frame goes on without waiting for the pointer.
+    /// of the pointer ([`FRAME_CHECKS`]), or of the intersections its drive may make: the next frame
+    /// goes on without waiting for the pointer.
     Applied { pushed: bool, behind: bool },
 }
 
@@ -514,7 +515,8 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
 /// the first frame's, kept on top while the others run (not truncated by depth, which a full
 /// history would make lose its oldest steps frame by frame). `pushed`: that step is on top
 /// already; returns whether it is now, and whether the frame moved the part and stopped short on
-/// its `frame_checks`, so that the next goes on from there.
+/// its `frame_checks` or on the intersections one drive may make, so that the next goes on from
+/// there.
 fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let own = if pushed { app.session.undo.pop() } else { None };
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
@@ -522,9 +524,15 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let before = app.session.doc.clone();
     let reply = app.run("joint.reach", params);
     let moved = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
-    // A frame that moved nothing would do the same again.
-    let behind =
-        moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && r["stopped_by_budget"]["budget"] == solidcraft_engine::cmd::FRAME_BUDGET);
+    // A frame that moved nothing would do the same again. One that ran out of intersections goes
+    // on only where its drive got past its start, at least one of the positions it spaces evenly:
+    // each such frame takes the part that much nearer where it is going.
+    let short = |r: &Value| {
+        let budget = &r["stopped_by_budget"];
+        budget["budget"] == solidcraft_engine::cmd::FRAME_BUDGET
+            || (budget["budget"] == "intersections" && budget["fraction"].as_f64().is_some_and(|f| f > 0.0))
+    };
+    let behind = moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && short(r));
     let pushed = match own {
         Some(step) => {
             if moved {
@@ -539,8 +547,8 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
 }
 
 /// Whether the drag's part trails the pointer: its last frame stopped short on its contact checks
-/// ([`FRAME_CHECKS`]). The view then draws again at once, and that frame goes on with the pointer
-/// where it is.
+/// ([`FRAME_CHECKS`]) or intersections. The view then draws again at once, and that frame goes on
+/// with the pointer where it is.
 pub fn behind(app: &SolveApp) -> bool {
     app.viewport.joint_drag.as_ref().is_some_and(|d| matches!(d.frames, Frames::Applied { behind: true, .. }))
 }
