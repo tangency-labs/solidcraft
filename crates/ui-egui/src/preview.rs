@@ -893,7 +893,6 @@ impl PreviewState {
 
     /// Errors validate only the current inputs. Keep the last good geometry while
     /// computing new inputs, but never let an obsolete result block their Apply.
-    #[cfg(test)]
     fn poll(&mut self, key: u64, stream_key: Option<u64>) {
         self.poll_at(key, stream_key, crate::now_ms());
     }
@@ -917,12 +916,18 @@ impl PreviewState {
         self.fit.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, fit)| fit)
     }
 
-    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
-        self.stream_now = stream_key;
-        self.polled = Some(key);
+    /// Notes when the inputs `key` were first seen, on the frame clock `now`, for the quiet waits
+    /// of plugin previews and certified retries; `poll_at` keeps this time for the same inputs.
+    fn note_inputs(&mut self, key: u64, now: f64) {
         if self.inputs_since.is_none_or(|(k, _)| k != key) {
             self.inputs_since = Some((key, now));
         }
+    }
+
+    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
+        self.stream_now = stream_key;
+        self.polled = Some(key);
+        self.note_inputs(key, now);
         if self.certify_retry.is_some_and(|k| k != key) {
             self.certify_retry = None;
         }
@@ -1319,12 +1324,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
     // waits, and the time the inputs were last seen to change, run on the clock the frames are
     // drawn on, so a scripted or tested run waits the same number of frames however fast the
-    // machine is (#34316). The worker's own running time stays on the wall clock.
+    // machine is (#34316). The worker's own running time, and the check that cancels obsolete
+    // joint or loft work (`poll`), stay on the wall clock.
     let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
-    pv.poll_at(key, stream_key, now);
+    pv.note_inputs(key, now);
+    pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
