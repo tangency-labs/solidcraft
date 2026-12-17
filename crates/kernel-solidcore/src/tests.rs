@@ -287,7 +287,8 @@ fn a_full_turn_of_a_spline_goes_to_step_closed_around_its_axis() {
     let sheet = revolve_sheet(&Plane::XZ, &[vec![cubic]], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI).unwrap();
     let text = step_export(&[&sheet], "turned").unwrap();
     let flags: Vec<&str> = text
-        .match_indices("B_SPLINE_SURFACE(")
+        // (the B_SPLINE_SURFACE record of each complex entity, not RATIONAL_B_SPLINE_SURFACE)
+        .match_indices("()B_SPLINE_SURFACE(")
         .map(|(i, _)| {
             let end = i + text[i..].find(")B_SPLINE_SURFACE_WITH_KNOTS").unwrap();
             &text[end - 11..end]
