@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::clearance::{Overlap, SkipWithin, ThreadEngagement, Unchecked};
+use super::clearance::{Overlap, SkipWithin, ThreadEngagement, ThreadHandMismatch, Unchecked};
 use super::config::NameList;
 use super::motion::{PartPlace, PartRef};
 
@@ -20,7 +20,7 @@ use super::motion::{PartPlace, PartRef};
 const MAX_BUDGET_S: f64 = 86_400.0;
 
 /// Find the pairs of solid bodies that share volume, in world placement, and how much. Pairs are
-/// ruled out by their boxes, then by their meshes; the pairs left are intersected exactly,
+/// ruled out by their boxes and certified contact. The solid pairs left are intersected exactly,
 /// slowest first, within `budget_s`. Mesh bodies aren't intersected: each is listed in
 /// `unchecked`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -164,15 +164,20 @@ pub struct PlacedUnchecked {
 /// What `inspect.interference` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InterferenceResult {
-    /// The pairs that share volume, with the volume, its surface area, its box and its centre.
+    /// The pairs above the volume threshold, with the volume, its surface area, its box and its centre.
     pub interferences: Vec<PlacedOverlap>,
-    /// How many: 0 isn't "no overlap" while `unchecked` lists pairs.
+    /// How many. Check `pairs_below_threshold` and `unchecked` even when this is zero.
     pub count: usize,
     /// The pairs of `interferences` that are a threaded part in a tapped hole of its own thread.
     /// Absent when there are none; left out of `interferences` and `count` with
     /// `ignore_thread_engagement`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_engagements: Vec<ThreadEngagement>,
+    /// The pairs of `interferences` that are a threaded part on the axis of a tapped hole of its
+    /// size but of the other hand: why they are no thread engagement. They stay in
+    /// `interferences`. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_hand_mismatches: Vec<ThreadHandMismatch>,
     /// How many solid bodies were checked (with `against`: those of `bodies`).
     pub checked: usize,
     /// The pairs that couldn't be checked, with the reason (a boolean that failed, or the time
@@ -187,6 +192,10 @@ pub struct InterferenceResult {
     pub pairs_cleared: usize,
     /// The pairs intersected exactly.
     pub pairs_intersected: usize,
+    /// Pairs with a measured positive volume at or below 1e-9 × max(size, 1 mm)³, excluded from
+    /// `count`. Size is the first body's bounding box diagonal. For envelopes the smaller size
+    /// applies and such pairs are listed in `unchecked` instead.
+    pub pairs_below_threshold: usize,
     /// The pairs not finished within the time budget.
     pub pairs_not_checked: usize,
     /// The pairs left out by `exclude_pairs`.

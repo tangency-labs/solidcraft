@@ -27,7 +27,6 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
-use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
@@ -142,11 +141,14 @@ impl KeptKind {
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
-/// view's axes (their bits), with `hlr`'s options (as they print). Neither the view's scale nor
+/// view's axes (their bits), with `hlr`'s options (as they print), drawing the lines of the bodies
+/// `lines_of` marks (a body drawn from the mesh only hides the others). Neither the view's scale nor
 /// what it shows of the lines comes into it.
 #[derive(Clone, PartialEq, Eq)]
 struct FoundOf {
     bodies: Vec<(usize, usize, Vec<u64>)>,
+    /// Per body of `bodies`, whether its lines were drawn: the others only hide what is behind them.
+    lines_of: Vec<bool>,
     hides: bool,
     axes: [u64; 6],
     opts: String,
@@ -343,9 +345,24 @@ impl PreparedBodies {
 }
 
 /// What a view asks of `hlr`: every edge it can draw (the view's rule picks which are kept), no
-/// freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
+/// freeform faces (their bodies fall back), on [`hlr_workers`], within `hlr`'s budgets.
 pub(super) fn options() -> hlr::Options {
-    hlr::Options { tangent_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
+    hlr::Options { tangent_edges: true, freeform: false, threads: hlr_workers(), ..hlr::Options::default() }
+}
+
+/// The threads hidden lines and preparing bodies for them run on: every core the process may use
+/// (at most `hlr`'s own cap). Their work is curves, rays and trims, with no mesh of its own, so
+/// unlike meshing ([`mesh_lines::WORKERS`]) it needs no cap for memory; the drawing is the same on
+/// any number of threads. The browser build keeps the meshes' count.
+fn hlr_workers() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, hlr::MAX_THREADS)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        mesh_lines::WORKERS
+    }
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -549,8 +566,11 @@ impl Calls<'_> {
             refuse(exact, |i| keep.get(i) == Some(&true));
             return Ok(());
         };
+        // Only the lines kept are drawn: the other bodies are in the scene to hide what is behind them.
+        let lines_of: Vec<bool> = shown_at.iter().map(|i| keep.get(*i) == Some(&true)).collect();
         let of = FoundOf {
             bodies,
+            lines_of: lines_of.clone(),
             hides: !self.request.tangent_edges,
             axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
             opts: format!("{:?}", self.opts),
@@ -570,7 +590,7 @@ impl Calls<'_> {
                     refuse(exact, |i| keep.get(i) == Some(&true));
                     return Ok(());
                 };
-                let found = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
+                let found = match hlr::hidden_lines_of(defs, &scene, &lines_of, &self.view, self.opts, cancel) {
                     Ok(found) => Arc::new(found),
                     Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
                     Err(_) => {
@@ -807,7 +827,7 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the classified bodies still to prepare, in order (`None` for a mesh body),
+    // The classified bodies still to prepare, in order (`None` for a mesh body),
     // with the section's edges and the tangent edges left out.
     let wanted: Vec<_> = firsts
         .iter()
@@ -820,16 +840,16 @@ fn prepare(
             } else {
                 Vec::new()
             };
-            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel, *omit, left_out);
+        let made = prepare_body(*body, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
@@ -885,18 +905,18 @@ enum Made {
     Fallback(Fallback),
 }
 
-/// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
+/// `body` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
 ///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
 /// edges a view hiding them leaves out.
 fn prepare_body(
-    record: Option<&Brep>,
+    body: Option<&solidcraft_kernel::Body>,
     opts: &hlr::Options,
     cancel: &(dyn Fn() -> bool + Sync),
     omit: Option<&SectionEdges>,
     left_out: &[usize],
 ) -> Option<Made> {
-    let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
+    let Some(body) = body else { return Some(Made::Fallback(Fallback::MeshBody)) };
+    Some(match hlr::prepare_body_unless_freeform(body, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(None) => Made::Fallback(Fallback::Unsupported),
@@ -991,7 +1011,7 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
             }
         }
     }
-    let accuracy = match (hlr::accuracy_on_paper(frame, accuracy), flattened, proven) {
+    let accuracy = match (hlr::scaled(accuracy, frame.paper_map().scale()), flattened, proven) {
         (on_paper, false, _) => on_paper,
         (CurveAccuracy::Analytic, true, true) => CurveAccuracy::Bounded { max_deviation_mm: chord },
         (CurveAccuracy::Bounded { max_deviation_mm }, true, true) => CurveAccuracy::Bounded { max_deviation_mm: max_deviation_mm + chord },
