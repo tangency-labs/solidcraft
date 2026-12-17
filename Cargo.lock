@@ -7088,7 +7088,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-ink"
-version = "0.67.0"
+version = "0.67.1"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -7097,7 +7097,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-ink-shapes"
-version = "0.67.0"
+version = "0.67.1"
 dependencies = [
  "cad-geom",
  "cad-values",
