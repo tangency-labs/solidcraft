@@ -53,9 +53,12 @@ pub(crate) struct Keys {
     pub step: Option<bool>,
     /// The window's field holding the keyboard after the card was drawn.
     pub focused: Option<egui::Id>,
-    /// Text typed, pasted or deleted in the window: the dialog's handle drags are forgotten, as
-    /// the main window forgets them for the docked card.
+    /// Text typed, pasted or deleted in the window, or a click in it (the window holds no model to
+    /// pick from, so every click there is a choice in the form): the dialog's handle drags are
+    /// forgotten, as the main window forgets them for the docked card.
     pub typed: bool,
+    /// Whether the window has the system's keyboard focus: its field focus is the one that counts.
+    pub active: bool,
 }
 
 /// The keys that step the open dialog back or forward, worked out before the card is drawn (the
@@ -100,6 +103,12 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.keys_out.clear();
 }
 
+/// Drops the keys the window queued: an input owner of the main window (a popup, an inline
+/// editor, the chat, a modal) refuses them, as it refuses the main window's own shortcuts.
+pub(crate) fn drop_keys(app: &mut SolveApp) {
+    app.dialog_window.keys_out.clear();
+}
+
 /// Runs the dialog commands bound to keys pressed in the dialog's window (Dialog OK, Undo and
 /// Redo of the design), once the dialog is back in the app: a key the main window would have
 /// run for the docked card does the same from the window. Keys whose dialog has closed or left
@@ -113,7 +122,7 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     }
     for key in keys {
         let commands = crate::keymap::commands_for(app, &key);
-        if let Some(id) = ["ui.dialog_ok", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
+        if let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
             app.start(id);
         }
     }
@@ -277,7 +286,7 @@ pub(crate) fn show<R: Default>(
         // The other keys, while no field or popup has the keyboard, are the app's shortcuts' to
         // run, in the main window's next frame, which is asked for here: the press and release
         // may both be handled before it, and nothing else would wake it.
-        if ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) {
+        if ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) && !crate::ui_kit::Menu::any_open(&ctx) {
             let names = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
                     .into_iter()
@@ -312,7 +321,8 @@ pub(crate) fn show<R: Default>(
         keys.escape |= escape;
         keys.step = keys.step.or(step);
         keys.focused = focused;
-        keys.typed |= typed;
+        keys.typed |= typed || ctx.input(|i| i.pointer.any_pressed());
+        keys.active = ctx.input(|i| i.viewport().focused == Some(true));
         close |= closing;
         out
     });
@@ -592,6 +602,22 @@ mod tests {
         let (_, keys) = in_window(&host(), &events, &chords, &mut DialogWindow::default(), |_| ((), None));
         assert!(keys.typed);
         assert_eq!(keys.step, None);
+    }
+
+    /// A click in the window is a choice in the form, so it forgets the dialog's drags as typing
+    /// does (#34244 review): Undo after it does not take the choice back with the drag.
+    #[test]
+    fn a_click_in_the_window_forgets_the_drags_like_typing() {
+        let events = [egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (_, keys) = in_window(&host(), &events, &Chords::default(), &mut DialogWindow::default(), |_| ((), None));
+        assert!(keys.typed);
+        let (_, keys) = in_window(&host(), &[], &Chords::default(), &mut DialogWindow::default(), |_| ((), None));
+        assert!(!keys.typed);
     }
 
     /// A key pressed in the window with no field holding the keyboard is kept for the app's

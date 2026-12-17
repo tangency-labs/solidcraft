@@ -6048,7 +6048,6 @@ impl SolveApp {
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
             if !self.embedded {
-                dialog_window::run_keys(self, ctx);
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {

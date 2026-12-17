@@ -495,6 +495,8 @@ impl Shared {
                 self.by_window.remove(&window.id());
             }
             viewport.state = None;
+            // Until the window is made again it has no scale, so no caller takes it for open.
+            viewport.info.native_pixels_per_point = None;
         }
         let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
         self.painter.gc_viewports(&kept);

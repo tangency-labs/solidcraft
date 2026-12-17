@@ -7836,7 +7836,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     // The keyboard of the dialog's own window, where its form's fields are, else the main one's.
-    let focused = window_keys.focused.or_else(|| ctx.memory(|memory| memory.focused()));
+    // The field focus of the window that has the keyboard: a field of the dialog's window keeps
+    // its focus id after the main window takes the keyboard back.
+    let main_focus = ctx.memory(|memory| memory.focused());
+    let focused = if window_keys.active { window_keys.focused } else { main_focus.or(window_keys.focused) };
     if d.restore_value_focus {
         ctx.request_repaint();
     } else {
