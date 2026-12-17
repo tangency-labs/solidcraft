@@ -296,6 +296,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
@@ -954,6 +955,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
+    v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
@@ -1186,6 +1188,7 @@ pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<
         Some(value) => value
             .as_str()
             .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .filter(|d| *d != solidcraft_sketch::PatternDistance::CountTotal)
             .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
     }
 }

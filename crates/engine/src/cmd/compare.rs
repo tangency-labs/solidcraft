@@ -297,7 +297,7 @@ fn caller_cancelled() -> bool {
 /// as `f` does, joined before this returns. With `f`'s answer, whether the time ran out. A zero
 /// `limit` stops the work before it starts; with no thread to time it, the work runs unlimited.
 #[cfg(not(target_arch = "wasm32"))]
-fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+pub(super) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
     use std::sync::mpsc;
     let timer = solidcraft_kernel::Stop::new();
     if limit.is_zero() {
@@ -309,7 +309,7 @@ fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
             .then(|| {
                 let timer = timer.clone();
                 std::thread::Builder::new()
-                    .name("solidcraft-cut-timer".into())
+                    .name("solidcraft-kernel-timer".into())
                     .stack_size(64 << 10)
                     .spawn_scoped(scope, move || {
                         // Woken when `f` ends (its sender dropped), else stops it at the limit.
@@ -331,7 +331,7 @@ fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
 
 /// The browser has no threads to time the work with: only the work budget bounds it.
 #[cfg(target_arch = "wasm32")]
-fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+pub(super) fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
     (f(), false)
 }
 
