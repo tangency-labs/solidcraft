@@ -141,6 +141,8 @@ pub struct State {
     feedback: Option<transform_feedback::Feedback>,
     other_preview: Option<u64>,
     matching_preview: bool,
+    /// Make Symmetric is picking its mirror face: an isolated Form shows the design meanwhile.
+    mirror_face_pick: bool,
     selected: BTreeSet<usize>,
     elements: BTreeSet<Element>,
     selection: selection::State,
@@ -194,6 +196,7 @@ impl Default for State {
             feedback: None,
             other_preview: None,
             matching_preview: false,
+            mirror_face_pick: false,
             selected: BTreeSet::new(),
             elements: BTreeSet::new(),
             selection: Default::default(),
@@ -544,6 +547,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
         app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
         ui.ctx().request_repaint();
         return;
     }

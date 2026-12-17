@@ -34,9 +34,10 @@ pub(super) struct State {
     pub error: Option<String>,
     pub version: u64,
 }
-/// Source pickers need the design back for the duration of their tool.
+/// Source pickers need the design back: Match, Surface and Pipe for the duration of their tool,
+/// Make Symmetric while its mirror face is picked.
 pub(super) fn isolated(app: &SolveApp) -> bool {
-    !tool_panel::matching(app) && app.session.forms_prototype.as_ref().is_some_and(|form| form.isolated)
+    !tool_panel::matching(app) && !tool_panel::picking_mirror_face(app) && app.session.forms_prototype.as_ref().is_some_and(|form| form.isolated)
 }
 pub(super) fn key(app: &SolveApp) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
