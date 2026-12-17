@@ -68,6 +68,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::blend::fillet_section::section::GnSectionFsg;
+use crate::blend::fillet_section::shared_profile::SharedProfile;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError};
@@ -356,10 +357,15 @@ pub struct BlendDefinition {
     /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
     /// §4.7).
     pub(crate) uncertified: bool,
+    /// Not the fork's: the height profile both supports share, read from them where the
+    /// definition is made and carried with its motions: its stations close on it
+    /// ([`crate::blend::fillet_section::shared_profile`]).
+    pub(crate) shared: Option<SharedProfile>,
 }
 
 /// As derived, but `uncertified` is written only when set: a certified definition prints as it
-/// did before the mark (its text is what tests and digests of a surface read).
+/// did before the mark (its text is what tests and digests of a surface read), and so is
+/// `shared`, which only supports of one height profile have.
 impl std::fmt::Debug for BlendDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("BlendDefinition");
@@ -379,6 +385,9 @@ impl std::fmt::Debug for BlendDefinition {
             .field("identity", &self.identity);
         if self.uncertified {
             d.field("uncertified", &self.uncertified);
+        }
+        if self.shared.is_some() {
+            d.field("shared", &self.shared);
         }
         d.finish()
     }
@@ -442,6 +451,8 @@ impl ProceduralBlend {
             swapped,
             identity: _,
             uncertified,
+            // (the supports and the seeds give it)
+            shared: _,
         } = def;
         d.tag(0xB1E4);
         net.content(d)?;
@@ -815,6 +826,17 @@ impl ProceduralBlend {
         let [s0, s1] = input.supports;
         let supports = [Box::new(s0.copy(k)?), Box::new(s1.copy(k)?)];
         let [seed0, seed1] = input.seeds;
+        // the profile both supports share, the seeds' feet running at equal parameters of it
+        let shared = if order == 1 && input.law.is_none() {
+            let mut feet = Vec::new();
+            for s in seed0.knots(None)?.0 {
+                let (w0, w1) = (seed0.evaluate_point(s)?, seed1.evaluate_point(s)?);
+                feet.push([w0.x, w0.y, w1.x, w1.y]);
+            }
+            SharedProfile::of(k, input.supports, input.sides, &feet, input.bound)?
+        } else {
+            None
+        };
         let def = BlendDefinition {
             supports,
             sides: input.sides,
@@ -835,6 +857,7 @@ impl ProceduralBlend {
             swapped: false,
             identity: new_identity(),
             uncertified: false,
+            shared,
         };
         Ok(Self {
             net: net.copy(),
@@ -2017,6 +2040,7 @@ impl ProceduralBlend {
             *r *= factor;
         }
         self.def.chamfer = self.def.chamfer.map(|c| c.scaled(factor));
+        self.def.shared = self.def.shared.map(|p| p.moved(rotate_n_move, factor));
         self.renew();
         self.net.transform_notifying(rotate_n_move, scale, notify)?;
         // (#2388) the bound is taken in the round's own frame, which moves with it: it
@@ -2396,6 +2420,7 @@ impl BlendDefinition {
             swapped: self.swapped,
             identity: Arc::clone(&self.identity),
             uncertified: self.uncertified,
+            shared: self.shared,
         }
     }
 }
