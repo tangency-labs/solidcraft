@@ -284,3 +284,51 @@ fn a_pair_with_nothing_grounded_keeps_its_joint_as_the_solver_fixes_side_a() {
     assert!(near(at(&s, a), shifted(a0, [0.0; 3])), "{:?}", at(&s, a));
     assert_ne!(pose(&listed(&mut s)[0]), [0.0; 3]);
 }
+
+/// A free part held by a rigid joint whose offsets follow the parameter `span`: `offset_x` is
+/// `span`, `offset` is `span / 2`.
+fn held_by_a_parameter() -> (Session, u64) {
+    let mut s = Session::default();
+    let a = part(&mut s, "HoldA", true);
+    let b = part(&mut s, "HoldB", false);
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "12 mm"}));
+    let z = [0.0, 0.0, 1.0];
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true, "offset_x": "span", "offset": "span / 2"}),
+    );
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
+    (s, b)
+}
+
+#[test]
+fn a_kept_joint_keeps_the_expressions_its_offsets_follow() {
+    let (mut s, b) = held_by_a_parameter();
+    let before = at(&s, b);
+    let by = [3.0, -4.0, 25.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, b), shifted(before, by)), "{:?}", at(&s, b));
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    assert!(exprs.offset_y.is_none(), "{exprs:?}");
+    assert!(exprs.offset.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    // The part still follows the parameter, from where the move put it: it goes as far as it
+    // goes when the part was not moved.
+    let (mut control, cb) = held_by_a_parameter();
+    let control_before = at(&control, cb);
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    // Both started at the same place: the control is where the parameter alone takes the part.
+    assert!(near(control_before, [before.x, before.y, before.z]));
+    let want = shifted(at(&control, cb), by);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+    // The same shift by `joint.edit`.
+    let (mut edited, eb) = held_by_a_parameter();
+    run(&mut edited, "joint.edit", json!({"joint": "Hold", "translate_world": by}));
+    let exprs = edited.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    assert!(near(at(&edited, eb), shifted(control_before, by)), "{:?}", at(&edited, eb));
+}
