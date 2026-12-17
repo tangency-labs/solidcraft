@@ -201,7 +201,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     if !source.body.is_mesh() {
-        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(&source.body))));
+        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))));
     }
     // The sketches go into the active component. A body of that component is measured where it
     // is defined; with the design's top level active, a body of a component inside it (where
@@ -416,8 +416,9 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     super::find_command(id).ok_or_else(|| EngineError::Other(format!("`{id}` is missing")))?.run_nested(s, p)
 }
 
-/// What a body that is not a mesh is, for a refusal that names it (#34127).
-fn kind_of(body: &solidcraft_kernel::Body) -> &'static str {
+/// What a body that is not a mesh is, for a refusal that names it (#34127). A surface by what
+/// made it counts as one also where its shells close (a full turn of a closed profile).
+fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
     if body.is_surface() { "a surface body" } else { "a solid body" }
 }
 
@@ -447,7 +448,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // A body that is not a mesh is named with what it is: a converted body keeps the mesh
     // body's name, so converting it again must not read as if the selection was not taken (#34127).
     if !source.body.is_mesh() {
-        return Err(bad(cmd, format!("`{given}` is already {}: there is nothing to convert", kind_of(&source.body))));
+        return Err(bad(cmd, format!("`{given}` is already {}: there is nothing to convert", kind_of(source))));
     }
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
@@ -476,7 +477,7 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let state = s.model.state();
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(&source.body))))?.1.len();
+    let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))))?.1.len();
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
