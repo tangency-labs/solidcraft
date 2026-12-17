@@ -50,23 +50,18 @@ pub(super) fn groups(
         .collect()
 }
 
-fn draw(
+pub(crate) type MeasuredText = BTreeMap<(String, u64), (Vec<TextRun>, Vec<Font>, f64)>;
+
+/// Draw a weld symbol with the drawing's lettering height, units and font settings.
+/// Returns the drawn strokes/fills and measured text runs, or `(why, pending)` when refused or
+/// still waiting on a font.
+pub(crate) fn draw_symbol(
     s: &Session,
     drawing: &Drawing,
-    annotation: &WeldAnnotation,
-    &(frame, at): &(ViewFrame, Vec2),
+    weld_spec: &weld::Weld,
+    convention: weld::Convention,
     wait: bool,
-) -> Mark {
-    let (object, kind) = (annotation.id, ObjectKind::WeldAnnotation);
-    let failed = |why: String, pending: bool| Mark {
-        object,
-        view: annotation.view,
-        kind,
-        group: None,
-        why: (!pending).then_some(why),
-        fonts: Vec::new(),
-        pending,
-    };
+) -> Result<(weld::Drawing, MeasuredText), (String, bool)> {
     let h = text_height_mm(drawing);
     let style = weld::Style { height_mm: h, width_mm: h / 10.0 };
     let units = s.doc.drawing_units(drawing);
@@ -79,7 +74,7 @@ fn draw(
     };
     let fonts = PaperFonts::new(&drawing.font, &drawing.language, wait);
     // Each measured text keyed by `(text, height.to_bits())` so `drawn.text` never depends on call order.
-    let mut measured: BTreeMap<(String, u64), (Vec<TextRun>, Vec<Font>, f64)> = BTreeMap::new();
+    let mut measured: MeasuredText = BTreeMap::new();
     let mut font_pending = false;
     let mut font_err = None;
     let measure = |text: &str, height: f64| -> f64 {
@@ -109,16 +104,37 @@ fn draw(
         measured.insert(key, (runs, used, width));
         width
     };
-    let drawn = match annotation.weld.draw(annotation.convention, style, format, measure) {
-        Ok(drawn) => drawn,
-        Err(e) => return failed(e.0.to_owned(), false),
-    };
+    let drawn = weld_spec.draw(convention, style, format, measure).map_err(|e| (e.0.to_owned(), false))?;
     if font_pending {
-        return failed(String::new(), true);
+        return Err((String::new(), true));
     }
     if let Some(why) = font_err {
-        return failed(why, false);
+        return Err((why, false));
     }
+    Ok((drawn, measured))
+}
+
+fn draw(
+    s: &Session,
+    drawing: &Drawing,
+    annotation: &WeldAnnotation,
+    &(frame, at): &(ViewFrame, Vec2),
+    wait: bool,
+) -> Mark {
+    let (object, kind) = (annotation.id, ObjectKind::WeldAnnotation);
+    let failed = |why: String, pending: bool| Mark {
+        object,
+        view: annotation.view,
+        kind,
+        group: None,
+        why: (!pending).then_some(why),
+        fonts: Vec::new(),
+        pending,
+    };
+    let (drawn, measured) = match draw_symbol(s, drawing, &annotation.weld, annotation.convention, wait) {
+        Ok(ok) => ok,
+        Err((why, pending)) => return failed(why, pending),
+    };
     let elbow = Vec2::new(annotation.at[0], annotation.at[1]);
     let mut items = super::moved(&Group { object, kind, items: drawn.items }, elbow + at).items;
     let mut used: Vec<Font> = Vec::new();
