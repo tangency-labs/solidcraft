@@ -18445,6 +18445,35 @@ fn a_flat_on_a_ball_moves_on_past_its_centre_and_out_to_its_pole() {
     }
 }
 
+/// (#33705) The bolt's flat moved out past the last of its head, the bolt turned about its
+/// flat's middle line: the largest move named is the one the flat could make (5.4), or none is.
+/// The limit is read off a box square to the axes: turned by 1e-6 the 40 long flat leans 4e-5
+/// along the way it moves, so that box does not say it; turned a quarter round it still does.
+#[test]
+fn the_largest_move_named_for_a_leaning_flat_is_one_it_can_make() {
+    all_fixes();
+    for (turn, named) in [(0.0, true), (PI / 2.0, true), (1e-6, false), (0.3, false)] {
+        let b = flat_bolt(None);
+        let faces = faces_at_y(&b, &order(&b), -2.1);
+        b.transform(&crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], turn).unwrap())
+            .unwrap();
+        let got = offset_faces(&b, &order(&b), &faces, 6.0);
+        let largest = match got {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::PastSide { largest },
+                ..
+            }) => Some(largest),
+            Err(_) => None,
+            Ok(()) => panic!("turned {turn}: moved past the whole bolt"),
+        };
+        assert_eq!(largest.is_some(), named, "turned {turn}: {got:?}");
+        assert!(
+            largest.is_none_or(|l| (l - 5.4).abs() < 1e-9),
+            "turned {turn}: {largest:?}"
+        );
+    }
+}
+
 /// (#33705) Where the general move moves a flat, the second way alone gives the same body:
 /// the bolt's flat short of the shaft and the bore, a block's side.
 #[test]

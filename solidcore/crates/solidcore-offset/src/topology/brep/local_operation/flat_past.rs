@@ -378,13 +378,11 @@ fn same_surface(a: &AnalyticSupport, b: &AnalyticSupport, tol: f64) -> bool {
     }
 }
 
-/// How far `tools` reach from the old plane the way the faces move, where that way is along
-/// an axis: their tight boxes say it exactly then. `None` along any other way.
+/// How far `tools` reach from the old plane the way the faces move, where their tight boxes say
+/// it to within the body's tolerance: along an axis. `None` along any other way, also one that
+/// leans off an axis by so little that only a long tool shows it.
 fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &[&Brep]) -> Result<Option<f64>> {
     let w = m.way;
-    if w.x.abs().max(w.y.abs()).max(w.z.abs()) < 1.0 - 1e-12 {
-        return Ok(None);
-    }
     let mut far: Option<f64> = None;
     for &tool in tools {
         let options = BoundingBoxOptions {
@@ -393,6 +391,21 @@ fn reach_of(k: &Kernel, m: &Moved<'_>, tools: &[&Brep]) -> Result<Option<f64>> {
             ..BoundingBoxOptions::default()
         };
         let extent = calculate_bounding_box(k, tool, options)?;
+        // The tool touches its box's side across the main axis of the way, somewhere on it: the
+        // box's farthest corner lies past that point by at most its size along the other two.
+        let size = extent.max() - extent.min();
+        let (x, y, z) = (w.x.abs(), w.y.abs(), w.z.abs());
+        let past = if x >= y && x >= z {
+            y * size.y + z * size.z
+        } else if y >= z {
+            x * size.x + z * size.z
+        } else {
+            x * size.x + y * size.y
+        };
+        let told = past <= m.tol;
+        if !told {
+            return Ok(None);
+        }
         for c in extent.corners() {
             let along = (c - m.origin).dot(w);
             far = Some(far.map_or(along, |f| f.max(along)));
