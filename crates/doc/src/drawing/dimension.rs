@@ -2849,7 +2849,7 @@ impl<'a> Lookup<'a> {
     pub(super) fn centre_tip(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
         match self.centre_end(drawing, end, basis)? {
             Ended::At { at, exact, .. } => Ok((at, exact)),
-            Ended::Along { line, exact } => solidcraft_kernel::polyline_point_at(&line, 0.5)
+            Ended::Along { line, exact } => cad_geom::polyline::polyline_point_at(&line, 0.5)
                 .map(|middle| (middle, exact))
                 .ok_or_else(|| Status::Unmeasurable(super::centre_line::COINCIDE.into())),
         }
