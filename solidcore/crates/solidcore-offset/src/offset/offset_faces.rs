@@ -1334,18 +1334,22 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
 /// parameterisation over `target`'s natural domain while extending past its ends) everywhere
 /// on the non-degenerate box their two NURBS natural domains share (#34110).
 ///
-/// Nothing is sampled: both NURBS forms are extracted onto their shared rectangle, brought to
-/// a common rational degree and knot vector (`make_compatible_uv`), and bounded by the exact
-/// convex-hull identity for positive-weight NURBS:
+/// Nothing is sampled and no existing knot is moved: both NURBS forms are restricted to their
+/// shared rectangle (verified bit-for-bit at the boundaries so any boundary knot snap is
+/// rejected), brought to a common degree (`elevate_degree`) and exact bit-for-bit knot union
+/// (`insert_knots`), and bounded by the exact convex-hull identity for positive-weight NURBS:
 ///
 /// `W(u, v) (P(u, v) - Q(u, v)) = sum N w_i (P_i - Q_i) + sum N (w_i - c v_i) (Q_i - Q(u, v))`
 ///
 /// which yields `||P(u, v) - Q(u, v)|| <= max_i ||P_i - Q_i|| + (max_i |1 - c v_i / w_i|) * diam(Q)`
-/// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds.
+/// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds and
+/// outward-rounded arithmetic / refinement rounding enclosures.
 fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Result<bool> {
-    use crate::math::Vec3;
+    use crate::geom::certified::{gamma, next_up, product_bounds, quotient_bounds, sum_bounds};
     use crate::nurbs::math::NOW;
-    use crate::nurbs::srf_tool::p4::make_compatible_uv;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::insert_knots;
+    use crate::nurbs::srf_tool::p2::elevate_degree;
 
     if !(tol.is_finite() && tol >= 0.0) {
         return Ok(false);
@@ -1360,8 +1364,8 @@ fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Res
     if !(s_bound.is_finite() && t_bound.is_finite() && s_bound >= 0.0 && t_bound >= 0.0) {
         return Ok(false);
     }
-    let net_bound = s_bound + t_bound;
-    if !(net_bound.is_finite() && net_bound <= tol) {
+    let net_bound_hi = sum_bounds(s_bound, t_bound).1;
+    if !(net_bound_hi.is_finite() && net_bound_hi <= tol) {
         return Ok(false);
     }
     let (Some(s_form), Some(t_form)) = (as_b_spline(k, s)?, as_b_spline(k, target)?) else {
@@ -1389,95 +1393,335 @@ fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Res
     if !(ur - ul > u_eps && vt - vb > v_eps) {
         return Ok(false);
     }
-    let valid_weights = |nurb: &crate::nurbs::srf_basic::Surface| -> bool {
+    // Validate homogeneous nets and capture pre-refinement Cartesian/weight scales for
+    // bounding any floating-point rounding introduced by patch extraction, degree elevation,
+    // or knot insertion.
+    let net_scale = |nurb: &crate::nurbs::srf_basic::Surface| -> Option<(f64, f64)> {
         let mut saw_now = false;
         let mut saw_rat = false;
+        let mut max_coord = 0.0_f64;
+        let mut w_min = f64::INFINITY;
+        let mut w_max = 0.0_f64;
         for row in nurb.cpts() {
             for cp in row {
-                if cp.w == NOW {
+                let (bx, by, bz, w) = if cp.w == NOW {
                     saw_now = true;
                     if !(cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite()) {
-                        return false;
+                        return None;
                     }
+                    (cp.x.abs(), cp.y.abs(), cp.z.abs(), 1.0)
                 } else if cp.w.is_finite() && cp.w > 0.0 {
                     saw_rat = true;
-                    if !((cp.x / cp.w).is_finite()
-                        && (cp.y / cp.w).is_finite()
-                        && (cp.z / cp.w).is_finite())
-                    {
-                        return false;
+                    let qx = quotient_bounds(cp.x, cp.w);
+                    let qy = quotient_bounds(cp.y, cp.w);
+                    let qz = quotient_bounds(cp.z, cp.w);
+                    let bx = qx.0.abs().max(qx.1.abs());
+                    let by = qy.0.abs().max(qy.1.abs());
+                    let bz = qz.0.abs().max(qz.1.abs());
+                    if !(bx.is_finite() && by.is_finite() && bz.is_finite()) {
+                        return None;
                     }
+                    (bx, by, bz, cp.w)
                 } else {
-                    return false;
-                }
+                    return None;
+                };
+                max_coord = max_coord.max(bx).max(by).max(bz);
+                w_min = w_min.min(w);
+                w_max = w_max.max(w);
             }
         }
-        !(saw_now && saw_rat)
+        if (saw_now && saw_rat) || !(w_min.is_finite() && w_min > 0.0 && w_max.is_finite()) {
+            return None;
+        }
+        let w_ratio_hi = quotient_bounds(w_max, w_min).1;
+        w_ratio_hi.is_finite().then_some((max_coord, w_ratio_hi))
     };
-    if !valid_weights(s_nurb) || !valid_weights(t_nurb) {
+    let (Some((s_max_c, s_w_ratio)), Some((t_max_c, t_w_ratio))) =
+        (net_scale(s_nurb), net_scale(t_nurb))
+    else {
+        return Ok(false);
+    };
+    k.check_cancelled(OP)?;
+
+    let rect = Rectangle { ul, ur, vb, vt };
+    let mut steps_p = 0_usize;
+    let mut steps_q = 0_usize;
+    let mut p = if su0 == ul && su1 == ur && sv0 == vb && sv1 == vt {
+        s_nurb.clone()
+    } else {
+        let (du, dv) = s_nurb.degrees();
+        steps_p = steps_p.saturating_add(
+            usize::from(su0 != ul || su1 != ur)
+                .saturating_mul(du.saturating_add(1).saturating_mul(2))
+                .saturating_add(
+                    usize::from(sv0 != vb || sv1 != vt)
+                        .saturating_mul(dv.saturating_add(1).saturating_mul(2)),
+                ),
+        );
+        extract_patch(s_nurb, rect)?
+    };
+    let mut q = if tu0 == ul && tu1 == ur && tv0 == vb && tv1 == vt {
+        t_nurb.clone()
+    } else {
+        let (du, dv) = t_nurb.degrees();
+        steps_q = steps_q.saturating_add(
+            usize::from(tu0 != ul || tu1 != ur)
+                .saturating_mul(du.saturating_add(1).saturating_mul(2))
+                .saturating_add(
+                    usize::from(tv0 != vb || tv1 != vt)
+                        .saturating_mul(dv.saturating_add(1).saturating_mul(2)),
+                ),
+        );
+        extract_patch(t_nurb, rect)?
+    };
+    // Verify boundary knots match `rect` bit-for-bit (reject if `extract_patch` snapped).
+    let clamped_ends = |knots: &[f64], deg: usize, lo: f64, hi: f64| -> bool {
+        let m = deg.saturating_add(1);
+        knots.len() >= m.saturating_mul(2)
+            && knots.iter().take(m).all(|&x| x == lo)
+            && knots.iter().rev().take(m).all(|&x| x == hi)
+    };
+    let (pu, pv) = p.degrees();
+    let (qu, qv) = q.degrees();
+    if !(clamped_ends(p.u_knots(), pu, ul, ur)
+        && clamped_ends(p.v_knots(), pv, vb, vt)
+        && clamped_ends(q.u_knots(), qu, ul, ur)
+        && clamped_ends(q.v_knots(), qv, vb, vt))
+    {
         return Ok(false);
     }
-    k.check_cancelled(OP)?;
-    let rect = Rectangle { ul, ur, vb, vt };
-    let p_patch = extract_patch(s_nurb, rect)?;
-    let q_patch = extract_patch(t_nurb, rect)?;
-    let mut pair = [p_patch, q_patch];
-    make_compatible_uv(&mut pair)?;
-    let [p, q] = pair;
+
+    // Geometry-preserving degree elevation to common `(du, dv)`.
+    let du = pu.max(qu);
+    let dv = pv.max(qv);
+    if du > pu {
+        steps_p = steps_p.saturating_add(du.saturating_mul(du - pu));
+        p = elevate_degree(&p, du - pu, Direction::U)?;
+    }
+    if dv > pv {
+        steps_p = steps_p.saturating_add(dv.saturating_mul(dv - pv));
+        p = elevate_degree(&p, dv - pv, Direction::V)?;
+    }
+    if du > qu {
+        steps_q = steps_q.saturating_add(du.saturating_mul(du - qu));
+        q = elevate_degree(&q, du - qu, Direction::U)?;
+    }
+    if dv > qv {
+        steps_q = steps_q.saturating_add(dv.saturating_mul(dv - qv));
+        q = elevate_degree(&q, dv - qv, Direction::V)?;
+    }
+
+    // Exact bit-for-bit interior knot union (no knot snapping or averaging).
+    let exact_interior_diffs =
+        |a: &[f64], b: &[f64], deg: usize, lo: f64, hi: f64| -> Option<(Vec<f64>, Vec<f64>)> {
+            let m = deg.saturating_add(1);
+            if a.len() < m.saturating_mul(2) || b.len() < m.saturating_mul(2) {
+                return None;
+            }
+            let a_int = a.get(m..a.len() - m)?;
+            let b_int = b.get(m..b.len() - m)?;
+            let valid_int = |ks: &[f64]| -> bool {
+                let mut prev = lo;
+                for &x in ks {
+                    if !(x.is_finite() && x > lo && x < hi && x >= prev) {
+                        return false;
+                    }
+                    prev = x;
+                }
+                true
+            };
+            if !valid_int(a_int) || !valid_int(b_int) {
+                return None;
+            }
+            let mut to_a = Vec::new();
+            let mut to_b = Vec::new();
+            let (mut i, mut j) = (0_usize, 0_usize);
+            while let (Some(&ka), Some(&kb)) = (a_int.get(i), b_int.get(j)) {
+                if ka == kb {
+                    i += 1;
+                    j += 1;
+                } else if ka < kb {
+                    to_b.push(ka);
+                    i += 1;
+                } else {
+                    to_a.push(kb);
+                    j += 1;
+                }
+            }
+            if let Some(rest) = a_int.get(i..) {
+                to_b.extend_from_slice(rest);
+            }
+            if let Some(rest) = b_int.get(j..) {
+                to_a.extend_from_slice(rest);
+            }
+            Some((to_a, to_b))
+        };
+
+    let Some((u_to_p, u_to_q)) = exact_interior_diffs(p.u_knots(), q.u_knots(), du, ul, ur) else {
+        return Ok(false);
+    };
+    if !u_to_p.is_empty() {
+        steps_p = steps_p.saturating_add(du.saturating_mul(u_to_p.len()));
+        p = insert_knots(&p, &u_to_p, Direction::U)?;
+    }
+    if !u_to_q.is_empty() {
+        steps_q = steps_q.saturating_add(du.saturating_mul(u_to_q.len()));
+        q = insert_knots(&q, &u_to_q, Direction::U)?;
+    }
+    let Some((v_to_p, v_to_q)) = exact_interior_diffs(p.v_knots(), q.v_knots(), dv, vb, vt) else {
+        return Ok(false);
+    };
+    if !v_to_p.is_empty() {
+        steps_p = steps_p.saturating_add(dv.saturating_mul(v_to_p.len()));
+        p = insert_knots(&p, &v_to_p, Direction::V)?;
+    }
+    if !v_to_q.is_empty() {
+        steps_q = steps_q.saturating_add(dv.saturating_mul(v_to_q.len()));
+        q = insert_knots(&q, &v_to_q, Direction::V)?;
+    }
+    // Confirm the refined knot vectors match bit-for-bit after exact insertion.
+    if p.u_knots() != q.u_knots() || p.v_knots() != q.v_knots() {
+        return Ok(false);
+    }
+
+    // Derived outward-rounded allowance for floating-point rounding in any extraction, degree
+    // elevation, or knot insertion performed above (zero when no refinement occurred).
+    let refine_err = |steps: usize, max_c: f64, w_ratio: f64| -> Option<f64> {
+        if steps == 0 {
+            return Some(0.0);
+        }
+        let k_ops = steps.saturating_mul(8);
+        if k_ops > 100_000 {
+            return None;
+        }
+        let g = gamma(k_ops);
+        let scale = sum_bounds(max_c, 1.0).1;
+        let scaled = product_bounds(w_ratio, scale).1;
+        let err = product_bounds(g, scaled).1;
+        err.is_finite().then_some(next_up(err))
+    };
+    let (Some(err_p), Some(err_q)) = (
+        refine_err(steps_p, s_max_c, s_w_ratio),
+        refine_err(steps_q, t_max_c, t_w_ratio),
+    ) else {
+        return Ok(false);
+    };
+    let refine_bound_hi = sum_bounds(err_p, err_q).1;
+    if !refine_bound_hi.is_finite() {
+        return Ok(false);
+    }
+
     let (p_cpts, q_cpts) = (p.cpts(), q.cpts());
     if p_cpts.is_empty() || p_cpts.len() != q_cpts.len() {
         return Ok(false);
     }
-    let decode = |cp: crate::nurbs::math::CPoint| -> Option<(Vec3, f64)> {
+    // Outward-rounded Cartesian coordinate intervals `[(x_lo, x_hi), (y_lo, y_hi), (z_lo, z_hi)]`
+    // and exact stored positive weight for a homogeneous control point.
+    let decode_bounds = |cp: crate::nurbs::math::CPoint| -> Option<([(f64, f64); 3], f64)> {
         if cp.w == NOW {
-            let pt = Vec3::new(cp.x, cp.y, cp.z);
-            (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some((pt, 1.0))
+            (cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite())
+                .then_some(([(cp.x, cp.x), (cp.y, cp.y), (cp.z, cp.z)], 1.0))
         } else if cp.w.is_finite() && cp.w > 0.0 {
-            let pt = Vec3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w);
-            (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some((pt, cp.w))
+            let bx = quotient_bounds(cp.x, cp.w);
+            let by = quotient_bounds(cp.y, cp.w);
+            let bz = quotient_bounds(cp.z, cp.w);
+            let ok = bx.0.is_finite()
+                && bx.1.is_finite()
+                && by.0.is_finite()
+                && by.1.is_finite()
+                && bz.0.is_finite()
+                && bz.1.is_finite();
+            ok.then_some(([bx, by, bz], cp.w))
         } else {
             None
         }
     };
     let mut scale: Option<f64> = None;
-    let mut max_pt_diff = 0.0_f64;
-    let mut max_weight_rel = 0.0_f64;
-    let mut q_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut q_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut max_pt_diff_hi = 0.0_f64;
+    let mut max_weight_rel_hi = 0.0_f64;
+    let mut q_min = [f64::INFINITY; 3];
+    let mut q_max = [f64::NEG_INFINITY; 3];
     for (p_row, q_row) in p_cpts.iter().zip(q_cpts.iter()) {
         if p_row.is_empty() || p_row.len() != q_row.len() {
             return Ok(false);
         }
         for (&pc, &qc) in p_row.iter().zip(q_row.iter()) {
-            let (Some((pt_p, wp)), Some((pt_q, wq))) = (decode(pc), decode(qc)) else {
+            let (Some((bp, wp)), Some((bq, wq))) = (decode_bounds(pc), decode_bounds(qc)) else {
                 return Ok(false);
             };
-            let s_factor = *scale.get_or_insert(wp / wq);
+            // Any positive scalar `c` is valid in the identity; choose `wp / wq` at the first
+            // control point (exact `1.0` when `wp == wq`).
+            let s_factor = *scale.get_or_insert_with(|| if wp == wq { 1.0 } else { wp / wq });
             if !(s_factor.is_finite() && s_factor > 0.0) {
                 return Ok(false);
             }
-            let diff = pt_p.distance(pt_q);
-            let w_rel = (1.0 - (s_factor * wq) / wp).abs();
-            if !(diff.is_finite() && w_rel.is_finite()) {
+            let diff_hi = if pc.x == qc.x && pc.y == qc.y && pc.z == qc.z && pc.w == qc.w {
+                0.0
+            } else {
+                let axis_hi = |a: (f64, f64), b: (f64, f64)| -> f64 {
+                    let lo = sum_bounds(a.0, -b.1).0;
+                    let hi = sum_bounds(a.1, -b.0).1;
+                    lo.abs().max(hi.abs())
+                };
+                let dx = axis_hi(bp[0], bq[0]);
+                let dy = axis_hi(bp[1], bq[1]);
+                let dz = axis_hi(bp[2], bq[2]);
+                let sq_x = product_bounds(dx, dx).1;
+                let sq_y = product_bounds(dy, dy).1;
+                let sq_z = product_bounds(dz, dz).1;
+                let sum_xy = sum_bounds(sq_x, sq_y).1;
+                let sum_xyz = sum_bounds(sum_xy, sq_z).1;
+                if sum_xyz == 0.0 {
+                    0.0
+                } else {
+                    next_up(sum_xyz.sqrt())
+                }
+            };
+            let w_rel_hi = if s_factor == 1.0 && wp == wq {
+                0.0
+            } else {
+                let prod = product_bounds(s_factor, wq);
+                let ratio_lo = quotient_bounds(prod.0, wp).0;
+                let ratio_hi = quotient_bounds(prod.1, wp).1;
+                let delta_lo = sum_bounds(1.0, -ratio_hi).0;
+                let delta_hi = sum_bounds(1.0, -ratio_lo).1;
+                delta_lo.abs().max(delta_hi.abs())
+            };
+            if !(diff_hi.is_finite() && w_rel_hi.is_finite()) {
                 return Ok(false);
             }
-            max_pt_diff = max_pt_diff.max(diff);
-            max_weight_rel = max_weight_rel.max(w_rel);
-            q_min = Vec3::new(
-                q_min.x.min(pt_q.x),
-                q_min.y.min(pt_q.y),
-                q_min.z.min(pt_q.z),
-            );
-            q_max = Vec3::new(
-                q_max.x.max(pt_q.x),
-                q_max.y.max(pt_q.y),
-                q_max.z.max(pt_q.z),
-            );
+            max_pt_diff_hi = max_pt_diff_hi.max(diff_hi);
+            max_weight_rel_hi = max_weight_rel_hi.max(w_rel_hi);
+            for ((lo, hi), &(b_lo, b_hi)) in q_min.iter_mut().zip(q_max.iter_mut()).zip(&bq) {
+                *lo = lo.min(b_lo);
+                *hi = hi.max(b_hi);
+            }
         }
     }
-    let q_diam = q_min.distance(q_max);
-    let total = max_pt_diff + max_weight_rel * q_diam + net_bound;
-    Ok(q_diam.is_finite() && total.is_finite() && total <= tol)
+    let [qx0, qy0, qz0] = q_min;
+    let [qx1, qy1, qz1] = q_max;
+    let span_x = sum_bounds(qx1, -qx0).1;
+    let span_y = sum_bounds(qy1, -qy0).1;
+    let span_z = sum_bounds(qz1, -qz0).1;
+    let diam_sq = sum_bounds(
+        sum_bounds(
+            product_bounds(span_x, span_x).1,
+            product_bounds(span_y, span_y).1,
+        )
+        .1,
+        product_bounds(span_z, span_z).1,
+    )
+    .1;
+    let q_diam_hi = if diam_sq == 0.0 {
+        0.0
+    } else {
+        next_up(diam_sq.sqrt())
+    };
+    let weight_term_hi = product_bounds(max_weight_rel_hi, q_diam_hi).1;
+    let sum1_hi = sum_bounds(max_pt_diff_hi, weight_term_hi).1;
+    let sum2_hi = sum_bounds(sum1_hi, net_bound_hi).1;
+    let total_hi = sum_bounds(sum2_hi, refine_bound_hi).1;
+    Ok(q_diam_hi.is_finite() && total_hi.is_finite() && total_hi <= tol)
 }
 
 /// (not in the fork, #18252) The features the move of `faces` onto `surfaces` passes whole,
@@ -5605,5 +5849,57 @@ mod tests {
 
         assert!(lies_on_extension(&k, &extended, &target, 1e-6).unwrap());
         assert!(!lies_on_extension(&k, &shifted, &target, 1e-6).unwrap());
+    }
+
+    /// Regression for exact knot union and outward-rounded acceptance bounds in
+    /// `lies_on_extension`:
+    /// 1. Two quadratic surfaces with identical control polygons but distinct interior knots
+    ///    `0.5` vs `0.500000005` differ by ~0.01118 and must not be merged by knot snapping.
+    /// 2. Two rational surfaces with homogeneous x/weight pairs `(1, 3)` vs
+    ///    `(2.333333333333333, 7)` differ by ~4.23e-17 even though nearest-rounded division is
+    ///    equal, so `tol = 0.0` must reject them.
+    #[test]
+    fn lies_on_extension_preserves_nearby_knots_and_bounds_rational_rounding() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+
+        // 1. Nearby distinct knots `0.5` vs `0.500000005` with large control polygon.
+        let make_quad = |mid_knot: f64| -> Surface {
+            let pts = [(0.0, 0.0), (1e6, 2e6), (2e6, 0.0), (3e6, 1e6)];
+            let cpts: Vec<Vec<CPoint>> = pts
+                .into_iter()
+                .map(|(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 1.0, NOW)])
+                .collect();
+            let u_knots = vec![0.0, 0.0, 0.0, mid_knot, 1.0, 1.0, 1.0];
+            let v_knots = vec![0.0, 0.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(cpts, 2, 1, u_knots, v_knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let s_a = make_quad(0.5);
+        let s_b = make_quad(0.500_000_005);
+        assert!(
+            !lies_on_extension(&k, &s_a, &s_b, 1e-6).unwrap(),
+            "distinct nearby knots 0.5 vs 0.500000005 must not be snapped together"
+        );
+
+        // 2. Homogeneous rounding probe at `tol = 0.0`: `(1, 3)` vs `(2.333333333333333, 7)`.
+        let make_rat = |x: f64, w: f64| -> Surface {
+            let row0 = vec![CPoint::new(x, 0.0, 0.0, w), CPoint::new(x + w, 0.0, 0.0, w)];
+            let row1 = vec![CPoint::new(x, w, 0.0, w), CPoint::new(x + w, w, 0.0, w)];
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(vec![row0, row1], 1, 1, knots.clone(), knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let r_a = make_rat(1.0, 3.0);
+        let r_b = make_rat(2.333_333_333_333_333, 7.0);
+        assert!(
+            !lies_on_extension(&k, &r_a, &r_b, 0.0).unwrap(),
+            "rational rounding error must be enclosed at tol = 0.0"
+        );
+        // Exact bit-identical non-rational surface still passes at `tol = 0.0`.
+        assert!(lies_on_extension(&k, &s_a, &s_a, 0.0).unwrap());
     }
 }
