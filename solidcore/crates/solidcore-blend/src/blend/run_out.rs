@@ -942,7 +942,7 @@ pub fn plan_revolved(
     let approx = brep_approx_tol_3d(k, b, SmallTopoType::default());
     let tolerance = (size * 1e-9).max(1e-9);
 
-    let mut arcs = Vec::with_capacity(edges.len());
+    let mut arcs = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         if !(d > zone && d.is_finite() && edge::is_manifold(b, e)?)
             || edge::is_closed(b, e)?
@@ -1079,7 +1079,7 @@ pub fn plan_revolved(
     }
 
     let all_faces = b.face_list().to_vec();
-    let mut built: Vec<PlannedBand> = Vec::with_capacity(groups.len());
+    let mut built: Vec<PlannedBand> = Vec::new();
 
     for group in groups {
         let Some(rep) = group.first().and_then(|&i| arcs.get(i)) else {
@@ -1241,8 +1241,8 @@ pub fn plan_revolved(
             },
         };
 
-        let mut insides = Vec::with_capacity(group.len());
-        let mut face_points = Vec::with_capacity(group.len());
+        let mut insides = Vec::new();
+        let mut face_points = Vec::new();
         for &idx in &group {
             let Some(arc) = arcs.get(idx) else {
                 return Ok(None);
