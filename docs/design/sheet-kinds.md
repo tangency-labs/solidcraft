@@ -614,7 +614,7 @@ touch different files and can go side by side.
 ### Cuts (`sheet_surface_cuts.rs`)
 
 1. **Taken, open as #20684.** A hole or notch drawn under a bend is cut on through the bend.
-2. **Taken, ready.** The rest of `Sheet.cuts` moves into the panels' outlines.
+2. **Taken, open as #34206.** The rest of `Sheet.cuts` moves into the panels' outlines.
 3. **Taken.** A countersink is kept only where its faces carry a countersunk Hole's `csink` role.
    Any other cone is shadowed through.
 4. **Taken.** A cut that stops inside the thickness is shadowed through. A recess comes only from
