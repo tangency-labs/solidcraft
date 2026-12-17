@@ -12496,6 +12496,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 sampled_ends: false,
+                sampled_sections: false,
             },
             None,
         )
@@ -18230,7 +18231,10 @@ pub(in crate::eval) mod construction_state {
                 FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None } } }
             } else {
                 let at = crate::apply_point(m, Vec3::new(0.0, 3.0, 0.0));
-                FeatureKind::ConstructionAxis { def: crate::construct::AxisDef::Edge { edge: crate::construct::GeoRef::Edge { at, name: None } } }
+                FeatureKind::ConstructionAxis {
+                    def: crate::construct::AxisDef::Edge { edge: crate::construct::GeoRef::Edge { at, name: None } },
+                    reverse: false,
+                }
             };
             let name = format!("Datum {k}");
             let id = doc.add_feature(kind, Some(name.as_str())).unwrap();
@@ -18262,7 +18266,7 @@ pub(in crate::eval) mod construction_state {
                     crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def).unwrap()),
                     crate::construct::source_bodies(&ctx, &def.refs()),
                 ),
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     let (origin, dir) = crate::construct::resolve_axis(&ctx, def).unwrap();
                     (crate::construct::ConstructGeom::Axis { origin, dir }, crate::construct::source_bodies(&ctx, &def.refs()))
                 }

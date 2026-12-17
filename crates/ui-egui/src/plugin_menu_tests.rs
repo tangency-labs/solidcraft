@@ -5233,8 +5233,9 @@ mod native {
 
     /// A package with `home` (a box, then view.home), `edit` (a box and no view command),
     /// `fail`, `place` (a new component moved 100 mm along X), `move` (only the move), and
-    /// `both` (move the existing component, then make another box), and `fit` (a box from the
-    /// fields, then view.home followed by view.fit).
+    /// `both` (move the existing component, then make another box), `fit` (a box from the
+    /// fields, then view.home followed by view.fit), and `glass` (a box named Stock from
+    /// (-3, -3, -3) to (33, 23, 13), then an amber look at 35% opacity on it).
     fn view_package(tag: &str) -> std::path::PathBuf {
         let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-view-{}-{tag}", std::process::id()));
         let dir = root.join("frames");
@@ -5255,10 +5256,53 @@ mod native {
         zero["name"] = json!("zero");
         let manifest = json!({"id":"frames","name":"Frames","version":"0.1.0","capabilities":["commands@0.1"],"runtime":{
             "module":"plugin.wasm",
-            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed")],
-            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude"]}});
+            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed"), entry("glass", "Glass")],
+            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude", "appearance.assign"]}});
         std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
         root
+    }
+
+    /// A body a run makes see-through is previewed see-through, in the colour and at the
+    /// opacity Run leaves it with (#33150): a CAM plugin's stock box around the part was drawn
+    /// opaque, hiding the part inside it until Run.
+    #[test]
+    fn a_see_through_body_a_run_makes_is_previewed_see_through() {
+        let root = view_package("glass");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Part"})).unwrap();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let entry = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "glass").unwrap();
+        open_entry(&mut h.app, 0, entry);
+        previewed(&mut h);
+        assert!(h.app.preview.active, "the stock is drawn: {:?}", h.app.preview.error);
+
+        let (_, id, cmds) = preview_commands(&h.app).expect("the dialog is previewed");
+        let mut scratch = h.app.session.scratch();
+        dry_run(&mut scratch, &id);
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let built = crate::preview::compute(&scratch, &cmds, colors).unwrap();
+        assert!(built.error.is_none(), "{:?}", built.error);
+        // #f59e0b at 35%: 0.35 × 255 = 89.25.
+        let stock = [245, 158, 11, 89];
+        let (glass, rest) = built.scene.glass.as_chunks::<{ crate::gpu::TRI_SIZE }>();
+        assert!(rest.is_empty() && !glass.is_empty(), "the stock is drawn see-through");
+        for v in glass {
+            let index = u32::from_le_bytes([v[24], v[25], v[26], v[27]]);
+            assert_eq!(built.scene.palette.get(crate::gpu::PaletteIndex(index)), Some(stock), "in its colour, at its opacity");
+        }
+        // The part inside is the design's own, untouched: nothing opaque is drawn over it.
+        assert!(built.scene.tris.is_empty() && built.replaced.is_empty(), "the part stays as the model draws it");
+
+        // Run leaves the stock as it was previewed.
+        run(&mut h.app).unwrap();
+        settle(&mut h);
+        let model = h.app.session.model.state();
+        let body = model.body("Stock").expect("the run made the stock");
+        let look = h.app.session.doc.model_display_look(body).expect("the stock has its look");
+        assert_eq!(look.color, [245, 158, 11]);
+        assert!((look.opacity - 0.35).abs() < 1e-9, "{}", look.opacity);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A run that makes a component and moves it is previewed where the run leaves it, also in
