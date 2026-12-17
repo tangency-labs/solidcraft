@@ -107,7 +107,9 @@ fn rewrite_key(path: &Path) -> PathBuf {
         std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
     }
     #[cfg(target_arch = "wasm32")]
-    path.to_path_buf()
+    {
+        path.to_path_buf()
+    }
 }
 
 /// A cache-only rewrite replaced the file at `path` holding `before` with the one stamped `after`.
