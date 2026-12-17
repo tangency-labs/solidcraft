@@ -411,9 +411,12 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
 /// The command that ends a gesture ran as `continuous`, as every frame of the gesture did, so
 /// [`record_step`] left it out. Write it down once as a step and a line of the log: a drag then
 /// shows in a report and the log as the one command it applied, not as a frame that ran with
-/// no command.
+/// no command. A command that failed is already written down by [`record_step`]: not again.
 pub(crate) fn record_released(app: &mut SolveApp, id: &str, params: &Value, r: &Result<Value, String>) {
-    record_step(app, id, &r.as_ref().map(|_| Value::Null).map_err(String::clone));
+    if !r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
+        return;
+    }
+    record_step(app, id, &Ok(Value::Null));
     step_params(app, id, params);
 }
 
