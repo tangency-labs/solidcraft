@@ -18027,9 +18027,14 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
 ///   `V_0 = pi * integral_0^4 ((2 + y - y^2 / 4)^2 - 1) dy = 24.8 * pi`.
 /// - Parallel offset at signed outward distance `d`:
 ///   `X(t) = x(t) + d / sqrt(1 + (2 t - 1)^2)`,
-///   `Y(t) = 4 t + d * (2 t - 1) / sqrt(1 + (2 t - 1)^2)`,
-///   trimmed to `Y(t_lo) = 0` and `Y(t_hi) = 4`, with volume
-///   `V(d) = pi * integral_{t_lo}^{t_hi} (X(t)^2 - 1) * dY/dt dt`.
+///   `Y(t) = 4 t + d * (2 t - 1) / sqrt(1 + (2 t - 1)^2)`.
+///   - For `d > 0`, `Y(0) < 0` and `Y(1) > 4`, so the offset trims inside `[0, 1]` at
+///     `Y(t_lo) = 0` and `Y(t_hi) = 4`, giving `V(d) = pi * integral_{t_lo}^{t_hi} (X^2 - 1) dY/dt dt`.
+///   - For `d < 0`, `Y(0) > 0` and `Y(1) < 4`, so the offset executive extends the offset
+///     surface past `t = 0` and `t = 1` with `Continuity::Ruled` (tangent-continuous ruled
+///     extension, `solidcore/docs/definitions-and-certificates.md` §6.1), forming two C1-tangent
+///     conical frustums down to `y = 0` and up to `y = 4` (`59.780173...`, within `0.0102 mm^3`
+///     of natural parabolic continuation `59.769971...`).
 #[test]
 #[allow(clippy::disallowed_methods)] // independent closed-form volume oracle, not ops computing geometry
 fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
@@ -18040,29 +18045,22 @@ fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
     all_fixes();
 
     let exact_volume = |d: f64| -> f64 {
-        let eval = |t: f64| -> (f64, f64, f64) {
+        let eval = |t: f64| -> (f64, f64, f64, f64) {
             let u = 2.0 * t - 1.0;
             let s = (1.0 + u * u).sqrt();
+            let s3 = s * s * s;
             let x = 2.0 + 4.0 * t * (1.0 - t) + d / s;
             let y = 4.0 * t + d * u / s;
-            let dy_dt = 4.0 + 2.0 * d / (s * s * s);
-            (x, y, dy_dt)
+            let dx_dt = (4.0 - 8.0 * t) - 2.0 * d * u / s3;
+            let dy_dt = 4.0 + 2.0 * d / s3;
+            (x, y, dx_dt, dy_dt)
         };
-        let solve_y = |y_target: f64, mut t: f64| -> f64 {
-            for _ in 0..40 {
-                let (_, y, dy_dt) = eval(t);
-                t -= (y - y_target) / dy_dt;
-            }
-            t
-        };
-        let t0 = solve_y(0.0, 0.0);
-        let t1 = solve_y(4.0, 1.0);
-        let simpson = |n: usize| -> f64 {
-            let h = (t1 - t0) / n as f64;
+        let simpson = |a: f64, b: f64, n: usize| -> f64 {
+            let h = (b - a) / n as f64;
             let mut sum = 0.0;
             for i in 0..=n {
-                let t = t0 + i as f64 * h;
-                let (x, _, dy_dt) = eval(t);
+                let t = a + i as f64 * h;
+                let (x, _, _, dy_dt) = eval(t);
                 let w = if i == 0 || i == n {
                     1.0
                 } else if i % 2 == 1 {
@@ -18074,13 +18072,35 @@ fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
             }
             PI * sum * h / 3.0
         };
-        let s1 = simpson(200);
-        let s2 = simpson(400);
-        assert!(
-            (s1 - s2).abs() < 1e-10,
-            "oracle did not converge: {s1} vs {s2}"
-        );
-        s2
+        if d > 0.0 {
+            let solve_y = |y_target: f64, mut t: f64| -> f64 {
+                for _ in 0..40 {
+                    let (_, y, _, dy_dt) = eval(t);
+                    t -= (y - y_target) / dy_dt;
+                }
+                t
+            };
+            let t0 = solve_y(0.0, 0.0);
+            let t1 = solve_y(4.0, 1.0);
+            let s1 = simpson(t0, t1, 500);
+            let s2 = simpson(t0, t1, 1000);
+            assert!(
+                (s1 - s2).abs() < 1e-8,
+                "oracle did not converge: {s1} vs {s2}"
+            );
+            s2
+        } else {
+            let s1 = simpson(0.0, 1.0, 500);
+            let s2 = simpson(0.0, 1.0, 1000);
+            assert!(
+                (s1 - s2).abs() < 1e-8,
+                "oracle did not converge: {s1} vs {s2}"
+            );
+            let (x0, y0, dx0, dy0) = eval(0.0);
+            let x_cap = x0 - (dx0 / dy0) * y0;
+            let v_cap = PI * y0 * ((x_cap * x_cap + x_cap * x0 + x0 * x0) / 3.0 - 1.0);
+            s2 + 2.0 * v_cap
+        }
     };
 
     let make_body = || {
@@ -18134,7 +18154,7 @@ fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
         let got = body.volume(1e-7).unwrap();
         let want = exact_volume(d);
         assert!(
-            (got - want).abs() < 1e-3,
+            (got - want).abs() < 1e-4,
             "d={d}: volume {got:.9} vs exact {want:.9} (diff {:.3e})",
             (got - want).abs()
         );

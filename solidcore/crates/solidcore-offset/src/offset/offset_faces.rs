@@ -1234,6 +1234,9 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
             }
             continue;
         }
+        if lies_on_extension(k, s, t, tol)? {
+            return Ok(true);
+        }
         let t_domain = t.natural_uv_domain_with_nurb(k)?;
         let mut all = true;
         for &p in &points {
@@ -1324,6 +1327,157 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         false,
     );
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+}
+
+/// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
+/// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
+/// parameterisation over `target`'s natural domain while extending past its ends) everywhere
+/// on the non-degenerate box their two NURBS natural domains share (#34110).
+///
+/// Nothing is sampled: both NURBS forms are extracted onto their shared rectangle, brought to
+/// a common rational degree and knot vector (`make_compatible_uv`), and bounded by the exact
+/// convex-hull identity for positive-weight NURBS:
+///
+/// `W(u, v) (P(u, v) - Q(u, v)) = sum N w_i (P_i - Q_i) + sum N (w_i - c v_i) (Q_i - Q(u, v))`
+///
+/// which yields `||P(u, v) - Q(u, v)|| <= max_i ||P_i - Q_i|| + (max_i |1 - c v_i / w_i|) * diam(Q)`
+/// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds.
+fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Result<bool> {
+    use crate::math::Vec3;
+    use crate::nurbs::math::NOW;
+    use crate::nurbs::srf_tool::p4::make_compatible_uv;
+
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Ok(false);
+    }
+    if (s.net_is_fitted() && s.procedural_definition().is_none())
+        || (target.net_is_fitted() && target.procedural_definition().is_none())
+    {
+        return Ok(false);
+    }
+    let s_bound = s.procedural_definition().map_or(0.0, |d| d.bound());
+    let t_bound = target.procedural_definition().map_or(0.0, |d| d.bound());
+    if !(s_bound.is_finite() && t_bound.is_finite() && s_bound >= 0.0 && t_bound >= 0.0) {
+        return Ok(false);
+    }
+    let net_bound = s_bound + t_bound;
+    if !(net_bound.is_finite() && net_bound <= tol) {
+        return Ok(false);
+    }
+    let (Some(s_form), Some(t_form)) = (as_b_spline(k, s)?, as_b_spline(k, target)?) else {
+        return Ok(false);
+    };
+    let (Some(s_nurb), Some(t_nurb)) = (s_form.gw_nurb(), t_form.gw_nurb()) else {
+        return Ok(false);
+    };
+    let ends = |knots: &[f64]| -> Option<(f64, f64)> {
+        let (&a, &b) = (knots.first()?, knots.last()?);
+        (a.is_finite() && b.is_finite() && a < b).then_some((a, b))
+    };
+    let (Some((su0, su1)), Some((sv0, sv1)), Some((tu0, tu1)), Some((tv0, tv1))) = (
+        ends(s_nurb.u_knots()),
+        ends(s_nurb.v_knots()),
+        ends(t_nurb.u_knots()),
+        ends(t_nurb.v_knots()),
+    ) else {
+        return Ok(false);
+    };
+    let (ul, ur) = (su0.max(tu0), su1.min(tu1));
+    let (vb, vt) = (sv0.max(tv0), sv1.min(tv1));
+    let u_eps = 1e-12 * (tu1 - tu0).abs().max(1.0);
+    let v_eps = 1e-12 * (tv1 - tv0).abs().max(1.0);
+    if !(ur - ul > u_eps && vt - vb > v_eps) {
+        return Ok(false);
+    }
+    let valid_weights = |nurb: &crate::nurbs::srf_basic::Surface| -> bool {
+        let mut saw_now = false;
+        let mut saw_rat = false;
+        for row in nurb.cpts() {
+            for cp in row {
+                if cp.w == NOW {
+                    saw_now = true;
+                    if !(cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite()) {
+                        return false;
+                    }
+                } else if cp.w.is_finite() && cp.w > 0.0 {
+                    saw_rat = true;
+                    if !((cp.x / cp.w).is_finite()
+                        && (cp.y / cp.w).is_finite()
+                        && (cp.z / cp.w).is_finite())
+                    {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        !(saw_now && saw_rat)
+    };
+    if !valid_weights(s_nurb) || !valid_weights(t_nurb) {
+        return Ok(false);
+    }
+    k.check_cancelled(OP)?;
+    let rect = Rectangle { ul, ur, vb, vt };
+    let p_patch = extract_patch(s_nurb, rect)?;
+    let q_patch = extract_patch(t_nurb, rect)?;
+    let mut pair = [p_patch, q_patch];
+    make_compatible_uv(&mut pair)?;
+    let [p, q] = pair;
+    let (p_cpts, q_cpts) = (p.cpts(), q.cpts());
+    if p_cpts.is_empty() || p_cpts.len() != q_cpts.len() {
+        return Ok(false);
+    }
+    let decode = |cp: crate::nurbs::math::CPoint| -> Option<(Vec3, f64)> {
+        if cp.w == NOW {
+            let pt = Vec3::new(cp.x, cp.y, cp.z);
+            (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some((pt, 1.0))
+        } else if cp.w.is_finite() && cp.w > 0.0 {
+            let pt = Vec3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w);
+            (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some((pt, cp.w))
+        } else {
+            None
+        }
+    };
+    let mut scale: Option<f64> = None;
+    let mut max_pt_diff = 0.0_f64;
+    let mut max_weight_rel = 0.0_f64;
+    let mut q_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut q_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (p_row, q_row) in p_cpts.iter().zip(q_cpts.iter()) {
+        if p_row.is_empty() || p_row.len() != q_row.len() {
+            return Ok(false);
+        }
+        for (&pc, &qc) in p_row.iter().zip(q_row.iter()) {
+            let (Some((pt_p, wp)), Some((pt_q, wq))) = (decode(pc), decode(qc)) else {
+                return Ok(false);
+            };
+            let s_factor = *scale.get_or_insert(wp / wq);
+            if !(s_factor.is_finite() && s_factor > 0.0) {
+                return Ok(false);
+            }
+            let diff = pt_p.distance(pt_q);
+            let w_rel = (1.0 - (s_factor * wq) / wp).abs();
+            if !(diff.is_finite() && w_rel.is_finite()) {
+                return Ok(false);
+            }
+            max_pt_diff = max_pt_diff.max(diff);
+            max_weight_rel = max_weight_rel.max(w_rel);
+            q_min = Vec3::new(
+                q_min.x.min(pt_q.x),
+                q_min.y.min(pt_q.y),
+                q_min.z.min(pt_q.z),
+            );
+            q_max = Vec3::new(
+                q_max.x.max(pt_q.x),
+                q_max.y.max(pt_q.y),
+                q_max.z.max(pt_q.z),
+            );
+        }
+    }
+    let q_diam = q_min.distance(q_max);
+    let total = max_pt_diff + max_weight_rel * q_diam + net_bound;
+    Ok(q_diam.is_finite() && total.is_finite() && total <= tol)
 }
 
 /// (not in the fork, #18252) The features the move of `faces` onto `surfaces` passes whole,
@@ -5402,5 +5556,54 @@ mod tests {
         assert!(on_target(&k, &b, top, std::slice::from_ref(&plane), 1e-6).unwrap());
         let bottom = face_where(&b, |p| p.z.abs() < 1e-6);
         assert!(!on_target(&k, &b, bottom, &[plane], 1e-6).unwrap());
+    }
+
+    /// #34110: `lies_on_extension` recognises a surface of revolution whose generator was
+    /// extended past both ends of the target surface (preserving the target's parameterisation
+    /// over their shared rectangle), and rejects a surface shifted away by `0.25`.
+    #[test]
+    fn lies_on_extension_recognises_extended_revolved_surface_and_rejects_shifted() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+
+        let k = Kernel::default();
+        let make_rev = |shift: f64| -> Surface {
+            let cpts = vec![
+                CPoint::new(2.0 + shift, 0.0, 0.0, NOW),
+                CPoint::new(4.0 + shift, 2.0, 0.0, NOW),
+                CPoint::new(2.0 + shift, 4.0, 0.0, NOW),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nurb = crate::nurbs::crv_basic::Curve::new(cpts, 2, knots).unwrap();
+            let gen = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            Surface::from(
+                SurfOfRevolution::create_canonical(
+                    &k,
+                    gen,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let target = make_rev(0.0);
+        let extended = target
+            .extended_sides(
+                &k,
+                &[BoxSide::VMin, BoxSide::VMax],
+                Continuity::Natural,
+                0.5,
+            )
+            .unwrap()
+            .surface;
+        let shifted = make_rev(0.25);
+
+        assert!(lies_on_extension(&k, &extended, &target, 1e-6).unwrap());
+        assert!(!lies_on_extension(&k, &shifted, &target, 1e-6).unwrap());
     }
 }
