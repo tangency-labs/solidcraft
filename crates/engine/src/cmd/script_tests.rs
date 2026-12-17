@@ -333,19 +333,34 @@ fn left_out(s: &mut Session, reason: &str) {
     assert!(t.doc.configs.is_empty(), "the table is left out whole");
 }
 
+/// Text parameters replay as `parameters.add` steps: their text (quoted, built from a number and
+/// another text), comment and favourite, the sketch text that reads one, and a configuration
+/// column that sets one. A favourite text parameter used to break the replay at its
+/// `parameters.favorite` step ("unknown parameter"), and a column for one left the table out.
 #[test]
-fn a_column_for_a_text_parameter_leaves_the_table_out() {
+fn text_parameters_replay() {
     let mut s = Session::default();
     plate(&mut s);
-    // The script does not create text parameters, so a replay would have no `Label` to configure.
-    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
-        name: "Label".into(),
-        text: "Plate".into(),
-        comment: String::new(),
-        built: false,
-    });
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "TAG-1", "unit": "text", "comment": "tag", "favorite": true}));
+    run(&mut s, "parameters.add", json!({"name": "Quoted", "expression": "' spaced '", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "Full", "expression": "Label + '-' + number(w, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Full", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
-    left_out(&mut s, "parameter `Label`");
+    run(&mut s, "config.row", json!({"name": "A", "values": {"param:Label": "TAG-2"}}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let mut t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.features, s.doc.features);
+    assert_eq!(t.doc.configs.columns, s.doc.configs.columns);
+    assert_eq!(t.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>(), s.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+    run(&mut t, "config.activate", json!({"row": "A"}));
+    run(&mut s, "config.activate", json!({"row": "A"}));
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.features, s.doc.features);
 }
 
 #[test]
