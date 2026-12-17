@@ -16978,6 +16978,30 @@ fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
     }
 }
 
+impl ModelState {
+    /// The body of each pick before a blend edit. For saved picks on several solids, a resize
+    /// can leave the point behind. Use the stored name as evaluation does, leaving ambiguous
+    /// copies unresolved. New picks have no saved feature and use their current points.
+    pub fn blend_pick_targets(&self, body: &Option<crate::BodyName>, edges: &[crate::Position], saved: Option<&Feature>) -> Vec<Option<usize>> {
+        if body.is_some() {
+            return vec![blend_target(self, body, &[]).ok(); edges.len()];
+        }
+        let saved = saved.filter(|_| self.bodies.iter().filter(|b| !b.body.is_mesh()).nth(1).is_some());
+        edges
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| {
+                if let Some(f) = saved
+                    && f.edge_names.get(i).is_some_and(|name| !name.is_empty())
+                {
+                    return named_body(self, trusted_edge_name(f, i, pt.0)?, pt.0);
+                }
+                blend_target(self, body, &[pt.0]).ok()
+            })
+            .collect()
+    }
+}
+
 /// The body (index) an edge picked at `p` lies on: the body with an edge through it.
 fn body_on_edge(st: &ModelState, p: Vec3) -> Option<usize> {
     st.bodies.iter().enumerate().filter_map(|(i, b)| Some((i, edge_through(b, p)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)

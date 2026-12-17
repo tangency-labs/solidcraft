@@ -2432,16 +2432,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         {
             // Copies can share edge names, and an implicit pick can name the same body as an
             // explicit one. Resolve both lists against the same pre-edit state.
-            let targets = |body: &Option<solidcraft_doc::BodyName>, edges: &[solidcraft_doc::Position]| {
-                if body.is_some() {
-                    return vec![solidcraft_doc::blend_target(&before, body, &[]).ok(); edges.len()];
-                }
-                edges.iter().map(|pt| solidcraft_doc::blend_target(&before, body, &[pt.0]).ok()).collect()
-            };
-            let old_targets = targets(old_body, old_edges);
+            let old_targets = before.blend_pick_targets(old_body, old_edges, Some(&f));
             *new_flips = new_edges
                 .iter()
-                .zip(targets(new_body, new_edges))
+                .zip(before.blend_pick_targets(new_body, new_edges, None))
                 .enumerate()
                 .map(|(i, (pt, target))| {
                     let Some(target) = target else { return *old_flip };
