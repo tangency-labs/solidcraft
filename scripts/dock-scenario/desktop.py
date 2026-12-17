@@ -153,6 +153,13 @@ class Desktop:
                 raise RuntimeError("the window did not take the drag")
             time.sleep(0.1)
 
+    def open_design(self, path):
+        """Open the design file at `path` in a tab of its own, as File › Open does. A large design
+        is still opening when the channel's wait ends: what it brings is read from the logs."""
+        reply = self.host_channel.request("engine.execute", {"command": "doc.open", "params": {"path": path, "new_tab": True}})
+        if not reply.get("ok") and not str(reply.get("error", "")).startswith("timeout:"):
+            raise RuntimeError(f"doc.open: {reply.get('error')}")
+
     def close_guest_window(self):
         """Close the guest's window of its own as its user does (its title bar's close)."""
         reply = self.guest("app.quit", {})
@@ -160,9 +167,15 @@ class Desktop:
             raise RuntimeError(f"app.quit: {reply.get('error')}")
 
     def logged(self):
-        """Every line the apps logged so far: SolidCraft's, and FieldCraft's, which it started."""
-        with open(os.path.join(self.out, "solidcraft.log"), errors="replace") as f:
-            return f.read().splitlines()
+        """Every line the apps logged so far: SolidCraft's output and its log, and FieldCraft's log."""
+        lines = []
+        for path in ("solidcraft.log", "home/.local/share/solidcraft/logs/solidcraft.log", "tmp/fieldcraft-automation/logs/fieldcraft.log"):
+            try:
+                with open(os.path.join(self.out, path), errors="replace") as f:
+                    lines.extend(f.read().splitlines())
+            except FileNotFoundError:
+                pass
+        return lines
 
     def guest_instance(self):
         """FieldCraft's process: SolidCraft's child."""
@@ -189,7 +202,10 @@ def main():
         "CRAFT_DOCK_FIELDCRAFT": fieldcraft,
         "FIELDCRAFT_CONTROL_PORT": str(GUEST_PORT),
         "RUST_LOG": env.get("RUST_LOG", "info"),
+        # FieldCraft keeps its log under the temporary folder: this run's own.
+        "TMPDIR": f"{out}/tmp",
     })
+    os.makedirs(f"{out}/tmp", exist_ok=True)
     log = open(f"{out}/scenario.txt", "w")
 
     def say(line):
@@ -205,7 +221,7 @@ def main():
             return 1
         run = scenario.Run(driver, "desktop", say)
         tests = run.run(steps)
-        return 0 if scenario.report(tests, out, "desktop") else 1
+        return 0 if scenario.report(tests, out, "desktop", run.measured) else 1
     finally:
         driver.stop()
 

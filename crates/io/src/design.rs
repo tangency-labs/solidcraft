@@ -10,13 +10,16 @@ use std::sync::Arc;
 
 mod drawing;
 mod import_cache;
+mod json_pieces;
+mod live;
 mod native_cache;
 mod provenance;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use live::LiveDesign;
+pub use native_cache::{BodyEncodings, CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -458,12 +461,7 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    doc.render.validate().map_err(invalid)?;
-    if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
-        > solidcraft_doc::plugin_data::MAX_FILES
-    {
-        return Err(invalid(format!("plugin data exceeds {} files", solidcraft_doc::plugin_data::MAX_FILES)));
-    }
+    check_writable(doc)?;
     // A source that is not a container it can read is not reused; it never fails the save.
     let mut reuse = reuse.and_then(|bytes| PackageReader::new(Cursor::new(bytes)).ok());
     let mut writer = PackageWriter::new();
@@ -472,49 +470,123 @@ fn write_container(
     }
     let mut features = Vec::with_capacity(doc.features.len());
     for feature in &doc.features {
-        let replacements = match &feature.kind {
-            FeatureKind::Import { step, records, .. } => {
-                // STEP is text and shrinks several times: always compressed, so an import as large
-                // as MAX_STEP_BYTES still fits in a design file.
-                let blob = blob_reusing(&mut writer, reuse.as_mut(), step.as_bytes(), "step", true)?;
-                let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
-                // An import kept as records: they go in a part of their own, compressed as STEP.
-                if let Some(r) = records {
-                    let text = solidcraft_kernel::records_text(r)?;
-                    replaced.insert("records".into(), Value::Null);
-                    replaced.insert("records_blob".into(), blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?);
-                }
-                replaced
-            }
-            FeatureKind::MeshImport { meshes, .. } => {
-                let mut metadata = Vec::with_capacity(meshes.len());
-                for mesh in meshes {
-                    let bytes = encode_mesh(mesh)?;
-                    // Fast saves store a small mesh and deflate a large one
-                    // ([`FAST_MESH_DEFLATE_BYTES`], #24539). One past the file limit is always
-                    // deflated, or it could never be saved (#6600). Compact deflates every mesh.
-                    let compress = compression == DesignCompression::Compact || bytes.len() > FAST_MESH_DEFLATE_BYTES || bytes.len() > max_part();
-                    let blob = writer.blob(&bytes, "mesh", compress)?;
-                    let mut value = replace(mesh, fields([("positions", json!([])), ("triangles", json!([])), ("corner_normals", json!([]))]))
-                        .map_err(invalid)?;
-                    value.as_object_mut().ok_or_else(|| invalid("mesh metadata"))?.insert("mesh_blob".into(), blob);
-                    metadata.push(value);
-                }
-                fields([("meshes", Value::Array(metadata))])
-            }
-            _ => Map::new(),
-        };
-        // Extra reference fields are added after serializing existing fields.
-        let step_blob = replacements.get("step_blob").cloned();
-        let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
-        for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
-            if let Some(blob) = blob {
-                value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
-            }
-        }
-        features.push(value);
+        features.push(feature_record(&mut writer, reuse.as_mut(), feature, compression)?);
     }
+    let metadata = serde_json::to_vec(&document_record(&mut writer, doc, features, compression)?).map_err(invalid)?;
+    writer.part("document.json", &metadata, true)?;
+    let container_bytes = beside_document(&mut writer, doc, matches!(contents, ContainerContents::Signed(_)))?;
+    // The signature binds every authoritative part written above (never the optional caches), and
+    // is written before them so their budget sees its bytes.
+    match contents {
+        ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
+        ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
+        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+    }
+    // The model cache is optional: one that does not fit the container keeps fewer states, or is
+    // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
+    if crate::safe_write::cancelled() {
+        return Err(cancelled());
+    }
+    native_cache::take_last_cache_refusal();
+    native_cache::take_last_cache_partial();
+    let cache = match geometry {
+        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
+            Ok(cache) => Some(cache),
+            Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    if let Some((manifest, data)) = cache {
+        native_cache::take_last_cache_refusal();
+        let [manifest_entry, payload_entry] = native_cache::ENTRIES;
+        // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
+        // than the extra bytes would be written and read.
+        writer.part(manifest_entry, &manifest, true)?;
+        writer.part(payload_entry, &data, true)?;
+    }
+    if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
+        && writer.room(2, manifest.len().saturating_add(data.len()), budget)
+    {
+        writer.part("cache/preview.json", &manifest, false)?;
+        // Deflated: the window's saves keep it in every design (#19328), and the meshes shrink
+        // well, so a design grows by much less than the meshes' raw size.
+        writer.part("cache/preview.bin", &data, true)?;
+    }
+    if let Some(png) = thumbnail {
+        thumbnail::write(&mut writer, png, &metadata)?;
+    }
+    let bytes = writer.finish()?;
+    Ok(bytes)
+}
+
+/// Whether `doc` can be written: its render settings are valid and its plugin data within bounds.
+fn check_writable(doc: &Document) -> Result<()> {
+    doc.render.validate().map_err(invalid)?;
+    if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
+        > solidcraft_doc::plugin_data::MAX_FILES
+    {
+        return Err(invalid(format!("plugin data exceeds {} files", solidcraft_doc::plugin_data::MAX_FILES)));
+    }
+    Ok(())
+}
+
+/// A feature's record in `document.json`, its payloads (an import's STEP text and records, a
+/// mesh import's meshes) written as blobs, copied from `reuse` when it holds them.
+fn feature_record(
+    writer: &mut PackageWriter,
+    mut reuse: Option<&mut PackageReader<Cursor<&[u8]>>>,
+    feature: &solidcraft_doc::Feature,
+    compression: DesignCompression,
+) -> Result<Value> {
+    let replacements = match &feature.kind {
+        FeatureKind::Import { step, records, .. } => {
+            // STEP is text and shrinks several times: always compressed, so an import as large
+            // as MAX_STEP_BYTES still fits in a design file.
+            let blob = blob_reusing(writer, reuse.as_deref_mut(), step.as_bytes(), "step", true)?;
+            let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
+            // An import kept as records: they go in a part of their own, compressed as STEP.
+            if let Some(r) = records {
+                let text = solidcraft_kernel::records_text(r)?;
+                replaced.insert("records".into(), Value::Null);
+                replaced.insert("records_blob".into(), blob_reusing(writer, reuse, text.as_bytes(), "records", true)?);
+            }
+            replaced
+        }
+        FeatureKind::MeshImport { meshes, .. } => {
+            let mut metadata = Vec::with_capacity(meshes.len());
+            for mesh in meshes {
+                let bytes = encode_mesh(mesh)?;
+                // Fast saves store a small mesh and deflate a large one
+                // ([`FAST_MESH_DEFLATE_BYTES`], #24539). One past the file limit is always
+                // deflated, or it could never be saved (#6600). Compact deflates every mesh.
+                let compress = compression == DesignCompression::Compact || bytes.len() > FAST_MESH_DEFLATE_BYTES || bytes.len() > max_part();
+                let blob = writer.blob(&bytes, "mesh", compress)?;
+                let mut value =
+                    replace(mesh, fields([("positions", json!([])), ("triangles", json!([])), ("corner_normals", json!([]))])).map_err(invalid)?;
+                value.as_object_mut().ok_or_else(|| invalid("mesh metadata"))?.insert("mesh_blob".into(), blob);
+                metadata.push(value);
+            }
+            fields([("meshes", Value::Array(metadata))])
+        }
+        _ => Map::new(),
+    };
+    // Extra reference fields are added after serializing existing fields.
+    let step_blob = replacements.get("step_blob").cloned();
+    let records_blob = replacements.get("records_blob").cloned();
+    let mut value = replace(feature, replacements).map_err(invalid)?;
+    for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
+        if let Some(blob) = blob {
+            value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
+        }
+    }
+    Ok(value)
+}
+
+/// `document.json` as a value: the design with `features` (their records, [`feature_record`]) and
+/// its other payloads (canvases, point clouds, render resources) written as blobs; the drawings and
+/// plugin data are parts of their own ([`beside_document`]).
+fn document_record(writer: &mut PackageWriter, doc: &Document, features: Vec<Value>, compression: DesignCompression) -> Result<Value> {
     let mut canvases = Vec::with_capacity(doc.canvases.len());
     for canvas in &doc.canvases {
         let bytes = canvas.bytes();
@@ -595,8 +667,13 @@ fn write_container(
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
-    writer.part("document.json", &metadata, true)?;
+    Ok(metadata)
+}
+
+/// The parts beside `document.json`: `container.json` (its bytes are returned, for a signature),
+/// what a newer build's file kept, the drawings, plugin data and markup images. A `signed` save
+/// writes its own provenance chain, not the one a newer file kept.
+fn beside_document(writer: &mut PackageWriter, doc: &Document, signed: bool) -> Result<Vec<u8>> {
     // What a newer build's file holds beside the design goes back as it came.
     let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
     if let Some(generator) = &doc.container_generator {
@@ -615,61 +692,19 @@ fn write_container(
     for (name, bytes) in doc.newer_file.iter().flat_map(|file| &file.parts) {
         // A signed save writes the chain the caller carries; older raw records cannot be checked
         // here, so they are replaced rather than kept beside the new entry.
-        if matches!(contents, ContainerContents::Signed(_)) && name.starts_with("provenance/") {
+        if signed && name.starts_with("provenance/") {
             continue;
         }
         writer.part(name, bytes, true)?;
     }
-    drawing::write(&mut writer, doc)?;
+    drawing::write(writer, doc)?;
     for (key, data) in &doc.plugin_data {
         writer.part(&format!("{}{key}", solidcraft_doc::plugin_data::PREFIX), data, true)?;
     }
     for (name, data) in &doc.markup_images {
         writer.part(&format!("{}{name}", solidcraft_doc::markup_image::PREFIX), data, false)?;
     }
-    // The signature binds every authoritative part written above (never the optional caches), and
-    // is written before them so their budget sees its bytes.
-    match contents {
-        ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
-        ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
-    }
-    // The model cache is optional: one that does not fit the container keeps fewer states, or is
-    // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
-    if crate::safe_write::cancelled() {
-        return Err(cancelled());
-    }
-    native_cache::take_last_cache_refusal();
-    native_cache::take_last_cache_partial();
-    let cache = match geometry {
-        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
-            Ok(cache) => Some(cache),
-            Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
-            Err(_) => None,
-        },
-        None => None,
-    };
-    if let Some((manifest, data)) = cache {
-        native_cache::take_last_cache_refusal();
-        let [manifest_entry, payload_entry] = native_cache::ENTRIES;
-        // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
-        // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
-    }
-    if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
-        && writer.room(2, manifest.len().saturating_add(data.len()), budget)
-    {
-        writer.part("cache/preview.json", &manifest, false)?;
-        // Deflated: the window's saves keep it in every design (#19328), and the meshes shrink
-        // well, so a design grows by much less than the meshes' raw size.
-        writer.part("cache/preview.bin", &data, true)?;
-    }
-    if let Some(png) = thumbnail {
-        thumbnail::write(&mut writer, png, &metadata)?;
-    }
-    let bytes = writer.finish()?;
-    Ok(bytes)
+    Ok(container_bytes)
 }
 
 fn validate_mesh(mesh: &MeshData) -> Result<()> {
@@ -1585,6 +1620,22 @@ pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcra
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
     let model = if reader.has_provenance() { None } else { reader.geometry_before_document() };
+    Ok((reader.read_document()?, model))
+}
+
+/// A design container a live sender wrote of the model it holds now, with that model: its
+/// document, and its model cache whenever this build reads the cache's format, producer and
+/// kernel encoding and the cache is of exactly this document (its digest), whichever build
+/// computed it. A signed container gives no model, as in [`read_design_with_model`].
+///
+/// Only for bytes a running app sends of the design it shows (a docking host giving its design to
+/// the app docked in it): that sender vouches the bodies are its current evaluation, which is what
+/// the receiver must work on even when its own build would evaluate them otherwise. A file opened
+/// from disk takes [`read_design_with_model`]'s rule, which trusts only its own build's result.
+pub fn read_design_with_live_model(bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
+    let _span = solidcraft_profile::span("io", "read_design_live");
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
+    let model = if reader.has_provenance() { None } else { reader.cache_before_document().map(|(model, _)| model) };
     Ok((reader.read_document()?, model))
 }
 

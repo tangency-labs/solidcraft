@@ -4284,6 +4284,27 @@ impl Session {
         self.container_bytes(path, compression, preview, cache, None, false)
     }
 
+    /// What the design given to an app docked in SolidCraft is written from, taken from the
+    /// session now: the design as it would be saved here, and its model when a model cache may
+    /// keep it. Both are the session's as they were, whatever it does next, so the container is
+    /// written later, on any thread ([`AppContainer::job`]). The design is the session's own,
+    /// shared, unless saving changes it.
+    pub fn app_container(&self) -> solidcraft_io::Result<AppContainer> {
+        if self.forms_prototype.is_some() {
+            return Err(solidcraft_io::IoError::Invalid("finish or cancel the active Form before saving the design".into()));
+        }
+        let design = match self.design_at(self.path.as_deref()) {
+            std::borrow::Cow::Borrowed(_) => self.doc.clone(),
+            std::borrow::Cow::Owned(design) => std::sync::Arc::new(design),
+        };
+        // As [`saved_geometry`] decides; the model's own records say the rest.
+        let keeps = !(design.linked_bodies_left_out && !design.links.is_empty())
+            && self.active_sketch.is_none()
+            && !self.moved_uncaptured()
+            && !self.model.state().bodies.is_empty();
+        Ok(AppContainer { model: keeps.then(|| self.model.clone()), design })
+    }
+
     /// The container bytes with one signed provenance record appended to `save.chain`.
     pub fn design_container_signed(
         &self,
@@ -4365,6 +4386,22 @@ impl Session {
             return None;
         }
         solidcraft_io::read_container_bytes(path)
+    }
+}
+
+/// The design given to an app docked in SolidCraft and its model, taken from the session at one
+/// moment ([`Session::app_container`]).
+pub struct AppContainer {
+    design: std::sync::Arc<Document>,
+    model: Option<solidcraft_doc::Model>,
+}
+
+impl AppContainer {
+    /// The job writing the design's container for the app, with its final state as the model
+    /// cache and no preview or thumbnail (the app shows neither); `encodings` are those of the
+    /// design given before ([`solidcraft_io::LiveDesign::into_encodings`]).
+    pub fn job(self, encodings: solidcraft_io::BodyEncodings) -> solidcraft_io::LiveDesign {
+        solidcraft_io::LiveDesign::new(self.design, self.model, encodings)
     }
 }
 

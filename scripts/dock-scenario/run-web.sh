@@ -17,6 +17,6 @@ server=$!
 trap 'kill $server' EXIT
 sleep 2
 rc=0
-timeout 1800 python3 -I "$here/web.py" "$chrome" "http://127.0.0.1:$DOCK_HOST_PORT/" "$out" "${SCENARIO:-$here/docking.json}" "http://127.0.0.1:$DOCK_GUEST_PORT" || rc=$?
+timeout "${TIME_LIMIT:-1800}" python3 -I "$here/web.py" "$chrome" "http://127.0.0.1:$DOCK_HOST_PORT/" "$out" "${SCENARIO:-$here/docking.json}" "http://127.0.0.1:$DOCK_GUEST_PORT" || rc=$?
 cat "$out/timing.txt" 2>/dev/null
 exit $rc

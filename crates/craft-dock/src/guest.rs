@@ -835,7 +835,7 @@ impl Guest {
     /// The user closed the guest's own window (feature `undock`): it goes back into the host, which
     /// sends `undock.in`.
     pub fn undock_closed(&mut self) -> Result<()> {
-        self.peer.note(&undock::GuestNote::Closed(Empty {}), Vec::new()).map(|_| ())
+        self.peer.note(&undock::GuestNote::Closed(undock::Closed::default()), Vec::new()).map(|_| ())
     }
 
     /// Answer the host's [`GuestEvent::UndockOut`] or [`GuestEvent::UndockIn`] request `req`: `Ok`

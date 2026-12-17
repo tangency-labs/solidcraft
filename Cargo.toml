@@ -351,6 +351,8 @@ debug = "line-tables-only"
 inherits = "release"
 lto = false
 incremental = true
+# Many small units: an edit recompiles only the units it touches.
+codegen-units = 256
 
 # The browser build's release profile (apps/solidcraft-web/index.html picks it): every visit
 # downloads the wasm, so most crates are built for size. The crates below do the geometry, solve

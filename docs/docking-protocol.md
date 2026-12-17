@@ -412,16 +412,19 @@ guest  note     undock.closed  {}
   holds the guest's Dock and Close. SolidCraft: Workspace › Simulation docks FieldCraft back, and
   Workspace › Dock FieldCraft and Close FieldCraft sit under it; docked, the Simulation ribbon ends
   with "Open FieldCraft in its own window".
-- **Closing the undocked window** closes the guest, as closing any app's window does, on both
-  platforms: on the desktop the guest says `undock.closed` and the host closes it (`session.close`,
-  the guest keeping its work as when it closes alone); on the web the page is gone with its window
-  (below). The host stays in its own workspace, with none of the guest's surfaces; choosing the
-  guest's workspace again starts it afresh.
+- **Closing the undocked window** keeps the guest, docked again and hidden, on both platforms: the
+  guest says `undock.closed`, the host stays in its own workspace with none of the guest's
+  surfaces, and choosing the guest's workspace again shows the guest as it was. On the desktop the
+  guest process stays: the note carries nothing, and the host docks it back at once (`undock.in`),
+  hidden. On the web the page goes with its window: the note carries what it holds, as a move does
+  (`{ kept: { state, blobs } }`, `blobs` the lengths of the bytes beside the note), and the host
+  keeps those bytes, with no page running for them, until the guest's workspace is chosen (below).
 - **Desktop.** The guest process is the same before and after: it opens a window of its own and
   moves its drawing there, its GPU device and state untouched.
 - **Web.** A page cannot move to another window, so the session moves, with the same messages:
-  1. The host opens the guest's URL in a new browser window (`window.open`, without `noopener`),
-     inside the user's click: a browser opens a window only within a click's activation, so
+  1. The host opens the guest's URL in a new browser window or tab, an ordinary one as a link opens
+     (`window.open` with no window features, so never a chromeless popup, and without
+     `noopener`), inside the user's click: a browser opens a window only within a click's activation, so
      `undock.out` is the host's own move, and a guest's `undock.wanted { docked: false }` may meet
      a blocked window. It hides the `iframe` at once: nothing done there from then on would move.
   2. The host makes a move's channel and bootstraps the new page as in [Web](#web), from its
@@ -459,10 +462,16 @@ guest  note     undock.closed  {}
   the host closes the window and shows the `iframe`. Work in progress that cannot move (a solve
   running in the page) makes the guest refuse the move with the reason (`undock.refused`). A page
   a session moved to is not docked again by itself when it loads again.
-- **Closing the undocked window on the web** ends the session, as any page that goes: its
-  `session.goodbye` from `pagehide`, or its pings unanswered (`window.closed`, which the host
-  reads at once). The state cannot leave a page that is closing; the guest's own autosave keeps
-  the work for recovery.
+- **Closing the undocked window on the web** ends the session, as any page that goes. On
+  `pagehide` the page says `undock.closed` with its state (its model and files, as a move carries
+  them, `ArrayBuffer`s transferred), then `session.goodbye`; a page that cannot ask its app at that
+  moment says the state it kept the last time its model changed. `window.closed` is only a hint:
+  the session ends at the goodbye, or when its pings go unanswered. The host keeps the state as
+  bytes. When the guest's workspace is chosen again the host makes a new `iframe` and bootstraps it
+  resuming the session (step 2) with a move's channel, over which the host itself sends the state
+  it kept, as the page a session leaves does; the page opens it and the session runs there. With
+  nothing kept (the page went without saying it), the new page starts afresh, and the guest's
+  autosave offers the work for recovery.
 - The session's id is the host's answer to `session.hello`'s request id, joined to the app's id
   (`"fieldcraft-1"`); the host keeps it for as long as the session lives.
 - **Known limits (web).** The undo history does not move with the state: the new page starts with
@@ -977,7 +986,43 @@ from the same file on its own.
 - With a design given, the guest leaves its own ways of bringing geometry or another model in (New,
   Open, Open design, Import mesh, Read deck, samples) out of its interface: the geometry comes from
   the host. Likewise, with `document` agreed, its own Save and Save As.
+- The bytes are the design's container with its model cache of the final state only
+  (`docs/design-container.md`, "A live sender's model"): the bodies the host shows now, in the
+  native B-rep encoding with their face names, and every feature's outcome, its error included.
+  The host is live and vouches for them: the guest works on them whichever build computed them (a
+  released guest links an older SolidCraft than the host it docks into). So the guest takes that
+  model whenever it reads the cache's format and encoding and the cache is of exactly the document
+  that came with it (`solidcraft_io::read_design_with_live_model`,
+  `Model::adopt_final_from_live_sender`), evaluates nothing the cache left out, and evaluates the
+  timeline only when the model is refused. A design file the guest opens from disk keeps the file
+  rule, which trusts only its own build's result (`docs/design-container.md`, "Model cache").
+- The host writes the container as a job of small steps (`solidcraft_io::LiveDesign`): the desktop
+  runs it on a worker to its end; the browser, which gives the page no thread, runs it from the
+  frame loop a slice of a few milliseconds at a time, so the window never waits for it. A newer
+  change cancels the job and starts another, which keeps the bodies already encoded. The host logs
+  each design it gives: the write's time, its bytes, the longest slice and the longest frame while
+  it ran.
 - Version 2 named the file (`path`) and sent no bytes, which no page could read.
+
+### Design note: sending only what changed (not built)
+
+Each `design.change` carries the whole container. The cache already holds what a smaller message
+needs: `cache/bodies.bin` stores every distinct body once as a slice keyed by the SHA-256 of its
+encoding, and `cache/model.json` lists the slices and which body each state holds.
+
+- **Step 2, changed slices only.** The guest keeps the slices of the last container it took, by
+  their SHA-256. A `design.change` would carry `document.json`, `cache/model.json` and only the
+  slices whose SHA-256 the guest does not hold; the guest rebuilds `cache/bodies.bin` from the
+  slices it kept and the new ones, in the order `model.json` lists, and checks the payload digest
+  `model.json` records before it opens anything. A slice it was told it holds and does not, or a
+  digest that does not match, is a `Failure` that asks for the whole container again. The guest
+  says which slices it holds in its answer to the last `design.open` or `design.change`, so the
+  host never guesses. Nothing new is hashed: the SHA-256 per slice and the payload digest are the
+  cache's own.
+- **Step 3, the same index elsewhere.** A collaborator's copy or a webhook consumer that holds an
+  earlier version is in the guest's place: it names the slices it holds and takes the rest. The
+  slice index is the one exchange format; this protocol, collaboration and webhooks differ only in
+  how the bytes travel.
 
 ## Commands
 

@@ -88,6 +88,7 @@ use solidcraft_doc::drawing::Owner;
 use solidcraft_doc::{Document, Model, ModelState};
 
 pub use cmd::Addition;
+pub use cmd::AppContainer;
 pub use cmd::CommandInfo;
 pub use cmd::CommandSpec;
 pub use cmd::Delegated;

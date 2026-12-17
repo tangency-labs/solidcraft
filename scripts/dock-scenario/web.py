@@ -230,6 +230,7 @@ class Web:
 
     def __init__(self, chrome):
         self.chrome = chrome
+        self.out = chrome.out
 
     def guest_page(self):
         """FieldCraft's page, as (session, context): the window the host page opened, else the
@@ -280,12 +281,59 @@ class Web:
             time.sleep(1 / 60)
         mouse("mouseReleased", x1, y1, buttons=0, clickCount=1)
 
+    def open_design(self, path):
+        """Drop the design file at `path` on the host's page, as the user brings a file in."""
+        with open(path, "rb") as f:
+            data = base64.b64encode(f.read()).decode()
+        name = os.path.basename(path)
+        script = (
+            "(() => { const bytes = Uint8Array.from(atob(" + json.dumps(data) + "), c => c.charCodeAt(0));"
+            " const dt = new DataTransfer(); dt.items.add(new File([bytes], " + json.dumps(name) + "));"
+            " const canvas = document.querySelector('canvas');"
+            " for (const type of ['dragenter', 'dragover', 'drop']) canvas.dispatchEvent(new DragEvent(type, {dataTransfer: dt, bubbles: true, cancelable: true}));"
+            " return true; })()"
+        )
+        if self.chrome.evaluate(self.chrome.page, script) is not True:
+            raise RuntimeError(f"the page did not take the drop of {name}")
+
     def close_guest_window(self):
         """Close the guest's window of its own as its user does."""
         target = self.chrome.popup["target"]
         if target is None:
             raise RuntimeError("the guest has no window of its own")
         self.chrome.call("Target.closeTarget", {"targetId": target})
+
+    def close_guest_window_silently(self):
+        """Close the guest's window of its own with its page unable to say anything as it goes
+        (no message leaves it), as a page that dies does."""
+        session = self.chrome.popup["session"]
+        target = self.chrome.popup["target"]
+        if session is None:
+            raise RuntimeError("the guest has no window of its own")
+        self.chrome.evaluate(session, "MessagePort.prototype.postMessage = function () {}; true")
+        self.chrome.call("Target.closeTarget", {"targetId": target})
+
+    def hover_file(self, path, rect):
+        """Hold a file dragged from the computer over the middle of `rect` (the host's points), as
+        the user does before dropping it; `None` lets it go."""
+        inspect = self.host("ui.inspect", {})
+        ratio = self.chrome.evaluate(self.chrome.page, "window.devicePixelRatio", 60) or 1
+        zoom = ((inspect.get("result") or {}).get("dock", {}).get("pixels_per_point") or ratio) / ratio
+        x, y, w, h = rect
+        at = {"x": (x + w / 2) * zoom, "y": (y + h / 2) * zoom}
+        if path is None:
+            self.chrome.call("Input.dispatchDragEvent", {"type": "dragCancel", **at, "data": {"items": [], "dragOperationsMask": 1}}, self.chrome.page)
+            return
+        data = {"items": [], "files": [path], "dragOperationsMask": 1}
+        for kind in ("dragEnter", "dragOver"):
+            self.chrome.call("Input.dispatchDragEvent", {"type": kind, **at, "data": data}, self.chrome.page)
+
+    def screenshot_guest_window(self, name):
+        """The guest's window of its own as its user sees it, written to `name` in the run's folder."""
+        session = self.chrome.popup["session"]
+        if session is None:
+            raise RuntimeError("the guest has no window of its own")
+        self.chrome.screenshot(session, os.path.join(self.chrome.out, name))
 
     def restart(self):
         """Load the host page again (it keeps its preferences in the page's storage); whether it
@@ -338,7 +386,7 @@ def main():
         run = scenario.Run(Web(chrome), "web", say)
         tests = run.run(steps)
         chrome.screenshot(chrome.page, f"{out}/host-at-end.png")
-        return 0 if scenario.report(tests, out, "web") else 1
+        return 0 if scenario.report(tests, out, "web", run.measured) else 1
     finally:
         chrome.close()
 

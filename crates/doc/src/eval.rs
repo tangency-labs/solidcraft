@@ -29272,7 +29272,7 @@ mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
-pub use model_cache::{PendingChecks, SavedModel};
+pub use model_cache::{FinalStateRecords, PendingChecks, SavedModel};
 pub use more::align_motion;
 #[path = "eval_ancestry.rs"]
 mod ancestry;

@@ -252,7 +252,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
     // Fewer states. The bodies are encoded already: a state costs the slices it adds.
-    let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
+    let size = |s: &usize| encoded.slices.get(*s).map_or(0, |bytes| bytes.len());
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
         .iter()
@@ -351,9 +351,9 @@ fn partial_note(failures: &[String], left_out: usize) -> String {
 /// A model's bodies, each encoded once and identical ones stored once (keyed by the SHA-256 of
 /// their encoding), in the order a cache of the whole model stores them: every body, then the part
 /// every placed copy shows.
-struct Encoded {
+pub(super) struct Encoded {
     /// Each stored body's encoding (kept apart: only what a cache keeps is copied into its payload).
-    slices: Vec<Vec<u8>>,
+    slices: Vec<std::sync::Arc<[u8]>>,
     /// Each model body's slice, with the part (its index in `parts`) and the matrix of a placed copy.
     bodies: Vec<(usize, Option<(usize, [[f64; 4]; 4])>)>,
     /// Each placed part's slice.
@@ -543,9 +543,42 @@ impl<'a> BodyEncodeKey<'a> {
     }
 }
 
-impl Encoded {
-    fn of(model: &SavedModel, document: &[u8]) -> Result<Self> {
-        // What to encode: every body, and the part every placed copy shows.
+/// A body's checked encoding with its SHA-256, or why it could not be stored exactly.
+type Encoding = std::result::Result<(std::sync::Arc<[u8]>, [u8; 32]), String>;
+
+/// The bodies a model cache was last written with, each with its checked encoding or why it could
+/// not be stored ([`Encoder`]), for the next write of a model that holds mostly the same bodies (a
+/// docking host gives its design again at every change). Holding each body keeps its identity from
+/// being taken by another.
+#[derive(Default)]
+pub struct BodyEncodings(Vec<(solidcraft_kernel::Body, Encoding)>);
+
+/// A model's bodies being encoded, each distinct one once: every body, then the part every placed
+/// copy shows. [`Encoded::of`] encodes them at once; a live design ([`super::live`]) a batch at a
+/// time, reusing the encodings of the bodies it was last written with.
+pub(super) struct Encoder {
+    /// Every body, then the part every placed copy shows.
+    bodies: Vec<solidcraft_kernel::Body>,
+    /// Each model body's part (its index among the parts) and matrix, for a placed copy.
+    placed: Vec<Option<(usize, [[f64; 4]; 4])>>,
+    /// Each distinct body's place in `bodies`, and each body's distinct one.
+    unique: Vec<usize>,
+    body_to_unique: Vec<usize>,
+    /// Each distinct body's encoding, once made or reused.
+    encoded: Vec<Option<Encoding>>,
+    /// The distinct bodies to encode, the next of them, and how many are encoded together.
+    fresh: Vec<usize>,
+    next: usize,
+    batch: usize,
+    /// The last batch encoded, each distinct body with its encoding, to be checked next.
+    made: Vec<(usize, std::result::Result<Vec<u8>, String>)>,
+}
+
+impl Encoder {
+    /// The bodies of `model` to encode, `batch` at a time ([`Self::step`]), those `reuse` holds
+    /// taken from it. One is the same body only when its key and the kernel's own comparison say
+    /// so, as for duplicates.
+    pub(super) fn new(model: &SavedModel, reuse: &BodyEncodings, batch: usize) -> Self {
         let mut shares: Vec<solidcraft_kernel::DisplayShare> = Vec::new();
         let mut share_index = std::collections::HashMap::new();
         let mut placed = Vec::with_capacity(model.bodies.len());
@@ -558,24 +591,22 @@ impl Encoded {
                 (part, t)
             }));
         }
-        let bodies: Vec<&solidcraft_kernel::Body> = model.bodies.iter().chain(shares.iter().map(|s| s.original())).collect();
+        let bodies: Vec<solidcraft_kernel::Body> = model.bodies.iter().cloned().chain(shares.iter().map(|s| s.original().clone())).collect();
         // Deduplicate identical bodies before encoding, round-trip decoding and hashing: repeated
         // body instances (and shared display parts) then encode once instead of once per record,
         // while preserving first-seen slice order and refusal attribution byte for byte.
-        let mut unique_bodies: Vec<&solidcraft_kernel::Body> = Vec::new();
-        let mut unique_first_idx: Vec<usize> = Vec::new();
+        let mut unique: Vec<usize> = Vec::new();
         let mut body_to_unique: Vec<usize> = Vec::with_capacity(bodies.len());
         {
             let mut by_key: std::collections::HashMap<BodyEncodeKey<'_>, Vec<usize>> = std::collections::HashMap::with_capacity(bodies.len());
-            for (idx, &b) in bodies.iter().enumerate() {
+            for (idx, b) in bodies.iter().enumerate() {
                 let bucket = by_key.entry(BodyEncodeKey::of(b)).or_default();
-                let found = bucket.iter().copied().find(|&u| unique_bodies.get(u).is_some_and(|other| b.same(other)));
+                let found = bucket.iter().copied().find(|&u| unique.get(u).and_then(|&i| bodies.get(i)).is_some_and(|other| b.same(other)));
                 let u = match found {
                     Some(existing) => existing,
                     None => {
-                        let u = unique_bodies.len();
-                        unique_bodies.push(b);
-                        unique_first_idx.push(idx);
+                        let u = unique.len();
+                        unique.push(idx);
                         bucket.push(u);
                         u
                     }
@@ -583,37 +614,78 @@ impl Encoded {
                 body_to_unique.push(u);
             }
         }
-        #[cfg(test)]
-        ENCODED_UNIQUE.with(|n| n.set(n.get() + unique_bodies.len()));
-        // A body is kept only when it decodes to itself: one the codec gave back with other
-        // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
-        // another body. Then no state that holds it is kept (a state lists all of its bodies, so
-        // it cannot be kept without one), and opening the design evaluates those again; when
-        // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
-        let encoded = solidcraft_kernel::map_on_threads(&unique_bodies, 16, |b| {
-            if b.is_mesh() {
-                let Some(bytes) = encode_mesh_body(b) else {
-                    return Err("mesh body could not be encoded".into());
-                };
-                let Some(back) = decode_mesh_body(&bytes) else {
-                    return Err("mesh body could not be decoded back".into());
-                };
-                if !same_mesh(b, &back) {
-                    return Err("mesh body differed on round-trip".into());
-                }
-                return Ok(bytes);
+        let encoded: Vec<Option<Encoding>> = {
+            let mut by_key: std::collections::HashMap<BodyEncodeKey<'_>, Vec<usize>> = std::collections::HashMap::with_capacity(reuse.0.len());
+            for (i, (b, _)) in reuse.0.iter().enumerate() {
+                by_key.entry(BodyEncodeKey::of(b)).or_default().push(i);
             }
-            let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
-            let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
-            let (fa, ea, va, sa) = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
-            let (fb, eb, vb, sb) = (back.face_count(), back.edge_count(), back.vertex_count(), back.shell_count());
-            if (fa, ea, va, sa) != (fb, eb, vb, sb) {
-                return Err(format!(
-                    "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
-                ));
+            unique
+                .iter()
+                .map(|&i| {
+                    let b = bodies.get(i)?;
+                    let kept =
+                        by_key.get(&BodyEncodeKey::of(b))?.iter().copied().find(|&k| reuse.0.get(k).is_some_and(|(other, _)| b.same(other)))?;
+                    reuse.0.get(kept).map(|(_, encoding)| encoding.clone())
+                })
+                .collect()
+        };
+        let fresh = encoded.iter().enumerate().filter(|(_, e)| e.is_none()).map(|(u, _)| u).collect();
+        Encoder { bodies, placed, unique, body_to_unique, encoded, fresh, next: 0, batch: batch.max(1), made: Vec::new() }
+    }
+
+    /// Encode the next batch of distinct bodies, then (the next step) check them by decoding each
+    /// back: `true` while more is left.
+    pub(super) fn step(&mut self) -> bool {
+        let body = |u: usize| self.unique.get(u).and_then(|&i| self.bodies.get(i));
+        if self.made.is_empty() {
+            let end = self.next.saturating_add(self.batch).min(self.fresh.len());
+            let batch: Vec<(usize, &solidcraft_kernel::Body)> =
+                self.fresh.get(self.next..end).unwrap_or_default().iter().filter_map(|&u| Some((u, body(u)?))).collect();
+            #[cfg(test)]
+            ENCODED_UNIQUE.with(|n| n.set(n.get() + batch.len()));
+            let made = solidcraft_kernel::map_on_threads(&batch, 16, |(_, b)| encode_body(b));
+            self.made =
+                batch.iter().zip(made).map(|(&(u, _), made)| (u, made.unwrap_or_else(|| Err("body encoding worker failed".into())))).collect();
+            self.next = end;
+            return !self.made.is_empty() || self.next < self.fresh.len();
+        }
+        let made = std::mem::take(&mut self.made);
+        let checks: Vec<(usize, &solidcraft_kernel::Body, std::result::Result<Vec<u8>, String>)> =
+            made.into_iter().filter_map(|(u, bytes)| Some((u, body(u)?, bytes))).collect();
+        let checked = solidcraft_kernel::map_on_threads(&checks, 16, |(_, b, bytes)| checked(b, bytes));
+        let results: Vec<(usize, Encoding)> = checks
+            .iter()
+            .zip(checked)
+            .map(|((u, _, _), checked)| (*u, checked.unwrap_or_else(|| Err("body encoding worker failed".into()))))
+            .collect();
+        for (u, encoding) in results {
+            if let Some(slot) = self.encoded.get_mut(u) {
+                *slot = Some(encoding);
             }
-            Ok(bytes)
-        });
+        }
+        self.next < self.fresh.len()
+    }
+
+    /// `previous` with the bodies this encoder encoded so far: what a write cancelled midway
+    /// leaves the next one.
+    pub(super) fn into_encodings(self, previous: BodyEncodings) -> BodyEncodings {
+        let mut kept = previous.0;
+        for &u in self.fresh.get(..self.next).unwrap_or_default() {
+            if let (Some(body), Some(Some(encoding))) = (self.unique.get(u).and_then(|&i| self.bodies.get(i)), self.encoded.get(u)) {
+                kept.push((body.clone(), encoding.clone()));
+            }
+        }
+        BodyEncodings(kept)
+    }
+
+    /// The bodies encoded ([`Self::step`] to its end), each identical encoding stored once (by
+    /// its SHA-256); `keep` takes every distinct body with its encoding for the next write.
+    /// `document` names a failing body's feature.
+    pub(super) fn finish(self, model: &SavedModel, document: &[u8], keep: Option<&mut BodyEncodings>) -> Result<Encoded> {
+        let Encoder { bodies, placed, unique, body_to_unique, encoded, .. } = self;
+        if let Some(keep) = keep {
+            *keep = BodyEncodings(unique.iter().zip(&encoded).filter_map(|(&i, e)| Some((bodies.get(i)?.clone(), e.clone()?))).collect());
+        }
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
@@ -621,9 +693,9 @@ impl Encoded {
         let mut failures = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
             let detail = match res {
-                Some(Ok(bytes)) => {
+                Some(Ok((bytes, digest))) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(digest).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -633,7 +705,7 @@ impl Encoded {
                 Some(Err(d)) => d,
                 None => "body encoding worker failed".to_string(),
             };
-            let idx = unique_first_idx.get(u).copied().unwrap_or(u);
+            let idx = unique.get(u).copied().unwrap_or(u);
             let body_index = if idx < model.bodies.len() {
                 Some(idx)
             } else {
@@ -703,15 +775,79 @@ impl Encoded {
         }
         Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec(), failures, unusable })
     }
+}
 
-    /// The cache of a model with these `records`, whose bodies are these of the model's (indices
-    /// here): its manifest and payload. Refused when it holds too many bodies or its payload is
-    /// too large.
-    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// A body's encoding ([`checked`] says whether it can be kept).
+fn encode_body(b: &solidcraft_kernel::Body) -> std::result::Result<Vec<u8>, String> {
+    if b.is_mesh() {
+        encode_mesh_body(b).ok_or_else(|| "mesh body could not be encoded".to_owned())
+    } else {
+        solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))
+    }
+}
+
+/// `b`'s encoding `bytes` ([`encode_body`]) with its SHA-256, kept only when it decodes to itself:
+/// one the codec gave back with other topology (two loose vertices more on a pattern copy cut by
+/// an extrude) would open as another body. Then no state that holds it is kept (a state lists all
+/// of its bodies, so it cannot be kept without one), and opening the design evaluates those again;
+/// when the final state holds it, nothing is kept ([`encode_model_with_budget`]).
+fn checked(b: &solidcraft_kernel::Body, bytes: &std::result::Result<Vec<u8>, String>) -> Encoding {
+    let bytes = bytes.as_ref().map_err(Clone::clone)?;
+    if b.is_mesh() {
+        let Some(back) = decode_mesh_body(bytes) else {
+            return Err("mesh body could not be decoded back".into());
+        };
+        if !same_mesh(b, &back) {
+            return Err("mesh body differed on round-trip".into());
+        }
+    } else {
+        let back = solidcraft_kernel::decode_native_body(bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
+        let (fa, ea, va, sa) = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
+        let (fb, eb, vb, sb) = (back.face_count(), back.edge_count(), back.vertex_count(), back.shell_count());
+        if (fa, ea, va, sa) != (fb, eb, vb, sb) {
+            return Err(format!(
+                "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
+            ));
+        }
+    }
+    let digest = Sha256::digest(bytes).into();
+    Ok((bytes.as_slice().into(), digest))
+}
+
+/// Where a cache of some of a model's bodies puts them: the slices it stores in the order first
+/// needed (the bodies', then their parts'), each with its offset and length in the payload, the
+/// bodies' table and the slice of each placed part.
+pub(super) struct Layout {
+    pub(super) order: Vec<usize>,
+    table: Vec<Value>,
+    shares: Vec<usize>,
+    slices: Vec<Value>,
+}
+
+impl Encoded {
+    /// [`Encoder`] run at once over `model`'s bodies.
+    fn of(model: &SavedModel, document: &[u8]) -> Result<Self> {
+        let mut encoder = Encoder::new(model, &BodyEncodings::default(), usize::MAX);
+        while encoder.step() {}
+        encoder.finish(model, document, None)
+    }
+
+    /// Whether any body could not be stored exactly.
+    pub(super) fn failure(&self) -> Option<&str> {
+        self.failures.first().map(String::as_str)
+    }
+
+    /// The stored slice `s`.
+    pub(super) fn slice(&self, s: usize) -> Option<&[u8]> {
+        self.slices.get(s).map(|bytes| &bytes[..])
+    }
+
+    /// Where a cache of these of the model's `bodies` (indices here) puts them. Refused when it
+    /// holds too many bodies or its payload is too large.
+    pub(super) fn layout(&self, bodies: &[usize]) -> Result<Layout> {
         if bodies.is_empty() || bodies.len() > MAX_RECORDS {
             return Err(invalid("cached body count"));
         }
-        // The slices stored, in the order first needed: the bodies', then their parts'.
         let mut order = Vec::new();
         let mut renumbered = vec![None; self.slices.len()];
         let mut slice = |s: usize| -> Result<usize> {
@@ -739,23 +875,42 @@ impl Encoded {
             });
         }
         let shares = parts.iter().map(|p| slice(*self.parts.get(*p).ok_or_else(|| invalid("display share"))?)).collect::<Result<Vec<_>>>()?;
-        let stored = order.iter().map(|s| self.slices.get(*s).ok_or_else(|| invalid("cached body"))).collect::<Result<Vec<_>>>()?;
-        let length = stored.iter().fold(0usize, |n, bytes| n.saturating_add(bytes.len()));
-        if length > max_design() || stored.len() > MAX_UNIQUE {
+        let mut length = 0usize;
+        let mut slices = Vec::with_capacity(order.len());
+        for s in &order {
+            let bytes = self.slice(*s).ok_or_else(|| invalid("cached body"))?;
+            slices.push(json!([length, bytes.len()]));
+            length = length.saturating_add(bytes.len());
+        }
+        if length > max_design() || order.len() > MAX_UNIQUE {
             return Err(invalid("model cache size"));
         }
-        let mut data = Vec::with_capacity(length);
-        let mut slices = Vec::with_capacity(stored.len());
-        for bytes in stored {
-            slices.push(json!([data.len(), bytes.len()]));
-            data.extend_from_slice(bytes);
+        Ok(Layout { order, table, shares, slices })
+    }
+
+    /// The cache of a model with these `records`, whose bodies are these of the model's (indices
+    /// here): its manifest and payload ([`Self::layout`]).
+    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let layout = self.layout(bodies)?;
+        let mut data = Vec::new();
+        for s in &layout.order {
+            data.extend_from_slice(self.slice(*s).ok_or_else(|| invalid("cached body"))?);
         }
+        let manifest = serde_json::to_vec(&layout.manifest(records, digest(document), digest(&data))?).map_err(invalid)?;
+        Ok((manifest, data))
+    }
+}
+
+impl Layout {
+    /// The manifest of a cache laid out so, of a model with these `records`, for the document and
+    /// payload of these digests.
+    pub(super) fn manifest(self, records: &Value, document: String, payload: String) -> Result<Manifest<'_>> {
         let kernel = solidcraft_kernel::persistent_cache_kernel().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
-        let manifest = serde_json::to_vec(&Manifest {
+        Ok(Manifest {
             app: env!("CARGO_PKG_VERSION"),
-            bodies: table,
+            bodies: self.table,
             build: build(),
-            document: digest(document),
+            document,
             // A model saved while its checks still ran ([`SavedModel::is_unchecked`]) is written
             // as another build's: no build takes it as the design's model, and a window shows it
             // at once while it rebuilds the design.
@@ -765,15 +920,13 @@ impl Encoded {
                 evaluation()
             },
             format: FORMAT,
-            kernel: &kernel,
-            model: records,
-            payload: digest(&data),
+            kernel,
+            model: Some(records),
+            payload,
             producer: PRODUCER,
-            shares,
-            slices,
+            shares: self.shares,
+            slices: self.slices,
         })
-        .map_err(invalid)?;
-        Ok((manifest, data))
     }
 }
 
@@ -783,15 +936,18 @@ impl Encoded {
 /// are in the order a JSON object keeps its keys (sorted), so the manifest is the one a tree
 /// wrote, byte for byte.
 #[derive(serde::Serialize)]
-struct Manifest<'a> {
+pub(super) struct Manifest<'a> {
     app: &'a str,
     bodies: Vec<Value>,
     build: String,
     document: String,
     evaluation: String,
     format: &'a str,
-    kernel: &'a str,
-    model: &'a Value,
+    kernel: String,
+    /// `None` leaves the records for the writer to put in (a live design writes them a piece at a
+    /// time, [`super::live`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<&'a Value>,
     payload: String,
     producer: &'a str,
     shares: Vec<usize>,

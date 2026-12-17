@@ -160,6 +160,7 @@ or without nextest):
   `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
+- `solidcraft-io`: `live_design_steps` (each step of a live design over the SELENE assembly, timed)
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
     `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,

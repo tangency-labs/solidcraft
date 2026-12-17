@@ -11,6 +11,7 @@ A step is a list, its kind first:
   ["test", name]                        the checks until the next "test" are this test's
   ["host", method, params]              send a request to the host; its reply is the last reply
   ["guest", method, params]             the same to the guest, wherever it is now
+  ["guest_start", method, params]       send it to the guest and go on while it runs (its reply is not read)
   ["until", app, method, params, text, seconds]
                                         send it every second until the reply holds `text`
   ["until_changed", app, method, params, path, name, seconds]
@@ -29,8 +30,19 @@ A step is a list, its kind first:
                                         ui.inspect turns the view: its pixels change, and once the drag
                                         has ended they stay as the drag left them
   ["close_guest_window"]                the user closes the guest's window of its own
+  ["close_guest_window_silently"]       the guest's window of its own goes without its page saying a word
+  ["hover_file", path, rect_path]       a file (`path` from the repository's root; null: none) held over the
+                                        middle of the rect at `rect_path` of the host's ui.inspect, not dropped
+  ["screenshot", name]                  the host's window as the user sees it, to `name` in the run's folder
+  ["screenshot_guest_window", name]     the guest's window of its own, the same way
   ["restart"]                           the host app closes as its user closes it and starts again
   ["log_clean", text]                   no line either app logged holds `text` (`graphics device error`)
+  ["save_reply", name]                  write the last reply whole to `name` in the run's folder
+  ["mark"]                              what the apps logged so far is before the next "logged"
+  ["logged", text, n, seconds]          wait until the apps logged `text` n times since the last mark;
+                                        the lines go to the run's timing.txt (what the apps measured)
+  ["open_design", path]                 the user opens the design file at `path` (from the repository's
+                                        root) in the host, in a tab of its own
   ["sleep", seconds]
 
 A reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`; "holds" means its JSON
@@ -41,7 +53,9 @@ exceptions, never a way around a failure.
 
 import collections
 import json
+import os
 import struct
+import threading
 import time
 import zlib
 
@@ -154,6 +168,10 @@ class Run:
         self.kept = {}
         self.tests = []
         self.t0 = time.time()
+        # What the apps measured themselves, as they logged it ("logged"), and the lines logged
+        # before the last "mark".
+        self.measured = []
+        self.marked = []
 
     def say(self, line):
         self.log(f"{time.time() - self.t0:8.2f}s {line}")
@@ -184,6 +202,9 @@ class Run:
             self.close_test()
             self.tests.append({"name": args[0], "start": time.time(), "checks": 0, "failed": []})
             self.say(f"TEST {args[0]}")
+        elif kind == "guest_start":
+            threading.Thread(target=self.request, args=("guest", args[0], args[1]), daemon=True).start()
+            self.say(f"  guest {args[0]} {json.dumps(args[1])[:200]} started")
         elif kind in ("host", "guest"):
             reply = self.request(kind, args[0], args[1])
             self.say(f"  {kind} {args[0]} {json.dumps(args[1])[:200]} -> {json.dumps(reply)[:400]}")
@@ -249,6 +270,27 @@ class Run:
             png = self.driver.screenshot(f"{path.replace('.', '-')}.png")
             span = ink_span(png, rect, scale)
             self.check(span > DRAWN_SPAN, f"{path} {rect} is drawn: ink in {span:.0%} of its columns (more than {DRAWN_SPAN:.0%})")
+        elif kind == "save_reply":
+            with open(os.path.join(self.driver.out, args[0]), "w") as f:
+                json.dump(self.last, f, indent=1)
+        elif kind == "mark":
+            self.marked = list(self.driver.logged())
+        elif kind == "logged":
+            text, n, seconds = args
+            before = sum(text in line for line in self.marked)
+            end = time.time() + seconds
+            while True:
+                found = [line for line in self.driver.logged() if text in line][before:]
+                if len(found) >= n or time.time() > end:
+                    break
+                time.sleep(1)
+            self.check(len(found) >= n, f"the apps logged {text!r} {len(found)} times since the mark (at least {n})")
+            self.measured.extend(found[:n])
+            for line in found[:n]:
+                self.say(f"  measured: {line.strip()[:300]}")
+        elif kind == "open_design":
+            path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), args[0])
+            self.driver.open_design(path)
         elif kind == "log_clean":
             found = [line for line in self.driver.logged() if args[0] in line]
             self.check(not found, f"the apps logged no {args[0]!r} ({len(found)} lines){': ' + found[0][:300] if found else ''}")
@@ -273,6 +315,16 @@ class Run:
             self.check(settled <= ORBIT_SETTLED * moved, f"the view stays as the drag left it: {settled:.1%} changed later, {moved:.0%} by the drag")
         elif kind == "close_guest_window":
             self.driver.close_guest_window()
+        elif kind == "close_guest_window_silently":
+            self.driver.close_guest_window_silently()
+        elif kind == "hover_file":
+            path = args[0] and os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), args[0])
+            rect = at(self.driver.host("ui.inspect", {}).get("result"), args[1])
+            self.driver.hover_file(path, rect)
+        elif kind == "screenshot":
+            self.driver.screenshot(args[0])
+        elif kind == "screenshot_guest_window":
+            self.driver.screenshot_guest_window(args[0])
         elif kind == "restart":
             # The host app closed as its user closes it, and started again on what it kept.
             self.check(self.driver.restart(), "the host started again")
@@ -299,11 +351,14 @@ class Run:
         return self.tests
 
 
-def report(tests, out_dir, platform):
-    """Write results.json and timing.txt beside the run's logs; return whether every test passed."""
+def report(tests, out_dir, platform, measured=()):
+    """Write results.json and timing.txt beside the run's logs, with what the apps measured
+    (`measured`, their log lines); return whether every test passed."""
     with open(f"{out_dir}/results.json", "w") as f:
-        json.dump({"platform": platform, "tests": tests}, f, indent=1)
+        json.dump({"platform": platform, "tests": tests, "measured": list(measured)}, f, indent=1)
     with open(f"{out_dir}/timing.txt", "w") as f:
         for test in tests:
             f.write(f"{test['seconds']:8.2f} s {'PASS' if test['passed'] else 'FAIL'} {test['name']}\n")
+        for line in measured:
+            f.write(f"measured: {line.strip()}\n")
     return all(test["passed"] for test in tests)
