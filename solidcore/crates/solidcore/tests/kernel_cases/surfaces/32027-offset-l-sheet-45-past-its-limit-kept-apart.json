@@ -86,7 +86,7 @@
         "operation": "offset::construction::extract_sheet"
       },
       "continued": true,
-      "error": "the offset is refused at face 0: its offset by -21 is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it is left; use a smaller distance, or corners \"apart\" to move each face on its own",
+      "error": "the offset is refused at face 0: its offset by -21 is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it is left; use a smaller distance, or offset each face on its own",
       "inputs": [
         "b3"
       ],

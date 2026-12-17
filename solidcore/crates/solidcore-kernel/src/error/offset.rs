@@ -2174,7 +2174,7 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "the offset of face {} by {distance} would vanish: it is trimmed away by its \
                  neighbours' offsets across their sharp edges; use a smaller distance, or \
-                 corners \"apart\" to move each face on its own",
+                 offset each face on its own",
                 face.index()
             ),
             Self::SheetOffsetEmpty { distance } => write!(
@@ -2185,7 +2185,7 @@ impl core::fmt::Display for OffsetFailure {
             Self::SheetNonManifold { edge } => write!(
                 f,
                 "edge {} bounds three or more of the faces, so the offsets meeting across it \
-                 are not decided; pick faces that meet two to an edge, or corners \"apart\"",
+                 are not decided; pick faces that meet two to an edge, or offset each face on its own",
                 edge.index()
             ),
             Self::SheetClosedBesideOpen { face } => write!(

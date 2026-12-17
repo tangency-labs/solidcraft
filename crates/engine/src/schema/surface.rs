@@ -268,7 +268,8 @@ pub struct OffsetParams {
     pub stays_surface: Option<bool>,
     /// How picked faces that turn sharply across an edge they share move. "extended" (the
     /// default): as one sheet, each extended until the offsets meet or trimmed where they cross,
-    /// joined exactly (the tolerance plays no part there). "apart": each face on its own, so they
+    /// joined exactly (the tolerance plays no part there); faces it cannot join move apart, with
+    /// a warning naming them. "apart": each face on its own, so they
     /// come apart there, as features saved before it build.
     #[serde(default)]
     pub corners: Option<OffsetCornersParam>,

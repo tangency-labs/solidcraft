@@ -371,7 +371,9 @@ impl RawOffsetSurface {
     }
 }
 
-const OP: &str = "offset::construction::mitres";
+/// The operation S2's own failures name (the joined sheet offset names a lamina corner's cause
+/// by it too).
+pub(super) const OP: &str = "offset::construction::mitres";
 
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()

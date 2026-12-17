@@ -382,14 +382,45 @@ mod tests {
         );
     }
 
-    /// Row 22: an L whose legs face different ways is refused as a thicken refuses it, naming
-    /// the faces; apart moves them.
+    /// Row 22 (#32959): an L whose legs face different ways cannot be joined (a thicken refuses
+    /// it), but each leg moved on its own is what 0.66.0 builds: extended gives apart's body,
+    /// the two 40 × 50 and 40 × 80 faces each moved 5 along its own normal (5200 mm², 8
+    /// edges), with one note naming the turned face and the edge it shares, and no option the
+    /// window lacks.
     #[test]
-    fn extended_corners_refuse_faces_facing_different_ways() {
+    fn extended_corners_keep_faces_facing_different_ways_apart_saying_so() {
         let l = l_sheet(90.0);
         let turned = crate::surfaces::reverse_faces(&l, &[Vec3::new(0.0, 25.0, 20.0)]).unwrap();
-        let e = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap_err().to_string();
-        assert!(e.contains("face different ways") && e.contains("Reverse Normal"), "{e}");
-        assert!(offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).is_ok());
+        let (out, notes) = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
+        assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8);
+        let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert_eq!((note.faces.as_slice(), note.defect.as_str()), (&[0, 1][..], OffsetKeptApart::FACING_APART), "{note}");
+        let shared = (0..turned.record().edges.len()).find(|&e| turned.record().edges[e].uses.len() == 2).expect("the corner edge");
+        assert_eq!(note.edge, Some(shared), "{note}");
+        assert!(note.face.is_some_and(|f| f < 2), "{note}");
+        let words = note.to_string();
+        assert!(words.contains("faces the other way") && words.contains("Reverse Normal") && !words.contains("apart\""), "{words}");
+    }
+
+    /// Row 23 (#32959): a Y of three 40 high walls 10 long from one spine has no one way its
+    /// offsets meet across that edge, but each wall moved on its own is what 0.66.0 builds:
+    /// extended gives apart's body, three 10 × 40 faces (1200 mm²), with one note naming the
+    /// spine.
+    #[test]
+    fn extended_corners_keep_three_faces_on_one_edge_apart_saying_so() {
+        let wall = |x: f64, y: f64| extruded(&[vec![(0.0, 0.0), (x, y)]]);
+        let (a, b, c) = (wall(10.0, 0.0), wall(-5.0, 75f64.sqrt()), wall(-5.0, -(75f64.sqrt())));
+        let y = crate::surfaces::stitch(&[&a, &b, &c], 1e-6).unwrap();
+        let spine = (0..y.record().edges.len()).find(|&e| y.record().edges[e].uses.len() == 3).expect("the Y's spine");
+        let all: Vec<usize> = (0..y.face_count()).collect();
+        assert_eq!(all.len(), 3);
+        let (out, notes) = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
+        assert!(rel(measure(&out).unwrap().area, 1200.0) < 1e-9, "{:?}", measure(&out));
+        let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert_eq!((note.faces.as_slice(), note.defect.as_str(), note.edge), (all.as_slice(), OffsetKeptApart::EDGE_OF_THREE, Some(spine)), "{note}");
     }
 }

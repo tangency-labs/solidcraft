@@ -390,6 +390,7 @@ fn offset_refused(
             cause,
             edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
             unextended: unextended.map(|(kind, _)| kind),
+            unextended_operation: unextended.map(|(_, operation)| operation),
         },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
