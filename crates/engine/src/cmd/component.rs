@@ -216,7 +216,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params("component: deletes it, its subcomponents, occurrences and features"),
+        .params("component: deletes it, its subcomponents, occurrences and features; warnings names each feature of the design that fails because of it (a pattern or mirror of its bodies), to delete or change"),
     CommandSpec::new("component.unlock", "Unlock Contents", crate::checked!("component.unlock", unlock))
         .icon("rigid_group")
         .contract(&UNLOCK_CONTRACT)
@@ -901,7 +901,19 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+    let mut out = delete_components(s, &[id], cmd)?;
+    // A pattern, mirror or joint that named only the bodies that went now fails: say which, so the
+    // caller need not read the timeline again to find them.
+    s.refresh();
+    out.warnings = s
+        .model
+        .results
+        .iter()
+        .filter(|r| !failing.contains(&r.id))
+        .filter_map(|r| r.error.as_ref().map(|e| format!("feature `{}` (id {}) now fails: {e}; delete or change it", r.name, r.id)))
+        .collect();
+    reply(out)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -1024,7 +1036,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, warnings: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
