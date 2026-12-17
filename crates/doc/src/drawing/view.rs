@@ -1322,7 +1322,10 @@ impl Drawing {
             if printed.is_empty() { what } else { format!("{printed} {what}") }
         };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
+        // Its numbers with the decimal mark of the drawing's language, as its words are in it.
+        let marker = crate::display_units::DecimalMarker::of_language(&self.language);
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
+        let turn = turn.map(|turn| marker.written(&turn).into_owned());
         let letter = label.show_letter.then(|| view.called(words)).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
@@ -1331,7 +1334,7 @@ impl Drawing {
             },
             // The label's own name line, else the view's name (#24734).
             [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
-            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
+            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, marker.written(&scale.to_string()).into_owned())),
         ]
         .into_iter()
         .flatten()

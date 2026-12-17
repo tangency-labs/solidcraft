@@ -23,7 +23,7 @@ use super::by_id::Record;
 use super::{Drawing, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
-use crate::display_units::{NumberFormat, format_length, format_number};
+use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number};
 use crate::{DocError, Result, ids};
 
 /// The most tables a drawing may have.
@@ -148,13 +148,13 @@ impl PartsList {
     /// values formatted. A length is shown in `units`. A value the row doesn't have is left out, so the
     /// cell shows [`solidcraft_geom::cell::MISSING`]: a mass not weighed or not known, or a quantity that doesn't add up.
     pub fn rows(&self, list: &Bom, units: &str) -> Vec<table::Row> {
-        self.rows_with(list, units, &[])
+        self.rows_with(list, units, DecimalMarker::Point, &[])
     }
 
     /// [`PartsList::rows`], then, when the list shows press-in hardware, a row for each of
     /// `hardware` (what [`bom::Tree::press_in_hardware`] counts in the parts listed): a purchased
     /// part named by its kind and thread, with the catalogue part id as its part number.
-    pub fn rows_with(&self, list: &Bom, units: &str, hardware: &[bom::HardwareCount]) -> Vec<table::Row> {
+    pub fn rows_with(&self, list: &Bom, units: &str, marker: DecimalMarker, hardware: &[bom::HardwareCount]) -> Vec<table::Row> {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
@@ -183,7 +183,9 @@ impl PartsList {
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
                 Quantity::Unknown(_) => None,
             };
-            let values = [("quantity", quantity), ("mass", self.mass.text(row.mass))];
+            // Its numbers with the decimal mark of the drawing's language.
+            let written = |number: Option<String>| number.map(|number| marker.written(&number).into_owned());
+            let values = [("quantity", written(quantity)), ("mass", written(self.mass.text(row.mass)))];
             fields.extend(values.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))));
             let kind = if row.assembly { table::RowKind::Assembly } else { table::RowKind::Part };
             table::Row { key: row.key.text(), kind, purchased: row.bom_type == BomType::Purchased, fields }

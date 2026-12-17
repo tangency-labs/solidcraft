@@ -867,9 +867,11 @@ mod tests {
     /// language a drawing can be written in (Drawing Settings offers every catalog) has each word, so
     /// none prints a word of English left over, and a word whose English a label already had leaves
     /// that label as it was: [`Locale::label`] still shows the older message's text. English and its
-    /// regional forms print the English, through their base language.
+    /// regional forms print the English, through their base language. Each language's decimal mark
+    /// is listed, for the drawing's numbers.
     #[test]
     fn the_paper_words_are_in_every_label_language_and_take_over_no_label() {
+        use solidcraft_engine::doc::display_units::{COMMA_LANGUAGES, POINT_LANGUAGES};
         use solidcraft_engine::paper_words::MESSAGES;
         install();
         let english = Locale::for_language("en").catalog().messages();
@@ -889,6 +891,12 @@ mod tests {
                     "{language}: `{text}` now shows `{label}`, none of {older:?}"
                 );
             }
+        }
+        // Its numbers too: each language's decimal mark is listed (CLDR's), so none prints the
+        // other's by default.
+        for catalog in LOCALES {
+            let base = catalog.id.split('-').next().unwrap_or(catalog.id);
+            assert!(COMMA_LANGUAGES.contains(&base) || POINT_LANGUAGES.contains(&base), "{}: no decimal mark listed", catalog.id);
         }
     }
 

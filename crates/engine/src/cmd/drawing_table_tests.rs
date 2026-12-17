@@ -779,7 +779,7 @@ fn listed_rows(s: &Session, hardware: bool) -> Vec<(String, String, String, Stri
     let bom = solidcraft_doc::bom::list_with(&mut tree, &list.request(), true).unwrap();
     let counted = if hardware { tree.press_in_hardware(&bom) } else { Vec::new() };
     let field = |row: &solidcraft_geom::table::Row, key: &str| row.fields.get(key).cloned().unwrap_or_default();
-    list.rows_with(&bom, "mm", &counted)
+    list.rows_with(&bom, "mm", solidcraft_doc::display_units::DecimalMarker::Point, &counted)
         .iter()
         .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
         .collect()

@@ -19,6 +19,7 @@
 use cad_values::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree};
+use solidcraft_doc::display_units::DecimalMarker;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
 use solidcraft_geom::cell::{Content, HAlign, Part, Source, Warning, place_lines};
@@ -181,7 +182,8 @@ impl<'a> SheetValues<'a> {
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
-        let mass = self.grams.map(|grams| format_mass(grams, unit));
+        let marker = DecimalMarker::of_language(&self.drawing.language);
+        let mass = self.grams.map(|grams| marker.written(&format_mass(grams, unit)).into_owned());
         let component = match (self.design, self.id) {
             (Some(Some(design)), Some(id)) => documented(&design.doc, id, self.material.as_deref(), mass.as_deref(), self.sheet.as_ref())
                 .map_or(Documented::Gone, Documented::Present),
@@ -235,7 +237,7 @@ fn sheet_metal(design: &Session, d: &Drawing, id: u64) -> SheetMetal {
     let own: std::collections::HashSet<&str> =
         state.bodies.iter().zip(owners).filter(|(_, owner)| *owner == id).map(|(body, _)| body.name.as_str()).collect();
     let bodies: Vec<SheetBody> = state.surface_sheets.iter().filter(|sheet| own.contains(sheet.body.as_str())).map(sheet_body).collect();
-    SheetMetal::of(&bodies, design.doc.drawing_units(d))
+    SheetMetal::of(&bodies, design.doc.drawing_units(d), DecimalMarker::of_language(&d.language))
 }
 
 /// A sheet metal body as a component's fields read it: its rule, thickness and K-factor; the

@@ -8,6 +8,7 @@ use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::title_block::default_block;
 
 use super::*;
+use crate::display_units::DecimalMarker::{Comma, Point};
 use crate::drawing::view::{View, ViewKind, ViewPlace};
 use crate::drawing::{Sheet, Source as DrawingSource};
 use crate::drawing_view::{ViewDirection, ViewOverrides};
@@ -282,14 +283,17 @@ fn a_sheet_metal_parts_fields() {
         SHEET_METAL.map(|key| shown(&d, 0, Some(bracket), vec![field(Source::Component, key)]))
     };
     // In SHEET_METAL's order: bend_radius, flat_length, flat_width, k_factor, sheet_rule, thickness.
-    assert_eq!(read(&SheetMetal::of(&[al2()], "mm")), ["1.00 mm", "300.25 mm", "120.50 mm", "0.44", "AL2", "2.00 mm"]);
-    assert_eq!(read(&SheetMetal::of(&[al2()], "in")), ["0.0394 in", "11.8209 in", "4.7441 in", "0.44", "AL2", "0.0787 in"]);
+    assert_eq!(read(&SheetMetal::of(&[al2()], "mm", Point)), ["1.00 mm", "300.25 mm", "120.50 mm", "0.44", "AL2", "2.00 mm"]);
+    assert_eq!(read(&SheetMetal::of(&[al2()], "in", Point)), ["0.0394 in", "11.8209 in", "4.7441 in", "0.44", "AL2", "0.0787 in"]);
+    // A drawing in a language that writes a decimal comma (#19884): its numbers, never its rule's name.
+    let comma = SheetMetal::of(&[SheetBody { rule: "AL.2", ..al2() }], "mm", Comma);
+    assert_eq!(read(&comma), ["1,00 mm", "300,25 mm", "120,50 mm", "0,44", "AL.2", "2,00 mm"]);
     let turned = SheetBody { flat: Some([300.25, 120.5]), ..al2() };
-    assert_eq!(read(&SheetMetal::of(&[turned], "mm"))[1..3], ["300.25 mm", "120.50 mm"], "length is the longer side");
-    let k = |k_factor| SheetMetal::of(&[SheetBody { k_factor, ..al2() }], "mm").k_factor;
+    assert_eq!(read(&SheetMetal::of(&[turned], "mm", Point))[1..3], ["300.25 mm", "120.50 mm"], "length is the longer side");
+    let k = |k_factor| SheetMetal::of(&[SheetBody { k_factor, ..al2() }], "mm", Point).k_factor;
     assert_eq!([k(0.5), k(1.0 / 3.0), k(0.0), k(f64::NAN)], [Some("0.5".into()), Some("0.333".into()), Some("0".into()), None]);
     // A note reads them as text around them.
-    let sheet = SheetMetal::of(&[al2()], "mm");
+    let sheet = SheetMetal::of(&[al2()], "mm", Point);
     let bracket =
         Component { name: "Bracket", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: Some(&sheet) };
     let note =
@@ -303,11 +307,11 @@ fn a_sheet_metal_parts_fields() {
 /// a component with no sheet body has none at all, and never a value from another part.
 #[test]
 fn sheet_metal_fields_show_only_what_every_sheet_body_agrees_on() {
-    let both = SheetMetal::of(&[al2(), SheetBody { flat: Some([300.25, 120.5]), ..al2() }], "mm");
-    let one = SheetMetal::of(&[al2()], "mm");
+    let both = SheetMetal::of(&[al2(), SheetBody { flat: Some([300.25, 120.5]), ..al2() }], "mm", Point);
+    let one = SheetMetal::of(&[al2()], "mm", Point);
     assert_eq!(both, one, "the same flat turned round is the same size");
     let thicker = SheetBody { thickness: 3.0, bend_radius: Some(1.5), flat: Some([120.0, 300.25]), ..al2() };
-    let differ = SheetMetal::of(&[al2(), thicker], "mm");
+    let differ = SheetMetal::of(&[al2(), thicker], "mm", Point);
     let expected = SheetMetal {
         thickness: None,
         sheet_rule: Some("AL2".into()),
@@ -318,12 +322,12 @@ fn sheet_metal_fields_show_only_what_every_sheet_body_agrees_on() {
     };
     assert_eq!(differ, expected);
     let altered = SheetBody { bend_radius: None, flat: None, ..al2() };
-    let altered = SheetMetal::of(&[altered], "mm");
+    let altered = SheetMetal::of(&[altered], "mm", Point);
     assert_eq!([&altered.bend_radius, &altered.flat_length, &altered.flat_width], [&None, &None, &None]);
     assert_eq!(altered.thickness.as_deref(), Some("2.00 mm"), "the flat doesn't change the sheet's thickness");
-    let nan = SheetMetal::of(&[SheetBody { thickness: f64::NAN, flat: Some([f64::INFINITY, 1.0]), ..al2() }], "mm");
+    let nan = SheetMetal::of(&[SheetBody { thickness: f64::NAN, flat: Some([f64::INFINITY, 1.0]), ..al2() }], "mm", Point);
     assert_eq!([&nan.thickness, &nan.flat_length, &nan.flat_width], [&None, &None, &None], "never a number that isn't one");
-    assert_eq!(SheetMetal::of(&[], "mm"), SheetMetal::default(), "no sheet body");
+    assert_eq!(SheetMetal::of(&[], "mm", Point), SheetMetal::default(), "no sheet body");
     // Read through a sheet: empty for a component that isn't sheet metal, lost for one deleted.
     let d = drawing();
     let metadata = Metadata::default();

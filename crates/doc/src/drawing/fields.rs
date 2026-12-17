@@ -36,7 +36,7 @@ use solidcraft_geom::revision::{Field, RevisionRow};
 use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
 use super::Drawing;
-use crate::display_units::format_length;
+use crate::display_units::{DecimalMarker, format_length};
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
 const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
@@ -107,9 +107,9 @@ pub struct SheetMetal {
 }
 
 impl SheetMetal {
-    /// What `bodies` agree on, written in `units`.
-    pub fn of(bodies: &[SheetBody], units: &str) -> SheetMetal {
-        let length = |mm: f64| mm.is_finite().then(|| format_length(mm, units, SHEET_DECIMALS));
+    /// What `bodies` agree on, written in `units` with decimal mark `marker` (the drawing's language's).
+    pub fn of(bodies: &[SheetBody], units: &str, marker: DecimalMarker) -> SheetMetal {
+        let length = |mm: f64| mm.is_finite().then(|| marker.written(&format_length(mm, units, SHEET_DECIMALS)).into_owned());
         let agreed = |read: &dyn Fn(&SheetBody) -> Option<String>| {
             let mut values = bodies.iter().map(read);
             let first = values.next()??;
@@ -119,7 +119,7 @@ impl SheetMetal {
         SheetMetal {
             thickness: agreed(&|b| length(b.thickness)),
             sheet_rule: agreed(&|b| Some(b.rule.to_string())),
-            k_factor: agreed(&|b| unitless(b.k_factor)),
+            k_factor: agreed(&|b| unitless(b.k_factor).map(|k| marker.written(&k).into_owned())),
             bend_radius: agreed(&|b| b.bend_radius.and_then(length)),
             flat_length: agreed(&|b| sides(b).and_then(|(long, _)| length(long))),
             flat_width: agreed(&|b| sides(b).and_then(|(_, short)| length(short))),
@@ -317,7 +317,7 @@ impl Values<'_> {
             Source::Sheet => {
                 let sheet = d.sheets.get(self.sheet)?;
                 if key == "scale" {
-                    return d.sheet_scale(sheet.id).map(|s| s.to_string());
+                    return d.sheet_scale(sheet.id).map(|s| DecimalMarker::of_language(&d.language).written(&s.to_string()).into_owned());
                 }
                 if sheet.excluded.count {
                     return (key == "name").then(|| sheet.name.clone());
