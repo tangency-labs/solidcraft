@@ -260,7 +260,13 @@ impl SourceTree {
             // names that design's parameters, so the offset is carried as a number, like the
             // joints' expressions are.
             let cam = l.is_cam();
-            self.links.push(MotionLink { coupling: None, lift: if cam { l.lift.clone() } else { Vec::new() }, carried_cam: cam, offset_expr: None, ..l.clone() });
+            self.links.push(MotionLink {
+                coupling: None,
+                lift: if cam { l.lift.clone() } else { Vec::new() },
+                carried_cam: cam,
+                offset_expr: None,
+                ..l.clone()
+            });
         }
         self.fixed = solidcraft_doc::joints::solve(doc, st).fixed.iter().copied().filter(|o| placed.contains(o)).collect();
         self

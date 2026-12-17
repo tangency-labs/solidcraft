@@ -5666,7 +5666,18 @@ mod tests {
             .collect();
         let links = (1..n)
             .rev()
-            .map(|a| MotionLink { a, ia: 0, b: a + 1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None })
+            .map(|a| MotionLink {
+                a,
+                ia: 0,
+                b: a + 1,
+                ib: 0,
+                ratio: 2.0,
+                offset: 0.0,
+                coupling: None,
+                lift: Vec::new(),
+                carried_cam: false,
+                offset_expr: None,
+            })
             .collect();
         Assembly { joints, links, ..Assembly::default() }
     }
@@ -5682,8 +5693,18 @@ mod tests {
             assert_eq!(sources.get(&(b, 0)), Some(&BTreeSet::from([(1, 0)])), "J{b}: {sources:?}");
         }
         assert!(!sources.contains_key(&(1, 0)));
-        let link =
-            |a: u64, ia: usize, b: u64| MotionLink { a, ia, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None };
+        let link = |a: u64, ia: usize, b: u64| MotionLink {
+            a,
+            ia,
+            b,
+            ib: 0,
+            ratio: 1.0,
+            offset: 0.0,
+            coupling: None,
+            lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
+        };
         asm.links.push(link(5, 0, 1));
         assert!(link_sources(&asm).values().all(BTreeSet::is_empty), "{:?}", link_sources(&asm));
         let mut asm = chain(2, 0.0);
@@ -5740,7 +5761,18 @@ mod tests {
         }
         let st = ModelState::default();
         let ratio = |a: u64, b: u64, c: Coupling| {
-            let l = MotionLink { a, ia: 0, b, ib: 0, ratio: 0.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None };
+            let l = MotionLink {
+                a,
+                ia: 0,
+                b,
+                ib: 0,
+                ratio: 0.0,
+                offset: 0.0,
+                coupling: Some(c),
+                lift: Vec::new(),
+                carried_cam: false,
+                offset_expr: None,
+            };
             coupling_values(&doc, &st, &l).map(|r| r.map(|(ratio, _)| ratio).map_err(|e| e.to_string()))
         };
         let len = Size::Length;

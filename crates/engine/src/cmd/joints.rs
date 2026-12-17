@@ -416,12 +416,7 @@ fn relinked_offsets(doc: &Document) -> Vec<(usize, f64)> {
         return Vec::new();
     }
     let params = joints::Params::new(doc);
-    doc.assembly
-        .links
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| link_offset(doc, &params, l)?.ok().filter(|o| *o != l.offset).map(|o| (i, o)))
-        .collect()
+    doc.assembly.links.iter().enumerate().filter_map(|(i, l)| link_offset(doc, &params, l)?.ok().filter(|o| *o != l.offset).map(|o| (i, o))).collect()
 }
 
 /// What link `l`'s offset expression gives now (radians for an angle, mm for a length), or why it
@@ -3659,7 +3654,15 @@ fn gear(s: &mut Session, p: &Value) -> Result<Value> {
         internal: bool_(p, "internal").unwrap_or(false),
         reverse: reverse(p),
     };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.rack_pinion`: a joint that turns and a joint that slides, given in either order, move
@@ -3673,7 +3676,15 @@ fn rack_pinion(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::RackPinion { radius: size_param_or(s, p, "radius", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.screw`: a turn drives a travel of `pitch` for each turn, between a joint that turns
@@ -3699,7 +3710,15 @@ fn screw(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::Screw { pitch: size_param_or(s, p, "pitch", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.cam`: the follower's joint `b`, a slider or a revolute, follows the outline of a cam
