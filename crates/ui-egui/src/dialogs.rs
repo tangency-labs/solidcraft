@@ -1164,6 +1164,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+        prepared.coalesce_undo("Split Face");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     app.big_operation = true;
@@ -5495,6 +5497,13 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+        return match index {
+            0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
+            1 => Some("plane"),
+            _ => None,
+        };
+    }
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
@@ -7894,6 +7903,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             _ if missing_edges => Some(Err(MISSING_EDGES.to_string())),
             Kind::Text(k) => Some(crate::sketch_text::apply(app, k)),
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
+            Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
             _ => match begin_applying(app, &d) {
                 // Computing: the dialog stays, saying so, until it is in.
@@ -8033,6 +8043,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.session.feature_edit_sketch = None;
         crate::command_sketch::closed(app, applied);
         crate::dialogs_motion::closed(app, &mut d, applied);
+        if !applied && let Kind::InsertDrawing(p) = &d.kind {
+            crate::dialogs_insert_drawing::cancel_open(app, p);
+        }
         if let Kind::Text(k) = &mut d.kind {
             crate::sketch_text::closed(app, k, applied);
         }
@@ -8492,6 +8505,9 @@ pub fn cancel(app: &mut SolveApp) {
     crate::command_sketch::closed(app, false);
     if let Some(mut d) = app.dialog.take() {
         crate::dialogs_motion::closed(app, &mut d, false);
+        if let Kind::InsertDrawing(p) = &d.kind {
+            crate::dialogs_insert_drawing::cancel_open(app, p);
+        }
         if let Kind::Text(k) = &mut d.kind {
             crate::sketch_text::closed(app, k, false);
         }
@@ -15360,7 +15376,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
-                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component)))?;
+                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             d
