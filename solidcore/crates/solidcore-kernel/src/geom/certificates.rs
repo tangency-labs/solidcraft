@@ -104,6 +104,12 @@ pub enum Proof {
     /// is kept. A shell the body check refuses is built again certified, and that build asked
     /// the same faces the same test.
     OffsetFold = 6,
+    /// A UV trim's image on its surface (or a curve in space) certified to clear a radius of
+    /// curvature or a speed over a range of the trim (`nurbs::b_spline_curve::trim_image`), with
+    /// the times its pieces polled the kernel's stop: the read's trims, the body check and the
+    /// heals ask it of the same trims again. Its value is `2 polls + verdict`, exact below
+    /// `2^52` polls.
+    TrimImage = 7,
 }
 
 /// The kernel's store of answers (see the module documentation).

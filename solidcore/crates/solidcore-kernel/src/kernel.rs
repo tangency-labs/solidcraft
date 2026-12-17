@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 82;
+const COUNTERS: usize = 84;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -353,6 +353,8 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    heal_candidate_snapshots: Cell<u64>,
+    heal_candidate_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1035,6 +1037,23 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
+    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
+    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
+    /// the candidates times the body's size. Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_snapshots(&self) -> u64 {
+        self.heal_candidate_snapshots.get()
+    }
+
+    /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
+    /// (its local check, loop crossings and seams), made only for an edit that is kept up to
+    /// them (#32995). Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_checks(&self) -> u64 {
+        self.heal_candidate_checks.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1119,6 +1138,8 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.heal_candidate_snapshots.set(0);
+        self.heal_candidate_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1433,6 +1454,18 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_snapshot(&self) {
+        self.heal_candidate_snapshots
+            .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_check(&self) {
+        self.heal_candidate_checks
+            .set(self.heal_candidate_checks.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1531,6 +1564,8 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         } = self;
         [
             face_pairs,
@@ -1615,6 +1650,8 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         ]
     }
 
@@ -2053,10 +2090,9 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.proof_observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+    pub fn counts_polls(&self) -> bool {
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.proof_observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
