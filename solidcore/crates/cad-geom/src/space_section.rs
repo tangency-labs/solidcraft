@@ -184,31 +184,39 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     plane_new(origin, x, normal.cross(x))
 }
 
-/// How far `spans` may lie from `plane`, at most: each span as rational Bézier pieces (an arc's
-/// as its conics), each in the hull of its control points, a piece whose hull reaches further
-/// from the plane than its own ends do halved until the two agree to a thousandth (at most
-/// [`OFF_HALVINGS`] times). Never less than the farthest point of the spans, and never more
-/// than their control points' farthest: a curve flat in the plane, its control points in it,
-/// is 0 at once. Within a tolerance of the plane, the spans are flat in it. `None` for a span
-/// that is not finite.
+/// How far `spans` lie from `plane`, decided against `within`: each span as rational Bézier
+/// pieces (an arc's as its conics), each in the hull of its control points. A piece whose hull
+/// is within `within` is within it; one whose end lies past it is not; one between (its hull
+/// past `within`, its ends not) is halved until it is one or the other, at most
+/// [`DECIDE_HALVINGS`] times (the hull then within rounding of the curve: still past, it counts
+/// as past). A decided piece whose hull reaches further than its ends is also halved until the
+/// two agree to a thousandth, at most [`OFF_HALVINGS`] times. So the answer is at most `within`
+/// exactly when the spans are (to rounding), never less than their farthest point, and never
+/// more than their control points' farthest: a curve flat in the plane, its control points in
+/// it, is 0 at once. `None` for a span that is not finite.
 #[must_use]
-pub fn farthest_off(spans: &[PathSpan], plane: &Plane) -> Option<f64> {
+pub fn farthest_off(spans: &[PathSpan], plane: &Plane, within: f64) -> Option<f64> {
     let normal = plane_normal(plane);
     let mut most: f64 = 0.0;
     for span in spans {
         for piece in span_beziers(span)? {
-            most = most.max(hull_off(piece.ctrl(), plane.origin, normal, OFF_HALVINGS)?);
+            most = most.max(hull_off(piece.ctrl(), plane.origin, normal, within, 0)?);
         }
     }
     Some(most)
 }
 
-/// How many times [`farthest_off`] halves a piece at most.
+/// How many times [`farthest_off`] halves a decided piece at most, to bring its hull to its ends.
 const OFF_HALVINGS: u32 = 8;
 
+/// How many times [`farthest_off`] halves a piece at most to decide it against its limit: the
+/// hull of a piece halved this often is within 4^-40 of its curve, relative to its size.
+const DECIDE_HALVINGS: u32 = 40;
+
 /// The farthest the hull of `ctrl` reaches from the plane through `origin` square to `normal`,
-/// halved (`halvings` more times at most) where it reaches further than the piece's ends do.
-fn hull_off(ctrl: &[HPoint], origin: Vec3, normal: Vec3, halvings: u32) -> Option<f64> {
+/// halved ([`farthest_off`]) where it reaches past `within` and its ends do not, or further
+/// than its ends do; `depth` halvings so far.
+fn hull_off(ctrl: &[HPoint], origin: Vec3, normal: Vec3, within: f64, depth: u32) -> Option<f64> {
     let off = ctrl
         .iter()
         .map(|q| q.project().map(|p| (p - origin).dot(normal).abs()))
@@ -219,16 +227,21 @@ fn hull_off(ctrl: &[HPoint], origin: Vec3, normal: Vec3, halvings: u32) -> Optio
         .copied()
         .unwrap_or(0.0)
         .max(off.last().copied().unwrap_or(0.0));
-    if halvings == 0 || hull - ends <= 1e-3 * hull {
+    let decided = hull <= within || ends > within;
+    let agreed = hull - ends <= 1e-3 * hull;
+    if depth >= DECIDE_HALVINGS || (decided && (agreed || depth >= OFF_HALVINGS)) {
         return Some(hull);
     }
     let (left, right) = split(ctrl, 0.5);
-    Some(hull_off(&left, origin, normal, halvings - 1)?.max(hull_off(
-        &right,
-        origin,
-        normal,
-        halvings - 1,
-    )?))
+    Some(
+        hull_off(&left, origin, normal, within, depth + 1)?.max(hull_off(
+            &right,
+            origin,
+            normal,
+            within,
+            depth + 1,
+        )?),
+    )
 }
 
 /// Whether `points` (a curve known only as its points) lie on the line through the first and

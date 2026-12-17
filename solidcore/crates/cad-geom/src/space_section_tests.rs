@@ -303,7 +303,7 @@ fn a_loop_is_framed_in_another_loops_plane() {
         line([-10.0, 10.0, 3.0], [-10.0, -10.0, 3.0]),
     ];
     let frame = section_frame(&square).unwrap();
-    assert!(farthest_off(&square, &frame).unwrap() < 1e-12);
+    assert!(farthest_off(&square, &frame, 1e-5).unwrap() < 1e-12);
     // The circle of radius 5 about the z axis, in z = 3 and, leaning, through z = 3 at its ends.
     let circle = |axis: Vec3| {
         [PathSpan::Arc {
@@ -314,7 +314,7 @@ fn a_loop_is_framed_in_another_loops_plane() {
         }]
     };
     let flat = circle(Vec3::new(0.0, 0.0, 1.0));
-    assert!(farthest_off(&flat, &frame).unwrap() < 1e-12);
+    assert!(farthest_off(&flat, &frame, 1e-5).unwrap() < 1e-12);
     let f = section_in_frame(&flat, &frame).unwrap();
     assert!(f.of.iter().all(|k| *k == 0), "{:?}", f.of);
     let area: f64 = f.segs.iter().map(|s| s.area_term()).sum();
@@ -336,10 +336,10 @@ fn a_loop_is_framed_in_another_loops_plane() {
         -0.099_833_416_646_828_15,
         0.995_004_165_278_025_8,
     ));
-    let off = farthest_off(&leaning, &frame).unwrap();
+    let off = farthest_off(&leaning, &frame, 1e-5).unwrap();
     assert!(off > 0.49, "{off}");
     let nan = [line([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0])];
-    assert!(farthest_off(&nan, &frame).is_none());
+    assert!(farthest_off(&nan, &frame, 1e-5).is_none());
     assert!(matches!(
         section_in_frame(&nan, &frame),
         Err(FrameRefusal::NotFinite)
@@ -694,7 +694,7 @@ fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
         y: Vec3::new(0.0, 1.0, 0.0),
     };
     let rise = (std::f64::consts::SQRT_2 - 1.0) * h;
-    let off = farthest_off(&[quarter], &xy).unwrap();
+    let off = farthest_off(&[quarter], &xy, 1e-5).unwrap();
     assert!(
         off >= rise - 1e-15 && off <= rise * 1.002,
         "{off} vs {rise}"
@@ -707,9 +707,33 @@ fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
         angle: TAU,
     };
     assert_eq!(
-        farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy),
+        farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy, 1e-5),
         Some(0.0)
     );
+}
+
+/// A curve within a hair of the limit is decided by the curve, not its hull (CodeRabbit on
+/// #33026): a quadratic whose control points rise 0, 1.7499125e-5 and 4.37478125e-6 off the
+/// plane rises at most 9.9995e-6 (at t = 4/7), within 1e-5, though its hull halved until it
+/// agrees with its ends to a thousandth still reached 1.00056e-5. The same curve 1.0001 times
+/// as high rises 1.00005e-5: past.
+#[test]
+fn a_curve_a_hair_within_the_limit_is_within_it() {
+    let rising = |k: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(5.0, 0.0, 1.749_912_5e-5 * k), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 4.374_781_25e-6 * k), 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let top = 9.9995e-6;
+    let off = farthest_off(&[rising(1.0)], &xy(), 1e-5).unwrap();
+    assert!(off <= 1e-5 && off >= top * (1.0 - 1e-12), "{off}");
+    let off = farthest_off(&[rising(1.0001)], &xy(), 1e-5).unwrap();
+    assert!(off > 1e-5, "{off}");
 }
 
 /// The area a section encloses does not hang on how its spans are weighted: a 10 × 10 square of

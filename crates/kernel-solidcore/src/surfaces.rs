@@ -2606,7 +2606,7 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
         if k > 0 && section_frame(&spans).is_none() {
             return Err(invalid("a hole of a 3D sketch loop of a loft section encloses no area"));
         }
-        let off = farthest_off(&spans, &plane).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
+        let off = farthest_off(&spans, &plane, FLAT_LOOP).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
         if off > FLAT_LOOP {
             return Err(invalid(format!(
                 "a 3D sketch loop of a loft section is not flat: it lies up to {off:.2e} mm off its plane, and a solid loft takes flat ones"
