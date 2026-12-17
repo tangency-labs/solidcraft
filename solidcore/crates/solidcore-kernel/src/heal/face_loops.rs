@@ -1,0 +1,222 @@
+//! Not upstream (tangency-labs/solidcraft#34348): healing the face loops `SmTrimmingTools`'
+//! face check refuses as "Face Loop has bad orientation" (test #3) and "Face Loop has zero
+//! area" (test #4), where an exact edit fixes them without moving any geometry.
+//!
+//! For each face, each loop's orientation in the face's (u, v) is computed as the check
+//! computes it (`SmFace::ComputeLoopOrientation`):
+//!
+//! 1. **Slits.** A loop of no area (orientation unknown) every edge of which this loop runs
+//!    along twice, once each way, and no other face uses, encloses no part of the face: the
+//!    face is the same point set without it. Its edges are deleted ([`delete_edge`], which
+//!    splits a loop that runs along an edge twice) and the vertices left with no edge go with
+//!    them ([`delete_vertex`]). The face must keep a loop of nonzero area.
+//! 2. **Loops out of order.** A face whose loops are each counter-clockwise (an outer loop) or
+//!    clockwise (an inner one), exactly one of them counter-clockwise but not listed first,
+//!    has that loop moved to the head of its face uses' lists, as the check wants the outer
+//!    loop first. Nothing else changes.
+//!
+//! Nothing else is touched: a zero-area loop whose edges also bound another face (removing it
+//! would open the part), a face with more than one outer loop or none, and a loop whose
+//! orientation cannot be computed are left as they are and listed in
+//! [`FaceLoopsHealed::refused_faces`]. The work is one orientation computation per loop and
+//! one deletion per slit edge, polled for cancellation face by face.
+
+use std::collections::BTreeSet;
+
+use crate::error::Result;
+use crate::kernel::Kernel;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::topology::brep::p3::edit_brep;
+use crate::topology::brep::p4::{delete_edge, delete_vertex, DeleteEnv};
+use crate::topology::face::p2 as fp2;
+use crate::topology::face::p3 as fp3;
+use crate::topology::loopuse as lu1;
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
+
+const OP: &str = "heal::face_loops";
+
+/// Why a face whose loops fail the check was left as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopRefusal {
+    /// The orientation of one of its loops could not be computed.
+    OrientationUnknown,
+    /// A loop of no area has an edge that another face uses too, or that the loop does not
+    /// run along twice: removing the loop would leave a free edge.
+    ZeroAreaLoopSharesEdges,
+    /// No loop of the face runs counter-clockwise: it has no outer loop.
+    NoOuterLoop,
+    /// More than one loop runs counter-clockwise: the face would have to be split.
+    SeveralOuterLoops,
+}
+
+/// What [`heal_face_loops`] did, face by face.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FaceLoopsHealed {
+    /// Faces that had a slit loop removed, with how many loops each lost.
+    pub dropped_loops: Vec<(FaceId, usize)>,
+    /// Faces whose outer loop was moved to the head of their loops.
+    pub reordered_faces: Vec<FaceId>,
+    /// Faces whose loops fail the check and were left as they were, each with why.
+    pub refused_faces: Vec<(FaceId, LoopRefusal)>,
+}
+
+impl FaceLoopsHealed {
+    /// Whether anything was edited.
+    #[must_use]
+    pub fn edited(&self) -> bool {
+        !self.dropped_loops.is_empty() || !self.reordered_faces.is_empty()
+    }
+}
+
+/// The orientation of each of `f`'s loops, in order; `None` when one cannot be computed.
+fn orientations(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec<(LoopId, OrientType)>>> {
+    let loops = fp2::loops(b, f, false, None)?;
+    let mut out = Vec::with_capacity(loops.len());
+    for l in loops {
+        match fp3::compute_loop_orientation(k, b, f, l, None, false) {
+            Ok(o) => out.push((l, o)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether the orientations are the ones the check wants: the first loop outer
+/// (counter-clockwise), the others inner (clockwise).
+fn as_checked(loops: &[(LoopId, OrientType)]) -> bool {
+    loops.iter().enumerate().all(|(ii, &(_, o))| o == if ii == 0 { OrientType::Same } else { OrientType::Opposite })
+}
+
+/// The edges of the zero-area loop `l` of `f`, when it is a slit: the loop runs along each of
+/// them exactly twice and no other face uses any of them. `None` otherwise.
+fn slit_edges(b: &Brep, f: FaceId, l: LoopId) -> Result<Option<Vec<EdgeId>>> {
+    let along = lu1::loop_edges(b, l)?;
+    if along.is_empty() {
+        return Ok(None);
+    }
+    let mut edges: Vec<EdgeId> = Vec::new();
+    for e in &along {
+        let Some(e) = *e else { return Ok(None) };
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    for &e in &edges {
+        let runs = along.iter().filter(|x| **x == Some(e)).count();
+        if runs != 2 || edge::faces(b, e, None)?.iter().any(|&g| g != f) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(edges))
+}
+
+/// The vertices at the ends of `edges`.
+fn ends(b: &Brep, edges: &[EdgeId]) -> Result<BTreeSet<VertexId>> {
+    let mut out = BTreeSet::new();
+    for &e in edges {
+        out.extend(b.edge(e)?.vertices);
+    }
+    Ok(out)
+}
+
+/// Heals the face loops of `b` the check refuses, where an exact edit fixes them (module
+/// docs). Faces are visited in `b`'s order; the work is bounded by the loops and edges of `b`.
+///
+/// # Errors
+///
+/// [`crate::error::SolidError::Cancelled`] when the kernel's stop is set; those of the
+/// topology reads and of the edge and vertex deletions (an edit that fails part way leaves `b`
+/// edited: run it on a copy).
+pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> {
+    let mut healed = FaceLoopsHealed::default();
+    let faces = b.face_list().to_vec();
+    for f in faces {
+        k.check_cancelled(OP)?;
+        if b.face(f).is_err() {
+            continue;
+        }
+        let Some(loops) = orientations(k, b, f)? else {
+            healed.refused_faces.push((f, LoopRefusal::OrientationUnknown));
+            continue;
+        };
+        if as_checked(&loops) {
+            continue;
+        }
+
+        // 1. Slits: zero-area loops of edges this face alone runs along, there and back.
+        let has_area = loops.iter().any(|&(_, o)| o != OrientType::Unknown);
+        let mut slits: Vec<Vec<EdgeId>> = Vec::new();
+        let mut shared = false;
+        for &(l, o) in &loops {
+            if o != OrientType::Unknown {
+                continue;
+            }
+            match slit_edges(b, f, l)? {
+                Some(edges) => slits.push(edges),
+                None => shared = true,
+            }
+        }
+        if shared || (!slits.is_empty() && !has_area) {
+            healed.refused_faces.push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
+            continue;
+        }
+        if !slits.is_empty() {
+            let dropped = slits.len();
+            edit_brep(k, b, |k, b, scope| {
+                let mut env = DeleteEnv::from_notify(scope.env);
+                for edges in &slits {
+                    let vertices = ends(b, edges)?;
+                    for &e in edges {
+                        delete_edge(k, b, &mut env, e, None)?;
+                    }
+                    // deleting a slit's edges leaves its far ends as vertex loops of the face
+                    for v in vertices {
+                        if b.vertex(v).is_ok() && vertex::edges(b, v, None)?.is_empty() {
+                            delete_vertex(k, b, &mut env, v)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            healed.dropped_loops.push((f, dropped));
+        }
+
+        // 2. The one outer loop, first.
+        let Some(loops) = orientations(k, b, f)? else {
+            healed.refused_faces.push((f, LoopRefusal::OrientationUnknown));
+            continue;
+        };
+        if as_checked(&loops) {
+            continue;
+        }
+        if loops.iter().any(|&(_, o)| o == OrientType::Unknown) {
+            healed.refused_faces.push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
+            continue;
+        }
+        let outer: Vec<LoopId> = loops.iter().filter(|&&(_, o)| o == OrientType::Same).map(|&(l, _)| l).collect();
+        let outer = match outer.as_slice() {
+            [] => {
+                healed.refused_faces.push((f, LoopRefusal::NoOuterLoop));
+                continue;
+            }
+            [one] => *one,
+            _ => {
+                healed.refused_faces.push((f, LoopRefusal::SeveralOuterLoops));
+                continue;
+            }
+        };
+        edit_brep(k, b, |_, b, _| {
+            crate::topology::trimming_tools::put_loop_first(b, outer)?;
+            for &(l, o) in &loops {
+                let (x, y) = lu1::loop_loopuses(b, l)?;
+                for lu in std::iter::once(x).chain(y) {
+                    lu1::set_orientation(b, lu, o)?;
+                }
+            }
+            Ok(())
+        })?;
+        healed.reordered_faces.push(f);
+    }
+    Ok(healed)
+}
