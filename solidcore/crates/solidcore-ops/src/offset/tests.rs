@@ -10001,6 +10001,55 @@ mod drafts {
     /// (Pappus): 56781.734114172 - 141.420692781. The double nearest it.
     const ROUNDED_DRAFTED_BLOCK: f64 = 56_640.313_421_391_32;
 
+    /// solidcraft#33728 (found by SCX's truth catalogue, brett19): the cylinder R 20 x 60
+    /// rounded 2 at its top rim, and a boss r 2.4, 4.8 high, standing on z = 60 about (21, 0):
+    /// over the round, which falls away below z = 60 past rho 18, so the union keeps it a lump of
+    /// its own. The side drafted 3 degrees out about z = 0 carries the rim out to rho
+    /// 20 + 60 tan 3, and the top flat out past rho 21: the boss now stands on it, one solid
+    /// with the body. The boss lies above z = 60 and the body below, so the volumes add:
+    /// [`ROUNDED_RIM_OUT`] and pi 2.4^2 4.8. The draft edited the body's lump alone and left
+    /// the boss a second shell touching it (the right volume, two solids). Drafted 3 degrees in,
+    /// the rim moves away from the boss, which stays a lump apart: [`ROUNDED_RIM_IN`] and the
+    /// boss, two solids.
+    #[test]
+    fn a_side_drafted_out_under_a_boss_over_its_round_joins_the_boss() {
+        all_fixes();
+        let boss = PI * 2.4 * 2.4 * 4.8;
+        for (angle, rim, solids) in [(-THREE, ROUNDED_RIM_OUT, 1), (THREE, ROUNDED_RIM_IN, 2)] {
+            let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+            let edge = super::edge_at(&b, [0.0, 20.0, 60.0]);
+            crate::blend::blend(
+                &b,
+                crate::blend::Blend::Round,
+                &[edge],
+                &[2.0],
+                &[],
+                crate::blend::Corners::Filled,
+            )
+            .unwrap();
+            let pad = make_cylinder([21.0, 0.0, 60.0], 2.4, 4.8).unwrap();
+            let b = crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            assert_eq!(b.solid_count().unwrap(), 2, "{angle}: two lumps before");
+            let o = order(&b);
+            let side = face(&b, &o, |bx| {
+                bx.min().z.abs() < 1e-9 && bx.max().z < 60.0 - 1e-6 && bx.max().z > 50.0
+            });
+            draft(&b, &o, &[side], [0.0; 3], Z, Z, angle)
+                .unwrap_or_else(|e| panic!("{angle}: {e:?}"));
+            let got = volume(&b);
+            assert!(
+                rel(got, rim + boss) < 1e-9,
+                "{angle}: {got} vs {}",
+                rim + boss
+            );
+            assert_eq!(b.solid_count().unwrap(), solids, "{angle}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{angle}: {}", report.text);
+        }
+    }
+
     /// #24990: a boss r 2.4, 4.8 high, standing on a rounded top across the round's
     /// contact line (on the block 60 x 40 x 25, round r 2, its contact line at x 28: the boss
     /// at x 26, 27 or 27.6; on the cylinder r 20 x 60, contact circle at rho 18: at rho 17 or
