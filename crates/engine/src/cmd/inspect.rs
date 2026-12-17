@@ -2179,6 +2179,7 @@ mod body_pattern_measure_tests {
         assert_ne!(plate["density_g_cm3"], copy2["density_g_cm3"]);
         assert_ne!(plate["mass_g"], copy2["mass_g"]);
         assert_ne!(plate["bbox"]["min"], copy2["bbox"]["min"]);
-        assert!((copy2["bbox"]["min"][0].as_f64().unwrap() - 50.0).abs() < 1e-6, "{copy2}");
+        // The second copy is the next one along `dir2`.
+        assert!((copy2["bbox"]["min"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{copy2}");
     }
 }
