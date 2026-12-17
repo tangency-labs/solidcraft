@@ -3185,11 +3185,6 @@ mod imp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    /// The corner pieces of a sweep along a path are joined in a balanced tree (#14451): every join
-    /// is of two neighbouring stretches, left first, and for 180 runs (a 181-point polyline) the
-    /// joins take in 180 · 8 = 1440 pieces' worth of operands at most, where joining each piece onto
-    /// the body so far takes in 2 + 3 + … + 180 = 16,289.
-    #[test]
     /// The seed match's pre-filter skips only edges no search could find a point within reach
     /// on: for points around a 30-span spline (rational and not), wherever the span boxes say
     /// "not near", every point of the curve, sampled densely, is farther than `reach`, and so is
@@ -3199,6 +3194,7 @@ mod tests {
         use solidcore_ops::eval_curve::ExactCurve;
         use solidcore_record::Vec3;
         use solidcore_record::brep::Curve as RecordCurve;
+        use solidcraft_geom::prelude::*;
         let spans = 30;
         let count = spans + 3;
         let mut knots = vec![0.0; 4];
@@ -3247,6 +3243,11 @@ mod tests {
         }
     }
 
+    /// The corner pieces of a sweep along a path are joined in a balanced tree (#14451): every join
+    /// is of two neighbouring stretches, left first, and for 180 runs (a 181-point polyline) the
+    /// joins take in 180 · 8 = 1440 pieces' worth of operands at most, where joining each piece onto
+    /// the body so far takes in 2 + 3 + … + 180 = 16,289.
+    #[test]
     fn corner_pieces_are_joined_neighbours_first_in_a_balanced_tree() {
         let mut load = 0;
         let mut joins = 0;
