@@ -1,0 +1,1 @@
+offset: preserve explicit fold seam branches and clipped trims only during shell fold imprinting.

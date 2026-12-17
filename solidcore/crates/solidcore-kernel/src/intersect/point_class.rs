@@ -1793,6 +1793,20 @@ impl<O: ClassObject> PointClassification<O> {
         src_point: Point3,
         context: BrepMergeWithIdentity<'_, '_, O>,
     ) -> Result<MergeOutputs<O>> {
+        self.merge_into_brep_on_branch(k, src_point, context, false)
+    }
+
+    /// Merge a classified UV branch without replacing a valid parameter by a
+    /// different spatial foot. Only fold arrangements supply this branch evidence.
+    /// # Errors
+    /// The same topology and identity errors as the ordinary merge.
+    pub fn merge_into_brep_on_branch(
+        &mut self,
+        k: &mut Kernel,
+        src_point: Point3,
+        context: BrepMergeWithIdentity<'_, '_, O>,
+        preserve_branch: bool,
+    ) -> Result<MergeOutputs<O>> {
         use crate::error::EntityRef;
         use crate::geom::tol::ScaledZero;
         use crate::topology::{brep::p9, vertex};
@@ -1846,7 +1860,7 @@ impl<O: ClassObject> PointClassification<O> {
                     e,
                     self.t_param(),
                     src_point,
-                    self.are_parameters_set(),
+                    preserve_branch && self.are_parameters_set(),
                 )?;
                 let split = p9::make_vertex_split_edge_with_curve_identity(
                     k,
@@ -3004,6 +3018,27 @@ mod tests {
         let projected = split_parameter(&k, &b, e, 0.0, source, false).unwrap();
         assert!((projected - 5e-5).abs() < 1e-12);
         assert_eq!(split_parameter(&k, &b, e, 0.0, source, true).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn ordinary_split_projects_a_set_parameter_to_the_exact_foot() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let e = crate::topology::brep::p1::edges(&b, None).unwrap()[0];
+        let record = b.edge_mut(e).unwrap();
+        record.curve = Some(Curve::from(crate::curve::line::Line::from_points(
+            Point3::ZERO,
+            Point3::new(1.0, 0.0, 0.0),
+            3,
+        )));
+        record.interval = crate::geom::extent1d::Extent1d::from_min_max(-1.0, 1.0);
+        record.tolerance = 1e-4;
+        // The ordinary merge passes no fold evidence even when its parameter is set.
+        let source = Point3::new(5e-5, 0.0, 0.0);
+        let projected = split_parameter(&k, &b, e, 0.0, source, false).unwrap();
+        assert!((projected - 5e-5).abs() < 1e-12);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]

@@ -535,6 +535,7 @@ fn classify_on_faces(
 /// `SetXSectCurveThroughPoint` edits the merged 3D curve. The handles are those of
 /// [`IntersectObjects`] over one B-rep (side `false`).
 struct SelfMergeObjects<'a, 'e> {
+    fold_preimages: bool,
     b: &'a mut Brep,
     curves_3d: &'a mut [Curve],
     uv1: &'a [Option<Curve>],
@@ -646,6 +647,9 @@ impl qf2::CurveOnClassifyBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
+    fn has_fold_preimages(&self) -> bool {
+        self.fold_preimages
+    }
     fn growth_is_bounded(&self) -> bool {
         // The merge glues the two edges one self-intersection curve's two UV preimages
         // make on the face; their distance is the construction's (the offset surface's)
@@ -2999,6 +3003,34 @@ pub fn merge_self_intersection_curves(
     env: &mut ed::NotifyEnv<'_>,
     curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
 ) -> Result<Vec<EdgeId>> {
+    merge_self_intersection_curves_in(k, b, face, tol_3d, curves, env, curve_ref, false)
+}
+
+/// Imprint certified fold preimages, retaining their branch parameters and trims.
+/// # Errors
+/// The same classification and topology errors as the ordinary self merger.
+pub fn merge_fold_intersection_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: Option<FaceId>,
+    tol_3d: f64,
+    curves: &[SelfIntersectionCurve],
+    env: &mut ed::NotifyEnv<'_>,
+    curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
+) -> Result<Vec<EdgeId>> {
+    merge_self_intersection_curves_in(k, b, face, tol_3d, curves, env, curve_ref, true)
+}
+
+fn merge_self_intersection_curves_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: Option<FaceId>,
+    tol_3d: f64,
+    curves: &[SelfIntersectionCurve],
+    env: &mut ed::NotifyEnv<'_>,
+    curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
+    fold_preimages: bool,
+) -> Result<Vec<EdgeId>> {
     let mut new_edges = Vec::new();
     let mut all_faces: Vec<FaceId> = face.into_iter().collect();
     let face = match face {
@@ -3015,6 +3047,7 @@ pub fn merge_self_intersection_curves(
         let tol = tol_3d;
         let curve_3d = IntersectObject::Curve(i);
         let mut merge_objects = SelfMergeObjects {
+            fold_preimages,
             b: &mut *b,
             curves_3d: &mut curves_3d,
             uv1: &uv1,
@@ -3042,6 +3075,7 @@ pub fn merge_self_intersection_curves(
             }
             let e1 = mid_edge(ivl)?;
             let mut merge_objects = SelfMergeObjects {
+                fold_preimages,
                 b: &mut *b,
                 curves_3d: &mut curves_3d,
                 uv1: &uv1,
@@ -3094,8 +3128,16 @@ pub fn merge_self_intersection_curves(
                 // its geometry identity differs; a later projection can then pick
                 // the other branch. Preserve the explicit SSI preimage on every
                 // moved use instead of solving that ambiguous inverse again.
-                let first_uses = ed::edgeuses(b, e1, None, None)?;
-                let second_uses = ed::edgeuses(b, e2, None, None)?;
+                let first_uses = if fold_preimages {
+                    ed::edgeuses(b, e1, None, None)?
+                } else {
+                    Vec::new()
+                };
+                let second_uses = if fold_preimages {
+                    ed::edgeuses(b, e2, None, None)?
+                } else {
+                    Vec::new()
+                };
                 glue_edges_general(
                     k,
                     b,

@@ -16,7 +16,7 @@ use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::Surface;
-use crate::topology::brep::p7::{merge_self_intersection_curves, SelfIntersectionCurve};
+use crate::topology::brep::p7::{merge_fold_intersection_curves, SelfIntersectionCurve};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::{Brep, EdgeId, FaceId};
 
@@ -105,7 +105,7 @@ pub fn imprint_fold_seams(
         });
     }
     let existing_faces = crate::topology::brep::p1::faces(scratch, None)?;
-    let seams = merge_self_intersection_curves(
+    let seams = merge_fold_intersection_curves(
         kernel,
         scratch,
         Some(face),
