@@ -6380,6 +6380,37 @@ fn uncaptured_joint_moves_and_revert_do_not_corrupt_occurrence_base_transform() 
 }
 
 #[test]
+fn namespace_pending_edits_roll_back_with_the_document_at_the_expression_limit() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let group = run(&mut s, "parameters.group.create", json!({"name":"ax","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name":"ax.width","expression":"5 mm"}));
+    run(&mut s, "component.create", json!({"name":"Block","grounded":false,"activate":false}));
+    let block = occ(&s, "Block");
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": ["ax.width"], "name": "Rail"}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 15}));
+    let rail = s.doc.assembly.joints[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence":block,"translate":["ax.width",0,0],"capture":false}));
+    // Refresh re-evaluates the restored step. Keep its value equal to the recorded 5 mm position.
+    let full = format!("ax.width{} + 0 mm", " ".repeat(4096 - "ax.width + 0 mm".len()));
+    for joint in [true, false] {
+        s.pending_joint_bases.get_mut(&rail).unwrap().1[0] = Some(if joint { full.clone() } else { "ax.width".to_owned() });
+        let record = s.pending_move_records.iter_mut().find(|r| r.occurrence == block).unwrap();
+        record.step.translate[0] = if joint { "ax.width".into() } else { full.clone().into() };
+        let before = (s.doc.clone(), s.pending_joint_bases.clone(), s.pending_move_records.clone());
+        let error = s.execute("parameters.group.rename", &json!({"group":group,"name":"motor"})).unwrap_err().to_string();
+        assert!(error.contains("4096"), "{error}");
+        assert_eq!(s.doc, before.0);
+        assert_eq!(s.pending_joint_bases, before.1);
+        assert_eq!(s.pending_move_records, before.2);
+    }
+}
+
+#[test]
 fn parameters_commands_track_pending_joint_bases_before_capture() {
     let mut s = two_cubes();
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));

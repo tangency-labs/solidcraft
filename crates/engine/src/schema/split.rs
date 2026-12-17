@@ -104,6 +104,10 @@ pub struct SplitFaceParams {
     /// face it is. Default: the body each point or name finds.
     #[serde(default)]
     pub body: Option<String>,
+    /// One body name per face pick, for a split across several bodies. Omit `body` when using this.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub face_bodies: Option<Vec<String>>,
     /// A face of a body to split along, its surface extended.
     #[serde(default)]
     pub tool: Option<ToolFace>,

@@ -1164,6 +1164,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+        prepared.coalesce_undo("Split Face");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     app.big_operation = true;
@@ -5495,6 +5497,13 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+        return match index {
+            0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
+            1 => Some("plane"),
+            _ => None,
+        };
+    }
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
@@ -15360,7 +15369,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
-                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component)))?;
+                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             d
@@ -15773,7 +15782,9 @@ mod refused_ok_tests {
                     glass_new: false,
                     cut_tint: true,
                     replaced_ghost: true,
-                    wireframe: false,
+                    style: 0,
+                    wire_edge: [0, 0, 0, 255],
+                    hidden_edge: [0, 0, 0, 255],
                 },
             )
             .unwrap();
@@ -16034,7 +16045,9 @@ mod refused_ok_tests {
                 cut_tint: true,
                 replaced_ghost: true,
                 glass_new: false,
-                wireframe: false,
+                style: 0,
+                wire_edge: [0, 0, 0, 255],
+                hidden_edge: [0, 0, 0, 255],
             },
         )
         .expect("the angled plane previews");
@@ -16079,7 +16092,9 @@ mod refused_ok_tests {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
-            wireframe: false,
+            style: 0,
+            wire_edge: [0, 0, 0, 255],
+            hidden_edge: [0, 0, 0, 255],
         };
         let built = crate::preview::compute(&app.session, &commands, colors).expect("the tilted plane previews");
         // Two triangles of the 20 mm square, drawn see-through as the plane from a base is.
