@@ -4365,7 +4365,8 @@ mod tests {
             ([8.0, 12.0], false, None),
             ([0.5, 0.75], true, None),
             ([8.0, 12.0], true, None),
-            ([0.5, 0.75], false, Some(0.4)),
+            ([0.5, 0.75], false, Some([0.4; 2])),
+            ([0.5, 0.75], false, Some([0.4, 0.25])),
         ] {
             check_scalar(|v| v, r, law, eq);
             check_scalar(iv, r, law, eq);

@@ -601,7 +601,7 @@ fn system<'a>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&'a Ser<Ivl>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<[f64; 2]>,
 ) -> GnSystem<'a, Ivl> {
     let [p0, p1] = p;
     GnSystem {
