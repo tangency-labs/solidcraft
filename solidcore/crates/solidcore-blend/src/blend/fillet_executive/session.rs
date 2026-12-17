@@ -5770,6 +5770,39 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         )
     }
 
+    fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
+        // the band is for constant-radius rounds, every solver of the blend of circular
+        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
+        // (a linear section, or one with a chamfer's definition) in this band has faces that
+        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
+        // apart by about the level-2 check's own limit, more or less as the size moves, so
+        // whether its body checks is not something to build on
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        let round = |solver: &SolverObject| {
+            let base = solver.base();
+            matches!(solver, SolverObject::ConstantRadius(_))
+                && base.chamfer.is_none()
+                && base.fsg.as_ref().is_some_and(|fsg| {
+                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+                })
+        };
+        if !self.solvers.iter().flatten().all(round) {
+            return Ok(false);
+        }
+        let tol = self.target.tolerance();
+        let mut coarser = false;
+        // every solver of the blend: a rail's ends are its neighbours' ends too, and a
+        // neighbour fitted coarser would merge them
+        for solver in self.solvers.iter_mut().flatten() {
+            let ops = ball_regular::ops_of(solver);
+            if ops.solver().approx_tol_3d > tol {
+                ops.solver_mut().approx_tol_3d = tol;
+                coarser = true;
+            }
+        }
+        Ok(coarser)
+    }
+
     fn creation_circle_tops(
         &mut self,
         k: &mut Kernel,
@@ -6684,6 +6717,14 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             extended_surfaces,
             ..
         } = self;
+        // Not the fork's (#32020): an End that ends on the blend facing it has no patch
+        if corners
+            .get(id.0 as usize)
+            .and_then(|corner| corner.blend)
+            .is_some_and(crate::blend::blend_corner::BlendCorner::is_met_end)
+        {
+            crate::blend::blend_corner::end::blends_meet(corners, id)?;
+        }
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner patch is not live"))?;
@@ -7231,7 +7272,10 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
         use crate::blend::blend_corner::BlendCornerEvent;
         let corner = session_corner_of_vertex(self.executive, vertex)?;
         match self.corners.get(corner.0 as usize)?.blend?.event {
-            BlendCornerEvent::CliffJoin { rim, cliff } if rim.contains(&edge) => Some(cliff),
+            BlendCornerEvent::CliffJoin { rim, cliff } => rim
+                .iter()
+                .position(|r| *r == edge)
+                .and_then(|i| cliff.get(i).copied()),
             _ => None,
         }
     }
