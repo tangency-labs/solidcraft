@@ -6749,6 +6749,11 @@ pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: us
             let angle = refused_angle(*degrees);
             tr!("refused_faces.head_enlarge", angle = &angle).to_string()
         }
+        H::Keep if count == 1 => tr!("refused_faces.head_keep_one").to_string(),
+        H::Keep => {
+            let count = count.to_string();
+            tr!("refused_faces.head_keep_many", count = &count).to_string()
+        }
         _ => tr!("refused_faces.head_other").to_string(),
     }
 }

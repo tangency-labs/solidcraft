@@ -6526,6 +6526,16 @@ fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Enlarge { degrees: 3.0 }, 1), "Can't draft the walls at 3° with Enlarge.");
 }
 
+/// Faces picked in Keep undrafted that can't stay as drawn are headed as faces that can't be kept
+/// undrafted, not as faces to draft: "Can't keep one face undrafted.", and the count for more.
+#[test]
+fn kept_faces_that_cannot_stay_as_drawn_head_the_list_as_kept_undrafted() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 1), "Can't keep one face undrafted.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 2), "Can't keep 2 faces undrafted.");
+}
+
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
 /// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
 /// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells

@@ -23,6 +23,8 @@
     "refused_faces.grows_into_floor_advice": "Features standing on the listed face would grow into each other. Add clearance between those features, lower the angle, or use Shrink.",
     "refused_faces.grows_into_unlisted_advice": "Add clearance between the features, lower the angle, or use Shrink.",
     "refused_faces.head_enlarge": "Can't draft the walls at {angle} with Enlarge.",
+    "refused_faces.head_keep_many": "Can't keep {count} faces undrafted.",
+    "refused_faces.head_keep_one": "Can't keep one face undrafted.",
     "refused_faces.list_separator": ", ",
     "refused_faces.list_and": "{rest} and {last}",
     "refused_faces.sentence_separator": " "
@@ -51,6 +53,8 @@
     "refused_faces.grows_into_floor_advice": "Features, die auf der aufgeführten Fläche stehen, würden ineinanderwachsen. Schaffen Sie Abstand zwischen diesen Features, verringern Sie den Winkel oder verwenden Sie Verkleinern.",
     "refused_faces.grows_into_unlisted_advice": "Schaffen Sie Abstand zwischen den Features, verringern Sie den Winkel oder verwenden Sie Verkleinern.",
     "refused_faces.head_enlarge": "Formschräge von {angle} für die Wände mit Vergrößern nicht möglich.",
+    "refused_faces.head_keep_many": "{count} Flächen können nicht ohne Formschräge bleiben.",
+    "refused_faces.head_keep_one": "Eine Fläche kann nicht ohne Formschräge bleiben.",
     "refused_faces.list_separator": ", ",
     "refused_faces.list_and": "{rest} und {last}",
     "refused_faces.sentence_separator": " "
@@ -79,6 +83,8 @@
     "refused_faces.grows_into_floor_advice": "一覧の面の上に立つフィーチャー同士が食い込み合います。それらのフィーチャーの間に隙間を空けるか、角度を小さくするか、小さくする方法を使ってください。",
     "refused_faces.grows_into_unlisted_advice": "フィーチャーの間に隙間を空けるか、角度を小さくするか、小さくする方法を使ってください。",
     "refused_faces.head_enlarge": "大きくする方法では壁に {angle} の抜き勾配をつけられません。",
+    "refused_faces.head_keep_many": "{count} 個の面を抜き勾配なしのままにできません。",
+    "refused_faces.head_keep_one": "1 つの面を抜き勾配なしのままにできません。",
     "refused_faces.list_separator": "、",
     "refused_faces.list_and": "{rest}、{last}",
     "refused_faces.sentence_separator": ""
@@ -107,6 +113,8 @@
     "refused_faces.grows_into_floor_advice": "立在列出的面上的特征会相互长入。在这些特征之间留出间隙、减小角度，或改用缩小。",
     "refused_faces.grows_into_unlisted_advice": "在特征之间留出间隙、减小角度，或改用缩小。",
     "refused_faces.head_enlarge": "无法用放大方式以 {angle} 对壁拔模。",
+    "refused_faces.head_keep_many": "无法让 {count} 个面保持不拔模。",
+    "refused_faces.head_keep_one": "无法让一个面保持不拔模。",
     "refused_faces.list_separator": "、",
     "refused_faces.list_and": "{rest}和{last}",
     "refused_faces.sentence_separator": ""
@@ -135,6 +143,8 @@
     "refused_faces.grows_into_floor_advice": "나열된 면 위에 선 피처들이 서로 안으로 자랍니다. 그 피처들 사이에 간격을 두거나, 각도를 줄이거나, 줄이기를 사용하세요.",
     "refused_faces.grows_into_unlisted_advice": "피처 사이에 간격을 두거나, 각도를 줄이거나, 줄이기를 사용하세요.",
     "refused_faces.head_enlarge": "키우기 방식으로는 벽에 {angle} 구배를 줄 수 없습니다.",
+    "refused_faces.head_keep_many": "면 {count}개를 구배 없이 유지할 수 없습니다.",
+    "refused_faces.head_keep_one": "면 하나를 구배 없이 유지할 수 없습니다.",
     "refused_faces.list_separator": ", ",
     "refused_faces.list_and": "{rest}, {last}",
     "refused_faces.sentence_separator": " "
@@ -163,6 +173,8 @@
     "refused_faces.grows_into_floor_advice": "Các đặc trưng đứng trên mặt được liệt kê sẽ lấn vào nhau. Thêm khe hở giữa các đặc trưng đó, giảm góc, hoặc dùng Thu nhỏ.",
     "refused_faces.grows_into_unlisted_advice": "Thêm khe hở giữa các đặc trưng, giảm góc, hoặc dùng Thu nhỏ.",
     "refused_faces.head_enlarge": "Không thể tạo góc thoát khuôn {angle} cho các thành bằng Phóng to.",
+    "refused_faces.head_keep_many": "Không thể giữ không vát {count} mặt.",
+    "refused_faces.head_keep_one": "Không thể giữ không vát một mặt.",
     "refused_faces.list_separator": ", ",
     "refused_faces.list_and": "{rest} và {last}",
     "refused_faces.sentence_separator": " "
@@ -191,6 +203,8 @@
     "refused_faces.grows_into_floor_advice": "الميزات القائمة على الوجه المدرج ستنمو بعضها داخل بعض. أضف خلوصًا بين هذه الميزات، أو قلّل الزاوية، أو استخدم التصغير.",
     "refused_faces.grows_into_unlisted_advice": "أضف خلوصًا بين الميزات، أو قلّل الزاوية، أو استخدم التصغير.",
     "refused_faces.head_enlarge": "تعذّر إضافة ميل سحب بزاوية {angle} إلى الجدران بطريقة التكبير.",
+    "refused_faces.head_keep_many": "تعذّر إبقاء {count} من الأوجه دون سحب.",
+    "refused_faces.head_keep_one": "تعذّر إبقاء وجه واحد دون سحب.",
     "refused_faces.list_separator": "، ",
     "refused_faces.list_and": "{rest} و {last}",
     "refused_faces.sentence_separator": " "
@@ -219,6 +233,8 @@
     "refused_faces.grows_into_floor_advice": "התכונות שעומדות על הפאה שברשימה יגדלו זו לתוך זו. הוסיפו מרווח בין התכונות האלה, הקטינו את הזווית או השתמשו בהקטנה.",
     "refused_faces.grows_into_unlisted_advice": "הוסיפו מרווח בין התכונות, הקטינו את הזווית או השתמשו בהקטנה.",
     "refused_faces.head_enlarge": "אי אפשר להוסיף שיפוע יציקה של {angle} לדפנות בשיטת ההגדלה.",
+    "refused_faces.head_keep_many": "אי אפשר להשאיר {count} פאות ללא שיפוע.",
+    "refused_faces.head_keep_one": "אי אפשר להשאיר פאה אחת ללא שיפוע.",
     "refused_faces.list_separator": ", ",
     "refused_faces.list_and": "{rest} ו־{last}",
     "refused_faces.sentence_separator": " "

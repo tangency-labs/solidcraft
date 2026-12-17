@@ -476,7 +476,7 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
         groups.push(group);
     }
     let message = refusal_message(doc, mb, refused, angle, mb_facts);
-    let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Draft { degrees: angle.to_degrees() }, groups };
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: refused_head(&groups, angle), groups };
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
 }
 
@@ -503,6 +503,17 @@ fn grows_into(doc: &Document, mb: &ModelBody, face: Option<usize>, angle: f64, m
     };
     let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Enlarge { degrees: angle.to_degrees() }, groups: vec![group] };
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// What the dialog's head says the refused faces were asked to do: kept undrafted when every
+/// group is of faces picked in Keep undrafted that can't stay as drawn ("Can't keep 2 faces
+/// undrafted."), else drafted at `angle`, which a list that also has faces to draft is about.
+fn refused_head(groups: &[crate::RefusedGroup], angle: f64) -> crate::RefusedHead {
+    if !groups.is_empty() && groups.iter().all(|g| g.why == crate::RefusedWhy::KeptTangent) {
+        crate::RefusedHead::Keep
+    } else {
+        crate::RefusedHead::Draft { degrees: angle.to_degrees() }
+    }
 }
 
 /// Why Enlarge's walls running into each other are listed: at a floor the face `listed` (its
@@ -1234,6 +1245,21 @@ mod tests {
 
     fn facts(lie: Lie, shape: Shape, normals: [f64; 2], tangent: Vec<Tangent>, plane: Option<usize>) -> FaceFacts {
         FaceFacts { lie, shape, normals: Some(normals), catch: Catch::Free, tangent, plane, full_round: false }
+    }
+
+    /// A list of only kept faces that can't stay as drawn is headed as faces kept undrafted; a
+    /// list that also has faces to draft, or none, is headed as a draft at the angle.
+    #[test]
+    fn only_a_list_of_kept_faces_is_headed_as_kept_undrafted() {
+        let group = |why| crate::RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        let angle = 3.0_f64.to_radians();
+        let draft = crate::RefusedHead::Draft { degrees: angle.to_degrees() };
+        let kept = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::KeptTangent)];
+        assert_eq!(super::refused_head(&kept, angle), crate::RefusedHead::Keep);
+        let mixed = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::Undercut)];
+        assert_eq!(super::refused_head(&mixed, angle), draft);
+        assert_eq!(super::refused_head(&[group(crate::RefusedWhy::HoleAcross)], angle), draft);
+        assert_eq!(super::refused_head(&[], angle), draft);
     }
 
     /// Only a plane square to the pull (a top or a bottom) is a floor features stand on; a wall,

@@ -447,6 +447,9 @@ pub enum RefusedHead {
     Draft { degrees: f64 },
     /// Draft the walls by `degrees` with Enlarge (Parting Draft).
     Enlarge { degrees: f64 },
+    /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
+    /// and can't stay as drawn).
+    Keep,
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).

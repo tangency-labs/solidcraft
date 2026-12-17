@@ -1107,6 +1107,23 @@ fn a_kept_round_tangent_to_a_drafted_wall_is_refused() {
     );
 }
 
+/// The same kept round's refusal lists it for the dialog under a head that says it can't be kept
+/// undrafted, not that faces can't be drafted at the angle: one group, the round from "Corner".
+#[test]
+fn a_kept_round_tangent_to_a_drafted_wall_is_listed_as_a_face_that_cannot_be_kept() {
+    use solidcraft_doc::{RefusedHead, RefusedWhy};
+    let mut s = block(0.0, 20.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 5, "name": "Corner"}));
+    let at = [20.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [at]})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.head, RefusedHead::Keep);
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::KeptTangent);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(face.feature.as_deref(), Some("Corner"), "{refused:?}");
+}
+
 /// A Keep undrafted pick on no face of the body is refused.
 #[test]
 fn a_keep_undrafted_pick_off_the_body_is_refused() {
