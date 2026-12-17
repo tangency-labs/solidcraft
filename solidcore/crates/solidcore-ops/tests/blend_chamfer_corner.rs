@@ -1813,21 +1813,73 @@ fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
     }
 
     // Seam-on-arc check: flat cut at y >= 1.0 leaves the cylinder's +X seam splitting the arc
-    // into two co-circular edges; picking both builds the exact same 61.451073487 mm³ solid.
+    // into two distinct co-circular edges; picking both builds the exact same 61.451073487 mm³ solid.
     {
         let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
         let flat = make_box([-3.0, 1.0, 2.0], [6.0, 2.0, 9.0]).unwrap();
         let b = boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap();
         let e1 = edge_at(&b, [0.0, -1.5, 10.0]);
         let e2 = edge_at(&b, [1.5 * 0.2_f64.cos(), 1.5 * 0.2_f64.sin(), 10.0]);
-        let picks = if e1 == e2 { vec![e1] } else { vec![e1, e2] };
-        let sizes = vec![1.0; picks.len()];
-        blend(&b, Blend::Chamfer, &picks, &sizes, &[], Corners::Filled).unwrap();
+        assert_ne!(
+            e1, e2,
+            "flat at y >= 1.0 must leave the +X seam splitting the remaining arc into two edges"
+        );
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
         let rep = b.check(CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "seam-on-arc invalid:\n{}", rep.text);
         let got = common::volume(&b);
         let want = closed_form(1.5, 1.0, 10.0, 8.0, 1.0);
         assert!((got - want).abs() < 1e-6, "seam-on-arc {got} vs {want}");
+    }
+
+    // Opposite ends of a short 2 mm flat-sided rod chamfered 0.6 mm in one call: disjoint axial
+    // cutter bands succeed and match chamfer-before-flat order invariance.
+    {
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+        let flat = make_box([1.0, -3.0, -1.0], [2.0, 6.0, 4.0]).unwrap();
+        let b = boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let e_bot = edge_at(&b, [-1.5, 0.0, 0.0]);
+        let e_top = edge_at(&b, [-1.5, 0.0, 2.0]);
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[e_bot, e_top],
+            &[0.6, 0.6],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let rep = b.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "short-rod both-ends invalid:\n{}", rep.text);
+
+        let oracle = make_cylinder([0.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+        let ob = edge_at(&oracle, [-1.5, 0.0, 0.0]);
+        let ot = edge_at(&oracle, [-1.5, 0.0, 2.0]);
+        blend(
+            &oracle,
+            Blend::Chamfer,
+            &[ob, ot],
+            &[0.6, 0.6],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let flat = make_box([1.0, -3.0, -1.0], [2.0, 6.0, 4.0]).unwrap();
+        let oracle = boolean(oracle, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let got = common::volume(&b);
+        let want = common::volume(&oracle);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "short-rod both-ends {got:.9} vs {want:.9}"
+        );
     }
 
     // Double-D rod: two opposite flats x >= 1.0 and x <= -1.0, both remaining arcs chamfered 1.0.

@@ -772,48 +772,52 @@ fn leaving_tangent(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Optio
     Ok(Some(d * (1.0 / len)))
 }
 
-/// A revolved run-out's 2D profile in the half-plane `(rho, t)` (`centre + rho * radial + t * axis`),
-/// strictly at `rho > 0`, whose 360-degree revolution about `(centre, axis)` cuts the exact convex
-/// chamfer cone or round torus inside the rod (`rho <= R, t <= 0`) without coplanar faces on the
-/// cylinder wall (`rho = R`) or end plane (`t = 0`).
+/// A revolved run-out's closed 3D profile in the half-plane `(centre, radial, axis)` placed in
+/// the missing-arc air gap, whose 360-degree revolution about `(centre, axis)` cuts the exact
+/// convex chamfer cone or round torus inside the rod (`rho <= R, t <= 0`) without coplanar faces
+/// on the cylinder wall (`rho = R`) or end plane (`t = 0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RevolvedRunOutSection {
-    /// Extended right triangle `[a_ext, b_ext, c_ext]` in `(rho, t)` whose hypotenuse passes
+    /// Extended right triangle `[a_ext, b_ext, c_ext]` in model space whose hypotenuse passes
     /// through `(R, -d)` and `(R - d, 0)` while `a_ext -> b_ext` lies strictly in `rho > R` and
     /// `b_ext -> c_ext` lies strictly in `t > 0`.
-    Triangle([[f64; 2]; 3]),
-    /// Quarter-circle arc of `radius` about `centre` from `a = (R, -r)` to `c = (R - r, 0)` in
-    /// `(rho, t)`, closed through the three air-collar corners `[(R - r, m), (R + m, m), (R + m, -r)]`.
+    Triangle([Point3; 3]),
+    /// Quarter-circle arc from `a` (`(R, -r)`) to `c` (`(R - r, 0)`) in model space, closed
+    /// through three air-collar corners `collar` strictly outside material.
     Round {
-        /// Arc centre `(R - r, -r)` in `(rho, t)`.
-        centre: [f64; 2],
+        /// Arc centre in model space (`(R - r, -r)` in the profile half-plane).
+        arc_centre: Point3,
+        /// Unit normal of the profile half-plane (`radial × axis`).
+        arc_axis: Vec3,
+        /// Unit zero-angle direction in the profile half-plane (`radial`).
+        arc_reference: Vec3,
         /// Arc radius `r`.
-        radius: f64,
-        /// Contact on the cylinder wall `(R, -r)`.
-        a: [f64; 2],
-        /// Contact on the end plane `(R - r, 0)`.
-        c: [f64; 2],
-        /// Air-collar corners closing the profile strictly outside material.
-        collar: [[f64; 2]; 3],
+        arc_radius: f64,
+        /// Start angle in radians (`0.0`).
+        arc_start: f64,
+        /// End angle in radians (`pi / 2`).
+        arc_end: f64,
+        /// Contact on the cylinder wall `(R, -r)` in model space.
+        a: Point3,
+        /// Contact on the end plane `(R - r, 0)` in model space.
+        c: Point3,
+        /// Air-collar corners in model space closing the profile strictly outside material.
+        collar: [Point3; 3],
     },
 }
 
 /// One coaxial circular-arc group's revolved run-out: a convex chamfer or round on an open
 /// circular arc (or co-circular open arcs on the same circle, such as a seam-split arc or a
 /// double-D rod end) between a cylinder and a perpendicular end plane where the part falls away
-/// past the arcs' ends (e.g. a flat cut up to the rod's end).
+/// past the arcs' ends (e.g. a flat cut up to the rod's end) and the blend reaches or runs past
+/// that end cut (`d >= R - h`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RevolvedRunOut {
     /// Centre of the circular rim on the end plane.
     pub centre: Point3,
     /// Unit axis pointing out of the rod through the end plane (`t <= 0` is material).
     pub axis: Vec3,
-    /// Unit radial direction in the end plane where the 360-degree revolution seam sits (placed
-    /// in the missing-arc air gap so the revolution seam stays out of material).
-    pub radial: Vec3,
-    /// Unit normal of the `(radial, axis)` profile half-plane (`radial × axis`).
-    pub plane_normal: Vec3,
-    /// Closed 2D profile in `(rho, t)` to revolve 360 degrees about `(centre, axis)`.
+    /// Closed 3D profile in model space to revolve 360 degrees about `(centre, axis)`.
     pub section: RevolvedRunOutSection,
     /// Points strictly inside the blend's cut region (one per picked arc, at each arc's middle):
     /// only connected components of `body ∩ cutter` holding at least one of these points are cut.
@@ -835,6 +839,16 @@ struct CircularRimArc {
     radius: f64,
     u_mid: Vec3,
     size: f64,
+}
+
+/// Built revolved run-out together with its cutter axial/radial envelope for inter-group checks.
+struct PlannedBand {
+    centre: Point3,
+    axis: Vec3,
+    t_lo: f64,
+    t_hi: f64,
+    r_out: f64,
+    plan: RevolvedRunOut,
 }
 
 /// Maximum axial interval and maximum radial distance of `bounds` relative to `(centre, axis)`.
@@ -1064,24 +1078,8 @@ pub fn plan_revolved(
         }
     }
 
-    // Multiple disjoint groups must not overlap axially/radially.
-    for (gi, ga) in groups.iter().enumerate() {
-        let Some(rep_a) = ga.first().and_then(|&i| arcs.get(i)) else {
-            return Ok(None);
-        };
-        for gb in groups.iter().skip(gi + 1) {
-            let Some(rep_b) = gb.first().and_then(|&i| arcs.get(i)) else {
-                return Ok(None);
-            };
-            let gap = (rep_a.centre - rep_b.centre).length();
-            if gap <= rep_a.radius + rep_b.radius + rep_a.size + rep_b.size + zone {
-                return Ok(None);
-            }
-        }
-    }
-
     let all_faces = b.face_list().to_vec();
-    let mut plans = Vec::with_capacity(groups.len());
+    let mut built: Vec<PlannedBand> = Vec::with_capacity(groups.len());
 
     for group in groups {
         let Some(rep) = group.first().and_then(|&i| arcs.get(i)) else {
@@ -1116,6 +1114,7 @@ pub fn plan_revolved(
         }
 
         let mut flat_normals = Vec::new();
+        let mut any_overflow = false;
         for &(v, arc_idx) in &open_ends {
             let Some(arc) = arcs.get(arc_idx) else {
                 return Ok(None);
@@ -1140,6 +1139,9 @@ pub fn plan_revolved(
             // Find the non-picked side face meeting `v` across the end plane's side edge; continuing
             // along the circle past `v` must exit that face into air (`n_flat · t_out > 0`) and the
             // face must not overhang outward past the end plane (`n_flat · axis <= IN_PLANE`).
+            // At least one open end's side face must lie at or inside the blend's radial depth
+            // (`(v_pt - centre) · u_flat >= radius - d - zone`), so ordinary blends whose contact
+            // circle still meets the side face stay on the blend session.
             let v_pt = vertex::point(b, v)?;
             let mut found_exit = false;
             for f in vertex::faces(b, v)? {
@@ -1152,6 +1154,12 @@ pub fn plan_revolved(
                 if n_flat.dot(t_out) <= IN_PLANE || n_flat.dot(axis) > IN_PLANE {
                     return Ok(None);
                 }
+                if let Some((_, u_flat)) = (n_flat - axis * n_flat.dot(axis)).length_and_unit() {
+                    let h = (v_pt - centre).dot(u_flat);
+                    if h >= radius - d - zone {
+                        any_overflow = true;
+                    }
+                }
                 group_faces.insert(f);
                 flat_normals.push(n_flat);
                 found_exit = true;
@@ -1159,6 +1167,9 @@ pub fn plan_revolved(
             if !found_exit {
                 return Ok(None);
             }
+        }
+        if !any_overflow {
+            return Ok(None);
         }
 
         let m = (0.1 * d).min(0.25 * (radius - d)).max(2.0 * zone);
@@ -1173,6 +1184,10 @@ pub fn plan_revolved(
         let t_hi = match kind {
             RunOutKind::Chamfer => m_comp + zone,
             RunOutKind::Round => m + zone,
+        };
+        let r_out = match kind {
+            RunOutKind::Chamfer => radius + m_comp + zone,
+            RunOutKind::Round => radius + m + zone,
         };
 
         // Ensure no unrelated face protrudes outside the cylinder inside the cutter's axial band.
@@ -1201,19 +1216,28 @@ pub fn plan_revolved(
         } else {
             rep.u_mid * -1.0
         };
+        let at_half_plane = |rho: f64, t: f64| centre + radial * rho + axis * t;
 
         let section = match kind {
             RunOutKind::Chamfer => RevolvedRunOutSection::Triangle([
-                [radius + m_comp, -d - m_comp],
-                [radius + m_comp, m_comp],
-                [radius - d - m_comp, m_comp],
+                at_half_plane(radius + m_comp, -d - m_comp),
+                at_half_plane(radius + m_comp, m_comp),
+                at_half_plane(radius - d - m_comp, m_comp),
             ]),
             RunOutKind::Round => RevolvedRunOutSection::Round {
-                centre: [radius - d, -d],
-                radius: d,
-                a: [radius, -d],
-                c: [radius - d, 0.0],
-                collar: [[radius - d, m], [radius + m, m], [radius + m, -d]],
+                arc_centre: at_half_plane(radius - d, -d),
+                arc_axis: radial.cross(axis),
+                arc_reference: radial,
+                arc_radius: d,
+                arc_start: 0.0,
+                arc_end: std::f64::consts::FRAC_PI_2,
+                a: at_half_plane(radius, -d),
+                c: at_half_plane(radius - d, 0.0),
+                collar: [
+                    at_half_plane(radius - d, m),
+                    at_half_plane(radius + m, m),
+                    at_half_plane(radius + m, -d),
+                ],
             },
         };
 
@@ -1235,19 +1259,50 @@ pub fn plan_revolved(
             face_points.push(centre + arc.u_mid * (radius - face_off) - axis * face_off);
         }
 
-        plans.push(RevolvedRunOut {
+        built.push(PlannedBand {
             centre,
             axis,
-            radial,
-            plane_normal: radial.cross(axis),
-            section,
-            insides,
-            face_points,
-            tolerance,
+            t_lo,
+            t_hi,
+            r_out,
+            plan: RevolvedRunOut {
+                centre,
+                axis,
+                section,
+                insides,
+                face_points,
+                tolerance,
+            },
         });
     }
 
-    Ok(Some(plans))
+    // Reject groups whose cutter volumes may overlap: for coaxial groups compare their actual
+    // axial bands in a common frame; for non-coaxial groups require disjoint bounding spheres.
+    for (gi, a) in built.iter().enumerate() {
+        for b in built.iter().skip(gi + 1) {
+            let delta = b.centre - a.centre;
+            let axial = delta.dot(a.axis);
+            let radial_offset = (delta - a.axis * axial).length();
+            let coaxial = a.axis.cross(b.axis).length() <= SQUARE && radial_offset <= zone;
+            if coaxial {
+                let sign = if a.axis.dot(b.axis) >= 0.0 { 1.0 } else { -1.0 };
+                let p1 = axial + sign * b.t_lo;
+                let p2 = axial + sign * b.t_hi;
+                let (b_lo, b_hi) = (p1.min(p2), p1.max(p2));
+                if !(a.t_hi < b_lo - zone || b_hi < a.t_lo - zone) {
+                    return Ok(None);
+                }
+            } else {
+                let bound_a = det::hypot(a.r_out, a.t_lo.abs().max(a.t_hi.abs()));
+                let bound_b = det::hypot(b.r_out, b.t_lo.abs().max(b.t_hi.abs()));
+                if delta.length() <= bound_a + bound_b + zone {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    Ok(Some(built.into_iter().map(|b| b.plan).collect()))
 }
 
 /// The least distance between the line through `p` along unit `u` and the line through `q`
@@ -1605,12 +1660,23 @@ mod tests {
         let mut part = make_part(&mut k)?;
         let arc = pick_edge(&k, &part, Point3::new(-1.5, 0.0, 10.0));
 
+        // Ordinary blend below the flat depth (d = 0.4 < R - h = 0.5) stays on the blend session.
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[0.4])?.is_none());
+        // Exact tangency (d = 0.5 == R - h) and overflow (d = 1.0 > R - h) both plan upfront.
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[0.5])?.is_some());
+
         let plans = plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[1.0])?
             .expect("d = 1.0 chamfer must plan");
         assert_eq!(plans.len(), 1);
         assert!((plans[0].centre - Point3::new(0.0, 0.0, 10.0)).length() < 1e-9);
         assert!((plans[0].axis - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9);
-        assert!(plans[0].radial.x > 0.99, "seam should lie in +X air gap");
+        let RevolvedRunOutSection::Triangle(tri) = plans[0].section else {
+            panic!("expected Triangle section");
+        };
+        assert!(
+            tri.iter().all(|p| p.x > 0.0 && p.y.abs() < 1e-9),
+            "profile seam should lie in +X air gap: {tri:?}"
+        );
 
         let round_plans = plan_revolved(&k, &mut part, &[arc], RunOutKind::Round, &[1.0])?
             .expect("r = 1.0 round must plan");
@@ -1638,6 +1704,31 @@ mod tests {
         let mut flanged = boolean_union(&mut k, part, flange)?;
         let f_arc = pick_edge(&k, &flanged, Point3::new(-1.5, 0.0, 10.0));
         assert!(plan_revolved(&k, &mut flanged, &[f_arc], RunOutKind::Chamfer, &[1.0])?.is_none());
+
+        // 5. Coaxial opposite ends on a 2 mm flat-sided rod (R = 1.5, L = 2.0): disjoint 0.6 mm
+        // cutter bands (~0.642 mm each) plan cleanly, while overlapping 1.0 mm bands are rejected.
+        let short_rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 1.5, 2.0)?;
+        let short_flat = create_box(&mut k, Point3::new(1.0, -3.0, -1.0), 2.0, 6.0, 4.0)?;
+        let mut short = boolean_difference(&mut k, short_rod, short_flat)?;
+        let bot_arc = pick_edge(&k, &short, Point3::new(-1.5, 0.0, 0.0));
+        let top_arc = pick_edge(&k, &short, Point3::new(-1.5, 0.0, 2.0));
+        let both = plan_revolved(
+            &k,
+            &mut short,
+            &[bot_arc, top_arc],
+            RunOutKind::Chamfer,
+            &[0.6, 0.6],
+        )?
+        .expect("disjoint opposite-end bands on 2 mm rod must plan");
+        assert_eq!(both.len(), 2);
+        assert!(plan_revolved(
+            &k,
+            &mut short,
+            &[bot_arc, top_arc],
+            RunOutKind::Chamfer,
+            &[1.0, 1.0],
+        )?
+        .is_none());
 
         Ok(())
     }
