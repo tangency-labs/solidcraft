@@ -8632,6 +8632,67 @@ fn emboss_takes_a_point_exactly_on_a_revolved_dome_high_up() {
     }
 }
 
+/// #23361's own dome (control points [20,0], [20,20], [10,30], [0,30], turned about its axis) and
+/// point [10.07125, 0, 26.325], on the curved face at 0 degrees, 26 mm above the base: the pick
+/// is the curved face, not the base it was measured to before.
+#[test]
+fn emboss_picks_the_issues_dome_point_on_its_curved_face() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [20, 20], [10, 30], [0, 30]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "y", "operation": "new", "body_name": "Dome"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, 6], "p1": [3, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.world_state().unwrap();
+    let dome = &state.bodies.iter().find(|b| b.name == "Dome").unwrap().body;
+    // The base disc under a point on it, the curved face beside the base's rim.
+    let base = dome.nearest_face(Vec3::new(5.0, 3.0, 0.0)).unwrap().1;
+    let curved = dome.nearest_face(Vec3::new(20.0, 0.0, 0.5)).unwrap().1;
+    assert_ne!(base, curved);
+    let at = Vec3::new(10.07125, 0.0, 26.325);
+    let (body, face) = super::emboss_face_at(&state.bodies, &["Dome".to_string()], at, at, "solid.emboss").unwrap();
+    assert_eq!((body.name.as_str(), face), ("Dome", curved), "the point picks the curved face, not the base ({base})");
+    // The command takes the pick. The kernel may still refuse the offset afterwards (solidcore#3719);
+    // no refusal may be the pick's own.
+    let e = s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [10.07125, 0, 26.325], "targets": ["Dome"]}));
+    let e = e.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!e.contains("`face`") && !e.contains("no target face"), "{e}");
+}
+
+/// A viewport pick lies on a displayed triangle, up to one chord off a curved face. The centroid
+/// of the dome's curved-face triangle farthest from its surface still picks that face.
+#[test]
+fn emboss_takes_a_viewport_pick_on_a_displayed_triangle_of_a_dome() {
+    let mut s = Session::default();
+    dome_with_a_mark_sketch(&mut s);
+    let state = s.world_state().unwrap();
+    let dome = &state.bodies.iter().find(|b| b.name == "Dome").unwrap().body;
+    let curved = dome.nearest_face(Vec3::new(24.0, 0.0, 0.5)).unwrap().1;
+    let mesh = dome.mesh(&solidcraft_kernel::display_tolerance(dome.size())).unwrap();
+    let (sag, at) = mesh
+        .triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .filter(|(_, f)| **f as usize == curved)
+        .map(|(t, _)| {
+            let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+            let centroid = (a + b + c) / 3.0;
+            (dome.nearest_face(centroid).unwrap().0, centroid)
+        })
+        .max_by(|x, y| x.0.total_cmp(&y.0))
+        .unwrap();
+    assert!(sag > 0.0, "the centroid lies off the curved surface");
+    let (_, face) = super::emboss_face_at(&state.bodies, &["Dome".to_string()], at, at, "solid.emboss")
+        .unwrap_or_else(|e| panic!("the centroid {sag} mm off the surface: {e}"));
+    assert_eq!(face, curved);
+    let e = s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [at.x, at.y, at.z], "targets": ["Dome"]}));
+    let e = e.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!e.contains("`face`") && !e.contains("no target face"), "the centroid {sag} mm off the surface: {e}");
+}
+
 /// A mesh body has no faces, so a point on it picks none: said so, with no triangle measured.
 #[test]
 fn emboss_refuses_a_face_point_on_a_mesh_body() {
