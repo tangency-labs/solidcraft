@@ -586,10 +586,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
         // `at_z` moves the placed drawing up or down, as `at` moves it across.
         let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
-        // `center` brings the middle of the box to the origin in Z too; `origin` keeps the file's heights.
+        // The pivot's height stays 0, so `center` brings the middle of the box to the origin in X and
+        // Y only and both keep the file's own heights (scaled); `at_z` is what moves them.
         let pivot = match str_(p, "align") {
             None | Some("origin") => [0.0, 0.0, 0.0],
-            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0],
             Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
@@ -1504,10 +1505,10 @@ mod tests {
         assert_eq!(arcs.len(), 2);
     }
 
-    /// Place by Middle brings the drawing's middle to the origin in Z as well as X and Y; Place by
-    /// File origin keeps the file's own heights. Both scale about the pivot.
+    /// Place by Middle centres the drawing in X and Y only, as before; both Place by choices keep
+    /// the file's own heights (scaled about 0), and `at_z` moves them.
     #[test]
-    fn place_by_middle_centres_the_heights_and_file_origin_keeps_them() {
+    fn place_by_middle_keeps_the_heights_and_at_z_moves_them() {
         let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nENDSEC\n0\nEOF\n";
         let ends = |extra: serde_json::Value| {
             let mut params = json!({"text": dxf, "three_d": true, "by_layer": false});
@@ -1530,16 +1531,16 @@ mod tests {
         let (a, b) = ends(json!({"align": "center"}));
         near(a.x, -5.0);
         near(a.y, -5.0);
-        near(a.z, -10.0);
-        near(b.z, 10.0);
-        // At twice the size the heights scale about the middle too.
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        // At twice the size the heights scale about 0, as they always did.
         let (a, b) = ends(json!({"align": "center", "scale": 2}));
-        near(a.z, -20.0);
-        near(b.z, 20.0);
-        // `at_z` moves the placed heights: the middle goes there, or the file's heights shift by it.
+        near(a.z, 3960.0);
+        near(b.z, 4000.0);
+        // `at_z` moves the placed heights, whichever Place by is chosen.
         let (a, b) = ends(json!({"align": "center", "at_z": -1980}));
-        near(a.z, -1990.0);
-        near(b.z, -1970.0);
+        near(a.z, 0.0);
+        near(b.z, 20.0);
         let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
         near(a.z, 1985.0);
         near(b.z, 2005.0);
