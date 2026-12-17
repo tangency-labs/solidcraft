@@ -7985,9 +7985,9 @@ fn a_later_step_asking_for_a_name_a_dormant_copy_held_takes_it_and_says_so() {
     run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
     assert_eq!(body_centre(&s, "Top"), Some((30, 4)), "the later step keeps the name it asked for");
     assert_eq!(body_z(&s, "Top"), Some(52), "and its Move still lifts it");
-    let pin = s.model.state().bodies.iter().find(|b| b.name != "Top" && b.name.starts_with("Top")).map(|b| b.name.clone());
-    assert!(pin.is_some(), "the pattern's copy took the next free name");
-    assert_eq!(body_z(&s, &pin.unwrap()), Some(2), "and is not lifted");
+    let pin = s.model.state().bodies.iter().find(|b| b.name != "Top" && body_centre(&s, &b.name) == Some((10, 0))).map(|b| b.name.clone());
+    assert!(pin.as_deref().is_some_and(|n| n.starts_with("pin (")), "the pattern's copy took the next free numbered name: {pin:?}");
+    assert_eq!(body_z(&s, &pin.unwrap_or_default()), Some(2), "and is not lifted");
     assert!(warning_of(&s, made).is_some_and(|w| w.contains("Top")), "the step says the name changed hands: {:?}", warning_of(&s, made));
 }
 

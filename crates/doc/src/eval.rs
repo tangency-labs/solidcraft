@@ -1921,6 +1921,10 @@ pub struct ModelState {
     /// evaluation, so without these a design that is evaluated again hands such a name to the next
     /// body.
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// What the feature being built says about body names it moved between bodies: a name a later
+    /// step asked for, taken from an earlier body that held it. The feature's result takes them
+    /// into its warning.
+    pub(crate) body_notes: Vec<String>,
     /// Bodies converted to sheet metal (#6748): their flat patterns. Such a
     /// body is the folded sheet. Shared between states, as the sketches are: a feature that does
     /// not change a sheet keeps it as it was.
@@ -2155,6 +2159,7 @@ impl ModelState {
             sketch_copies,
             body_counter,
             reserved_body_names,
+            body_notes: _,
             surface_sheets,
             construct,
             frame_members,
@@ -2196,6 +2201,7 @@ impl ModelState {
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
             reserved_body_names: reserved_body_names.clone(),
+            body_notes: Vec::new(),
             surface_sheets: surface_sheets.clone(),
             construct: construct.clone(),
             frame_members: frame_members.clone(),
@@ -11887,6 +11893,9 @@ impl Model {
                     note_join_apart(doc, &state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
+                for note in std::mem::take(&mut next.body_notes) {
+                    append_warning(&mut warning, note);
+                }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
@@ -13551,6 +13560,32 @@ pub fn curve_pick_error(e: solidcraft_sketch::CurvePick, ids: &[String], sketch:
     }
 }
 
+/// A step that asks for a body name by its own request keeps it from an earlier body that holds
+/// it now: that body is renamed to its next free numbered name, and the step says so. The name
+/// is free for the step when the earlier body is gone.
+fn claim_asked_for_name(state: &mut ModelState, doc: &Document, f: &Feature, slot: usize, names: &mut BodyNames) {
+    let Some(want) = f.body_names.get(slot).filter(|n| !n.is_empty()) else { return };
+    if f.requested_body_names.get(slot) != Some(want) {
+        return;
+    }
+    let Some(held) = state.bodies.iter().position(|b| b.name == *want && b.feature != f.id) else { return };
+    let owner = state.bodies.get(held).map_or(0, |b| b.feature);
+    // Only a pattern's copy gives way: its name was a rename of a copy, which a count can bring
+    // back. A name two steps both asked for stays with the first.
+    if !doc.feature(owner).is_some_and(|g| matches!(g.kind, FeatureKind::Pattern { .. })) {
+        return;
+    }
+    // The holder's own numbering: another name its step stored, else the name it holds.
+    let base =
+        doc.feature(owner).and_then(|g| g.body_names.iter().find_map(|n| disambiguated_body_name_base(n))).unwrap_or(want.as_str()).to_string();
+    let renamed = names.first_free(&base, 2);
+    if let Some(b) = state.bodies.get_mut(held) {
+        b.name.clone_from(&renamed);
+    }
+    names.taken.insert(want.clone());
+    state.body_notes.push(format!("`{want}` went to this step; the earlier body that held it is now `{renamed}`"));
+}
+
 pub(crate) fn new_name(state: &mut ModelState, f: &Feature, k: usize) -> String {
     if let Some(n) = f.body_names.get(k)
         && !n.is_empty()
@@ -13607,7 +13642,11 @@ fn pattern_copy_name(names: &mut BodyNames, f: &Feature, slot: Option<usize>, so
     if let Some(k) = slot
         && let Some(name) = f.body_names.get(k).filter(|name| !name.trim().is_empty())
     {
-        return names.unique(name);
+        let got = names.unique(name);
+        if got != *name {
+            names.yielded.push((name.clone(), got.clone()));
+        }
+        return got;
     }
     let base = if source.trim().is_empty() { "Body" } else { source.trim() };
     let prefix = format!("{base} (");
@@ -14840,6 +14879,7 @@ fn apply_traced_with(
                 (Some(base), _, _) | (None, false, Some(base)) => pattern_copy_name(&mut copy_names, f, Some(slot), base),
                 // A pattern given its own body name, and copies counted by the name counter.
                 _ => {
+                    claim_asked_for_name(state, doc, f, slot, &mut copy_names);
                     let mut name = new_name(state, f, slot);
                     // A numbered name never takes one a later step stored for its own body.
                     while let Some(base) = disambiguated_body_name_base(&name).map(str::to_string) {
@@ -14849,6 +14889,9 @@ fn apply_traced_with(
                         name = copy_names.first_free(&base, 2);
                     }
                     copy_names.taken.insert(name.clone());
+                    if let Some(stored) = f.body_names.get(slot).filter(|n| !n.is_empty() && **n != name && state.body(n).is_some()) {
+                        state.body_notes.push(format!("`{stored}` is held by an earlier body: this copy is `{name}`"));
+                    }
                     name
                 }
             };
@@ -14860,6 +14903,12 @@ fn apply_traced_with(
             };
             let t = t.with_numbered_names(f.id, was_numbered);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
+        }
+        for (stored, got) in &copy_names.yielded {
+            state.body_notes.push(format!("`{stored}` is held by an earlier body: this copy is `{got}`"));
+        }
+        for n in &copy_names.skipped {
+            state.body_notes.push(format!("`{n}` belongs to a later step's body: the copies here are numbered past it"));
         }
         return Ok(());
     }
@@ -24504,6 +24553,12 @@ fn pattern_bodies(
     st.pattern_left_out.remove(&f.id);
     if !left_out.is_empty() {
         st.pattern_left_out.insert(f.id, left_out);
+    }
+    for (stored, got) in &names.yielded {
+        append_warning(warning, format!("`{stored}` is held by an earlier body: this copy is `{got}`"));
+    }
+    for n in &names.skipped {
+        append_warning(warning, format!("`{n}` belongs to a later step's body: the copies here are numbered past it"));
     }
     match first_error {
         Some(e) if skipped.len() == bodies.len() => Err(e),
@@ -35734,6 +35789,10 @@ struct BodyNames {
     /// Names other steps have stored for their own bodies. A numbered name made here never takes
     /// one, so a name a later step stored stays with its body when a count goes up.
     stored_elsewhere: std::collections::HashSet<String>,
+    /// The names of `stored_elsewhere` a numbering stepped over, in order: the feature says so.
+    skipped: Vec<String>,
+    /// Stored names an earlier body held, with what the copy took in their place.
+    yielded: Vec<(String, String)>,
 }
 
 impl BodyNames {
@@ -35742,6 +35801,8 @@ impl BodyNames {
             taken: st.bodies.iter().map(|b| b.name.clone()).collect(),
             next: std::collections::HashMap::new(),
             stored_elsewhere: Default::default(),
+            skipped: Vec::new(),
+            yielded: Vec::new(),
         }
     }
 
@@ -35778,7 +35839,13 @@ impl BodyNames {
         let name = loop {
             let candidate = disambiguated_body_name(base, i);
             i += 1;
-            if !self.stored_elsewhere.contains(&candidate) && self.taken.insert(candidate.clone()) {
+            if self.stored_elsewhere.contains(&candidate) {
+                if !self.taken.contains(&candidate) && !self.skipped.contains(&candidate) {
+                    self.skipped.push(candidate);
+                }
+                continue;
+            }
+            if self.taken.insert(candidate.clone()) {
                 break candidate;
             }
         };
@@ -35792,7 +35859,13 @@ impl BodyNames {
         loop {
             let candidate = disambiguated_body_name(base, i);
             i += 1;
-            if !self.stored_elsewhere.contains(&candidate) && self.taken.insert(candidate.clone()) {
+            if self.stored_elsewhere.contains(&candidate) {
+                if !self.taken.contains(&candidate) && !self.skipped.contains(&candidate) {
+                    self.skipped.push(candidate);
+                }
+                continue;
+            }
+            if self.taken.insert(candidate.clone()) {
                 return candidate;
             }
         }
