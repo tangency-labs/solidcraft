@@ -27,7 +27,9 @@ use solidcraft_doc::{ModelState, ThreadInfo};
 
 use crate::Result;
 use crate::params::bad;
-use crate::schema::clearance::{IGNORE_THREAD_ENGAGEMENT_MESSAGE, ThreadEngagement, ThreadHandMismatch};
+use crate::schema::clearance::{
+    AssumedThreadEngagement, IGNORE_THREAD_ENGAGEMENT_MESSAGE, THREAD_FROM_DRILL_MESSAGE, ThreadEngagement, ThreadHandMismatch,
+};
 
 /// How far two thread axes may lie apart and still be one (mm).
 const AXIS_DISTANCE_TOL: f64 = 0.01;
@@ -46,6 +48,39 @@ pub(super) fn ignore_requested(p: &Value, cmd: &str) -> Result<bool> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, IGNORE_THREAD_ENGAGEMENT_MESSAGE)),
     }
+}
+
+/// How far a plain hole may be larger than its thread's tap drill and still be read as its (mm).
+const DRILL_SLACK_MM: f64 = 0.1;
+
+/// The `thread_from_drill` parameter: true reads a screw in a plain drilled hole as a guess.
+pub(super) fn from_drill_requested(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("thread_from_drill") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, THREAD_FROM_DRILL_MESSAGE)),
+    }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// The diameter of a bore of `body` (a cylindrical face with the material away from its axis) on
+/// the axis of `screw` and between `lo` and `hi` mm, the first found.
+fn bore_on_axis(body: &solidcraft_kernel::Body, screw: &ThreadInfo, lo: f64, hi: f64) -> Option<f64> {
+    let axis: [f64; 3] = screw.axis.vec().into();
+    let point: [f64; 3] = screw.axis_point.into();
+    (0..body.face_count()).filter_map(|face| solidcraft_kernel::exact_cylinder_face(body, face)).find_map(|c| {
+        let d = 2.0 * c.radius;
+        let off = [point[0] - c.axis_point[0], point[1] - c.axis_point[1], point[2] - c.axis_point[2]];
+        let on_axis = norm(cross(axis, c.axis)) <= AXIS_ANGLE_TOL && norm(cross(off, c.axis)) <= AXIS_DISTANCE_TOL;
+        (!c.material_toward_axis && on_axis && d >= lo && d <= hi).then_some(d)
+    })
 }
 
 /// The threads of a world state, cosmetic and modelled, by the body they are on.
@@ -128,6 +163,59 @@ impl<'a> ThreadIndex<'a> {
                 .filter(|t| !t.internal)
                 .flat_map(move |screw| holes.iter().copied().filter(|t| t.internal).map(move |hole| (outer, inner, screw, hole)))
         })
+    }
+
+    /// `items` (pairs of two bodies and the volume they share, read by `names`) without the pairs
+    /// that are a threaded part of the library in a plain hole of the other body, a guess: the hole
+    /// has no thread declared, lies on the screw's axis and is between the thread's minor diameter
+    /// and its tap drill ([`DRILL_SLACK_MM`] over), as the thread service gives them. A hole under
+    /// the minor diameter, or a shared volume the thread's ring over its length cannot hold, stays.
+    /// Each pair left out is added to `found`.
+    pub(super) fn assume_from_drill<T>(
+        &self,
+        st: &ModelState,
+        items: Vec<T>,
+        names: impl Fn(&T) -> (&str, &str, f64),
+        found: &mut Vec<AssumedThreadEngagement>,
+    ) -> Vec<T> {
+        let guess = |outer: &str, inner: &str, volume: f64| -> Option<AssumedThreadEngagement> {
+            let body = st.body(inner)?;
+            if self.by_body.get(inner).is_some_and(|ts| ts.iter().any(|t| t.internal)) {
+                return None;
+            }
+            self.by_body.get(outer)?.iter().filter(|t| !t.internal).find_map(|screw| {
+                let thread = solidcraft_doc::thread_forms::read_thread(&screw.designation).ok()?;
+                let (minor, drill) = thread.drill_range(None).ok()?;
+                let hole = bore_on_axis(&body.body, screw, minor - SIZE_TOL, drill + DRILL_SLACK_MM)?;
+                let ring = std::f64::consts::FRAC_PI_4 * (screw.major_diameter.powi(2) - hole.powi(2)).max(0.0) * (screw.end - screw.start).abs();
+                (volume <= ring * 1.05 + 1e-3).then(|| AssumedThreadEngagement {
+                    a: outer.to_string(),
+                    b: inner.to_string(),
+                    assumed_thread: screw.designation.clone(),
+                    hole_diameter_mm: hole,
+                    assumption: format!(
+                        "assumed, not declared: {inner} has no thread here, only a plain hole of {hole:.3} mm, the tap drill of {}",
+                        screw.designation
+                    ),
+                })
+            })
+        };
+        if self.by_body.is_empty() {
+            return items;
+        }
+        items
+            .into_iter()
+            .filter(|item| {
+                let (a, b, volume) = names(item);
+                match guess(a, b, volume).or_else(|| guess(b, a, volume)) {
+                    Some(g) => {
+                        found.push(g);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect()
     }
 
     /// `items` (pairs of bodies, named by `names`) without the thread engagements when `ignore`;
