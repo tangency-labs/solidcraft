@@ -6087,6 +6087,126 @@ impl OffsetGeometryCreation {
         let Some(g) = kept else {
             return Ok(None);
         };
+        let at = brep.vertex_point(vertex)?;
+        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+        let Some(t) = Self::crossing_with_run_on(k, brep, curve, g, at, tol)? else {
+            return Ok(None);
+        };
+        // the faces stay, so the vertex is on both: a run past an end that leaves them (an
+        // arc's tangent run on) is no place for it
+        let point = curve_of(brep, curve)?.evaluate_point(k, t)?;
+        for f in brep.edge_faces(g)? {
+            if !Self::lies_on_face_surface(k, brep, f, point, tol)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(t))
+    }
+
+    /// Not upstream (SCX catalogue 235, #34111): where an edge `g` at the original vertex
+    /// `vertex` of `base_edge` runs between a collapsed face (a round thinner than the
+    /// offset, whose neighbours are mated across it) and one of the base edge's own faces
+    /// `c`, and at `g`'s other end an edge `h` runs between `c` and a face that keeps an
+    /// offset, tangent along it: the parameter on `curve` (the base edge's offset curve) of
+    /// its crossing with the offset of `h`, run on. The offset vertex is where `c`'s offset
+    /// meets the faces mated across the collapsed face; one of them meets `c`'s offset
+    /// tangentially along `h`'s offset, so the crossing of `curve` with that face's offset
+    /// is found only to the square root of the residual (1.6 off on a curvature-continuous
+    /// round's end shelled past the radius 1 of the rounds beside it, whose end edges were
+    /// then not squeezed out), while the crossing with `h`'s offset is transversal. `None`
+    /// without exactly one such `h`, or without a crossing.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads and of [`Self::crossing_with_run_on`].
+    fn end_across_collapsed_face<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        curve: O,
+    ) -> Result<Option<f64>> {
+        let tan_tol_deg = self.tangency_tol_degrees();
+        let own_faces = brep.edge_faces(base_edge)?;
+        let mut found: Option<O> = None;
+        for g in brep.vertex_edges(vertex)? {
+            if g == base_edge {
+                continue;
+            }
+            let g_faces = brep.edge_faces(g)?;
+            let [a, b] = g_faces.as_slice() else {
+                continue;
+            };
+            let c = match (
+                executive.is_collapsed_face(*a),
+                executive.is_collapsed_face(*b),
+            ) {
+                (true, false) => *b,
+                (false, true) => *a,
+                _ => continue,
+            };
+            if !own_faces.contains(&c) {
+                continue;
+            }
+            let Some(w) = brep.edge_other_vertex(g, vertex)? else {
+                continue;
+            };
+            for h in brep.vertex_edges(w)? {
+                if h == g {
+                    continue;
+                }
+                let h_faces = brep.edge_faces(h)?;
+                if h_faces.len() != 2
+                    || !h_faces.contains(&c)
+                    || h_faces.iter().any(|&f| executive.is_collapsed_face(f))
+                {
+                    continue;
+                }
+                let h_uses = brep.edge_edgeuses(h)?;
+                let Some(&first) = h_uses.first() else {
+                    continue;
+                };
+                if !brep.edgeuse_is_tangent_sector(k, first, tan_tol_deg)? {
+                    continue;
+                }
+                let Some(offset) = h_uses.iter().find_map(|&eu| executive.offset_edgeuse(eu))
+                else {
+                    continue;
+                };
+                let Some(offset_edge) = brep.edgeuse_edge(offset)? else {
+                    continue;
+                };
+                if found.replace(offset_edge).is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(h_offset) = found else {
+            return Ok(None);
+        };
+        let at = brep.vertex_point(vertex)?;
+        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+        Self::crossing_with_run_on(k, brep, curve, h_offset, at, tol)
+    }
+
+    /// Not upstream (#34027, #34111): the parameter on `curve` of its crossing with the curve
+    /// of edge `g`, run on past both its ends by the distance from `at` to the farther end of
+    /// `curve`: the crossing nearest `at`, to `tol`. `None` without a crossing, or where `g`'s
+    /// curve cannot be copied or run on.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve copies, the extension and the intersection.
+    fn crossing_with_run_on<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        curve: O,
+        g: O,
+        at: Vec3,
+        tol: f64,
+    ) -> Result<Option<f64>> {
         let Some(gh) = brep.edge_create_trimmed_nurbs_curve(k, g)? else {
             return Ok(None);
         };
@@ -6094,7 +6214,6 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let g_curve = g_curve.clone();
-        let at = brep.vertex_point(vertex)?;
         let own = curve_of(brep, curve)?;
         let own_ivl = own.natural_interval();
         let reach = distance(own.evaluate_point(k, own_ivl.min())?, at)
@@ -6114,7 +6233,6 @@ impl OffsetGeometryCreation {
             };
             run_on = longer;
         }
-        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
         let run_h = store_curve(brep, Curve::from(run_on))?;
         let run = curve_of(brep, run_h)?;
         let own = curve_of(brep, curve)?;
@@ -6141,18 +6259,7 @@ impl OffsetGeometryCreation {
                 best = Some((t, gap));
             }
         }
-        let Some((t, _)) = best else {
-            return Ok(None);
-        };
-        // the faces stay, so the vertex is on both: a run past an end that leaves them (an
-        // arc's tangent run on) is no place for it
-        let point = curve_of(brep, curve)?.evaluate_point(k, t)?;
-        for f in brep.edge_faces(g)? {
-            if !Self::lies_on_face_surface(k, brep, f, point, tol)? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(t))
+        Ok(best.map(|(t, _)| t))
     }
 
     /// Not upstream (#34027): whether `point` lies within `tol` of the surface of face `f`
@@ -6598,6 +6705,30 @@ impl OffsetGeometryCreation {
                         }
                         continue;
                     }
+                }
+            }
+
+            // Not upstream (SCX catalogue 235, #34111): across a collapsed face, a vertex
+            // where a face mated across it meets the offset of the curve's own face
+            // tangentially ends on the offset of the tangent edge between them, a transversal
+            // crossing.
+            if executive.has_collapsed_faces() && !brep.edge_is_closed(base_edge)? {
+                if let Some(param) = self.end_across_collapsed_face(
+                    k,
+                    brep,
+                    &*executive,
+                    base_vertex,
+                    base_edge,
+                    curve_3d,
+                )? {
+                    trim_ivl.add_value(param);
+                    if let Some(end) = ends.get_mut(i) {
+                        *end = param;
+                    }
+                    if let Some(cut) = cuts.get_mut(i) {
+                        *cut = true;
+                    }
+                    continue;
                 }
             }
 

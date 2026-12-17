@@ -1,0 +1,1 @@
+offset: a vertex where a collapsed round ends beside a tangent edge (rounds thinner than a shell, ending on a curvature-continuous round) is the curve's crossing with that tangent edge's offset; it was solved tangentially and the shell refused as collapsing (#34111)
