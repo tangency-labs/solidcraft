@@ -5093,6 +5093,7 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
+                || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
@@ -5783,8 +5784,9 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
-        let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
+        let world_picks = frames::take_host_world_picks() || outermost;
+        let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
+        let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
@@ -8360,6 +8362,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         metadata,
         params,
         text_params,
+        user_parameter_groups,
         features: _,
         marker,
         next_id,
@@ -8431,6 +8434,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params
+        && *user_parameter_groups == b.user_parameter_groups
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
