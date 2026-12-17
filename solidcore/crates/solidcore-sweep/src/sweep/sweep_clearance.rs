@@ -155,15 +155,12 @@ fn profile_plane(
 /// Points on each profile curve: each curve at this many steps of its parameter.
 const STEPS: usize = 16;
 
-/// A curve's own stretch: an analytic curve's step interval (a line's natural interval is
-/// unbounded), else its natural interval.
+/// A curve's own stretch: a line's step interval (its natural interval is unbounded), else its
+/// natural interval (a conic's step interval is in degrees, not its parameter).
 fn stretch(c: &crate::curve::curve::Curve) -> (f64, f64) {
     use crate::curve::curve::CurveKind;
     let d = match c.kind() {
         CurveKind::Line(l) => l.step_interval(),
-        CurveKind::Ellipse(e) => e.step_interval(),
-        CurveKind::Hyperbola(h) => h.step_interval(),
-        CurveKind::Parabola(p) => p.step_interval(),
         _ => c.natural_interval(),
     };
     (d.min(), d.max())
