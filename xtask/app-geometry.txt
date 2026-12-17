@@ -457,8 +457,8 @@ crates/doc/src/sheet_surface_shadow.rs:Reader::lean dot=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::onto cross=1,normalized=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::settle dot=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::slope cross=1,dot=1,normalized=1
-crates/doc/src/sheet_surface_shadow.rs:assemble components=3
 crates/doc/src/sheet_surface_shadow.rs:crossed cross=3
+crates/doc/src/sheet_surface_shadow.rs:cycle_to_segs components=3
 crates/doc/src/sheet_surface_shadow.rs:exact components=2,cross=1,dot=1
 crates/doc/src/sheet_surface_shadow.rs:shadow components=1,cross=1,dot=2,normalized=1
 crates/doc/src/sheet_surface_shadow.rs:within components=1
