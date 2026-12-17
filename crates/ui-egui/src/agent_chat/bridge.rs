@@ -2694,6 +2694,8 @@ mod tests {
         bg.doc_mut().name = "Other".into();
         crate::documents::open_tab(&mut app, bg).unwrap();
         crate::agent_chat::open_dedicated_chat(&mut app, None);
+        let behind_probe = Probe::default();
+        app.agent_chat.backend = Some(Box::new(behind_probe.clone()));
         app.agent_chat.state = Some(State::Busy);
         crate::documents::switch(&mut app, 0);
 
@@ -2714,6 +2716,21 @@ mod tests {
         );
         let err = many_main_err.expect_err("two tabs cannot both own Main");
         assert!(err.contains("Keep one chat across design tabs"), "{err}");
+
+        // A tab behind with a Dedicated conversation: "main" is refused there, "dedicated" reads, stops and resets its own.
+        let not_owner = read(&mut app, AssistantRead { document: doc("Other"), conversation: Some(ConversationParam::Main), ..Default::default() })
+            .expect_err("a tab behind does not own Main, even with a Dedicated conversation");
+        assert!(not_owner.contains("Keep one chat across design tabs"), "{not_owner}");
+        let behind = read(&mut app, AssistantRead { document: doc("Other"), conversation: Some(ConversationParam::Dedicated), ..Default::default() })
+            .expect("dedicated read on a tab behind");
+        assert_eq!(behind["dedicated_chat"], true, "{behind}");
+        let stopped = stop(&mut app, AssistantStop { document: doc("Other"), conversation: Some(ConversationParam::Dedicated) })
+            .expect("dedicated stop on a tab behind");
+        assert_eq!(stopped["stopped"], true, "{stopped}");
+        assert_eq!(behind_probe.calls(), ["cancel"]);
+        let cleared = reset(&mut app, AssistantReset { document: doc("Other"), conversation: Some(ConversationParam::Dedicated), agent: None })
+            .expect("dedicated reset on a tab behind");
+        assert_eq!(cleared["reset"], true, "{cleared}");
         let _ = main_probe;
     }
 
