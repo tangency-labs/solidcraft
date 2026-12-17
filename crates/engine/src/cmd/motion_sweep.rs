@@ -716,7 +716,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     let mid = (lo_v + hi_v) / 2.0;
                     t.doc = lo_doc.clone();
                     drive_to(&mut t, mid)?;
-                    match within(contact(&t, &mut work, &geometry), &mut ran)? {
+                    let probe = contact(&t, &mut work, &geometry);
+                    if matches!(&probe, Err(EngineError::BadParams { msg, .. }) if msg == CONTACT_DEPTH_UNDECIDED) {
+                        // The midpoint cannot replace either end of the bracket.
+                        // Report the contact we proved, with refinement incomplete.
+                        ran = Some("bisections");
+                        break;
+                    }
+                    match within(probe, &mut ran)? {
                         Some(Some((h, p))) => (hi_doc, hi_v, hit, resting_pair) = (t.doc.clone(), mid, h, p),
                         Some(None) => (lo_doc, lo_v) = (t.doc.clone(), mid),
                         None => break,
