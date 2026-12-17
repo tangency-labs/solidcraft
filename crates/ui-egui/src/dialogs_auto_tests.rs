@@ -435,11 +435,11 @@ fn one_axis(h: &crate::scenario::Harness) -> (cad_values::Vec3, cad_values::Vec3
 #[test]
 fn offset_axis_takes_expressions_along_the_other_axes_and_edits_them() {
     let mut h = crate::scenario::Harness::new();
-    h.app.run("parameters.add", json!({"name": "apothem", "expression": "25 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "spacing", "expression": "25 mm"})).unwrap();
     h.app.start("construct.axis.offset");
     h.frames(1);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
-    *axis_value(&mut h, "across") = "apothem - 3 mm".into();
+    *axis_value(&mut h, "across") = "spacing - 3 mm".into();
     *axis_value(&mut h, "out") = "4 mm".into();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
@@ -454,7 +454,7 @@ fn offset_axis_takes_expressions_along_the_other_axes_and_edits_them() {
     let id = h.app.session.doc.features.last().unwrap().id;
     h.app.edit_feature(id);
     h.frames(2);
-    assert_eq!(axis_value(&mut h, "across"), "apothem - 3 mm");
+    assert_eq!(axis_value(&mut h, "across"), "spacing - 3 mm");
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
     assert_eq!(h.app.session.doc.to_json(), saved, "an unchanged edit changes nothing");

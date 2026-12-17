@@ -3019,24 +3019,24 @@ fn refusal(s: &mut Session, id: &str, p: Value) -> String {
     error
 }
 
-/// #33874, its real case: the ball-stud axis of a delta printer's effector, parallel to X at
-/// `y = apothem - 3` and `z = plate_thickness / 2`, made of one feature and no plane.
+/// #33874: an axis parallel to X at `y = spacing - 3` and `z = thickness / 2`, made of one feature
+/// and no plane.
 #[test]
 fn an_offset_axis_is_placed_by_parameters_alone_and_follows_them() {
     let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "apothem", "expression": "25 mm"}));
-    run(&mut s, "parameters.add", json!({"name": "plate_thickness", "expression": "6 mm"}));
-    run(&mut s, "construct.axis.offset", json!({"axis": "X", "across": "apothem - 3 mm", "out": "plate_thickness / 2", "name": "Studs"}));
+    run(&mut s, "parameters.add", json!({"name": "spacing", "expression": "25 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "thickness", "expression": "6 mm"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": "X", "across": "spacing - 3 mm", "out": "thickness / 2", "name": "Shifted"}));
     let at = |s: &Session, y: f64, z: f64| {
-        let (o, d) = axis(s, "Studs");
+        let (o, d) = axis(s, "Shifted");
         assert!(near(o, Vec3::new(0.0, y, z)) && near(d, Vec3::X), "{o:?} {d:?}");
     };
     assert_eq!(s.doc.features.len(), 1);
     at(&s, 22.0, 3.0);
-    run(&mut s, "parameters.change", json!({"name": "apothem", "expression": "40 mm"}));
-    run(&mut s, "parameters.change", json!({"name": "plate_thickness", "expression": "10 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "spacing", "expression": "40 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "thickness", "expression": "10 mm"}));
     at(&s, 37.0, 5.0);
-    run(&mut s, "parameters.rename", json!({"name": "apothem", "new_name": "reach"}));
+    run(&mut s, "parameters.rename", json!({"name": "spacing", "new_name": "reach"}));
     run(&mut s, "parameters.change", json!({"name": "reach", "expression": "1 mm"}));
     at(&s, -2.0, 5.0);
     run(&mut s, "edit.undo", json!({}));
@@ -3067,10 +3067,10 @@ fn an_axis_at_an_angle_tilts_in_the_plane_and_turns_out_of_it() {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
     run(&mut s, "parameters.add", json!({"name": "spin", "expression": "0 deg"}));
-    run(&mut s, "construct.axis.at_angle", json!({"axis": "X", "angle": "tilt", "turn": "spin", "distance": 10, "name": "Leg"}));
+    run(&mut s, "construct.axis.at_angle", json!({"axis": "X", "angle": "tilt", "turn": "spin", "distance": 10, "name": "Slanted"}));
     let (c, si) = (3.0_f64.sqrt() / 2.0, 0.5);
     let is = |s: &Session, dir: Vec3| {
-        let (o, d) = axis(s, "Leg");
+        let (o, d) = axis(s, "Slanted");
         assert!(near(o, Vec3::X * 10.0) && d.dist(dir) < 1e-12, "{o:?} {d:?}");
     };
     is(&s, Vec3::new(c, si, 0.0));
