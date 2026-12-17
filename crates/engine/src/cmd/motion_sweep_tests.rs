@@ -119,6 +119,27 @@ fn parts_touching_at_the_start_stop_it_only_passing_into_each_other() {
     assert!(num(&r["stopped_at"]).abs() < 0.01, "{r}");
 }
 
+#[test]
+fn an_undecided_midpoint_keeps_the_proved_sweep_contact() {
+    let mut s = Session::default();
+    block(&mut s, "Wall", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    block(&mut s, "Slide", [100.0, 20.0, 20.0], [100.0, 100.0, 100.0]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"}));
+    // At the flush start the depth bracket is [0, touch]. The two boxes'
+    // depth equals their x overlap. At 3 * touch it definitely grew by more
+    // than touch. At the midpoint it lies inside the possible margin.
+    let touch = 100.0 * 3.0_f64.sqrt() * 1e-6;
+    let params = |refine| json!({"joint": "Rail", "from": 0, "to": -3.0 * touch, "step": 0.001, "refine": refine});
+    let coarse = run(&mut s, "joint.sweep", params(0.001));
+    assert!(by_parts(&coarse["stopped_by"], "Wall:1", "Slide:1"), "{coarse}");
+
+    let fine = run(&mut s, "joint.sweep", params(1e-6));
+    assert_eq!(fine["stopped_by"], coarse["stopped_by"], "{fine}");
+    assert_eq!(fine["stopped_at"], 0.0, "{fine}");
+    assert_eq!(fine["budget_ran_out"], "bisections", "{fine}");
+}
+
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
 /// the limit needs, so a thin plate just inside the limit is met, not stepped over.
 #[test]
