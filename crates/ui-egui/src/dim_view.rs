@@ -32,6 +32,34 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+/// How much of a dimension value's box shows over the model (a finished sketch's shown
+/// dimensions, the ones a click shows, a feature's values, #6642): a tenth, so the model reads
+/// through them. A sketch being edited keeps its nearly opaque boxes.
+pub(crate) const MODEL_VALUE_BACK: f32 = 0.1;
+/// How far a value's box reaches round its words, over the model.
+pub(crate) const MODEL_VALUE_PAD: egui::Vec2 = vec2(3.0, 1.0);
+/// A dimension's lines over the model (screen points).
+pub(crate) const MODEL_LINE_PX: f32 = 1.0;
+
+/// The font a dimension's value is written in over the model: a finished sketch's shown
+/// dimensions (`browser::sketch_dims`) and a feature's values (`feature_dims`) alike.
+pub(crate) fn model_value_font(app: &SolveApp) -> FontId {
+    FontId::proportional(Tokens::get().font_caption * crate::prefs::dimension_text_scale(&app.preferences))
+}
+
+/// The size of a value's box over the model, its words `galley` inside.
+pub(crate) fn model_value_size(galley: &egui::Galley) -> egui::Vec2 {
+    galley.size() + MODEL_VALUE_PAD * 2.0
+}
+
+/// A value over the model in its box `r`: the view's colour at [`MODEL_VALUE_BACK`] (faded by
+/// `fade`) behind its words `galley` in `col`.
+pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<egui::Galley>, col: egui::Color32, fade: f32) {
+    let tk = Tokens::get();
+    painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(MODEL_VALUE_BACK * fade));
+    painter.galley(r.min + MODEL_VALUE_PAD, galley, col);
+}
+
 mod gap;
 mod name_prompt;
 pub(crate) mod tap_size;
@@ -1520,9 +1548,8 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
-        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
-        || doc.text_param(name).is_some()
+        || doc.user_parameter_namespace(name).is_err()
+        || doc.free_param_name(name) != name
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -1673,7 +1700,36 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
+    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
+    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
+    /// release.
+    preview: bool,
+    applied: Vec2,
+    /// Frames the pointer has stayed where it is.
+    still: u8,
+    /// The undo depth and top undo step after the preview drag's own last step (before the drag: at
+    /// its start): while both hold, the drag's step is the top one and no other step was added since.
+    owned: (usize, usize),
+    /// The preview drag has an undo step of its own.
+    stepped: bool,
 }
+
+impl Drag {
+    /// No undo step was added since the drag's own last step (or its start).
+    fn on_top(&self, app: &SolveApp) -> bool {
+        self.owned == undo_top(app)
+    }
+}
+
+/// The undo depth, and which step is on top (by the design it keeps).
+fn undo_top(app: &SolveApp) -> (usize, usize) {
+    let undo = &app.session.undo;
+    (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
+}
+
+/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
+/// sheet shows the real result, and while it moves the drag runs nothing.
+const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
@@ -1697,10 +1753,25 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, false);
+}
+
+/// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
+/// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
+/// one command however long it is.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, true);
+}
+
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+    let depth = app.session.undo.len();
+    let owned = undo_top(app);
+    DRAG.with(|g| {
+        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+    });
 }
 
 /// Is a dimension text being dragged?
@@ -1718,6 +1789,23 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
+    if drag.preview {
+        // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
+        // moves, in the drag's one undo step.
+        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        let mut drag = drag;
+        // A provisional design (its tab still rebuilding) queues commands to run after the
+        // rebuild, where Esc can't take them back: only the release moves it, once.
+        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
+            drag.applied = by;
+        }
+        DRAG.with(|g| {
+            if let Some(going) = g.borrow_mut().as_mut() {
+                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
+            }
+        });
+        return;
+    }
     let encode = solidcraft_engine::doc::ids::encode;
     let (mut objects, mut labels) = (Vec::new(), Vec::new());
     for (item, from) in &drag.items {
@@ -1794,8 +1882,82 @@ pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plan
     plane.intersect_ray(o, d).map(|w| plane.to_local(w))
 }
 
+/// Stop dragging, with no more commands: a drag shown as a preview leaves everything where it was
+/// (Esc, or navigation taking the pointer).
 pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
+}
+
+/// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
+/// further than the sheet now draws it the pointer has gone, and the pointer's whole way.
+pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {
+    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied, drag.moved)))
+}
+
+/// Stop a sheet drag shown as a preview where it began (Esc): what moved while the pointer rested
+/// goes back, by undoing the drag's one step.
+pub(crate) fn drag_cancel(app: &mut SolveApp) {
+    let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    // Only the drag's own step: a command run while the button was held (a Delete, say) stays.
+    if drag.preview
+        && drag.stepped
+        && drag.on_top(app)
+        && let Err(error) = app.run("edit.undo", json!({}))
+    {
+        app.set_status(error, true);
+    }
+}
+
+/// Stop dragging where the pointer let go. A sheet drag shown as a preview moves the rest of its way
+/// now, in its one undo step: `drawing.object.move`, or `drawing.balloon.edit` for an arrow tip.
+pub(crate) fn drag_finish(app: &mut SolveApp) {
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    if drag.preview && drag.moved != drag.applied {
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
+    }
+}
+
+/// Moves what a sheet drag shown as a preview drags to the pointer's way `to`, from the way already
+/// moved, in the drag's one undo step (true: it moved). `report` puts a refusal in the status bar:
+/// on release, not while the pointer rests. When another command ran since the drag's own last
+/// step, that step is no longer on top: this move is a step of its own, and the other command's
+/// stays.
+fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
+    // The undo depth this move's steps fold back to, keeping one step for the drag.
+    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
+    let encode = solidcraft_engine::doc::ids::encode;
+    let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
+        Ok(_) => true,
+        Err(error) => {
+            if report {
+                app.set_status(error, true);
+            }
+            false
+        }
+    };
+    let (mut objects, mut labels, mut moved) = (Vec::new(), Vec::new(), true);
+    for (item, from) in &drag.items {
+        match item {
+            Dragged::Drawing(id) => objects.push(encode(*id)),
+            Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + to;
+                moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
+            }
+            // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+        }
+    }
+    let step = to - drag.applied;
+    if !objects.is_empty() || !labels.is_empty() {
+        moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
+    }
+    // Each move keeps the design as it was before the drag: one undo step for the whole drag.
+    app.session.undo.truncate(base + 1);
+    drag.stepped |= app.session.undo.len() > base;
+    drag.owned = undo_top(app);
+    moved
 }
 
 /// [`label`] for a dimension drawn as `frame`: an ellipse's minor half-axis is a length, as
@@ -3144,6 +3306,17 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_quick_create_checks_the_destination_in_both_editors() {
+        let mut doc = solidcraft_engine::doc::Document::new("test");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+            let error = format!("unknown parameter `{name}`");
+            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+        }
+    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {
