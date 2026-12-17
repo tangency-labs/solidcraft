@@ -822,25 +822,32 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
 fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
     let GeoRef::Face { at, name, body } = of else { return None };
     let (b, fi, _) = face_of(st, *at, name, body).ok()?;
+    let ends: Vec<Vec3> = round_face_ends(b, fi)?.into_iter().map(|(_, c)| c).collect();
+    match ends.as_slice() {
+        [] => None,
+        [one] => Some(vec![*one]),
+        [lo, .., hi] => Some(vec![*lo, *hi]),
+    }
+}
+
+/// The circular edges square to a cylinder or cone face's axis that bound it, as (index, centre),
+/// from low to high along the axis, one for each place. `None` for another kind of face.
+fn round_face_ends(b: &ModelBody, fi: usize) -> Option<Vec<(usize, Vec3)>> {
     let (origin, axis) = match kernel::face_surface(&b.body, fi) {
         Some(FaceSurface::Cylinder { origin, axis, .. }) => (origin, axis),
         Some(FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
         _ => return None,
     };
     let tol = 1e-6 * (1.0 + b.body.size());
-    let mut ends: Vec<(f64, Vec3)> = kernel::face_edge_indices(&b.body, fi)
+    let mut ends: Vec<(f64, usize, Vec3)> = kernel::face_edge_indices(&b.body, fi)
         .into_iter()
-        .filter_map(|e| kernel::edge_circle(&b.body, e))
-        .filter(|c| (c.center - origin).cross(axis).len() <= tol)
-        .map(|c| ((c.center - origin).dot(axis), c.center))
+        .filter_map(|e| Some((e, kernel::edge_circle(&b.body, e)?)))
+        .filter(|(_, c)| (c.center - origin).cross(axis).len() <= tol)
+        .map(|(e, c)| ((c.center - origin).dot(axis), e, c.center))
         .collect();
     ends.sort_by(|p, q| p.0.total_cmp(&q.0));
     ends.dedup_by(|p, q| (p.0 - q.0).abs() <= tol);
-    match ends.as_slice() {
-        [] => None,
-        [one] => Some(vec![one.1]),
-        [lo, .., hi] => Some(vec![lo.1, hi.1]),
-    }
+    Some(ends.into_iter().map(|(_, e, c)| (e, c)).collect())
 }
 
 /// The centres of the circular edges that bound a face (holes, circular bosses, rounded corners),
@@ -1012,6 +1019,14 @@ fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
     }
 }
 
+/// The body and index of the face an axis is read from.
+fn axis_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize)> {
+    let Some(name) = name else { return face_of(st, at, name, body).map(|(b, face, _)| (b, face)) };
+    crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, at)
+        .and_then(|hit| Some((st.bodies.get(hit.body)?, hit.face)))
+        .ok_or_else(|| DocError::reselect(name))
+}
+
 fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     match g {
         GeoRef::Edge { at, name } => {
@@ -1019,15 +1034,7 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
-            let (b, fi) = if let Some(name) = name {
-                let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)
-                    .ok_or_else(|| DocError::reselect(name))?;
-                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
-                (body, hit.face)
-            } else {
-                let (body, face, _) = face_of(st, *at, name, body)?;
-                (body, face)
-            };
+            let (b, fi) = axis_face(st, *at, name, body)?;
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),
@@ -1973,7 +1980,9 @@ fn axis_frame(ctx: &Ctx, axis: &GeoRef, plane_ref: Option<&GeoRef>, facing: Opti
         }
         (None, _) => return Err(bad("pick a plane: it sets the directions this axis is measured in")),
     };
-    Ok(kernel::datum::AxisFrame { axis: line(ctx, axis)?, normal, facing })
+    let axis_line = line(ctx, axis)?;
+    let facing = sense_by_names(ctx.st, axis, axis_line.1).or(facing);
+    Ok(kernel::datum::AxisFrame { axis: axis_line, normal, facing })
 }
 
 /// The points a distance along `axis` can start from; it starts at the one furthest back. A
@@ -1987,21 +1996,73 @@ fn axis_starts(ctx: &Ctx, axis: &GeoRef) -> Result<Vec<Vec3>> {
             let ends = || points.first().into_iter().chain(points.last()).copied().collect();
             if kernel::edge_circle(&b.body, i).is_some() { Vec::new() } else { ends() }
         }
-        GeoRef::Face { .. } => face_axis_ends(ctx.st, axis).unwrap_or_default(),
+        GeoRef::Face { at, name, body } => {
+            let (b, fi) = axis_face(ctx.st, *at, name, body)?;
+            let ends = round_face_ends(b, fi).unwrap_or_default();
+            ends.first().into_iter().chain(ends.last()).map(|(_, c)| *c).collect()
+        }
         _ => Vec::new(),
     })
 }
 
+/// Which way the axis `d` of an edge or face points by the named faces around it, so that its
+/// sense turns with the body and does not rest on how the kernel made the curve or surface. With
+/// the names in order: a straight edge runs along the cross product of its two faces' normals, a
+/// round edge the way its flat face looks, and a round face from its first end to the other.
+/// `None` where that singles out no sense (a seam, a sheet's edge, two faces in one plane).
+fn sense_by_names(st: &ModelState, axis: &GeoRef, d: Vec3) -> Option<Vec3> {
+    let sense = match axis {
+        GeoRef::Edge { at, name } => {
+            let (b, i, points) = edge_pick(st, *at, name).ok()?;
+            if b.body.is_mesh() {
+                return None;
+            }
+            let names = crate::naming::face_names(b);
+            let mut faces: Vec<(&String, usize)> = b.body.topology().edge_faces(i).into_iter().filter_map(|f| Some((names.get(f)?, f))).collect();
+            faces.sort_unstable();
+            if let Some(c) = kernel::edge_circle(&b.body, i) {
+                let flat = faces.iter().find(|(_, f)| matches!(kernel::face_surface(&b.body, *f), Some(FaceSurface::Plane { .. })))?;
+                b.body.face_normal_at(flat.1, c.start).ok()??
+            } else {
+                let [(a, f), (b_name, g)] = faces.as_slice() else { return None };
+                if a == b_name {
+                    return None;
+                }
+                let mid = (*points.first()? + *points.last()?) * 0.5;
+                let normal = |f: usize| b.body.face_normal_at(f, mid).ok().flatten();
+                normal(*f)?.cross(normal(*g)?)
+            }
+        }
+        GeoRef::Face { at, name, body } => {
+            let (b, fi) = axis_face(st, *at, name, body).ok()?;
+            let ends = round_face_ends(b, fi)?;
+            let [(lo, from), .., (hi, to)] = ends.as_slice() else { return None };
+            let names = crate::naming::edge_names(b);
+            // Without the number a repeated name gets from where its edges lie.
+            let name = |e: usize| names.get(e).and_then(|n| n.split('~').next());
+            match name(*lo)?.cmp(name(*hi)?) {
+                std::cmp::Ordering::Less => *to - *from,
+                std::cmp::Ordering::Greater => *from - *to,
+                std::cmp::Ordering::Equal => return None,
+            }
+        }
+        _ => return None,
+    };
+    let along = sense.normalized().filter(|_| sense.len() > 1e-3)?.dot(d.normalized()?);
+    (along.abs() > 0.5).then(|| if along < 0.0 { -d } else { d })
+}
+
 /// Which way `axis` points now, in the frame of component `component`, for a feature there to
 /// keep ([`AxisDef::Offset`]): an edge's or face's axis takes its sense from the kernel's curve or
-/// surface, and a rebuild that makes the body another way can reverse that. `None` for a
-/// reference whose sense is its own (an origin or construction axis, a sketch line).
+/// surface, and a rebuild that makes the body another way can reverse that. It is used where the
+/// faces around the axis do not give its sense ([`sense_by_names`]). `None` for a reference whose
+/// sense is its own (an origin or construction axis, a sketch line).
 pub fn axis_facing(doc: &Document, st: &ModelState, component: u64, axis: &GeoRef) -> Result<Option<Vec3>> {
     if !matches!(axis, GeoRef::Edge { .. } | GeoRef::Face { .. }) {
         return Ok(None);
     }
     let state = crate::eval::construction_state(doc, st, component)?;
-    model_line(&state, axis).map(|(_, d)| Some(d))
+    model_line(&state, axis).map(|(_, d)| Some(sense_by_names(&state, axis, d).unwrap_or(d)))
 }
 
 /// What an axis measured from another one starts from, in the frame of component `component`:

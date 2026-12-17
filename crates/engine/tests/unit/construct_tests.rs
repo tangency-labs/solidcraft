@@ -3108,27 +3108,58 @@ fn an_axis_from_an_edge_saves_its_face_and_follows_the_body() {
     assert!(off(axis(&s, "Found").0, 50.0, 35.0), "{:?}", axis(&s, "Found"));
 }
 
-/// An edge's sense comes from how the kernel made it, so the axis keeps the way it pointed when
-/// it was picked: whichever way that was, the model's edge gives the same axis.
+/// An edge's sense comes from how the kernel made it. The axis reads its own from the faces beside
+/// the edge, so it turns with the body, past the right angle where a fixed direction would flip it.
 #[test]
-fn an_axis_from_an_edge_keeps_the_way_it_pointed() {
+fn an_axis_from_an_edge_or_a_cylinder_turns_with_the_body() {
     let mut s = part();
-    let offset = json!({"axis": {"edge": [20, 0, 0]}, "plane": {"plane": "XY"}, "across": 5, "name": "Side"});
+    run(&mut s, "parameters.add", json!({"name": "spin", "expression": "10 deg"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Box"], "translate": [0, 0, 0], "axis": [0, 0, 1], "angle": "spin"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cyl"], "translate": [-60, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cyl"], "translate": [0, 0, 0], "axis": [1, 0, 0], "angle": "spin"}));
+    let turned = |v: Vec3, deg: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
+    };
+    let tipped = |v: Vec3, deg: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        Vec3::new(v.x, v.y * cos - v.z * sin, v.y * sin + v.z * cos)
+    };
+    let mid = turned(Vec3::X * 20.0, 10.0);
+    let wall = tipped(Vec3::new(5.0, 0.0, 5.0), 10.0);
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [mid.x, mid.y, mid.z]}, "plane": {"plane": "XY"}, "across": 5, "name": "Side"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": {"face": [wall.x, wall.y, wall.z]}, "plane": {"plane": "YZ"}, "across": 5, "name": "Pin"}));
+    let (side, pin) = (axis(&s, "Side"), axis(&s, "Pin"));
+    for spin in [60.0, 130.0, 200.0, 10.0] {
+        run(&mut s, "parameters.change", json!({"name": "spin", "expression": format!("{spin} deg")}));
+        let (at, dir) = axis(&s, "Side");
+        assert!(near(dir, turned(side.1, spin - 10.0)), "{spin}: {dir:?} from {side:?}");
+        assert!((at - turned(side.0, spin - 10.0)).cross(dir).len() < 1e-6, "{spin}: {at:?} from {side:?}");
+        let (at, dir) = axis(&s, "Pin");
+        assert!(near(dir, tipped(pin.1, spin - 10.0)), "{spin}: {dir:?} from {pin:?}");
+        assert!((at - tipped(pin.0, spin - 10.0)).cross(dir).len() < 1e-6, "{spin}: {at:?} from {pin:?}");
+    }
+}
+
+/// Where no faces give the sense (a torus has no ends), the axis keeps the way it pointed when it
+/// was picked: whichever way that was, the model's face gives the same axis.
+#[test]
+fn an_axis_from_a_torus_keeps_the_way_it_pointed() {
+    let mut s = part();
+    let offset = json!({"axis": {"face": [10, 60, 2]}, "plane": {"plane": "XZ"}, "across": 5, "name": "Side"});
     let id = run(&mut s, "construct.axis.offset", offset.clone())["feature"].as_u64().unwrap();
     let (was_at, was) = axis(&s, "Side");
-    assert!(parallel(was, Vec3::X));
-    // Across is the plane's normal turned onto the axis: Z x d.
-    assert!((was_at.y - 5.0 * was.x).abs() < 1e-9, "{was_at:?} {was:?}");
-    // A design in which the same edge ran the other way when it was picked.
-    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"def.facing": [-was.x, 0.1, 0.0]}}));
+    assert!(parallel(was, Vec3::Z) && (was_at.x.abs() - 5.0).abs() < 1e-9, "{was_at:?} {was:?}");
+    // A design in which the same face's axis ran the other way when it was picked.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"def.facing": [0.0, 0.1, -was.z]}}));
     let (at, dir) = axis(&s, "Side");
-    assert!(near(dir, -was) && (at.y + 5.0 * was.x).abs() < 1e-9, "{at:?} {dir:?}");
+    assert!(near(dir, -was) && (at.x + was_at.x).abs() < 1e-9, "{at:?} {dir:?}");
     // Editing another value of it does not turn it back.
     let mut edit = offset;
     edit["across"] = json!(8);
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.axis.offset", "params": edit}));
     let (at, dir) = axis(&s, "Side");
-    assert!(near(dir, -was) && (at.y + 8.0 * was.x).abs() < 1e-9, "{at:?} {dir:?}");
+    assert!(near(dir, -was) && (at.x + 1.6 * was_at.x).abs() < 1e-9, "{at:?} {dir:?}");
 }
 
 /// A distance along an edge starts at the edge's end, not at whatever point its line is stored by,
