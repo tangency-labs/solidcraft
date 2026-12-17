@@ -153,6 +153,8 @@ mod round_ending_at_a_slight_bend;
 mod round_on_noisy_cylinders;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
+#[path = "../round_taller_than_its_step.rs"]
+mod round_taller_than_its_step;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
 #[path = "../step_assembly_real.rs"]

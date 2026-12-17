@@ -12,6 +12,10 @@
 //! through the rim, so the round ends on the body's outline and only the material above that
 //! arc is taken (86 577.030 mm³ on that plate, #2541).
 //!
+//! A face can also end at a concave edge, the foot of a step lower than the round: the rail
+//! runs past it into the material under the next face. The ball touches the foot in the same
+//! way, so the round ends there and the next face stays whole.
+//!
 //! The ball touching a rim is the ball rolling on the surface tangent to it along the rim (a
 //! pipe of no radius about the rim, `docs/generic-blend.md` §3.4's "keeping the edge"): a
 //! plane through a straight rim, the face's own plane turned about the rim; a cone through a
@@ -37,7 +41,6 @@
 
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
-use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
@@ -390,9 +393,10 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
 }
 
 /// The rims of `face` for a round of `filleted` ([`outline_supports`] reads them): each other
-/// edge of the face where the body's outline turns away from the material at an angle (a
-/// convex edge, not concave and not tangent within `tangency_tol_rad`) and that runs the
-/// filleted edge's whole length: for a straight filleted edge, a straight edge parallel to
+/// edge of the face where the face ends at an angle (not tangent within `tangency_tol_rad`),
+/// a convex edge, where the body's outline turns away, or a concave one, the foot of the step
+/// the face is the side of, and that runs the filleted edge's whole length: for a straight
+/// filleted edge, a straight edge parallel to
 /// it whose span along it covers the filleted edge's; for a circular one, a whole circle
 /// about the same axis. Each is given as a [`QuadricKind::Line`] (a point of it and its unit
 /// direction) or a [`QuadricKind::Circle`] (its centre, unit axis and radius). Empty for a
@@ -498,10 +502,9 @@ pub fn rims_of_face(
         } else {
             continue;
         };
-        // where the outline turns away at an angle: convex and not tangent
-        if is_concave_edge(k, target, e)? {
-            continue;
-        }
+        // where the face ends at an angle: not tangent. Convex, the outline turns away there;
+        // concave, it is the foot of a step, where the next face turns out of the material: the
+        // ball through it leaves that face whole, as it does the face past a convex rim
         let (tangent, _) = test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
         if tangent {
             continue;
@@ -692,8 +695,10 @@ pub fn outline_supports(
             }
         }
     }
-    // a turned ball clear of the axis (its round a ring torus)
-    let clear = outline.centre.x - radius;
+    // a turned ball's centre clear of the axis, so it touches the kept face along a circle. The
+    // ball itself may reach past the axis (a spindle torus, as a round on a thin boss rolls): the
+    // round is its arc from that circle out to the rim, which stays clear of it
+    let clear = outline.centre.x;
     if matches!(section, Section::Turned { .. }) && (clear.is_nan() || clear <= tol) {
         return Ok(None);
     }
