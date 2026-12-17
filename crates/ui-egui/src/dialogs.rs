@@ -2376,6 +2376,42 @@ impl Dialog {
         }
     }
 
+    /// A new Revolve turns about its sketch's centreline when the sketch has exactly one. The
+    /// sketch is the one the profiles picked are in, else `finished`, the sketch the command ended.
+    /// With none or several centrelines the Axis stays empty. When only that line closes the
+    /// sketch's profile, the whole sketch is the profile, as when it is picked by hand.
+    ///
+    /// Not in `for_command`, which also builds the dialog an edit fills in.
+    pub(crate) fn take_centreline_axis(&mut self, s: &Session, finished: Option<u64>) {
+        if !matches!(self.kind, Kind::Revolve { .. }) {
+            return;
+        }
+        let [profile, axis, ..] = self.inputs.as_mut_slice() else { return };
+        if !axis.items.is_empty() {
+            return;
+        }
+        let sketch = match profile.items.first() {
+            None => finished,
+            Some(Sel::Profile { sketch, .. } | Sel::Feature { id: sketch }) => Some(*sketch),
+            Some(_) => None,
+        };
+        let Some(sketch) = sketch else { return };
+        let state = crate::open_meshing::session_world(s);
+        let Some(solved) = state.sketch(sketch) else { return };
+        let mut lines = solved.sketch.curves.iter().filter(|c| c.centerline && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }));
+        let (Some(line), None) = (lines.next(), lines.next()) else { return };
+        axis.items = vec![Sel::SketchCurve { id: line.id.clone(), sketch: Some(sketch) }];
+        if profile.items.is_empty() && solved.profiles.is_empty() {
+            let mut closed = solved.clone();
+            let about = solidcraft_engine::doc::AxisRef::SketchLine { curve: line.id.clone(), sketch: Some(sketch) };
+            solidcraft_engine::doc::revolve_axis_profiles(&mut closed, solidcraft_engine::doc::SketchId(sketch), &about);
+            if !closed.profiles.is_empty() {
+                profile.items = vec![Sel::Feature { id: sketch }];
+            }
+        }
+        self.advance();
+    }
+
     /// Make the first single input still empty (after the filled ones) active. Coil's Axis is
     /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
@@ -4942,6 +4978,13 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
         {
             // The sketch has no profile: drop the default pick from another sketch.
             input.items.clear();
+            // And the axis that came with it.
+            if matches!(d.kind, Kind::Revolve { .. })
+                && let Some(axis) = d.inputs.get_mut(1)
+            {
+                axis.items.clear();
+            }
+            d.take_centreline_axis(&app.session, Some(sketch));
         }
         d.work_from_sketch(sketch);
     }

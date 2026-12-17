@@ -1,1 +1,0 @@
-offset: a surface extended in Curvature mode by a distance builds where its rounding bound, counted once a row of the net, ran past a millionth of the distance and it was refused as not exact (#32920)

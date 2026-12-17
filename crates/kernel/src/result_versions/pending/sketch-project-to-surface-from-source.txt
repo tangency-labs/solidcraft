@@ -1,1 +1,0 @@
-sketch: Project to Surface from a sketch inside the body or on one of its faces puts the curve where the projection first meets the picked face going from the sketch, not on its far side, and leaves out curves behind the sketch (#32526)
