@@ -163,6 +163,8 @@ pub struct State {
     setting_pivot: bool,
     controls: controls::Fields,
     pending: Option<finish::Pending>,
+    /// Finish pressed in the header: started on the next frame, which has the window context.
+    finish_requested: bool,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -216,6 +218,7 @@ impl Default for State {
             setting_pivot: false,
             controls: Default::default(),
             pending: None,
+            finish_requested: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -231,13 +234,50 @@ impl Default for State {
     }
 }
 
-pub fn startup(app: &mut SolveApp) {
-    if solidcraft_engine::geom::env::var_os("FORMS_PROTOTYPE").is_some() {
-        match app.session.execute("form.prototype.create", &json!({})) {
-            Ok(_) => opened(app),
-            Err(e) => app.set_status(e.to_string(), true),
-        }
+/// Whether a Form is waiting on work it started (a preview, a fit, an exchange, a tool, a support
+/// to reattach): Finish waits for it.
+pub(super) fn finish_waits(app: &SolveApp) -> bool {
+    app.forms_prototype.pending.is_some()
+        || app.forms_prototype.interchange.is_some()
+        || tool_panel::active(app)
+        || extrusion::active(app)
+        || transform_job::active(app)
+        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
+}
+
+/// Cancel Form: the Form is dropped with whatever it was waiting on; the design is unchanged.
+pub(super) fn cancel_form(app: &mut SolveApp) {
+    app.forms_prototype.pending = None;
+    app.forms_prototype.interchange = None;
+    app.forms_prototype.tool_panel = None;
+    app.forms_prototype.finish_requested = false;
+    run(app, "form.prototype.close", json!({}));
+}
+
+/// A FORM tab button pressed while a Form is open (`environment::Form`): Finish and Cancel, and
+/// the cage tools, which are the Form panel's own. `false` for any other command.
+pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() {
+        return false;
     }
+    match id {
+        "form.prototype.commit" => {
+            if !finish_waits(app) {
+                app.forms_prototype.finish_requested = true;
+            }
+        }
+        "form.prototype.close" => cancel_form(app),
+        "form.prototype.insert_edge" | "form.prototype.insert_points" => {
+            if !finish_waits(app) {
+                tools::toggle_insert(app, id == "form.prototype.insert_points");
+            }
+        }
+        "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
+        "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
+        "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        _ => return false,
+    }
+    true
 }
 pub(crate) fn enter(app: &mut SolveApp, id: u64) {
     if app.session.active_sketch.is_some() {
@@ -528,21 +568,15 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 }
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    // Forms replaces the Design ribbon. Its last card bounds would otherwise
-    // shield the navigator and the top of the form from pointer input.
-    app.shell.cards.clear();
+    if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
+        finish::start(app, ui.ctx());
+    }
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
         app.forms_prototype.matching_preview = false;
         ui.ctx().request_repaint();
         return;
-    }
-    // The ribbon is not drawn while a form is open, so its Search commands slot would stay at the
-    // last place and paint the closed box over the panel title (#32734). A search field in the
-    // application bar publishes its own slot every frame, so it is left alone.
-    if !crate::toolbar::search_in_header(app) {
-        ui.ctx().data_mut(|d| d.remove::<egui::Rect>(egui::Id::unique("sc_ribbon_search")));
     }
     tool_panel::tick(app);
     live_cad::tick(app, ui.ctx());
@@ -1549,7 +1583,12 @@ mod tests {
         h.ctx.data_mut(|d| d.insert_temp(slot, egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))));
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
         h.frames(3);
-        assert!(h.ctx.data(|d| d.get_temp::<egui::Rect>(slot)).is_none(), "the ribbon's search slot is cleared while a form is open");
+        // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
+        // the stale place is gone and the box is above the Form panel and view, never over them.
+        let view = h.app.viewport.rect.unwrap();
+        let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
+        assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
+        assert!(search.is_none_or(|search| search.bottom() <= view.top()), "the search box {search:?} is above the Form panel and view {view:?}");
     }
 
     #[test]
