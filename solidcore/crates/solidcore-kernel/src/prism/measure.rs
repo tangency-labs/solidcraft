@@ -754,7 +754,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
                 }
                 continue;
             }
-            if !straight_run(&run.curve) {
+            if !straight_run(run.curve) {
                 return None;
             }
             let (p, q) = (

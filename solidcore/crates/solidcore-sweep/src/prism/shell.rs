@@ -64,7 +64,7 @@ pub(crate) fn route(
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
-) -> crate::Result<std::result::Result<Brep, &'static str>> {
+) -> crate::Result<Result<Brep, &'static str>> {
     let &[open] = open else {
         return Ok(Err("not one opened face"));
     };
