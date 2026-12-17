@@ -2152,7 +2152,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             refresh_lost_sides(&app.session, f, inputs);
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                host.show([Field::error_status(&format!("joint_error_{i}"), line)]);
+                let target = format!("dialog:joint_error_{i}");
+                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);

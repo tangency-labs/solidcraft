@@ -2047,12 +2047,31 @@ fn edit_joint_names_a_lost_alignment_until_it_is_picked_again_or_cleared() {
         h.app.run(&id, p).unwrap();
     }
     let id = h.app.session.doc.assembly.joints[0].id;
+    // The line must be inside the dialog's visible fields, not only drawn: the text is collected
+    // whether or not it is scrolled out of view.
+    let in_view = |when: &str| {
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        let line = crate::scenario::rect_of("dialog:joint_error_0").expect("the line");
+        assert!(viewport.contains_rect(line), "{when}: {line:?} out of {viewport:?}");
+    };
+    // Edit Joint open and scrolled to its end when the alignment is lost: the line, above, is
+    // brought into view.
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+    h.call("ui.scroll", json!({"x": viewport.center().x, "y": viewport.center().y, "delta": -100_000}));
+    h.frames(40);
+    assert!(crate::scenario::count_of("dialog:body:scroll_y").is_some_and(|y| y > 0.0), "the form is taller than the dialog");
     h.app.run("timeline.suppress", json!({"feature": "Pad"})).unwrap();
     assert!(h.app.session.joint_issues().errors.contains_key(&id), "the lost alignment leaves the joint out");
+    h.settle();
+    h.frames(30);
+    in_view("lost while open and scrolled down");
     let errors = |h: &crate::scenario::Harness| -> Vec<String> { harness_text(h).into_iter().filter(|t| t.contains(" is in error")).collect() };
     let names_the_alignment = |shown: Vec<String>, when: &str| {
         let [line] = shown.as_slice() else { panic!("{when}: one line: {shown:?}") };
         assert!(line.contains("Pick Alignment") && !line.contains("Component"), "{when}: {line}");
+        in_view(when);
     };
     // Open Edit Joint, then change it with `change`, which gets the row A's alignment is in.
     let open = |h: &mut crate::scenario::Harness, change: &dyn Fn(&Session, &mut Dialog, usize)| {
