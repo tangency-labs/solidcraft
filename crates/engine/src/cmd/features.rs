@@ -5068,6 +5068,69 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
     }
 }
 
+/// Whether a Circular Pattern made at the top level about a typed axis goes into the component
+/// of its `features`, so its copies follow that component. It does when the sources are cuts or
+/// joins (a primitive, extrude, revolve, or a hole) of one component and their copies can only
+/// change that component's bodies: the result is then the same as at the top level, for the model
+/// as it stands when the pattern is made. A pattern being edited stays where it is.
+fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, features: &[solidcraft_doc::FeatureId], owner: u64) -> bool {
+    let FeatureKind::Pattern {
+        pattern: solidcraft_doc::PatternKind::Circular { axis_ref: None, axis_feature: None, .. },
+        bodies,
+        components,
+        occurrences,
+        join: false,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    if s.active_component != 0 || owner == 0 || s.redefining.is_some() || features.is_empty() {
+        return false;
+    }
+    if !(bodies.is_empty() && components.is_empty() && occurrences.is_empty()) {
+        return false;
+    }
+    let none_given = |key: &str| string_list(UNKNOWN_COMMAND, p, key).is_ok_and(|v| v.is_empty());
+    if !(none_given("participants") && none_given("targets")) {
+        return false;
+    }
+    let state = s.model.state();
+    let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.component == owner);
+    let mut names_nothing = false;
+    let mut unnamed_hole = false;
+    for id in features {
+        let Some(src) = s.doc.feature(id.0) else { return false };
+        let (operation, targets): (&Operation, &[BodyName]) = match &src.kind {
+            FeatureKind::Extrude { operation, targets, .. } | FeatureKind::Revolve { operation, targets, .. } => (operation, targets.as_slice()),
+            FeatureKind::Box { operation, .. }
+            | FeatureKind::Cylinder { operation, .. }
+            | FeatureKind::Sphere { operation, .. }
+            | FeatureKind::Torus { operation, .. }
+            | FeatureKind::Cone { operation, .. }
+            | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
+            // A hole is a cut and has no target field of its own, only participants. One with
+            // no participants takes the body its position is nearest, which may be another
+            // component's; a reference or To Object hole measures from other bodies.
+            FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => {
+                unnamed_hole |= src.participants.is_empty();
+                (&Operation::Cut, &[][..])
+            }
+            _ => return false,
+        };
+        if src.suppressed || src.component != owner || !matches!(operation, Operation::Cut | Operation::Join) {
+            return false;
+        }
+        if !(targets.iter().all(|t| in_owner(&t.0)) && src.participants.iter().all(|n| in_owner(n))) {
+            return false;
+        }
+        names_nothing |= targets.is_empty() && src.participants.is_empty();
+    }
+    // Naming nothing, the copies take the top level's own bodies if it has any, else `owner`'s.
+    (!names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope))
+        && (!unnamed_hole || state.bodies.iter().all(|b| b.envelope || b.component == owner))
+}
+
 /// Add a mirror or pattern of `features`, in the component those features belong to. Its
 /// geometry replays theirs in that component's own frame, so the plane, axis and directions have
 /// to be in that frame too: a copy made from a placed component's features in another component
@@ -5091,7 +5154,11 @@ fn add_copy_of_features(
         // Features of several components keep the replay's own mapping, as before.
         _ => return add_feature_in(s, p, kind, !captured_plane),
     };
-    if !crate::frames::placed(s) {
+    let in_owner = circular_pattern_belongs_to(s, p, &kind, features, owner);
+    // The exception to the early return: components all standing at identity leave nothing to
+    // re-express, yet a pattern that belongs in its component (#33678) must still go there, for
+    // its axis to follow the component when it moves later.
+    if !in_owner && !crate::frames::placed(s) {
         return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
@@ -5103,7 +5170,7 @@ fn add_copy_of_features(
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
-    if !own_bodies {
+    if !own_bodies && !in_owner {
         return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
@@ -5111,8 +5178,11 @@ fn add_copy_of_features(
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    if !captured_plane {
-        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+    let into_owner = solidcraft_doc::mat_mul(&to_owner, &from);
+    // A pattern whose component stands at identity keeps its typed text (an axis origin written
+    // with parameters).
+    if !captured_plane && !(in_owner && solidcraft_doc::is_identity(&into_owner)) {
+        kind.transform_geometry(&into_owner);
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
     let saved = (s.active_component, s.active_occurrence_path.take());
