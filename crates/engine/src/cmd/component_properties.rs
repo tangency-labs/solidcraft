@@ -327,7 +327,12 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(cmd, "give `include`: false leaves the bodies out of the mass, true counts them")),
     };
     let state = s.model.state();
-    let body = crate::params::str_(p, "body");
+    // A `body` that is not a name is refused here, not read as missing (which would let a
+    // `component` beside it set all of that component's bodies).
+    let body = match p.get("body").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| bad(cmd, "`body` must be a body's name"))?),
+    };
     let list = p.get("bodies").filter(|v| !v.is_null());
     let component = p.get("component").filter(|v| !v.is_null());
     let bodies: Vec<String> = match (body, list, component) {

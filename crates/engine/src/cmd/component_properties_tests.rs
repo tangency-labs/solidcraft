@@ -1185,6 +1185,7 @@ fn a_body_left_out_of_the_mass_weighs_nothing() {
         json!({"body": "Nope", "include": false}),
         json!({"body": "Cable", "bodies": ["Cable"], "include": false}),
         json!({"bodies": [], "include": false}),
+        json!({"body": 42, "component": component, "include": false}),
     ] {
         assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
     }
