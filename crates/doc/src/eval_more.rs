@@ -1677,7 +1677,7 @@ pub(super) fn replay_sheet_fold(
                     let sheet_comp = before.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(src.component);
                     let m = relative_transform(doc, src.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side_by(a0, b0, ang, rr0, position, *flip, fixed_sheet, *side_as_before)?
+                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a0, b0, ang, rr0, *flip, resolved_stays)?;
@@ -1784,7 +1784,7 @@ impl Document {
         let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
         let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
         let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-        sk.fold_side_by(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before).map(Some)
+        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before).map(Some)
     }
 
     /// Whether a fold's or a jog's `fixed` point touches no material of the sheet made from
@@ -2539,7 +2539,7 @@ pub(super) fn sheet_eval(
                     let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
                     let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side_by(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before)?
+                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a, b, ang, rr, *flip, stays)?;

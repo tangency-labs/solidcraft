@@ -3325,7 +3325,7 @@ pub enum FeatureKind {
         /// A fold saved before folds kept their side, with no fixed point: until the design
         /// opens and settles `stays`, its side is decided as the builds that saved it decided
         /// it (on the base, the larger side of the base itself; see
-        /// `SurfaceSheet::fold_side_by`), not by how much of the sheet is joined to either side.
+        /// `SurfaceSheet::fold_side`), not by how much of the sheet is joined to either side.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         side_as_before: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
