@@ -332,10 +332,16 @@ fn is_cylinder(b: &Brep, f: FaceId) -> Result<bool> {
 }
 
 /// What an inset makes of a strip ([`rails`]) that is empty between its rails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Eliminated {
     /// The neighbours' offsets meet across it: mated along these rails.
     Mated([EdgeId; 2]),
+    /// The neighbours' offsets meet across it along two rails, with extra seam-split rail
+    /// edges `(kept_rail, extra_rail)` in consecutive squeeze order on the unmated offset sheets.
+    MatedSplit {
+        rails: [EdgeId; 2],
+        extras: Vec<(EdgeId, EdgeId)>,
+    },
     /// A sector on a cylinder as thin as the wall, which has no offset either: the corner is
     /// its other neighbours', and no edge runs along the strip's rails.
     WithItsCylinder,
@@ -655,6 +661,12 @@ pub(super) fn rails(
         return Ok(None);
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
+    if matches!(
+        face2::surface(b, p)?.map(crate::surface::surface::Surface::kind),
+        Some(crate::surface::surface::SurfaceKind::Sphere(_))
+    ) {
+        return spherical_strip_rails(k, b, p, fu, &uses, d, tan_tol_deg, unmoved);
+    }
     let [u0, u1, u2, u3] = uses.as_slice() else {
         if uses.len() > 4 && merge_results {
             return clipped_plane_rails(k, b, p, &uses, d, tan_tol_deg, unmoved);
@@ -695,6 +707,276 @@ pub(super) fn rails(
         {
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
+    }
+    Ok(None)
+}
+
+/// Computes `(lambda_a, lambda_b)` in the unique decomposition
+/// `delta = lambda_a * n_a + lambda_b * n_b + lambda_c * n_c`.
+/// Positive `lambda_a` and `lambda_b` certify that moving from a 3-plane corner along
+/// either cap edge (`N_a ∩ N_c` into `H_b` or `N_b ∩ N_c` into `H_a`) strictly decreases
+/// `|x - C|`.
+fn corner_rail_weights(
+    delta: Vec3,
+    n_a: Vec3,
+    n_b: Vec3,
+    n_c: Vec3,
+    min_det: f64,
+) -> Option<[f64; 2]> {
+    let det = n_a.dot(n_b.cross(n_c));
+    if !det.is_finite() || det.abs() <= min_det {
+        return None;
+    }
+    let la = delta.dot(n_b.cross(n_c)) / det;
+    let lb = delta.dot(n_c.cross(n_a)) / det;
+    (la.is_finite() && lb.is_finite()).then_some([la, lb])
+}
+
+/// Exact intersection of three planes inset inward by `d`: `n_i . x = n_i . o_i - d`.
+/// Returns `None` if the normals are nearly coplanar or the coordinates are not finite.
+fn intersect_three_planes(p1: Plane, p2: Plane, p3: Plane, d: f64, min_det: f64) -> Option<Point3> {
+    let c23 = p2.normal.cross(p3.normal);
+    let det = p1.normal.dot(c23);
+    if !det.is_finite() || det.abs() <= min_det {
+        return None;
+    }
+    let rhs1 = p1.normal.dot(p1.origin) - d;
+    let rhs2 = p2.normal.dot(p2.origin) - d;
+    let rhs3 = p3.normal.dot(p3.origin) - d;
+    let pt =
+        (c23 * rhs1 + p3.normal.cross(p1.normal) * rhs2 + p1.normal.cross(p2.normal) * rhs3) / det;
+    (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some(pt)
+}
+
+struct NeighbourRun {
+    face: FaceId,
+    plane: Plane,
+    edges: Vec<(EdgeId, EdgeuseId)>,
+}
+
+/// Eliminates a convex spherical strip bounded by four cyclic runs of planar neighbours
+/// (`[N_a, N_c, N_b, N_d]`, allowing seam-split multi-edge runs along a rail) when the
+/// inset ridge segment `[V_c(d), V_d(d)]` of `N_a'(d) ∩ N_b'(d)` between `N_c'(d)` and
+/// `N_d'(d)` lies strictly inside the offset sphere `|x - C| <= R - d` (#34026).
+///
+/// By convexity of the closed ball `B(C, R - d)`, containment of both endpoints `V_c(d)`
+/// and `V_d(d)` certifies containment of the entire ridge segment; positive 2D wedge
+/// coordinates `(alpha, beta)` of `L(d) - C` in the span of `(n_a, n_b)` certify that
+/// the sphere cannot re-enter the wedge beside the ridge.
+#[allow(clippy::too_many_arguments)]
+fn spherical_strip_rails(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    fu: crate::topology::FaceuseId,
+    uses: &[EdgeuseId],
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<Eliminated>> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::vertex;
+
+    let Some(surface) = face2::surface(b, p)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sph) = surface.kind() else {
+        return Ok(None);
+    };
+    let center = sph.base().position.origin();
+    let radius = sph.radius();
+    let tol = b.tolerance();
+    if !(radius.is_finite() && radius > tol && radius - d > tol) {
+        return Ok(None);
+    }
+    // Verify the sphere face is convex outward (normal points away from `center`).
+    let uv = b.face(p)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let surf_n = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    if (at - center).dot(surf_n * sense) <= 0.0 {
+        return Ok(None);
+    }
+
+    // Group cyclic loop uses into maximal consecutive runs sharing the same planar neighbour.
+    let mut runs: Vec<NeighbourRun> = Vec::new();
+    for &u in uses {
+        k.check_cancelled(OP)?;
+        let Some((e, adj)) = neighbour(b, p, u)? else {
+            return Ok(None);
+        };
+        if unmoved.contains(&adj) {
+            return Ok(None);
+        }
+        let Some(pl) = plane(b, adj)? else {
+            return Ok(None);
+        };
+        if let Some(last) = runs.last_mut() {
+            if last.face == adj {
+                last.edges.push((e, u));
+                continue;
+            }
+        }
+        runs.push(NeighbourRun {
+            face: adj,
+            plane: pl,
+            edges: vec![(e, u)],
+        });
+    }
+    if runs.len() > 1 && runs.first().map(|r| r.face) == runs.last().map(|r| r.face) {
+        if let Some(tail) = runs.pop() {
+            let mut merged = tail.edges;
+            if let Some(first) = runs.first_mut() {
+                merged.append(&mut first.edges);
+                first.edges = merged;
+            }
+        }
+    }
+    let [r0, r1, r2, r3] = runs.as_slice() else {
+        return Ok(None);
+    };
+    let four = [r0, r1, r2, r3];
+    // All four neighbouring planar faces must be distinct.
+    for (i, ri) in four.iter().enumerate() {
+        for rj in four.iter().skip(i + 1) {
+            if ri.face == rj.face {
+                return Ok(None);
+            }
+        }
+    }
+    // Any internal vertex splitting a multi-edge run must be a 2-valent seam vertex.
+    for run in &four {
+        let mut iter = run.edges.iter();
+        let Some(mut prev) = iter.next() else {
+            return Ok(None);
+        };
+        for cur in iter {
+            let e0 = prev.0;
+            let e1 = cur.0;
+            let v0s = edge::start_vertex(b, e0)?;
+            let v0e = edge::end_vertex(b, e0)?;
+            let v1s = edge::start_vertex(b, e1)?;
+            let v1e = edge::end_vertex(b, e1)?;
+            let shared = [v0s, v0e]
+                .into_iter()
+                .flatten()
+                .find(|&v| v1s == Some(v) || v1e == Some(v));
+            let Some(v_mid) = shared else {
+                return Ok(None);
+            };
+            if vertex::edges(b, v_mid, None)?.len() != 2 {
+                return Ok(None);
+            }
+            prev = cur;
+        }
+    }
+
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    let min_det = parallel * 1e-3;
+    let r_inset = radius - d;
+
+    for (ra, rb, rc, rd) in [(r0, r2, r1, r3), (r1, r3, r0, r2)] {
+        if rc.edges.len() != 1 || rd.edges.len() != 1 {
+            continue;
+        }
+        let p_a = ra.plane;
+        let p_b = rb.plane;
+        let p_c = rc.plane;
+        let p_d = rd.plane;
+        if p_a.normal.cross(p_b.normal).length() <= parallel {
+            continue;
+        }
+        let (Some(v_c_0), Some(v_d_0), Some(v_c_d), Some(v_d_d)) = (
+            intersect_three_planes(p_a, p_b, p_c, 0.0, min_det),
+            intersect_three_planes(p_a, p_b, p_d, 0.0, min_det),
+            intersect_three_planes(p_a, p_b, p_c, d, min_det),
+            intersect_three_planes(p_a, p_b, p_d, d, min_det),
+        ) else {
+            continue;
+        };
+        // At d = 0, both corners of the un-trimmed ridge stood strictly outside the sphere.
+        if v_c_0.distance(center) <= radius + tol || v_d_0.distance(center) <= radius + tol {
+            continue;
+        }
+        // End caps must not have crossed each other along the inset ridge.
+        if p_d.normal.dot(v_c_d - p_d.origin) > -d - tol
+            || p_c.normal.dot(v_d_d - p_c.origin) > -d - tol
+        {
+            continue;
+        }
+        // Conic optimality at both ridge ends: in each 3-plane corner basis `(n_a, n_b, n_cap)`,
+        // positive rail weights `(lambda_a, lambda_b)` certify that moving from `V_c(d)` or
+        // `V_d(d)` along either cap edge into the material wedge strictly decreases `|x - C|`,
+        // even when `p_c` or `p_d` is tilted relative to the ridge.
+        let (Some([la_c, lb_c]), Some([la_d, lb_d])) = (
+            corner_rail_weights(v_c_d - center, p_a.normal, p_b.normal, p_c.normal, min_det),
+            corner_rail_weights(v_d_d - center, p_a.normal, p_b.normal, p_d.normal, min_det),
+        ) else {
+            continue;
+        };
+        if !(la_c > 0.0 && lb_c > 0.0 && la_d > 0.0 && lb_d > 0.0) {
+            continue;
+        }
+        // Exact ball containment certificate: both ridge endpoints lie inside B(C, R - d),
+        // so by convexity of the ball the entire inset ridge segment lies inside B(C, R - d).
+        if v_c_d.distance(center) > r_inset + tol || v_d_d.distance(center) > r_inset + tol {
+            continue;
+        }
+        // Verify rails are convex (each rail's vertices lie on the other rail's material side)
+        // and non-tangent.
+        let mut rails_ok = true;
+        for (rail_run, other_plane) in [(&ra.edges, p_b), (&rb.edges, p_a)] {
+            for &(e, u) in rail_run {
+                if eu2::is_tangent_sector(k, b, u, tan_tol_deg, false, true)? {
+                    rails_ok = false;
+                    break;
+                }
+                for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+                    .into_iter()
+                    .flatten()
+                {
+                    let pt = b.vertex(v)?.point;
+                    if other_plane.normal.dot(pt - other_plane.origin) >= -tol {
+                        rails_ok = false;
+                        break;
+                    }
+                }
+                if !rails_ok {
+                    break;
+                }
+            }
+            if !rails_ok {
+                break;
+            }
+        }
+        if !rails_ok {
+            continue;
+        }
+
+        let Some(&(e_a0, _)) = ra.edges.first() else {
+            continue;
+        };
+        let Some(&(e_b0, _)) = rb.edges.first() else {
+            continue;
+        };
+        let mut extras = Vec::new();
+        for &(extra, _) in ra.edges.iter().skip(1) {
+            extras.push((e_a0, extra));
+        }
+        for &(extra, _) in rb.edges.iter().skip(1) {
+            extras.push((e_b0, extra));
+        }
+        if extras.is_empty() {
+            return Ok(Some(Eliminated::Mated([e_a0, e_b0])));
+        }
+        return Ok(Some(Eliminated::MatedSplit {
+            rails: [e_a0, e_b0],
+            extras,
+        }));
     }
     Ok(None)
 }
@@ -1719,5 +2001,53 @@ mod tests {
         // At d = 2.0 the ridge is at sqrt(8² - 6²) = sqrt(28) = 5.2915 < 7.599 - 2.0 = 5.599.
         let got = closed_curved_section(strip, s2, s1, q1, q2, 2.0, parallel, tol).unwrap();
         assert!((got - 28.0_f64.sqrt()).abs() < 1e-12, "got={got}");
+    }
+
+    #[test]
+    fn spherical_strip_eliminates_when_inset_ridge_enters_offset_ball() {
+        use crate::boolean::api_brep::boolean_intersection;
+        use crate::kernel::Kernel;
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::topology::brep::p1 as bp1;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+        let make = |k: &mut Kernel| {
+            let block = create_box(k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0).unwrap();
+            let ball = create_sphere(k, Point3::new(0.0, 0.0, 12.5), 35.75).unwrap();
+            boolean_intersection(k, block, ball).unwrap()
+        };
+        let mut k = Kernel::default();
+        for t in [4.0, 6.0, 12.0] {
+            let mut b = make(&mut k);
+            let opts = OffsetOptions {
+                distance: -t,
+                extend_convex_edges: true,
+                merge_results: true,
+            };
+            let mut out = offset_brep_simple(&mut k, &mut b, opts)
+                .unwrap_or_else(|e| panic!("t={t} failed: {e:?}"));
+            assert_eq!(bp1::num_faces(&out), 6, "t={t} plain box");
+            let report = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+            assert!(
+                report.failures().next().is_none(),
+                "t={t} check failed: {:?}",
+                report.failures().collect::<Vec<_>>()
+            );
+            let want = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (25.0 - 2.0 * t);
+            let got = brep_volume_default(&k, &mut out, 1e-9).unwrap();
+            assert!(((got - want) / want).abs() < 1e-6, "t={t}: {got} vs {want}");
+        }
+        // At t = 3.0, the inset corners still protrude outside the offset sphere (33.29 > 32.75),
+        // so the spherical faces are not eliminated and the 8 trimmed corners remain.
+        let mut b3 = make(&mut k);
+        let opts3 = OffsetOptions {
+            distance: -3.0,
+            extend_convex_edges: true,
+            merge_results: true,
+        };
+        let out3 = offset_brep_simple(&mut k, &mut b3, opts3).expect("t=3 builds");
+        assert_eq!(bp1::num_faces(&out3), 14, "t=3 keeps 8 corner patches");
     }
 }
