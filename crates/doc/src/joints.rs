@@ -1628,6 +1628,7 @@ impl Assembly {
             }
         }
         for l in &self.links {
+            out.extend(l.offset_expr.as_deref().map(|e| (l.b, "link offset".to_string(), e)));
             for s in l.coupling.as_ref().map(Coupling::sizes).unwrap_or_default() {
                 if let Size::Expr(e) = s {
                     out.push((l.b, "coupling".to_string(), e.as_str()));
@@ -1669,6 +1670,7 @@ impl Assembly {
             out.extend(j.base_exprs.iter_mut().flatten());
         }
         for l in &mut self.links {
+            out.extend(l.offset_expr.as_mut());
             for s in l.coupling.as_mut().map(Coupling::sizes_mut).unwrap_or_default() {
                 if let Size::Expr(e) = s {
                     out.push(e);

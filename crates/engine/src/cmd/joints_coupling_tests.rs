@@ -690,3 +690,18 @@ fn a_motion_link_offset_follows_its_parameter() {
     run(&mut old, "parameters.change", json!({"changes": {"Phase": "30 mm"}}));
     assert_eq!(listed_offset(&mut old), (20.0, Value::Null));
 }
+
+/// Renaming the parameter a motion link's offset follows carries into the link, which then
+/// follows the new name, and deleting it is refused as in use (#34095).
+#[test]
+fn a_motion_link_offset_follows_a_renamed_parameter() {
+    let mut s = phased_sliders();
+    run(&mut s, "parameters.rename", json!({"name": "Phase", "new_name": "Lead"}));
+    assert_eq!(listed_offset(&mut s), (10.0, json!("Lead")));
+    run(&mut s, "parameters.change", json!({"changes": {"Lead": "20 mm"}}));
+    run(&mut s, "joint.drive", json!({"joint": "DriverSlide", "value": 6}));
+    assert!(close_to(shown(&mut s, "FollowerSlide"), 26.0), "{}", run(&mut s, "joint.list", json!({})));
+    assert_eq!(listed_offset(&mut s), (20.0, json!("Lead")));
+    let err = s.execute("parameters.delete", &json!({"name": "Lead"})).unwrap_err().to_string();
+    assert!(err.contains("joint FollowerSlide (link offset)"), "{err}");
+}
