@@ -255,6 +255,131 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
     .1)
 }
 
+/// Returns `(center, radius)` when `curve` is a full 360-degree circle (an analytic
+/// circular `Ellipse` or a rational B-spline full circle, never a polynomial B-spline).
+fn full_circle_of(k: &crate::kernel::Kernel, curve: &Curve) -> Result<Option<(Point3, f64)>> {
+    use crate::curve::curve::CurveKind;
+    use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
+
+    if let CurveKind::BSpline(spline) = curve.kind() {
+        if spline.is_polynomial()? {
+            return Ok(None);
+        }
+    }
+    let scale = match crate::error::ignored(curve.ends(k))? {
+        Some(ends) => 1.0 + ends.start.max_dimension().max(ends.end.max_dimension()),
+        None => 1.0,
+    };
+    let tol = EFF_ZERO * 1000.0 * scale;
+    let Some((frame, radius, start_deg, end_deg)) = curve.is_arc(k, 8, tol)? else {
+        return Ok(None);
+    };
+    let sweep = (end_deg - start_deg).abs();
+    if (sweep - 360.0).abs() <= EFF_ZERO_DEG && radius.is_finite() && radius > EFF_ZERO {
+        Ok(Some((frame.origin(), radius)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Aligns a single-segment full-circle section loop's seam with the preceding section's
+/// full-circle loop using exact parallel transport of the radial seam vector from the
+/// previous circle's loop normal to this circle's loop normal (minimum twist).
+///
+/// Returns `Ok(true)` when both `composite` and `previous` are full circles and the seam
+/// was either already aligned or rebuilt to match; `Ok(false)` otherwise so the caller can
+/// fall back to general loop alignment.
+fn align_full_circle_seam(
+    k: &crate::kernel::Kernel,
+    composite: &mut CompositeCurve,
+    previous: &BSplineCurve,
+    reverse: bool,
+) -> Result<bool> {
+    use crate::curve::ellipse::Ellipse;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::EFF_ZERO;
+
+    if composite.num_segments() != 1 {
+        return Ok(false);
+    }
+    let Some(mut seg) = composite.segments().first().cloned() else {
+        return Ok(false);
+    };
+    let Some((center, radius)) = full_circle_of(k, &seg.curve)? else {
+        return Ok(false);
+    };
+    let prev_curve = Curve::from(previous.clone());
+    let Some((prev_center, _)) = full_circle_of(k, &prev_curve)? else {
+        return Ok(false);
+    };
+
+    let cur_ivl = seg.curve.natural_interval();
+    let cur_eval = seg.curve.evaluate(k, cur_ivl.min(), 1, false, false)?;
+    let (Some(&cur_start), Some(&cur_deriv)) = (cur_eval.first(), cur_eval.get(1)) else {
+        return Ok(false);
+    };
+    let Ok(r0) = (cur_start - center).unitize() else {
+        return Ok(false);
+    };
+    let effective_same_sense = seg.same_sense ^ reverse;
+    let signed_deriv = if effective_same_sense {
+        cur_deriv
+    } else {
+        -cur_deriv
+    };
+    let Ok(t_dir) = signed_deriv.unitize() else {
+        return Ok(false);
+    };
+    let Ok(loop_normal) = r0.cross(t_dir).unitize() else {
+        return Ok(false);
+    };
+
+    let prev_ivl = previous.natural_interval();
+    let prev_eval = previous.evaluate(prev_ivl.min(), 1, false, false)?;
+    let (Some(&prev_start), Some(&prev_deriv)) = (prev_eval.first(), prev_eval.get(1)) else {
+        return Ok(false);
+    };
+    let Ok(prev_r0) = (prev_start - prev_center).unitize() else {
+        return Ok(false);
+    };
+    let Ok(prev_t0) = prev_deriv.unitize() else {
+        return Ok(false);
+    };
+    let Ok(prev_normal) = prev_r0.cross(prev_t0).unitize() else {
+        return Ok(false);
+    };
+
+    // Exact minimum-twist parallel transport of `prev_r0` (orthogonal to `prev_normal`)
+    // into the plane orthogonal to `loop_normal`.
+    let c = prev_normal.dot(loop_normal);
+    let target_raw = if 1.0 + c > EFF_ZERO {
+        prev_r0 - (prev_normal + loop_normal) * (prev_r0.dot(loop_normal) / (1.0 + c))
+    } else {
+        let delta = prev_start - center;
+        delta - loop_normal * delta.dot(loop_normal)
+    };
+    let target_in_plane = target_raw - loop_normal * target_raw.dot(loop_normal);
+    let Ok(new_x) = target_in_plane.unitize() else {
+        return Ok(false);
+    };
+
+    // Already aligned and same winding: preserve the caller's curve bit-for-bit.
+    if !reverse && r0.dot(new_x) >= 1.0 - EFF_ZERO {
+        return Ok(true);
+    }
+
+    let new_y = loop_normal.cross(new_x);
+    let frame = Axis2Placement::new(center, new_x, new_y);
+    let circle = Ellipse::create_canonical_circle(k, &frame, radius, None, Some(false))?;
+    seg.curve = Curve::from(circle);
+    seg.same_sense = true;
+    if reverse {
+        std::mem::swap(&mut seg.gap_start, &mut seg.gap_end);
+    }
+    composite.set_segment(0, seg)?;
+    Ok(true)
+}
+
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
@@ -991,15 +1116,23 @@ impl PrimitiveCreation {
             let mut current_loops = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !matched {
+                if !matched {
                     if let Some(previous) = previous_loops.get(j) {
-                        align_section_loop(
+                        let aligned_circle = align_full_circle_seam(
                             a.kernel(brep)?,
                             &mut composite,
-                            &mut edges,
                             previous,
                             reverse,
                         )?;
+                        if !aligned_circle && align {
+                            align_section_loop(
+                                a.kernel(brep)?,
+                                &mut composite,
+                                &mut edges,
+                                previous,
+                                reverse,
+                            )?;
+                        }
                     }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
@@ -2853,5 +2986,71 @@ mod tests {
             assert!(join_collinear_path_lines(&pieces, tol).is_err(), "{tol}");
             assert!(join_collinear_path_lines(&[], tol).is_err(), "{tol}");
         }
+    }
+
+    #[test]
+    fn align_full_circle_seam_parallel_transports_seam_for_parallel_and_elbow_circles() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let make_circle_loop = |center: Point3, x: Vec3, y: Vec3, r: f64, same_sense: bool| {
+            let frame = Axis2Placement::new(center, x, y);
+            let circle = Ellipse::create_canonical_circle(&k, &frame, r, None, Some(false))
+                .expect("canonical circle");
+            let mut comp =
+                CompositeCurve::with_curves(3, vec![Curve::from(circle)], true, None, None)
+                    .expect("composite");
+            if !same_sense {
+                let mut seg = comp.segments()[0].clone();
+                seg.same_sense = false;
+                comp.set_segment(0, seg).expect("set segment");
+            }
+            comp
+        };
+
+        // Bottom CW hole circle at z = 0 starting at +X (normal = -Z).
+        let mut prev_comp = make_circle_loop(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            5.0,
+            true,
+        );
+        let prev = prev_comp.make_composite_nurb().expect("prev nurb");
+
+        // Top circle at z = 20 with seam at +Y and opposite axis (+Z, reversed by face loop):
+        // must realign seam to (5, 0, 20) with tangent (0, -1, 0).
+        let mut top_comp = make_circle_loop(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            5.0,
+            false,
+        );
+        assert!(align_full_circle_seam(&k, &mut top_comp, &prev, false).unwrap());
+        let aligned = top_comp.make_composite_nurb().unwrap();
+        let eval = aligned
+            .evaluate(aligned.natural_interval().min(), 1, false, false)
+            .unwrap();
+        assert!((eval[0] - Point3::new(5.0, 0.0, 20.0)).length() < 1e-12);
+        let tan = eval[1].unitize().unwrap();
+        assert!((tan - Vec3::new(0.0, -1.0, 0.0)).length() < 1e-12);
+
+        // Offset top circle shifted so prev_start (5, 0, 0) lies directly on its axis (5, 0, 20):
+        // parallel transport still aligns seam to +X -> (10, 0, 20).
+        let mut offset_comp = make_circle_loop(
+            Point3::new(5.0, 0.0, 20.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            5.0,
+            true,
+        );
+        assert!(align_full_circle_seam(&k, &mut offset_comp, &prev, false).unwrap());
+        let aligned_off = offset_comp.make_composite_nurb().unwrap();
+        let start_off = aligned_off
+            .evaluate_point(aligned_off.natural_interval().min())
+            .unwrap();
+        assert!((start_off - Point3::new(10.0, 0.0, 20.0)).length() < 1e-12);
     }
 }

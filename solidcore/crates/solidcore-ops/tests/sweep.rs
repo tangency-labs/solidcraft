@@ -5720,7 +5720,12 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
 fn issue_33724_loft_circular_hole_does_not_twist_with_rotated_seam() {
     let want_vol = 40.0 * 40.0 * 20.0 - PI * 25.0 * 20.0;
     let mut s0 = square(-20.0, -20.0, 40.0, 0.0);
-    s0.push(circle([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 5.0));
+    s0.push(circle(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        5.0,
+    ));
 
     let (s37, c37) = (37.0_f64.to_radians().sin(), 37.0_f64.to_radians().cos());
     for (label, top_axis, top_ref) in [
@@ -5742,4 +5747,17 @@ fn issue_33724_loft_circular_hole_does_not_twist_with_rotated_seam() {
             "{label}: expected straight-hole volume {want_vol:.9}, got {vol:.9}"
         );
     }
+
+    // Standalone coaxial circles with rotated seam must also loft to a straight cylinder.
+    let cyl_want = PI * 25.0 * 20.0;
+    let c0 = vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 5.0)];
+    let c1 = vec![circle([0.0, 0.0, 20.0], Z, [c37, s37, 0.0], 5.0)];
+    let cyl = loft(&[c0, c1], 1, true).expect("coaxial circle loft");
+    let chk = cyl.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "cylinder invalid:\n{}", chk.text);
+    let cyl_vol = cyl.volume(1e-7).unwrap();
+    assert!(
+        (cyl_vol - cyl_want).abs() <= 1e-6 * cyl_want,
+        "cylinder: expected {cyl_want:.9}, got {cyl_vol:.9}"
+    );
 }
