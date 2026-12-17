@@ -102,7 +102,7 @@ use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
 use crate::{Error, Result};
-use solidcore::sweep::loft_crossing::sections_may_cross;
+use solidcore::sweep::loft_crossing::{a_planar_face_faces_its_own_body, sections_may_cross};
 
 /// A call's own refusal, else the value: as the kernel's calls answer inside [`run`].
 type Out<T> = std::result::Result<T, Error>;
@@ -2410,10 +2410,12 @@ fn skinned_loft(
 
 /// A loft's skin as its result. Where its sections may make it cross or fold (`suspect`, the
 /// kernel's `sweep::loft_crossing::sections_may_cross`), the skin is checked at level 2 (and a
-/// solid's volume sign read) before it is returned, and refused by name where it fails: a loft
-/// through four squares whose
-/// walls come back through its last section, a sheet between two lines running opposite ways
-/// (found by SCX's truth catalogue). A solid that passes keeps the proof the check makes
+/// solid's volume sign read) before it is returned, and refused by name where it fails, as it
+/// is where a cap has the whole loft on its outer side (the kernel's
+/// `sweep::loft_crossing::a_planar_face_faces_its_own_body`): a loft through four squares whose
+/// walls come back through its last section, a sheet between two lines running opposite ways,
+/// a loft whose sections go back down and come out inside out with a positive volume (found by
+/// SCX's truth catalogue). A solid that passes keeps the proof the check makes
 /// ([`level2_verdict`]), so no later operation proves it again. Other skins are returned as
 /// the kernel made them, unchecked, as before.
 ///
@@ -2434,6 +2436,14 @@ fn skin_finished(
         return Ok(Ok((b, None)));
     }
     Ok(match level2_verdict(k, &mut b, cap)? {
+        Level2Verdict::Passes(_)
+            if cap && a_planar_face_faces_its_own_body(k, &b, b.tolerance())? =>
+        {
+            Err(Error::Refused {
+                operation: "loft",
+                reason: "the loft comes out inside out: a cap has the whole loft on its outer side",
+            })
+        }
         Level2Verdict::Passes(proof) => Ok((b, proof)),
         Level2Verdict::Fails => Err(Error::Refused {
             operation: "loft",

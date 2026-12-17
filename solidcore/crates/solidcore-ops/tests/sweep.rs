@@ -1973,6 +1973,38 @@ fn a_loft_whose_walls_come_back_through_its_end_is_refused() {
     }
 }
 
+/// Five squares, each (x, y, half side, height) of its centre, whose heights go up and then
+/// back down below the first: the loft's walls follow them, and the shell came out inside out
+/// with a positive volume (234.65) and a clean check, its lowest cap (the last square, at
+/// height -2.0174) facing up into the loft (found by SCX's truth catalogue). A cap with the
+/// whole loft on its outer side has no solid behind it: the loft is refused at degree 2 and 3.
+#[test]
+fn a_loft_whose_sections_go_back_down_inside_out_is_refused() {
+    rig_fixes();
+    let five: Vec<Vec<Curve>> = [
+        (0.0628, -3.5622, 2.3156, 0.0),
+        (3.3121, -0.5796, 5.6389, 4.1540),
+        (-0.0385, 2.0569, 5.2397, 5.4236),
+        (1.1716, 1.6496, 2.1569, 1.2687),
+        (3.4517, 1.6753, 5.1091, -2.0174),
+    ]
+    .iter()
+    .map(|&(cx, cy, h, z)| square(cx - h, cy - h, 2.0 * h, z))
+    .collect();
+    for degree in [2, 3] {
+        match loft(&five, degree, true) {
+            Err(Error::Refused { operation, reason }) => {
+                assert_eq!(operation, "loft");
+                assert!(reason.contains("inside out"), "degree {degree}: {reason}");
+            }
+            other => panic!(
+                "degree {degree}: the inside-out loft must be refused, got {:?}",
+                other.map(|b| b.volume(1e-9))
+            ),
+        }
+    }
+}
+
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
 #[test]
 fn a_loft_sheet_refuses_bad_sections() {

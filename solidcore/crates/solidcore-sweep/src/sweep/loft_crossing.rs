@@ -13,6 +13,7 @@
 
 use crate::curve::curve::{Curve as KCurve, CurveKind};
 use crate::kernel::Kernel;
+use crate::topology::Brep;
 use crate::Result;
 
 /// Points on each curve, its ends included: each curve at this many steps of its parameter.
@@ -261,4 +262,88 @@ fn straddles(of: &[[f64; 2]], around: &[[f64; 2]], near: f64) -> bool {
         }
     }
     false
+}
+
+/// Whether a planar face of the closed body `b` (a loft's cap) has the whole body on the side
+/// its outward normal points to (not upstream): the body is then inside out or crosses itself
+/// there. A solid lies behind each of its faces near it, and it lies in the hull of its faces'
+/// control points (a B-spline face's net, a plane's vertices), so in a valid solid some of those
+/// points lie behind the face's plane; where every one lies on or in front of it (within `tol`)
+/// and one lies farther than `tol` in front, no solid lies behind the face. A loft whose
+/// sections go back down came out so with a positive volume and a clean check (five squares,
+/// found by SCX's truth catalogue). A face whose outward side is not decided is skipped.
+///
+/// # Errors
+///
+/// Those of the topology queries and the normal's evaluation.
+pub fn a_planar_face_faces_its_own_body(k: &Kernel, b: &Brep, tol: f64) -> Result<bool> {
+    use crate::mass::integrator::properties::region_material;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{face_side_regions, faceuses};
+
+    let faces = crate::topology::brep::p1::faces(b, None)?;
+    // the points whose hull holds the body
+    let mut hull: Vec<[f64; 3]> = Vec::new();
+    for v in crate::topology::brep::p1::vertices(b, None)? {
+        let p = crate::topology::vertex::point(b, v)?;
+        hull.push([p.x, p.y, p.z]);
+    }
+    for &f in &faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        match surface.kind() {
+            SurfaceKind::Plane(_) => {}
+            SurfaceKind::BSpline(spline) => {
+                let (_, _, net) = spline.control_points()?;
+                for p in net {
+                    let e = p.to_euclid();
+                    hull.push([e.x, e.y, e.z]);
+                }
+            }
+            // a face of another kind: its hull is not read here
+            _ => return Ok(false),
+        }
+    }
+    for &f in &faces {
+        let face = b.face(f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let (Some(x), Some(y)) = faceuses(b, f)? else {
+            continue;
+        };
+        let material = |r: Option<crate::topology::RegionId>| match r {
+            Some(r) => region_material(b, r),
+            None => Ok(false),
+        };
+        let [rx, ry] = face_side_regions(b, f)?;
+        let outward_use = match (material(rx)?, material(ry)?) {
+            (true, false) => y,
+            (false, true) => x,
+            _ => continue,
+        };
+        let uv = face.uv_domain.evaluate(0.5, 0.5);
+        let n = crate::query::api_queries::face_normal_at_uv(k, b, f, uv, outward_use)?.value;
+        let origin = plane.position().origin();
+        let mut ahead = false;
+        let mut behind = false;
+        for p in &hull {
+            let h = n.x * (p[0] - origin.x) + n.y * (p[1] - origin.y) + n.z * (p[2] - origin.z);
+            if h < -tol {
+                behind = true;
+                break;
+            }
+            if h > tol {
+                ahead = true;
+            }
+        }
+        if ahead && !behind {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
