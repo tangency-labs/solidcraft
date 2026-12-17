@@ -1,0 +1,1 @@
+split: a split whose Boolean would return a body that misses an operand vertex its boundary must pass through is refused (BoundaryRefuted), not built on that body

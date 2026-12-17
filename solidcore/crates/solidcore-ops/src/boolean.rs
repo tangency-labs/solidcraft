@@ -27,6 +27,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::{brep_loose_box_holds, brep_material_census};
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
@@ -436,7 +437,14 @@ fn finish_or_refute_empty(
     after_boolean(k, &mut r)?;
     Ok(match finished(k, r, expect, contract)? {
         Done::Empty => witnesses.refute(k),
-        d => d,
+        // Not upstream: a result whose boundary misses an operand vertex it must pass through
+        // is wrong, though closed and valid (an intersection curve lost, the faces flooded
+        // past it), and is refused rather than returned (`boundary_witnesses`)
+        Done::Body(b, outward) => match witnesses.refute_boundary(k, &b) {
+            Some(at) => Done::Refused(Error::BoundaryRefuted { at }),
+            None => Done::Body(b, outward),
+        },
+        d @ Done::Refused(_) => d,
     })
 }
 
@@ -449,13 +457,14 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// The witness checks held across a boolean so an empty answer can be verified, and the
+/// operands' vertices the result's boundary must pass through ([`Witnesses::refute_boundary`]).
+struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
     fn of(k: &mut Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), Vec::new()));
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
@@ -470,7 +479,30 @@ impl Witnesses {
                 material,
             });
         }
-        Ok(Self(held))
+        Ok(Self(held, boundary_witnesses(k, a, b, op)?))
+    }
+
+    /// The first operand vertex of [`boundary_witnesses`] that `result` holds clear inside or
+    /// outside itself, past its tolerance: the result's boundary misses it, so an intersection
+    /// was missed ([`Error::BoundaryRefuted`]).
+    fn refute_boundary(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
+        if self.1.is_empty() {
+            return None;
+        }
+        let located = locate_points_with_tolerances(k, result, &self.1);
+        self.1
+            .iter()
+            .zip(located)
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(_),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -488,6 +520,71 @@ impl Witnesses {
         }
         Done::Empty
     }
+}
+
+/// The most vertices of one operand [`boundary_witnesses`] reads.
+const MOST_WITNESSES: usize = 16;
+
+/// The vertices of each operand, with their zone tolerances, that a solid result's boundary
+/// must pass through: those clear of the other operand (past their tolerance) on the side where
+/// the operand's boundary stays the result's. Near such a vertex the result is the operand
+/// itself: outside the other operand for a union and for the first operand of a difference,
+/// inside it for an intersection and for the second operand of a difference. Vertices on the
+/// other operand's boundary, or in a region the kernel is unsure of, prove nothing and are
+/// left out. So are vertices outside the other operand's loose box (grown by their tolerance):
+/// the boolean leaves the operand there as it was, and reading them would cost every boolean
+/// a point location per vertex of both operands (a plate of many holes cut one more time).
+/// Of the rest, at most [`MOST_WITNESSES`] per operand are read, spread over its vertex list.
+/// Only operands of one solid region each are read: the merge may remove an internal face of
+/// an operand of more, and a vertex of that face, clear of the other operand, would then lie
+/// inside the result and refute a correct boolean. Such booleans get no witnesses.
+///
+/// # Errors
+/// The vertex reads'.
+fn boundary_witnesses(
+    k: &Kernel,
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let pairs: [(&Brep, &Brep, bool); 2] = match op {
+        BooleanOp::Union => [(a, b, false), (b, a, false)],
+        BooleanOp::Subtract => [(a, b, false), (b, a, true)],
+        BooleanOp::Intersect => [(a, b, true), (b, a, true)],
+    };
+    // an operand of more than one solid region may lose an internal face, and its vertices,
+    // to the merge: such booleans take main's path, with no witnesses
+    for operand in [a, b] {
+        if brep_material_census(operand)?.0 != 1 {
+            return Ok(Vec::new());
+        }
+    }
+    let mut points = Vec::new();
+    for (from, against, material) in pairs {
+        let all = vertices(k, from)?;
+        let near = brep_loose_box_holds(k, against, &all)?;
+        let candidates: Vec<([f64; 3], f64)> = all
+            .into_iter()
+            .zip(near)
+            .filter_map(|(p, near)| near.then_some(p))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        // at most MOST_WITNESSES of them, spread evenly over the vertex list: the check is a net
+        // for a region dropped whole, which takes many vertices with it, not a proof
+        let step = candidates.len().div_ceil(MOST_WITNESSES).max(1);
+        let candidates: Vec<([f64; 3], f64)> = candidates.into_iter().step_by(step).collect();
+        let located = locate_points_with_tolerances(k, against, &candidates);
+        points.extend(
+            candidates
+                .into_iter()
+                .zip(located)
+                .filter(|(_, l)| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == material))
+                .map(|(p, _)| p),
+        );
+    }
+    Ok(points)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {

@@ -15130,6 +15130,151 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// A thread tooth screwed one turn (pitch 1) about the z axis, cut from the annulus between
+/// radii 4.5 and 5.2 (z from -2 to 3). The tooth's section in y = 0 is the band
+/// 4.4 <= rho <= 4.5, -0.55 <= z <= -0.45 and, beyond it, the flanks z = -0.45 - phi/2pi and
+/// z = -0.55 + phi/2pi with rho = 4.5 sec phi (cubics fitted through 41 points), which meet at
+/// the crest phi = 0.1 pi. Each flank leaves rho = 4.5 tangent to the annulus' inner wall, along
+/// the helix it shares with the band. The cut takes the tooth beyond 4.5:
+/// `2π ∫ ρ (0.1 - acos(4.5/ρ)/π) dρ` from 4.5 to the crest's `ρ_c`, with
+/// `∫ ρ acos(a/ρ) dρ = ρ²/2 acos(a/ρ) - a/2 √(ρ² - a²)`.
+///
+/// With the flanks as half-turn faces the cut is right. With each flank one face over the turn
+/// (`ScrewWalls::Joined`) the intersection with the inner wall came out beside the shared helix
+/// (5e-5 off at its ends) and missed the cap's segment on the wall's seam; the boolean still took
+/// its loop as closed and returned the annulus untouched, a valid solid 0.218 too large. A result
+/// whose boundary misses an operand vertex it must pass through (here the tooth's crest, inside
+/// the annulus) is now refused, `Error::BoundaryRefuted`, never returned. Main's screw-wall backstop
+/// (`screw_edge_run`) refuses this joined cut by name before the boundary is read; either
+/// refusal passes, a wrong body never does.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's profile and closed form, not ops computing geometry
+fn a_cut_whose_boundary_misses_the_tools_crest_is_refused_not_returned() {
+    use solidcore_ops::sweep::{screw_sweep_with, ScrewSweepOptions, ScrewWalls};
+    all_fixes();
+    let spline = |c: &solidcore_record::brep::Curve| match c {
+        solidcore_record::brep::Curve::Spline { knots, points } => Curve::Nurbs {
+            degree: knots.len() - points.len() - 1,
+            points: points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+            knots: knots.clone(),
+        },
+        other => panic!("not a spline: {other:?}"),
+    };
+    let crest = 0.1 * PI;
+    let flank = |up: bool| -> Vec<[f64; 3]> {
+        (0..=40)
+            .map(|i| {
+                let phi = crest * f64::from(i) / 40.0;
+                let z = if up {
+                    -0.45 - phi / TAU
+                } else {
+                    -0.55 + phi / TAU
+                };
+                [4.5 / det::cos(phi), 0.0, z]
+            })
+            .collect()
+    };
+    let (upper, _) = solidcore_ops::curve_fit::ep_curve(&flank(true), 3).unwrap();
+    let mut lower = flank(false);
+    lower.reverse();
+    let (lower, _) = solidcore_ops::curve_fit::ep_curve(&lower, 3).unwrap();
+    let tooth = vec![
+        Curve::Line {
+            start: [4.4, 0.0, -0.55],
+            end: [4.4, 0.0, -0.45],
+        },
+        Curve::Line {
+            start: [4.4, 0.0, -0.45],
+            end: [4.5, 0.0, -0.45],
+        },
+        spline(&upper),
+        spline(&lower),
+        Curve::Line {
+            start: [4.5, 0.0, -0.55],
+            end: [4.4, 0.0, -0.55],
+        },
+    ];
+    let annulus = || {
+        let outer = solidcore_ops::make_cylinder([0.0, 0.0, -2.0], 5.2, 5.0).unwrap();
+        let inner = solidcore_ops::make_cylinder([0.0, 0.0, -3.0], 4.5, 7.0).unwrap();
+        boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let a = 4.5;
+    let rho_c = a / det::cos(crest);
+    let f = |r: f64| {
+        r * r / 2.0 * det::acos((a / r).min(1.0)) - a / 2.0 * det::sqrt((r * r - a * a).max(0.0))
+    };
+    let tooth_volume = TAU * (0.05 * (rho_c * rho_c - a * a) - (f(rho_c) - f(a)) / PI);
+    let want = PI * (5.2 * 5.2 - 4.5 * 4.5) * 5.0 - tooth_volume;
+    assert!(
+        (want - 106.439_171_864_176_5).abs() < 1e-9,
+        "the derivation gives {want}"
+    );
+
+    let cut = |walls| {
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-6,
+            walls,
+        };
+        let swept =
+            screw_sweep_with(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 1.0, &options).unwrap();
+        boolean(annulus(), swept, BooleanOp::Subtract)
+    };
+    let pieces = cut(ScrewWalls::Pieces).unwrap().unwrap();
+    assert!(
+        (volume(&pieces) - want).abs() <= 1e-6 * want,
+        "{} against {want}",
+        volume(&pieces)
+    );
+    match cut(ScrewWalls::Joined) {
+        // right, once the intersection keeps to the shared helix
+        Ok(Some(b)) => assert!(
+            (volume(&b) - want).abs() <= 1e-6 * want,
+            "a wrong cut returned: {} against {want}",
+            volume(&b)
+        ),
+        Err(Error::BoundaryRefuted { at }) => {
+            let rho = det::sqrt(at[0] * at[0] + at[1] * at[1]);
+            assert!(
+                (rho - rho_c).abs() < 1e-6,
+                "refuted at {at:?}, not at the crest"
+            );
+        }
+        // refused first by the screw-wall backstop (`screw_edge_run`, #33794): a joined wall
+        // over more than half a turn meeting the inner wall along its helix, named, never a body
+        Err(Error::Refused { operation, .. }) if operation.contains("screw_edge_run") => {}
+        other => panic!("neither the cut nor its refusal: {other:?}"),
+    }
+}
+
+/// A body of more than one solid region united with a cylinder is not refused. A box of 20
+/// holds a box of 5 merged into it as a region of its own, so its internal faces have vertices
+/// inside the body, among them (10, 10, 5) and (10, 10, 10), which lie inside the cylinder's box
+/// but outside the cylinder (centred on (14, 14), radius 5: 5.66 from its axis). Read as
+/// boundary witnesses they could refute the union where the merge removes the internal faces,
+/// so an operand of more than one solid region takes no witnesses, and the union is returned
+/// as main returns it.
+#[test]
+fn a_union_with_a_body_of_more_than_one_region_is_not_refused() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let regions = common::built(|k| {
+        let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+        let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+        boolean_merge(k, outer, inner)
+    });
+    assert_eq!(
+        regions.solid_count().unwrap(),
+        2,
+        "the merged box has two solid regions"
+    );
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let r = boolean(regions, tool, BooleanOp::Union);
+    assert!(matches!(r, Ok(Some(_))), "refused: {r:?}");
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
