@@ -276,6 +276,31 @@ fn a_cylinder_rim_round_goes_to_step_as_its_torus() {
     let pappus = PI * big * big * height - 2.0 * PI * (big - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0) * r * r;
     assert!(rel(a, pappus) < 1e-7 && rel(b, pappus) < 1e-7, "{a} {b} {pappus}");
 }
+/// A spline turned a full turn about an axis it does not touch is one rational B-spline face,
+/// closed around the axis and open along the profile (#34070). STEP says so: `u_closed .T.` (the
+/// angle: the net's first and last rows are one row) and `v_closed .F.` (the profile's ends are
+/// 20 apart), not `.U.`. No reader acts on the flags: the file reads back as the one with
+/// `.U.,.U.,.U.` reads, to the sheet's area.
+#[test]
+fn a_full_turn_of_a_spline_goes_to_step_closed_around_its_axis() {
+    let cubic = Seg2::Cubic { p0: Vec2::new(10.0, 0.0), p1: Vec2::new(16.0, 5.0), p2: Vec2::new(14.0, 12.0), p3: Vec2::new(12.0, 20.0) };
+    let sheet = revolve_sheet(&Plane::XZ, &[vec![cubic]], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI).unwrap();
+    let text = step_export(&[&sheet], "turned").unwrap();
+    let flags: Vec<&str> = text
+        .match_indices("B_SPLINE_SURFACE(")
+        .map(|(i, _)| {
+            let end = i + text[i..].find(")B_SPLINE_SURFACE_WITH_KNOTS").unwrap();
+            &text[end - 11..end]
+        })
+        .collect();
+    assert_eq!(flags, [".T.,.F.,.U."], "{text}");
+    let area = |file: &str| measure(&step_import(file).unwrap().bodies.remove(0).body).unwrap().area;
+    let (flagged, unflagged) = (area(&text), area(&text.replace(".T.,.F.,.U.)", ".U.,.U.,.U.)")));
+    assert_eq!(flagged, unflagged);
+    let made = measure(&sheet).unwrap().area;
+    assert!(rel(flagged, made) < 1e-6, "{flagged} vs {made}");
+}
+
 /// A small round of a cylinder's rim builds whether the cylinder is the primitive (its seam at an
 /// odd angle) or an extruded circle (#16748: the primitive's was refused as larger than its faces
 /// allow, at any radius up to about a twentieth of the cylinder's). Pappus: the round takes off
