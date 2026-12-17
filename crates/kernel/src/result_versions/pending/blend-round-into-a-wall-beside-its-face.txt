@@ -1,0 +1,1 @@
+blend: a convex round or chamfer whose contact line on a flat face runs into a wall standing on that face (a boss beside the rim, or touching it) is built, cut off by the wall carried on through the face, instead of refused (tangency-labs/solidcore#3466)
