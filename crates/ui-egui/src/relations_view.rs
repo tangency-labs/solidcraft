@@ -16,7 +16,7 @@ use egui::{Color32, CornerRadius, PointerButton, Pos2, Rect, Sense, Shape, Strok
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
-use solidcraft_kernel::services::forms_view_queries::{pixel_distance, pixel_segment_distance};
+use solidcraft_kernel::form_maths::{pixel_distance, pixel_segment_distance};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use web_time::Instant;
