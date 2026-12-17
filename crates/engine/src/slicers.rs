@@ -591,12 +591,39 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).take(MAX_ENTRIES).collect()).unwrap_or_default()
 }
 
-/// What `ask` gives, when it gives it within `limit`; `None` when it takes longer. `ask` runs on a
-/// thread of its own, which is left to finish on its own when it is late.
+/// Whether a settings read is out: one at most, so a settings folder that stalls holds one thread,
+/// not one per send (#22558 review).
 #[cfg(not(target_arch = "wasm32"))]
-fn within<T: Send + 'static>(limit: std::time::Duration, ask: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+static SETTINGS_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `ask` gives, when it gives it within `limit`; `None` when it takes longer, or while an
+/// earlier read still holds `slot`. `ask` runs on a thread of its own, which is left to finish on
+/// its own when it is late and frees `slot` when it ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn within<T: Send + 'static>(
+    slot: &'static std::sync::atomic::AtomicBool,
+    limit: std::time::Duration,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    struct Free(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if slot.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let free = Free(slot);
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("slicer-settings".into()).spawn(move || tx.send(ask())).ok()?;
+    std::thread::Builder::new()
+        .name("slicer-settings".into())
+        .spawn(move || {
+            let _free = free;
+            tx.send(ask())
+        })
+        .ok()?;
     rx.recv_timeout(limit).ok().flatten()
 }
 
@@ -1135,7 +1162,7 @@ impl Slicer {
             return None;
         }
         let (me, home) = (self.clone(), settings_home()?);
-        within(SETTINGS_WAIT, move || me.one_window_off_in(&home))
+        within(&SETTINGS_READ, SETTINGS_WAIT, move || me.one_window_off_in(&home))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1790,14 +1817,26 @@ mod tests {
     /// limit is kept, and a read in time gives its answer.
     #[test]
     fn a_late_settings_read_is_not_waited_for() {
+        static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let late = std::time::Instant::now();
-        let got = within(std::time::Duration::from_millis(20), || {
+        let got = within(&SLOT, std::time::Duration::from_millis(20), || {
             std::thread::sleep(std::time::Duration::from_millis(500));
             Some(1)
         });
         assert_eq!(got, None);
         assert!(late.elapsed() < std::time::Duration::from_millis(400), "{:?}", late.elapsed());
-        assert_eq!(within(std::time::Duration::from_secs(5), || Some(2)), Some(2));
+        // While the late read is out, no second thread starts: the next send gives no note.
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let second = within(&SLOT, std::time::Duration::from_secs(5), move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(2)
+        });
+        assert_eq!(second, None);
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "a second read started beside the late one");
+        // Once it ends, the next read runs and gives its answer.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(within(&SLOT, std::time::Duration::from_secs(5), || Some(3)), Some(3));
     }
 
     #[cfg(unix)]
