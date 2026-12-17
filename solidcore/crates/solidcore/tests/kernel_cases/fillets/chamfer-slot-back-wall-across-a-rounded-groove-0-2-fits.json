@@ -604,7 +604,7 @@
   "case": "chamfer-slot-back-wall-across-a-rounded-groove-0-2-fits",
   "expected": {
     "body_count": 1,
-    "method": "Block: the profile (-10,0) (10,0) (10,30) (-10,10) in (y,z), 20 long in x: 8000. In the frame P = (0,-10,10) + x ex + s u + n nn, u = (0,1,1)/sqrt2, nn = (0,-1,1)/sqrt2, the top is n = f(x): 0 on the slope, the round -1 + sqrt(1 - (|x| - xr)^2) for jx <= |x| <= xr (xr = sqrt(4^2 - 3.5^2) = 1.936492, its centre at n = -1), the groove 2.5 - sqrt(9 - x^2) for |x| <= jx = 0.75 xr = 1.452369. The groove and rounds take A = -int f dx = 1.13814657 times the run along u between y = -10 and 10, 20 sqrt2 (Cavalieri): 32.1916464. The slot takes x in [1.3, 3.1], y in [-10, -7.28], from z = 4 to the top z = y + 20 + sqrt2 f(x): 1.8 int (y + 16) dy + 2.72 sqrt2 int f dx = 35.8621491. Before the chamfer V0 = 7931.946204485 (quadrature of the closed-form f, 1e-14). Chamfer d = 0.2: the chain is one chamfer of ball radius r = d tan(67.5 deg) = 0.482843, set by the 135 degree wedge of its plane-plane edge; at each station the ball touches the wall y = -7.28 and the top, and the section is the chord between its contacts; it is cut off by the slot's side walls x = 1.3 and x = 3.1. On the slope the section is the triangle d^2 sin(135 deg)/2 over x in [xr, 3.1]; below xr the removed area of each slice x = const is the polygon of the chords' points at that x (400 stations between the slice's exact ends) and the edge's corner, integrated over 801 slices (agrees to 1e-8 with 201 and 401). Removed 0.0295161734. V = 7931.916688312",
+    "method": "Block: the profile (-10,0) (10,0) (10,30) (-10,10) in (y,z), 20 long in x: 8000. In the frame P = (0,-10,10) + x ex + s u + n nn, u = (0,1,1)/sqrt2, nn = (0,-1,1)/sqrt2, the top is n = f(x): 0 on the slope, the round -1 + sqrt(1 - (|x| - xr)^2) for jx <= |x| <= xr (xr = sqrt(4^2 - 3.5^2) = 1.936492, its centre at n = -1), the groove 2.5 - sqrt(9 - x^2) for |x| <= jx = 0.75 xr = 1.452369. The groove and rounds take A = -int f dx = 1.13814657 times the run along u between y = -10 and 10, 20 sqrt2 (Cavalieri): 32.1916464. The slot takes x in [1.3, 3.1], y in [-10, -7.28], from z = 4 to the top z = y + 20 + sqrt2 f(x): 1.8 int (y + 16) dy + 2.72 sqrt2 int f dx = 35.8621491. Before the chamfer V0 = 7931.946204485 (quadrature of the closed-form f, 1e-14). Chamfer d = 0.2, held at every station (T-7073): at each station the ball touches the wall y = -7.28 and the top, its radius r = d sqrt((1 + p)/(1 - p)) for the dot p of the faces' inward normals at its two contacts (the setback d in both tangent planes; on the slope's plane-plane edge p = cos 45 deg and r = d tan(67.5 deg) = 0.482843, as before), solved with the section's plane square to the edge; the section is the chord between its contacts, cut off by the slot's side walls x = 1.3 and x = 3.1. Each slice x = const takes the polygon of the edge's corner and the ruled chamfer's points at that x (200 points across the chord, 2000 stations along the edge), integrated by Simpson over 401 slices. Removed 0.0272202609 (the same computation with one ball radius, r = d tan(67.5 deg) all along, as before T-7073, gives 0.0295161699, the earlier derivation's 0.0295161734). V = 7931.918984224",
     "outcome": "solid",
     "source": "analytic",
     "sources": [
@@ -613,7 +613,7 @@
     "tolerance": {
       "abs_mm": 1e-06
     },
-    "volume_mm3": 7931.916688312,
+    "volume_mm3": 7931.918984224,
     "what": "a block whose top slopes at 45 degrees, a shallow r3 groove down the slope with 1 mm rounds on its edges, and a square slot whose back wall (the plane y = -7.28) reaches from the flat slope across one round into the groove; the back wall's top edge, a tangent chain of a line, the round's curve and the groove's curve, chamfered 0.2: the 0.2 mm chamfer builds on main too, a control for the 0.4 mm chamfer, which main refuses"
   },
   "expressible": true,
@@ -641,7 +641,7 @@
       "edges": 43,
       "faces": 17,
       "vertices": 28,
-      "volume_mm3": 7931.916688310592
+      "volume_mm3": 7931.91898422519
     },
     "refused_with": null,
     "status": "pass"
