@@ -1154,7 +1154,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // nothing of the model and makes no body.
         FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
         // Defined by faces, edges or points of the model, which may be any component's.
-        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } => false,
+        FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { def: _ } => false,
         // Holds what a newer version wrote; this one cannot tell what it reads.
         FeatureKind::NewerFileFeature { .. } => false,
         // Records the occurrences' placements: it reads them by definition.
@@ -1266,6 +1266,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         canvases,
         param_comments,
         text_params,
+        // User parameter groups organize the window without changing geometry inputs.
+        user_parameter_groups: _,
         next_component_color_index: _,
         materials,
         // Display only: which file colour shows over a material's look.
