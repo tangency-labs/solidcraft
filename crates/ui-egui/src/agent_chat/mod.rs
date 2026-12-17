@@ -1001,6 +1001,21 @@ impl AgentChat {
         let _ = wait;
     }
 
+    /// Drop the model check of agent `id`, running or waiting: its target changed or it is gone, so
+    /// what the old target still answers must not fill the cache again.
+    fn forget_model_probe(&mut self, id: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_model_probes.retain(|entry| entry.id != id);
+            if let Some(mut probe) = self.active_model_probe.take_if(|probe| probe.agent_id == id) {
+                probe.backend.cancel();
+                probe.backend.shutdown(false);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
+    }
+
     fn clear_config(&mut self) {
         if self.config_options.take().is_some() {
             self.models.clear();

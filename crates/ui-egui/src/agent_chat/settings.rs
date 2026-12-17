@@ -1529,6 +1529,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
     super::disconnect_endpoint(app, id);
     app.agent_chat.login_results.remove(id);
     app.agent_chat.settings.tests.remove(id);
+    app.agent_chat.forget_model_probe(id);
     if entry.found {
         app.preferences.agent_hidden_discovered.insert(id.to_owned());
     } else {
@@ -1869,7 +1870,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Add what the dialog holds, or save it over the agent being edited; its key goes to the keychain.
-fn add_agent(app: &mut SolveApp) -> Result<(), String> {
+pub(super) fn add_agent(app: &mut SolveApp) -> Result<(), String> {
     let Some(s) = app.agent_chat.settings.add.as_ref() else { return Ok(()) };
     // The agent being edited must still be there (it may have been removed meanwhile).
     let editing = match &s.editing {
@@ -1947,6 +1948,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             let secs = old.request_timeout_s;
             let effort = old.reasoning_effort.clone();
             if drop_caches {
+                app.agent_chat.forget_model_probe(&id);
                 app.preferences.agent_model_cache.remove(&id);
                 app.preferences.agent_config_cache.remove(&id);
                 if app.agent_chat.agent_id.as_deref() == Some(id.as_str()) {

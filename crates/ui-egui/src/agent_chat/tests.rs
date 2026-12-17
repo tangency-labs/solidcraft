@@ -11571,6 +11571,46 @@ fn startup_probe_targets_skips_primary_and_already_cached_harnesses() {
     assert_eq!(ids, vec!["acp-needs-configs", "api-needs-models"]);
 }
 
+/// The address of an endpoint changes while its models are being listed: the old address's answer is not kept for the new one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editing_an_endpoint_drops_the_model_check_of_its_old_address() {
+    let (mut app, _script, ctx) = app_with_script();
+    for id in ["edited", "other"] {
+        app.preferences.agents.push(agents::AgentConfig {
+            id: id.into(),
+            name: id.into(),
+            kind: agents::Kind::Api,
+            base_url: "https://a.example/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        });
+    }
+    let old_address = Script::default();
+    let probe = |id: &str| ModelProbe {
+        agent_id: id.into(),
+        is_acp: false,
+        backend: Box::new(old_address.clone()),
+        started: std::time::Instant::now(),
+        models_cached_at: None,
+        configs_cached: false,
+    };
+    app.agent_chat.active_model_probe = Some(probe("edited"));
+    old_address.report(models_reply("from-a"));
+
+    assert!(settings::open_edit(&mut app, "edited"));
+    app.agent_chat.settings.add.as_mut().unwrap().base_url = "https://b.example/v1".into();
+    settings::add_agent(&mut app).unwrap();
+    poll_model_probes(&mut app, &ctx);
+    assert!(!app.preferences.agent_model_cache.contains_key("edited"), "the old address's models are not kept for the new one");
+
+    // The check of another agent goes on.
+    app.agent_chat.active_model_probe = Some(probe("other"));
+    app.agent_chat.forget_model_probe("edited");
+    poll_model_probes(&mut app, &ctx);
+    assert!(app.preferences.agent_model_cache.contains_key("other"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_follow_opened_tabs_controls_background_opening_without_stealing_active_tab() {
