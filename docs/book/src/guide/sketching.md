@@ -195,7 +195,8 @@ the file's heights. The **Z** box (`at_z` in scripts, in millimetres) moves the 
 down, as X and Y move them across, so a floor surveyed at -1978 comes in at 0 with Z set to 1978.
 Splines and block inserts are left out, and the reply counts them. Text is left out too, unless
 you tick **Text in its own sketch** (`text_sketch: true` in scripts): the text then comes in flat, at
-each label's X and Y, in a sketch named `Text`. That box also works without Keep Z, where it takes
+each label's X and Y, in a sketch named `Text` that lies at the height of the file's points (the
+middle height when it has none) and moves with Place by and the Z box. That box also works without Keep Z, where it takes
 the text out of the drawing's sketch. Insert as group and Simplify do not
 apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
 `layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
