@@ -1500,10 +1500,64 @@ pub fn sweep_placed(
         )
     });
     match (body, exact) {
-        (Ok(body), _) => Ok((body, placed, route)),
+        (Ok(body), _) => {
+            if cap {
+                ends_clear(&body, profile, path, &placed)?;
+            }
+            Ok((body, placed, route))
+        }
         (Err(_), Err(refused)) => Err(refused),
         (Err(e), Ok(_)) => Err(e),
     }
+}
+
+/// A capped sweep's solid where neither end section lies inside it (not upstream): points just
+/// outside each end section, moved off it along the path (the kernel's
+/// `sweep::sweep_clearance::end_section_probes`), must not classify inside the solid. One that
+/// does lies in the tube the path brings back past that end, so the solid runs into itself and
+/// its walls cross there, though its check passes (a disc swept leaning along a path that
+/// comes back behind its start, found by SCX's truth catalogue). A path whose ends meet, or
+/// one the probes cannot be placed on, is not tested.
+///
+/// # Errors
+/// [`Error::Refused`] for an end section inside the solid; the kernel's status.
+fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 3]) -> Result<()> {
+    use crate::measure::{locate_points, Located};
+    use solidcore::sweep::sweep_clearance::end_section_probes;
+    let [start, _, end] = placed;
+    let inside = read_body("sweep clearance", body, |k, b| {
+        let (made, along) = match (parse(k, profile), parse(k, path)) {
+            (Ok(c), Ok(p)) => (c, p),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
+        let Some(probes) = end_section_probes(
+            k,
+            &made.curves,
+            &along.curves,
+            &start.transform(),
+            &end.transform(),
+            b.tolerance(),
+        )?
+        else {
+            return Ok(Ok(false));
+        };
+        Ok(Ok(locate_points(k, b, &probes).into_iter().any(|l| {
+            matches!(
+                l,
+                Ok(Located::InRegion {
+                    material: Some(true),
+                    ..
+                })
+            )
+        })))
+    })??;
+    if inside {
+        return Err(Error::Refused {
+            operation: "sweep",
+            reason: "the sweep runs into itself: an end section lies inside the tube the path brings back past it",
+        });
+    }
+    Ok(())
 }
 
 /// The kernel's curve sweep of the profile `curves` along `path` (one curve), with the
@@ -1662,6 +1716,9 @@ pub fn curve_sweep(
             },
         )
     })?;
+    if cap {
+        ends_clear(&body, profile, path, &placed)?;
+    }
     Ok((body, placed))
 }
 
