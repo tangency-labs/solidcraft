@@ -1,0 +1,1 @@
+exchange: a point before the heal voxel grid is compared with its own side's vertices, not the far side's (#33807)
