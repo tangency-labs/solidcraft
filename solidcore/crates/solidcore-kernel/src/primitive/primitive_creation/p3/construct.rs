@@ -268,92 +268,48 @@ fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
     (e.is_circle() && (turn.max() - turn.min() - 360.0).abs() < 1e-9).then(|| e.position().origin())
 }
 
-/// The closed loop `composite` (one curve) started again at its point nearest `target` (not
-/// upstream): the curve cut there and its two pieces joined the other way
-/// round, the same points in the same order. `None` where its own start is already that point
-/// to `tol` (it is kept as it is) or the nearest point is not found. The nearest point is the
-/// best of 64 even steps of the parameter, refined by golden-section search between that
-/// step's neighbours.
+/// The loop `composite`, one full circle about `centre`, turned about its own axis so that it
+/// starts at the angle of `target` (not upstream): the same circle, its curve the same but for
+/// where it starts, so its parameterisation keeps its shape and the skin's rulings between it
+/// and the circle before stay straight. `None` where it starts there already, to `tol` along
+/// the circle.
 ///
 /// # Errors
 ///
-/// Those of the joins, the evaluations and the trims.
-fn restarted_nearest(
+/// Those of the join, the evaluation, the copy and the move.
+fn circle_turned_to(
     k: &crate::kernel::Kernel,
     composite: &CompositeCurve,
+    centre: Point3,
     target: Point3,
     tol: f64,
 ) -> Result<Option<CompositeCurve>> {
-    const STEPS: usize = 64;
+    let [segment] = composite.segments() else {
+        return Ok(None);
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return Ok(None);
+    };
+    let axis = e.position().z_axis();
+    let radius = e.x_radius().abs();
     let joined = composite.clone().make_composite_nurb()?;
-    let domain = joined.natural_interval();
-    let (lo, hi) = (domain.min(), domain.max());
-    let width = hi - lo;
-    if !width.is_finite() || width <= 0.0 {
+    let start = joined.evaluate_point(joined.natural_interval().min())?;
+    let flat = |v: Vec3| v - axis * axis.dot(v);
+    let (u, w) = (flat(start - centre), flat(target - centre));
+    let angle = axis.dot(u.cross(w)).atan2(u.dot(w));
+    // (a NaN angle keeps the loop as it is)
+    if angle.is_nan() || angle.abs() * radius <= tol {
         return Ok(None);
     }
-    let gap = |t: f64| -> Result<f64> { Ok((joined.evaluate_point(t)? - target).length()) };
-    let mut best = (gap(lo)?, 0usize);
-    for i in 1..STEPS {
-        let d = gap(lo + width * (i as f64 / STEPS as f64))?;
-        if d < best.0 {
-            best = (d, i);
-        }
-    }
-    let step = width / STEPS as f64;
-    let centre = lo + step * best.1 as f64;
-    let (mut x0, mut x1) = (centre - step, centre + step);
-    // a bracket past either end wraps round the closed curve
-    let wrap = |t: f64| {
-        if t < lo {
-            t + width
-        } else if t > hi {
-            t - width
-        } else {
-            t
-        }
-    };
-    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
-    for _ in 0..80 {
-        let (m0, m1) = (x1 - phi * (x1 - x0), x0 + phi * (x1 - x0));
-        if gap(wrap(m0))? <= gap(wrap(m1))? {
-            x1 = m1;
-        } else {
-            x0 = m0;
-        }
-    }
-    let t = wrap(0.5 * (x0 + x1));
-    let start_gap = gap(lo)?.min(gap(hi)?);
-    let near = gap(t)?;
-    // (a NaN keeps the loop as it is)
-    if near.is_nan() || near + tol >= start_gap {
-        return Ok(None);
-    }
-    let edge = width * 1e-9;
-    if t <= lo + edge || t >= hi - edge {
-        return Ok(None);
-    }
-    let whole = Curve::from(joined);
-    let piece = |from: f64, to: f64| -> Result<Curve> {
-        let mut c = whole.copy(k)?;
-        c.trim(
-            k,
-            &mut crate::geom::extent1d::Extent1d::from_min_max(from, to),
-            crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
-        )?;
-        Ok(c)
-    };
-    let mut pieces = vec![piece(t, hi)?, piece(lo, t)?];
-    let mut at = lo;
-    for p in &mut pieces {
-        let interval = p.natural_interval();
-        let next = at + interval.max() - interval.min();
-        p.edit_parameterization(k, &crate::geom::extent1d::Extent1d::from_min_max(at, next))?;
-        at = next;
-    }
-    Ok(Some(CompositeCurve::with_curves(
-        3, pieces, true, None, None,
-    )?))
+    let mut turn = Axis2Placement::IDENTITY;
+    turn.rotate_about_axis_at_point(angle, centre, axis);
+    let mut curve = segment.curve.copy(k)?;
+    curve.transform(k, &turn, None)?;
+    let mut turned = composite.clone();
+    let mut moved = segment.clone();
+    moved.curve = curve;
+    turned.set_segment(0, moved)?;
+    Ok(Some(turned))
 }
 
 /// Carry the winding through a turn before joining the section's constituent curves.
@@ -1113,20 +1069,17 @@ impl PrimitiveCreation {
                     // starts is only where it was drawn from. Started at another angle than the
                     // circle before, its wall would twist (a bore between two circles drawn from
                     // +x and +y, found by SCX's truth catalogue), so it is started again at the
-                    // angle the circle before starts at (`restarted_nearest`, nearest the circle
+                    // angle the circle before starts at (`circle_turned_to`, towards the circle
                     // before's start moved by the step between the centres). A circle started
                     // there already keeps its curve as it is.
                     if let Some(previous) = previous_loops.get(j) {
                         let from = previous.evaluate_point(previous.natural_interval().min())?;
                         let target = centre + (from - *previous_centre);
                         let tol = a.brep(brep)?.tolerance();
-                        if let Some(moved) =
-                            restarted_nearest(a.kernel(brep)?, &composite, target, tol)?
+                        if let Some(turned) =
+                            circle_turned_to(a.kernel(brep)?, &composite, centre, target, tol)?
                         {
-                            composite = moved;
-                            if let Some(&edge) = edges.first() {
-                                edges = vec![edge; composite.num_segments()];
-                            }
+                            composite = turned;
                         }
                     }
                 }
