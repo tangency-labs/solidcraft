@@ -436,7 +436,7 @@ pub enum Sel {
     },
     /// A sampled point of an imported point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_doc::ids::ObjectId,
         index: usize,
         point: Vec3,
     },
