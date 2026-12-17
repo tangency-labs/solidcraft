@@ -8204,6 +8204,58 @@ fn a_claim_beats_a_numbered_sibling_in_a_feature_pattern() {
     assert!(name_at(&s, 80, 0).is_some_and(|n| n.starts_with("mount (")), "{:?}", name_at(&s, 80, 0));
 }
 
+fn claims_of(s: &Session, id: u64) -> Vec<String> {
+    s.doc.feature(id).map(|f| f.claimed_body_names.clone()).unwrap_or_default()
+}
+
+#[test]
+fn redefining_a_pattern_to_a_name_a_dormant_copy_holds_claims_it_at_once() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let params = |name: &str| json!({"bodies":["pin"],"count1":2,"spacing1":3,"dir1":[0,1,0],"body_name":name});
+    let id = run(&mut s, "solid.pattern.rectangular", params("Lid"))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.pattern.rectangular","params":params("Top")}));
+    assert_eq!(claims_of(&s, id).first().map(String::as_str), Some("Top"), "{:?}", claims_of(&s, id));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 0, 3).as_deref(), Some("Top"), "the pattern keeps the name it was redefined to");
+}
+
+#[test]
+fn a_feature_pattern_claim_beats_a_numbered_sibling_of_the_dormant_holder() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[100,100,0],"axis":"Z","radius":10,"height":5,"operation":"new","body_name":"mount","name":"Mount"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Mount"],"count1":"k","spacing1":40,"dir1":[1,0,0],"body_names":["mount (2)","Top"]}),
+    );
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 180, 100).as_deref(), Some("Top"), "the later pattern keeps the name it asked for");
+    assert!(name_at(&s, 10, 0).is_some_and(|n| n.starts_with("pin (")), "{:?}", name_at(&s, 10, 0));
+}
+
+#[test]
+fn a_claim_follows_its_name_when_a_patterns_count_moves_it_to_another_slot() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"peg (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "parameters.add", json!({"name":"cnt","expression":"2","unit":""}));
+    let id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies":["pin","peg"],"count1":"cnt","spacing1":"3 mm","dir1":[0,1,0],"body_names":["Front","Top"]}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "parameters.change", json!({"name":"cnt","expression":"3"}));
+    assert_eq!(claims_of(&s, id).get(2).map(String::as_str), Some("Top"), "{:?}", claims_of(&s, id));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 0, -1).as_deref(), Some("Top"), "the copy keeps its name");
+}
+
 #[test]
 fn a_name_that_changes_hands_takes_the_threads_of_its_body_along() {
     let mut s = Session::default();
