@@ -4674,7 +4674,8 @@ mod tests {
                     "type": "rectangular",
                     "dir1": [1.0, 0.0, 0.0],
                     "count1": count1.to_string(),
-                    "spacing1": "50 mm",
+                    // Joined copies touch: apart, they would stay separate bodies.
+                    "spacing1": if join { "30 mm" } else { "50 mm" },
                     "dir2": [0.0, 1.0, 0.0],
                     "count2": count2.to_string(),
                     "spacing2": "40 mm",
@@ -4754,7 +4755,11 @@ mod tests {
         });
         assert_eq!(sub_meshes, 1, "selecting only copies (origin excluded) still meshes once");
         assert_no_defect_notes(&sub_notes, "pat-subset");
-        assert_eq!(stl_binary_facet_count(&sub_stl) as usize, 3 * solo_tris);
+        // The leader is meshed where it stands, so its triangles are its own, not the origin's.
+        let ((leader_stl, _), _) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &subset[..1], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stl_binary_facet_count(&sub_stl), 3 * stl_binary_facet_count(&leader_stl));
         assert_stl_closed(&sub_stl, "pat-subset");
 
         // OBJ & 3MF (plain and tagged) also share 1 mesh via `per_placed_body`.
