@@ -2956,12 +2956,8 @@ impl<'target> FilletSession<'target> {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
                         // two walls touching along a line pinch that face: how wide it gets
                         // beside the blend, for the refusal's remedy (a walk the test cannot
-                        // make notes nothing). Only where this corner is refused here: a corner
-                        // that is made never pays for the walk
-                        let refused_here = every_edge_blended || made.is_none();
-                        *narrowing_walls_gap = if !refused_here {
-                            None
-                        } else {
+                        // make notes nothing)
+                        *narrowing_walls_gap =
                             match crate::blend::fillet_corner::p3::walls_touch_beside_closing_face(
                                 k,
                                 target,
@@ -2972,8 +2968,7 @@ impl<'target> FilletSession<'target> {
                                 Ok(gap) => gap,
                                 Err(e) if e.is_cancelled() => return Err(e),
                                 Err(_) => None,
-                            }
-                        };
+                            };
                         if every_edge_blended {
                             made = None;
                             let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
