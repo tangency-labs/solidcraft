@@ -872,7 +872,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-pub use solidcraft_kernel_api::picks::CylinderFace;
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart};
 
 /// A face's cylinder and whether its canonical axis reverses the surface frame's axis.
 fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool, bool)> {
@@ -960,17 +960,6 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
-}
-
-/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CylinderStart {
-    /// Round the axis: the y axis of the frame the cylinder was built on, square to the axis.
-    pub across: Vec3,
-    /// Along the axis: the frame's own axis, the way the cylinder was built, points against
-    /// `cyl.axis`. [`cylinder_face_at`] reads every cylinder with its axis pointing one way, so a
-    /// part turned end over end reads its cylinder the other way round.
-    pub reversed: bool,
 }
 
 /// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
