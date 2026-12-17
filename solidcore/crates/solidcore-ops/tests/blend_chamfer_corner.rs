@@ -1731,3 +1731,57 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
 }
+
+/// tangency-labs/solidcraft#34350: chamfering the circular end arc of a Ø3 mm rod (radius 1.5,
+/// length 10 along X) with a flat cut 1.0 mm from the axis over the last 8 mm must build past
+/// 0.5 mm (e.g. d = 1.0 mm) and match the exact closed-form integral (61.451073487 mm³, 6 faces)
+/// and the chamfer-before-flat order.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact closed-form trigonometric/log oracle
+fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp};
+    use std::f64::consts::PI;
+
+    all_fixes();
+
+    let a_seg = |r: f64, h: f64| r * r * (h / r).acos() - h * (r * r - h * h).sqrt();
+    let f_int = |r: f64, h: f64| {
+        let s = (r * r - h * h).max(0.0).sqrt();
+        (r * r * r / 3.0) * (h / r).acos() - (2.0 * h / 3.0) * r * s
+            + (h * h * h / 3.0) * ((r + s) / h).ln()
+    };
+    let closed_form = |r: f64, h: f64, l: f64, l_flat: f64, d: f64| {
+        let r0 = (r - d).max(h);
+        let v_tip = (PI / 3.0) * (r * r * r - (r - d).powi(3)) - (f_int(r, h) - f_int(r0, h));
+        (l - d) * PI * r * r - (l_flat - d) * a_seg(r, h) + v_tip
+    };
+
+    let make_rod_with_flat = || {
+        // Rod along +Z: z in [0, 10], radius 1.5; flat cut x >= 1.0 over z in [2, 10]
+        // (also removes the cylinder's +X seam, leaving one unbroken end arc through (-1.5, 0, 10)).
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let flat = make_box([1.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    for d in [1.0_f64, 0.501, 1.25, 0.4] {
+        let b = make_rod_with_flat();
+        let arc = edge_at(&b, [-1.5, 0.0, 10.0]);
+        blend(&b, Blend::Chamfer, &[arc], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d={d} failed: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "d={d} invalid:\n{}", report.text);
+        assert_eq!(b.solid_count().unwrap(), 1, "d={d}");
+        if d > 0.5 {
+            assert_eq!(b.counts().unwrap()[0], 6, "d={d}: expected 6 faces");
+        }
+        let got = common::volume(&b);
+        let want = closed_form(1.5, 1.0, 10.0, 8.0, d);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "d={d}: got={got:.9} want={want:.9} diff={:.9}",
+            got - want
+        );
+    }
+}
