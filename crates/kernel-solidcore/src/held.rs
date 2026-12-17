@@ -353,25 +353,9 @@ pub(crate) fn mesh_of(
     })
 }
 
-/// Where the record of held bodies was read, and how often ([`record_reads`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecordReads {
-    /// Records made from held bodies: one for each body whose record was read.
-    pub conversions: u64,
-    /// Reads of a held body's record, a body's first included.
-    pub reads: u64,
-    /// By the line that read: `(file, line, reads, conversions)`, by file and line.
-    pub sites: Vec<RecordReadSite>,
-}
-
-/// One line that read the record of held bodies ([`RecordReads::sites`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordReadSite {
-    pub file: &'static str,
-    pub line: u32,
-    pub reads: u64,
-    pub conversions: u64,
-}
+/// Where the record of held bodies was read, and how often ([`record_reads`]): kernel-api's values,
+/// so a build with no kernel names them too.
+pub use solidcraft_kernel_api::held::{RecordReadSite, RecordReads};
 
 static SITES: Mutex<BTreeMap<(&'static str, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
 
@@ -643,8 +627,17 @@ mod tests {
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
+            fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+                Some(Ok(true))
+            }
         }
         let held = Body::held(Arc::new(Refuses));
+        // Deriving the contact reach needs a size. An unavailable record must
+        // be reported on the first attempt as well as on later calls.
+        for _ in 0..2 {
+            let contact = held.meets(&held);
+            assert!(contact.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{contact:?}");
+        }
         assert!(held.record().faces.is_empty());
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);

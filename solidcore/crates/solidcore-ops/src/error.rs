@@ -894,6 +894,11 @@ impl Error {
             Error::OffsetRefused { why, .. } => match why {
                 OffsetRefusal::Phrase { defect: true, .. } => Some(Remedy::Report),
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                // a joined offset stopped on the kernel's own fault (its cause's kind a
+                // defect, as the kernel's error is through its cause chain): report it
+                OffsetRefusal::SheetNotJoined {
+                    cause: Some(kind), ..
+                } if kind.is_defect() => Some(Remedy::Report),
                 // the kernel's kind `Unsupported` (`OffsetWallsTouch`, `OffsetLoopsCross`,
                 // `OffsetEdgeVanishes` for three of them)
                 OffsetRefusal::LoopsCross { .. }
@@ -1243,6 +1248,9 @@ pub enum OffsetRefusal {
         /// Beside a gap the closedness check found: the kind of the failure that left a
         /// thicken's unmoved copy at the gap unextended. Context, not the gap's proved cause.
         unextended: Option<solidcore::error::ErrorKind>,
+        /// The operation that failure came from, beside `unextended` (two failed extensions
+        /// of one kind told apart). Context, as `unextended` is.
+        unextended_operation: Option<&'static str>,
     },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
@@ -1436,8 +1444,8 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::SheetFaceVanishes { distance } => write!(
                 f,
                 "its offset by {} is trimmed away by its neighbours' offsets across their sharp \
-                 edges, so nothing of it is left; use a smaller distance, or corners \"apart\" to \
-                 move each face on its own",
+                 edges, so nothing of it is left; use a smaller distance, or offset each face on \
+                 its own",
                 Length(*distance)
             ),
             OffsetRefusal::SheetOffsetEmpty { distance } => write!(
@@ -1449,7 +1457,7 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::SheetNonManifold { edge } => write!(
                 f,
                 "{} bounds three or more of the faces, so the offsets meeting across it are \
-                 not decided; pick faces that meet two to an edge, or corners \"apart\"",
+                 not decided; pick faces that meet two to an edge, or offset each face on its own",
                 named("edge", *edge, "an edge")
             ),
             OffsetRefusal::SheetClosedBesideOpen => write!(
@@ -1463,15 +1471,17 @@ impl std::fmt::Display for OffsetRefusal {
                 cause,
                 edge,
                 unextended,
+                unextended_operation,
             } => write!(
                 f,
                 "the joined offset could not be closed beside it{} in {stage} ({defect}{}{}), so \
-                 the faces are not joined; corners \"apart\" moves each face on its own",
+                 the faces are not joined; offset each face on its own instead",
                 edge.map_or_else(String::new, |e| format!(" at edge {e}")),
                 cause.map_or_else(String::new, |k| format!(", {}", k.name())),
                 unextended.map_or_else(String::new, |k| format!(
-                    "; beside it a face's unmoved copy was not extended: {}",
-                    k.name()
+                    "; beside it a face's unmoved copy was not extended: {}{}",
+                    k.name(),
+                    unextended_operation.map_or_else(String::new, |o| format!(" in {o}"))
                 ))
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
@@ -2229,6 +2239,18 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             Error::ResultBoundsNoMaterial
+        }
+        // a Boolean along an edge of a screw-swept wall longer than half a turn, which the merge
+        // was measured to classify wrong (`screw_edge_run`)
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::ScrewWallEdgeRun { .. })
+        ) =>
+        {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::SCREW_WALL_EDGE_RUN,
+            }
         }
         // a Boolean whose intersection loop is left open across the cut, by its type
         e if matches!(
@@ -3587,6 +3609,32 @@ mod remedy_tests {
                     cause: None,
                     edge: Some(2),
                     unextended: None,
+                    unextended_operation: None,
+                }),
+                UNSUPPORTED,
+            ),
+            // stopped on the kernel's own fault (a step that failed as a defect: the block
+            // 100 × 60 × 20 moved in by 10, a mitre line collapsing in S2): report it
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "a mitre line collapsed",
+                    stage: "the raw offset surface (S2)",
+                    cause: Some(ErrorKind::StageFailed),
+                    edge: None,
+                    unextended: None,
+                    unextended_operation: None,
+                }),
+                REPORT,
+            ),
+            // stopped on a kind that is no defect (a rail missing the other face's offset)
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "a free corner the lamina convention could not solve",
+                    stage: "the raw offset surface (S2)",
+                    cause: Some(ErrorKind::Unsupported),
+                    edge: None,
+                    unextended: None,
+                    unextended_operation: None,
                 }),
                 UNSUPPORTED,
             ),

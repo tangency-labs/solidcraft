@@ -76,10 +76,18 @@ pub struct Colors {
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
-    /// The view style is wireframe: what a Move moves is drawn by its edges alone (`move_preview`),
-    /// with no faces (where it has edges) and no ghost, so what is behind it stays in sight to align
-    /// with.
-    pub wireframe: bool,
+    /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
+    /// wireframe, 3 shaded with hidden edges). In wireframe, what a Move moves is drawn by its
+    /// edges alone (`move_preview`), with no faces (where it has edges) and no ghost, so what is
+    /// behind it stays in sight to align with. A part a joint poses is drawn in the style
+    /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
+    pub style: u8,
+    /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
+    /// edges: the colours the view draws bodies' edges in for those styles
+    /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
+    /// built on a worker thread, which has the theme's defaults, not the user's theme.
+    pub wire_edge: [u8; 4],
+    pub hidden_edge: [u8; 4],
 }
 
 impl Colors {
@@ -105,8 +113,15 @@ impl Colors {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
-            wireframe: false,
+            style: 0,
+            wire_edge: c(t.text),
+            hidden_edge: c(t.text.gamma_multiply(0.35)),
         }
+    }
+
+    /// The view style is wireframe: bodies are drawn by their edges alone.
+    pub fn wireframe(&self) -> bool {
+        self.style == 2
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -214,6 +229,22 @@ pub struct Evaluation {
     pub cmds: Vec<(String, Value)>,
     pub revision: u64,
     pub model: solidcraft_engine::Evaluated,
+    trim_pieces: Vec<TrimPiece>,
+}
+
+/// An exact trim choice, with display meshes for each placed copy of the piece.
+#[derive(Clone, Debug)]
+pub(crate) struct TrimPiece {
+    pub name: String,
+    pub piece: solidcraft_engine::doc::PlaneTrimPiece,
+    bodies: Vec<TrimPieceBody>,
+}
+
+#[derive(Clone, Debug)]
+struct TrimPieceBody {
+    name: String,
+    mesh: Arc<Mesh>,
+    bounds: Aabb3,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -491,6 +522,17 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    pub(crate) fn trim_pieces_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&[TrimPiece]> {
+        self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
+    }
+
+    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&solidcraft_engine::doc::PlaneTrimPiece> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name)).map(|piece| &piece.piece)
+    }
+
     /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
     /// says so, as a slow preview otherwise looks like one that failed.
     pub(crate) fn plugin_working_for(&self, ms: f64) -> bool {
@@ -538,12 +580,22 @@ impl PreviewState {
 
     /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
     pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
-        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+        let rows = self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)));
+        rows.chain(self.trim_bodies())
     }
 
-    /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
+    /// The preview mesh of plate, member or placed trim piece `name`.
     pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
-        self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
+        self.row_bodies().chain(self.trim_bodies().map(|(n, m, _)| (n, m))).find(|(n, _)| *n == name).map(|(_, m)| m)
+    }
+
+    fn trim_bodies(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.evaluated
+            .iter()
+            .filter(|_| self.active && !self.rolled_back && self.error.is_none())
+            .flat_map(|evaluation| &evaluation.trim_pieces)
+            .flat_map(|piece| &piece.bodies)
+            .map(|body| (body.name.as_str(), &body.mesh, &body.bounds))
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -1116,7 +1168,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     }
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
-    colors.wireframe = app.ui.visual_style == 2;
+    colors.style = app.ui.visual_style;
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -1662,9 +1714,11 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
 
 fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> WorkerResult {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
-    let (p, evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
+    let (p, mut evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
-        None => s.preview_world_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
+        None => s
+            .preview_world_evaluated(cmds)
+            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
     } {
         Ok(pair) => pair,
         Err(e) => return WorkerResult::err(e),
@@ -1684,10 +1738,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let mut looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-    for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
-        looks.insert(name.clone(), colors.selected);
-    }
+    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    // A Join's result keeps its target's own colour: only the material it adds is tinted
+    // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
+    let _ = lit;
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -1731,6 +1785,36 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
             b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
             b.flange_faces = flange_faces(&p.after, &b.flange_corners);
+        }
+        let split = if command == "timeline.redefine" && params["command"] == "solid.split_body" {
+            params.get("params")
+        } else {
+            (command == "solid.split_body").then_some(params)
+        };
+        if split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+            && let Some(evaluation) = evaluated.as_mut()
+            && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
+        {
+            // Each exact piece is listed once by definition name, but the preview draws its
+            // mesh where every occurrence stands. Keep the world names for hover and picking.
+            evaluation.trim_pieces = pieces
+                .iter()
+                .map(|(name, piece)| TrimPiece {
+                    name: name.clone(),
+                    piece: piece.clone(),
+                    bodies: p
+                        .after
+                        .bodies
+                        .iter()
+                        .filter(|body| body.definition_name() == name)
+                        .map(|body| {
+                            let mesh = body.mesh();
+                            let bounds = solidcraft_engine::geom::MeshGeom::bounds(&*mesh);
+                            TrimPieceBody { name: body.name.clone(), mesh, bounds }
+                        })
+                        .collect(),
+                })
+                .collect();
         }
     }
     b.report = report(cmds, &p.replies);
@@ -2239,6 +2323,34 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
         .collect()
 }
 
+/// What of a body [`build_scene`] draws: its faces, its edges, and its edges behind the model.
+struct PosedStyle {
+    faces: bool,
+    edges: bool,
+    hidden_edges: bool,
+}
+
+impl PosedStyle {
+    /// A part a joint poses (`motion`) in the view's display style (`c.style`), as
+    /// `viewport::body_scene` draws bodies; any other preview's body with its faces and edges.
+    /// In wireframe a mesh with no edge to draw (a sphere) keeps its faces, so it never vanishes.
+    fn of(motion: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
+        if !motion {
+            return PosedStyle { faces: true, edges: true, hidden_edges: false };
+        }
+        match c.style {
+            1 => PosedStyle { faces: true, edges: false, hidden_edges: false },
+            2 => PosedStyle {
+                faces: !mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei)),
+                edges: true,
+                hidden_edges: false,
+            },
+            3 => PosedStyle { faces: true, edges: true, hidden_edges: true },
+            _ => PosedStyle { faces: true, edges: true, hidden_edges: false },
+        }
+    }
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change.
 fn build_scene(
@@ -2257,6 +2369,8 @@ fn build_scene(
     let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
+    let wire_edge = sc.color(c.wire_edge);
+    let hidden_edge = sc.color(c.hidden_edge);
     let tint_new = c.tint_new && combine.is_none();
     // Graphics' Show removed material in red leaves a combine alone: its tools' ghosts are all
     // it shows of what it does, so they always show.
@@ -2364,7 +2478,10 @@ fn build_scene(
         };
         // See-through (Ghost Frame Members) only where the body is drawn in the New Body colour.
         let glass = picked.is_none() && old.is_none() && c.glass_new;
-        for (t, f) in am.triangles.iter().zip(&am.tri_face) {
+        // A part a joint poses is drawn in the view's display style, as the view draws it before
+        // and after (#32861); a feature's preview keeps its faces and edges.
+        let style = PosedStyle::of(motion, c, &am);
+        for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
                 cut_face
@@ -2384,12 +2501,16 @@ fn build_scene(
                 }
             }
         }
+        let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !am.shaded_edge_visible(ei) {
+            if !style.edges || !(if style.faces { am.shaded_edge_visible(ei) } else { am.edge_visible(ei) }) {
                 continue;
             }
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                if style.hidden_edges {
+                    sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
+                }
             }
         }
         if old.is_some() {
@@ -2878,6 +2999,65 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn split_body_plane_trim_offers_current_pieces_and_commits_the_selected_one() {
+        use crate::dialogs::{self, Dialog, Kind};
+        use crate::selection::{PLANES, SelInput};
+        use solidcraft_engine::Sel;
+
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        let part = app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        app.run("solid.box", json!({"corner":[0,0,0],"length":10,"width":4,"height":5,"body_name":"Block"})).unwrap();
+        let mut planes = Vec::new();
+        for (name, offset) in [("Start", 2), ("End", 7)] {
+            let reply = app.run("construct.plane.offset", json!({"base":"YZ","offset":offset,"name":name})).unwrap();
+            planes.push(Sel::Plane { name: name.into(), feature: reply["feature"].as_u64() });
+        }
+        app.run("occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [0,40,0]})).unwrap();
+        app.run("component.activate", json!({"component": part["component"], "occurrence": part["occurrence"], "path": [part["occurrence"]]}))
+            .unwrap();
+        let mut d = Dialog::for_command(app, "solid.split_body").unwrap();
+        d.kind = Kind::Split { sheet: 0, trim: true };
+        d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+        d.inputs[1] = SelInput::new("ui.split_body.trim.planes", PLANES, true);
+        d.inputs[1].items = planes;
+        assert!(dialogs::apply_commands(app, &d).is_err());
+        let commands = dialogs::preview_commands(app, &d).unwrap();
+        assert!(commands[0].1.get("trim_piece").is_none());
+        let mut built = compute_whole(&app.session, &commands, super::colors(app), &[]).unwrap();
+        let evaluation = built.evaluated.as_mut().unwrap();
+        evaluation.revision = app.session.revision;
+        assert_eq!(evaluation.trim_pieces.len(), 3);
+        let piece = evaluation.trim_pieces.iter().find(|p| p.piece.sides == [true, false]).unwrap();
+        assert_eq!(piece.bodies.len(), 2);
+        let copy = piece.bodies.iter().find(|body| body.name != piece.name).unwrap();
+        assert!((copy.bounds.min.y - 40.0).abs() < 1e-6);
+        let middle = copy.name.clone();
+        app.preview.apply(1, Ok(built));
+        assert_eq!(app.preview.row_bodies_boxed().count(), 6);
+        assert!(app.preview.body_mesh(&middle).is_some());
+        app.dialog = Some(d);
+        assert!(dialogs::split_trim::pick_piece(app, &middle));
+        let d = app.dialog.take().unwrap();
+        let apply = dialogs::apply_commands(app, &d).unwrap();
+        assert_eq!(apply, dialogs::preview_commands(app, &d).unwrap());
+        assert_eq!(apply[0].1["trim_piece"]["sides"], json!([true, false]));
+        let mut changed = d;
+        changed.inputs[1].items.swap(0, 1);
+        assert!(dialogs::apply_commands(app, &changed).is_err(), "changing plane order invalidates the pick");
+        app.dialog = Some(changed);
+        assert!(!dialogs::split_trim::pick_piece(app, &middle), "the previous preview cannot choose the current piece");
+        let before = app.session.doc.features.len();
+        let made = app.session.execute(&apply[0].0, &apply[0].1).unwrap();
+        assert_eq!(app.session.doc.features.len(), before + 1);
+        assert_eq!(app.session.model.state().bodies.len(), 1);
+        let edit = dialogs::for_feature(app, made["feature"].as_u64().unwrap(), None).unwrap();
+        let edit = dialogs::apply_commands(app, &edit).unwrap();
+        assert_eq!(edit[0].1["params"]["trim_planes"], apply[0].1["trim_planes"]);
+        assert_eq!(edit[0].1["params"]["trim_piece"], apply[0].1["trim_piece"]);
+    }
+
+    #[test]
     fn tool_preview_follows_tab_without_recolouring_removal_or_idle_previews() {
         for dark in [false, true] {
             for vision in solidcraft_theme::ColorVision::ALL {
@@ -2940,7 +3120,9 @@ mod tests {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
-            wireframe: false,
+            style: 0,
+            wire_edge: [8, 8, 8, 255],
+            hidden_edge: [9, 9, 9, 255],
         }
     }
 
@@ -4097,6 +4279,42 @@ mod tests {
         assert!(count(&motion.scene, &motion.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0);
         assert!(count(&motion.scene, &motion.scene.ghost, 28, c.removed) > 0);
         assert_eq!(motion.replaced, ["Body1"]);
+    }
+
+    /// #32861: the Joint tool drew the part it poses with faces and edges whatever the view's
+    /// display style, though the view draws that part in the style before and after. Now it
+    /// follows the style: Shaded has no edges, Wireframe no faces and its edges in the wireframe
+    /// colour, and Shaded with Hidden Edges also the edges behind the model. A feature's preview
+    /// keeps its faces and edges.
+    #[test]
+    fn a_part_a_joint_poses_is_drawn_in_the_views_display_style() {
+        let mut a = solidcraft_engine_app::session();
+        let mut b = solidcraft_engine_app::session();
+        a.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        b.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        let (before, after) = (a.model.state(), b.model.state());
+        let c = colors();
+        // The colours the window's theme gave, not the worker thread's (#32934 review).
+        let (wire, behind) = (c.wire_edge, c.hidden_edge);
+        let drawn = |b: &Built| {
+            (
+                // A feature's preview tints the faces it moves as new surface.
+                [c.body, c.added].iter().any(|col| count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, *col) > 0),
+                count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, c.edge) > 0,
+                count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, wire) > 0,
+                count(&b.scene, &b.scene.hidden, crate::gpu::LINE_SIZE, behind) > 0,
+            )
+        };
+        // (faces, edges, wireframe edges, hidden edges) for each style.
+        for (style, expected) in
+            [(0, (true, true, false, false)), (1, (true, false, false, false)), (2, (false, false, true, false)), (3, (true, true, false, true))]
+        {
+            let posed = build_motion(&before, &after, Colors { style, ..c });
+            assert_eq!(drawn(&posed), expected, "style {style}");
+        }
+        for style in 0..4 {
+            assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
+        }
     }
 
     fn plate() -> Session {

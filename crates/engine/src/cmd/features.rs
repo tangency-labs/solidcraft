@@ -28,7 +28,7 @@ use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternR
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
 use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
-use crate::schema::split::{SplitBodyParams, SplitFaceParams};
+use crate::schema::split::{SplitBodyParams, SplitFaceParams, TrimPieceParams};
 use crate::schema::surface::SolidLoftParams;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -301,11 +301,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "count1; ",
             "spacing1; ",
             "dir2?, count2?, spacing2?; ",
-            "distance1?, distance2?: count_spacing|count_extent|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "distance1?, distance2?: count_spacing|count_extent|count_total|spacing_extent|count_list (what sets each direction; default count_spacing; ",
+            "count_total: count<k> and extent<k>, occupied length including seed width; ",
             "count_extent: count<k> and extent<k>, the distance from the first copy to the last, spacing = extent / (count - 1); ",
             "spacing_extent: spacing<k> and extent<k>, as many copies as fit, none past the extent's end; ",
             "count_list: count<k> and spacing_list<k>); ",
-            "extent1?, extent2?: expr (greater than zero); ",
+            "extent1?, extent2?: expr (greater than zero; count_total includes seed width); ",
             "reference1?, reference2?: To Object for features and bodies (straight edge, planar face or plane) with quantity; ",
             "offset1?, offset2?: length back from the reference along the direction (default zero); ",
             "copy_at_end1?, copy_at_end2?: bool (spacing_extent: one more copy exactly at the extent's end when the spacing doesn't divide it, so only the last gap is shorter); ",
@@ -522,7 +523,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
         ),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -531,6 +532,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
+            "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
+            "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -3662,8 +3665,29 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
+        // Store the accepted edge point, not the nearby cursor position. In particular a
+        // cursor outside the body's box must not make its freshly captured name untrusted.
+        // Preserve in-bounds points bit for bit, as for index picks. Re-projecting a point
+        // already on a curve can shift it by the numerical search's last bits.
+        // Only a single, verified named edge may move an out-of-bounds pick.
+        let point = st
+            .bodies
+            .get(row.body)
+            .and_then(|b| {
+                if b.outline_bounds().contains(hit.q) {
+                    return None;
+                }
+                let edge = hit.edge.filter(|_| chains == 1)?;
+                let (_, foot) = edge_foot(&b.body, edge, hit.q)?;
+                let names = solidcraft_doc::naming::edge_names(b);
+                let name = names.get(edge)?;
+                let resolved = solidcraft_doc::naming::locate_edge(b, name, foot).ok()?;
+                (resolved.edge == edge && resolved.verified && resolved.on_point).then_some(foot)
+            })
+            .unwrap_or(hit.q);
+        // The ghost window comes from the cursor distance, so test that same cursor.
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
-        out.push(hit.q);
+        out.push(point);
     }
     if given.is_some() {
         return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
@@ -5147,6 +5171,12 @@ fn finish_pattern(
 ) -> Result<Value> {
     let comps = string_list(UNKNOWN_COMMAND, p, "components")?;
     let paths = pattern_occurrences(p, "pattern (components)")?;
+    if (!comps.is_empty() || !paths.is_empty())
+        && matches!(&pattern, solidcraft_doc::PatternKind::Rectangular { distance1, distance2, .. }
+            if *distance1 == solidcraft_doc::PatternDistance::CountTotal || *distance2 == solidcraft_doc::PatternDistance::CountTotal)
+    {
+        return Err(bad(RECTANGULAR_PATTERN, "Total Length is available for body and feature seeds, not components or placement paths"));
+    }
     // `components` copies each component from its first placement and `occurrences` the
     // placements picked: given both, the picked placements were dropped without a word.
     if !comps.is_empty() && !paths.is_empty() {
@@ -5814,17 +5844,18 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
     let alignment = super::alignment_param(p, if k == "1" { "alignment" } else { "alignment2" }, cmd).unwrap_or_default();
     let distance = match p.get(key("distance").as_str()) {
         None | Some(Value::Null) => PatternDistance::default(),
-        Some(v) => v
-            .as_str()
-            .and_then(PatternDistance::from_word)
-            .ok_or_else(|| bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent or count_list", key("distance"))))?,
+        Some(v) => v.as_str().and_then(PatternDistance::from_word).ok_or_else(|| {
+            bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent, count_list or count_total", key("distance")))
+        })?,
     };
     let copy_at_end = match p.get(key("copy_at_end").as_str()) {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{}` must be true or false", key("copy_at_end"))))?,
     };
     // A second direction set by count and spacing is left out without either, as it always was.
-    let used = used && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
+    let used = used
+        && !(k == "2" && distance == PatternDistance::CountTotal && (expr(p, &key("count")).is_none() || expr(p, &key("extent")).is_none()))
+        && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
     let given = |what: &str, needed: bool| -> Result<Option<Expr>> {
         let name = key(what);
         if used && needed { req_expr(cmd, p, &name).map(Some) } else { Ok(expr(p, &name)) }
@@ -5863,7 +5894,8 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         return Ok(direction);
     }
     let given = solidcraft_doc::PatternRowValues {
-        distance,
+        // The evaluator subtracts the measured seed width from the positive total.
+        distance: if distance == PatternDistance::CountTotal { PatternDistance::CountExtent } else { distance },
         count: direction.count.as_deref(),
         spacing: direction.spacing.as_deref(),
         extent: direction.extent.as_deref(),
@@ -6877,15 +6909,47 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
 
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_face";
-    let faces = face_points(s, p, cmd)?;
-    let picked = faces_body(s, p, &faces);
+    if p.get("face_bodies").filter(|v| !v.is_null()).is_some_and(|v| v.as_array().is_none_or(Vec::is_empty)) {
+        return Err(bad(cmd, "`face_bodies` must be a non-empty list of body names"));
+    }
+    let face_bodies = string_list(cmd, p, "face_bodies")?;
+    let (faces, picked) = if face_bodies.is_empty() {
+        let faces = face_points(s, p, cmd)?;
+        let picked = Some(faces_body(s, p, &faces));
+        (faces, picked)
+    } else {
+        if p.get("body").is_some_and(|body| !body.is_null()) {
+            return Err(bad(cmd, "give `body` or `face_bodies`, not both"));
+        }
+        let refs = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
+        if refs.len() != face_bodies.len() || refs.len() > 1000 {
+            return Err(bad(cmd, "`face_bodies` must name one body per face, up to 1000 faces"));
+        }
+        let faces = refs
+            .iter()
+            .zip(&face_bodies)
+            .map(|(value, body)| {
+                if value.get("body").and_then(Value::as_str).is_some_and(|embedded| embedded != body) {
+                    return Err(bad(cmd, "a face pick's body must match its entry in `face_bodies`"));
+                }
+                if s.model.state().body(body).is_none() {
+                    return Err(bad(cmd, format!("no body `{body}`")));
+                }
+                super::face::face_ref(s, value, Some(body), cmd)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (faces, None)
+    };
+    let body = picked.as_ref().and_then(|picked| picked.body.clone()).map(BodyName);
+    let face_bodies: Vec<_> = face_bodies.into_iter().map(BodyName).collect();
     let xy = || solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
     let kind = if let Some(t) = p.get("tool").filter(|t| !t.is_null()) {
         let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`tool.body` must name a body"))?.to_string();
         let point = t.get("point").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`tool.point` must be [x, y, z] on the tool face"))?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
             sketch: None,
@@ -6921,7 +6985,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         };
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: None,
             sketch: Some(SketchId(sketch)),
@@ -6934,7 +6999,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let plane = plane_param(s, p.get("plane"), cmd)?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane,
             tool: None,
             sketch: None,
@@ -6944,7 +7010,10 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
         }
     };
-    add_face_feature(&picked, s, p, kind)
+    match picked {
+        Some(picked) => add_face_feature(&picked, s, p, kind),
+        None => add_feature(s, p, kind),
+    }
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
@@ -6974,6 +7043,74 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
+    let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
+    if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {
+        if trim_piece.is_some() && keep_name_at.is_some() {
+            return Err(bad(cmd, "choose either keep_name_at for a split or trim_piece to retain just one piece"));
+        }
+        if ["plane", "tool", "tool_plane", "tool_sheet", "tool_faces", "tool_bodies", "sketch", "line", "curves", "extend", "whole_curves"]
+            .iter()
+            .any(|key| p.get(*key).is_some_and(|value| !value.is_null()))
+        {
+            return Err(bad(cmd, "`trim_planes` takes the place of the other splitting tools"));
+        }
+        let planes = planes.as_array().ok_or_else(|| bad(cmd, "`trim_planes` must be a list of planes"))?;
+        if !(1..=solidcraft_doc::MAX_PLANE_TRIM_PLANES).contains(&planes.len()) {
+            return Err(bad(cmd, format!("`trim_planes` needs 1 to {} planes", solidcraft_doc::MAX_PLANE_TRIM_PLANES)));
+        }
+        let planes = planes
+            .iter()
+            .map(|value| {
+                let Some(index) = value.get("saved_plane") else { return plane_param_named(s, Some(value), cmd, "trim_planes") };
+                // The original reference is already in the feature's frame. Reusing it keeps
+                // expressions and dependencies even when the dialog cannot describe the plane.
+                let saved = s.redefining.and_then(|id| s.doc.feature(id));
+                let Some(FeatureKind::Split { plane_trim: Some(trim), .. }) = saved.map(|f| &f.kind) else {
+                    return Err(bad(cmd, "`saved_plane` needs a plane trim being edited"));
+                };
+                index
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|_| value.as_object().is_some_and(|o| o.len() == 1))
+                    .and_then(|i| trim.planes.get(i))
+                    .cloned()
+                    .ok_or_else(|| bad(cmd, "give only `saved_plane` with a zero-based index into the edited trim's planes"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let keep_piece = trim_piece
+            .map(|value| {
+                let piece: TrimPieceParams =
+                    serde_json::from_value(value.clone()).map_err(|error| bad(cmd, format!("invalid `trim_piece` ({error})")))?;
+                if piece.sides.len() != planes.len() {
+                    return Err(bad(cmd, "`trim_piece.sides` needs one side per trim plane"));
+                }
+                Ok(solidcraft_doc::PlaneTrimPiece { sides: piece.sides, at: piece.at.map(|point| Position(point.0)) })
+            })
+            .transpose()?;
+        return add_feature(
+            s,
+            p,
+            FeatureKind::Split {
+                body: BodyName(body),
+                plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
+                plane_trim: Some(solidcraft_doc::PlaneTrim { planes, keep_piece }),
+                tool: None,
+                tool_plane: false,
+                tool_sheet: SplitSheet::Extended,
+                tool_faces: Vec::new(),
+                tool_bodies: Vec::new(),
+                sketch: None,
+                line: None,
+                curves: Vec::new(),
+                extend: true,
+                whole_curves: false,
+            },
+        );
+    }
+    if trim_piece.is_some() {
+        return Err(bad(cmd, "`trim_piece` needs `trim_planes`"));
+    }
     // More surface bodies cut only with a face tool's whole surface body (#13303): a plane or a
     // sketch line would drop them.
     let face_tool = p.get("tool").is_some_and(|t| !t.is_null());
@@ -7035,6 +7172,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
+                plane_trim: None,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: SplitSheet::Extended,
@@ -7137,6 +7275,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
+                plane_trim: None,
                 tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
                 tool_plane,
                 tool_sheet,
@@ -7158,6 +7297,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             body: BodyName(body),
             plane,
             keep_name_at,
+            plane_trim: None,
             tool: None,
             tool_plane: false,
             tool_sheet: SplitSheet::Extended,
@@ -8553,7 +8693,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         Some(_) => {
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = s.doc.eval(&t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
-            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepControl::MAX_TWIST) {
+            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
                 return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
             }
             Some(t)
@@ -8564,7 +8704,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         Some(_) => {
             let k = req_expr(cmd, p, "scale")?;
             let v = s.doc.eval(&k, Kind::Unitless).map_err(|e| bad(cmd, format!("scale: {e}")))?;
-            let range = solidcraft_kernel::SweepControl::MIN_SCALE..=solidcraft_kernel::SweepControl::MAX_SCALE;
+            let range = solidcraft_kernel::SweepOptions::MIN_SCALE..=solidcraft_kernel::SweepOptions::MAX_SCALE;
             if !(v.is_finite() && range.contains(&v)) {
                 return Err(bad(cmd, "`scale` (the end scale) must be between 0.01 and 100"));
             }

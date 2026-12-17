@@ -305,16 +305,33 @@ fn record_body(r: &Brep) -> Result<(Body, bool)> {
     Ok((Body::from_record(r.clone())?, true))
 }
 
+/// A morph's options, the interface's.
+pub use solidcraft_kernel_api::op_values::{MorphMapMode, MorphOptions, MorphProjection};
+
+/// kernel-api's morph options as solidcore's morph takes them.
+fn ops_morph(o: &MorphOptions) -> solidcore_ops::morph::MorphOptions {
+    use solidcore_ops::morph as m;
+    m::MorphOptions {
+        projection: match o.projection {
+            MorphProjection::Normal => m::MorphProjection::Normal,
+            MorphProjection::Direction(d) => m::MorphProjection::Direction(d),
+        },
+        map_mode: match o.map_mode {
+            MorphMapMode::NormalToNormal => m::MorphMapMode::NormalToNormal,
+            MorphMapMode::Translate => m::MorphMapMode::Translate,
+        },
+        scale: o.scale,
+        flip_u: o.flip_u,
+        flip_v: o.flip_v,
+        swap_uv: o.swap_uv,
+        tolerance: o.tolerance,
+        faces: o.faces.clone(),
+    }
+}
+
 /// Morph `target` by mapping `base`'s face `base_face` onto `control`'s face `control_face`
 /// through [`solidcore_ops::morph::morph_by_surface`].
-pub fn morph_surface(
-    target: &Body,
-    base: &Body,
-    base_face: usize,
-    control: &Body,
-    control_face: usize,
-    options: &solidcore_ops::morph::MorphOptions,
-) -> Result<Body> {
+pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Body, control_face: usize, options: &MorphOptions) -> Result<Body> {
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("morph"));
     }
@@ -324,8 +341,16 @@ pub fn morph_surface(
     let record = crate::guard("Morph", || {
         // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
         let closed = solidcore_ops::Contract::Closed;
-        solidcore_ops::morph::morph_by_surface_with(target.record(), base.record(), base_face, control.record(), control_face, options, closed)
-            .map_err(|e| KernelError::Failed(format!("Morph: {e}")))
+        solidcore_ops::morph::morph_by_surface_with(
+            target.record(),
+            base.record(),
+            base_face,
+            control.record(),
+            control_face,
+            &ops_morph(options),
+            closed,
+        )
+        .map_err(|e| KernelError::Failed(format!("Morph: {e}")))
     })?;
     Body::from_record(record)
 }
@@ -436,8 +461,11 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     if !crate::build::frame_ok(plane) {
         return Err(invalid("patch frame is not finite and orthonormal"));
     }
-    let tolerance = tolerance_of(region.outer.segs.iter().map(|s| plane.to_world(s.start())));
-    let mut parts = Parts { tolerance, ..Parts::default() };
+    // The plane and the sketch's curves are exact, so the sheet carries the kernel's working
+    // tolerance at any size, as an extruded sheet and a solid do. A tolerance that grew with the
+    // size (0.014 mm on a 20000 square) took a later trim's short edges for nothing, and the
+    // sheet thickened to walls that did not close (#32867).
+    let mut parts = Parts { tolerance: PATCH_TOLERANCE, ..Parts::default() };
     // Seen from the plane's normal the outer loop runs counter-clockwise, holes clockwise.
     let holes = region.holes.iter().map(|h| h.ccw().reversed());
     let loops = std::iter::once(region.outer.ccw()).chain(holes).map(|lp| sketch_loop(&mut parts, plane, &lp.segs)).collect::<Result<Vec<_>>>()?;
@@ -448,6 +476,9 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     let (body, same) = record_body(&c.brep)?;
     with_history(body, same, h, &[])
 }
+
+/// The record tolerance of a planar patch (mm): the kernel's working tolerance.
+const PATCH_TOLERANCE: f64 = 1e-5;
 
 /// A record tolerance for geometry spanning `points`: 10⁻⁶ of its size, at least 10⁻⁵ mm (the
 /// kernel's working tolerance).
@@ -1669,36 +1700,56 @@ impl Sewing {
 /// (one face, or faces meeting smoothly) are offset face by face in one [`offset_faces`], sewn
 /// within `tolerance`, so with no sharp edge the result is [`offset_faces`]' own.
 /// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
-/// Each face is the offset of the one it came from. A component whose joined offset the
-/// construction cannot close (SMLib's `SheetNotJoined`) is moved apart with the smooth ones,
-/// and said: one [`OffsetKeptApart`] each, with the body.
+/// Each face is the offset of the one it came from. A component the joined offset cannot be made
+/// of (the construction cannot close it, would leave a face out, the faces face different ways
+/// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
+/// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
+/// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
+/// face-by-face offset's own refusal, is an error.
 pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let r = body.record();
     if distance == 0.0 {
         return Ok((offset_faces(body, picked, distance, tolerance)?, Vec::new()));
     }
-    let parts = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?;
-    let components: Vec<Vec<usize>> =
-        parts.shells()?.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect()).collect();
+    // the picked faces in components joined by the edges they share; where they cannot be
+    // grouped, all of them moved apart, said
+    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
+        shells.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect::<Vec<usize>>()).collect::<Vec<_>>()
+    });
+    let components = match components {
+        Ok(components) => components,
+        Err(e) => return apart_after(e, body, picked, distance, tolerance),
+    };
     let mut made: Vec<Body> = Vec::with_capacity(components.len());
     let mut smooth: Vec<usize> = Vec::new();
     let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
     for faces in &components {
-        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance)? } else { imp::Joined::Smooth };
-        match joined {
+        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
+        // the joined sheet as a body with its history over `body`
+        let joined = joined.and_then(|joined| match joined {
             imp::Joined::Made(record, provenance) => {
                 let joined = Body::from_smlib_record(record)?;
                 let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
-                made.push(joined.with_checked_history(h, &record::counts(&[body])));
+                Ok(Ok(joined.with_checked_history(h, &record::counts(&[body]))))
             }
-            imp::Joined::Smooth => smooth.extend_from_slice(faces),
-            // the faces move apart, as `corners: "apart"` moves them, and the caller is told
-            imp::Joined::Apart(mut note) => {
-                note.faces.clone_from(faces);
-                kept_apart.push(note);
-                smooth.extend_from_slice(faces);
+            imp::Joined::Smooth => Ok(Err(None)),
+            imp::Joined::Apart(note) => Ok(Err(Some(note))),
+        });
+        let note = match joined {
+            Ok(Ok(sheet)) => {
+                made.push(sheet);
+                continue;
             }
+            Ok(Err(note)) => note,
+            // any error of the joined offset but a stop moves the faces apart, its words said
+            Err(e) => Some(unless_stopped(e)?),
+        };
+        // the faces move apart, as `corners: "apart"` moves them, and the caller is told
+        if let Some(mut note) = note {
+            note.faces.clone_from(faces);
+            kept_apart.push(note);
         }
+        smooth.extend_from_slice(faces);
     }
     // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
     // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
@@ -1709,8 +1760,31 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
         smooth.sort_unstable();
         made.push(offset_faces(body, &smooth, distance, tolerance)?);
     }
-    // The components share no edge in `body`, so their offsets share none either.
-    Ok((side_by_side(body, made)?, kept_apart))
+    // Each component's faces with their histories over `body`, put side by side unsewn: the
+    // components share no edge in `body`, so their offsets share none either. Where they cannot
+    // be, every face moved apart, said.
+    match side_by_side(body, made) {
+        Ok(sheet) => Ok((sheet, kept_apart)),
+        Err(e) => apart_after(e, body, picked, distance, tolerance),
+    }
+}
+
+/// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
+/// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
+/// words. A stop or cancel passes through.
+fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let mut note = unless_stopped(e)?;
+    note.faces = picked.to_vec();
+    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+}
+
+/// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
+/// its words kept); a stop or cancel ([`KernelError::Stopped`]) is no answer and is passed on.
+fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
+    match e {
+        KernelError::Stopped(_) => Err(e),
+        e => Ok(imp::join_failed(&e)),
+    }
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
@@ -2280,13 +2354,13 @@ fn revolved_sheet(
 /// revolution, exactly); at a corner the walls meet in a mitre, as the solid sweep's do. The
 /// walls form one surface body with no caps; its history has no operands: every face is new.
 pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg]) -> Result<Body> {
-    sweep_sheet_with(plane, chains, path, &crate::SweepControl::default())
+    sweep_sheet_with(plane, chains, path, &crate::SweepOptions::default())
 }
 
 /// [`sweep_sheet`] with sweep options: orientation, twist, end scale and guide rails place the
 /// chains at stations along the path by [`crate::sweep_path`]'s laws (each section the chain's
 /// exact image) for SMLib to skin the walls through.
-pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
     swept_sheet(plane, chains, path, ctl, None)
 }
 
@@ -2300,7 +2374,7 @@ pub fn sweep_sheet_whole_curves(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &[crate::PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     swept_sheet(plane, chains, path, ctl, Some(&joining(one_curve)))
@@ -2311,7 +2385,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &crate::PointPath,
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     sweep_sheet_whole_curves(plane, chains, &crate::point_path::path_segs(path)?, ctl, one_curve)
@@ -2321,7 +2395,7 @@ fn swept_sheet(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &[crate::PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
@@ -2371,11 +2445,11 @@ fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
 /// A surface swept from chains of sketch segments on `plane` along a 3D polyline path: along the
 /// lines between its points, as [`sweep_sheet`] sweeps them.
 pub fn sweep_sheet_points(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3]) -> Result<Body> {
-    sweep_sheet_points_with(plane, chains, path, &crate::SweepControl::default())
+    sweep_sheet_points_with(plane, chains, path, &crate::SweepOptions::default())
 }
 
 /// [`sweep_sheet_points`] with sweep options (see [`sweep_sheet_with`]).
-pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &crate::SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &crate::adopt::polyline_path(path)?, ctl)
 }
 
@@ -2383,7 +2457,7 @@ pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3
 /// ([`crate::PointPath`]): each drawn 3D spline exactly, as its spans, and each polyline as the
 /// lines between its points, as the solid sweep follows them ([`crate::sweep_point_path_with`]).
 /// A smooth spline is one smooth run, so each chain sweeps to one wall along it (#17828).
-pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &crate::point_path::path_segs(path)?, ctl)
 }
 
@@ -3372,44 +3446,55 @@ mod imp {
         Made(Brep, Option<Vec<FaceProv>>),
         /// Faces that meet only smoothly, which the caller offsets face by face.
         Smooth,
-        /// Faces whose joined offset the construction could not close (SMLib's
-        /// `SheetNotJoined`): the caller moves them apart, saying so with this note (its
-        /// `faces` the caller's to fill).
+        /// Faces the joined offset cannot be made of (the construction could not close it,
+        /// would leave a face out, or cannot take the faces as they are: [`not_joined`] and the
+        /// faces facing different ways): the caller moves them apart, saying so with this note
+        /// (its `faces` the caller's to fill).
         Apart(OffsetKeptApart),
     }
 
     /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
     /// their faces turn sharply across an edge they share: the result's record, with each face's
     /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
-    /// meet only smoothly, [`Joined::Apart`] for faces the construction could not join or would
-    /// leave a face out of ([`kept_apart`]).
-    /// Faces facing different ways across a shared edge are refused by name, as a thicken refuses
-    /// them; SMLib's other refusals are worded by [`joined_refused`]. Checked unless the
-    /// evaluation's validation mode is off (`crate::validation`).
+    /// meet only smoothly, [`Joined::Apart`] for faces the construction cannot take as they are
+    /// (facing different ways across a shared edge, an edge three of them share, a closed set
+    /// beside an open sheet), could not join, would leave a face out of or leave nothing of
+    /// ([`not_joined`]): the face-by-face offset builds those (tangency-labs/solidcraft#32959).
+    /// A stop or cancel passes through; any other error is the caller's to keep apart too.
+    /// Checked unless the evaluation's validation mode is off (`crate::validation`).
     pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Joined> {
         let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
         let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
-        if !sheet.turns_sharply(d).map_err(|e| joined_refused(d, e, order.as_ref(), &one, picked))? {
+        let turns = match sheet.turns_sharply(d) {
+            Ok(turns) => turns,
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
+        };
+        if !turns {
             return Ok(Joined::Smooth);
         }
         let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
+        // neighbours facing different ways: a thicken refuses them; moved apart, each face's
+        // offset is on its own side, as the face-by-face offset makes it
+        // (the note names their edge, not a face: which of the two is turned is the user's to say)
         if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(&one.brep) {
-            let name = |f: u32| picked_face(f as usize).map_or_else(|| "?".to_owned(), |f| f.to_string());
-            return Err(invalid(format!(
-                "offset: faces {} and {} face different ways, so their offsets cannot be joined across the edge they share: turn them to one side with Reverse Normal first, or use corners \"apart\"",
-                name(a),
-                name(b)
-            )));
+            let shared = one.brep.edges.iter().position(|e| match e.uses.as_slice() {
+                [x, y] => (x.face.min(y.face), x.face.max(y.face)) == (a, b),
+                _ => false,
+            });
+            return Ok(Joined::Apart(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::FACING_APART.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: shared.and_then(|c| one.edges.get(c).copied()),
+            }));
         }
         let tagged = sheet.tagged(0).map_err(sm("offset"))?;
         let moved = match tagged.offset_sheet_joined(d) {
             Ok(moved) => moved,
-            Err(e) => {
-                return match kept_apart(&e, order.as_ref(), &one, picked) {
-                    Some(note) => Ok(Joined::Apart(note)),
-                    None => Err(joined_refused(d, e, order.as_ref(), &one, picked)),
-                };
-            }
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
         };
         if !crate::validation::skipped() {
             let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
@@ -3452,10 +3537,12 @@ mod imp {
         canonical_index(order.map(|o| &o.edges), i).and_then(|c| one.edges.get(c)).copied()
     }
 
-    /// SMLib's refusal `e` of a joined sheet offset when it is the construction's
-    /// `SheetNotJoined` (it could not close the joined offset) or `SheetFaceVanishes` (a face it
-    /// leaves nothing of, which moved on its own is all there): what it found and
-    /// where, in the body's numbering, as the note the caller gives with the faces moved apart.
+    /// SMLib's refusal `e` of a joined sheet offset when it is the construction's own finding:
+    /// `SheetNotJoined` (it could not close the joined offset), `SheetFaceVanishes` (a face it
+    /// leaves nothing of, which moved on its own is all there), or the faces as they are not
+    /// joinable (`SheetNonManifold`, `SheetClosedBesideOpen`, `SheetOffsetEmpty`): what it found
+    /// and where, in the body's numbering, as the note the caller gives with the faces moved
+    /// apart.
     fn kept_apart(
         e: &solidcraft_smlib::Error,
         order: Option<&solidcraft_smlib::history::Order>,
@@ -3468,15 +3555,21 @@ mod imp {
             return None;
         };
         match refusal {
-            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended } } => Some(OffsetKeptApart {
-                faces: Vec::new(),
-                defect: (*defect).to_owned(),
-                stage: Some((*stage).to_owned()),
-                cause: cause.map(|kind| kind.name().to_owned()),
-                unextended: unextended.map(|kind| kind.name().to_owned()),
-                face: face.and_then(|f| body_face(order, one, picked, f)),
-                edge: edge.and_then(|x| body_edge(order, one, x)),
-            }),
+            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended, unextended_operation } } => {
+                Some(OffsetKeptApart {
+                    faces: Vec::new(),
+                    defect: (*defect).to_owned(),
+                    stage: Some((*stage).to_owned()),
+                    cause: cause.map(|kind| kind.name().to_owned()),
+                    // the failed extension's kind, and the operation it came from where named
+                    unextended: unextended.map(|kind| match unextended_operation {
+                        Some(operation) => format!("{} in {operation}", kind.name()),
+                        None => kind.name().to_owned(),
+                    }),
+                    face: face.and_then(|f| body_face(order, one, picked, f)),
+                    edge: edge.and_then(|x| body_edge(order, one, x)),
+                })
+            }
             // a face the joined offset leaves nothing of (trimmed away by its neighbours', or
             // turned inside out): moved on its own it is all there, as 0.65.0 builds it, so the
             // faces move apart and the note names it
@@ -3489,51 +3582,69 @@ mod imp {
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: None,
             }),
+            // the joined offset's own refusals of the faces as they are: moved on its own each
+            // face is offset as the face-by-face offset (0.66.0) offsets it (#32959)
+            Ops::OffsetRefused { why: Why::SheetNonManifold { edge }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::EDGE_OF_THREE.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: edge.and_then(|x| body_edge(order, one, x)),
+            }),
+            Ops::OffsetRefused { face, why: Why::SheetClosedBesideOpen } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::CLOSED_BESIDE_OPEN.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
+            Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::NOTHING_LEFT.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: None,
+            }),
             _ => None,
         }
     }
 
-    /// SMLib's refusal of a joined sheet offset by `d` (of the faces `picked` of a body, as the
-    /// record `one` holds them, in SMLib's numbering `order`), in the feature's words where it is
-    /// the joined offset's own: every face trimmed away, an edge three faces share (named by its
-    /// index in the body), a closed set beside an open sheet. Anything else as a face's own
-    /// offset words it ([`offset_refused`]). (A face trimmed away moves apart: [`kept_apart`].)
-    fn joined_refused(
-        d: f64,
+    /// What becomes of the faces `picked` (as the record `one` holds them, in SMLib's numbering
+    /// `order`) when SMLib's joined sheet offset stops on `e`: a stop or cancel passes through
+    /// ([`crate::smlib_stopped`]); the construction's own findings move the faces apart with
+    /// their note ([`kept_apart`]); anything else moves them apart too, its words in the note
+    /// ([`OffsetKeptApart::JOIN_FAILED`]). A face whose own offset cannot be made (one that
+    /// folds) is then refused by the face-by-face offset, in its words, as 0.66.0 refuses it.
+    /// So the joined offset never refuses what the face-by-face offset builds (#32959).
+    pub(super) fn not_joined(
         e: solidcraft_smlib::Error,
         order: Option<&solidcraft_smlib::history::Order>,
         one: &Canonical,
         picked: &[usize],
-    ) -> KernelError {
-        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
-        use solidcraft_smlib::Error as Sm;
-        let mm = crate::blend::trimmed_mm;
-        let face = |i: usize| body_face(order, one, picked, i).map_or_else(|| "?".to_owned(), |f| f.to_string());
-        let edge = |i: usize| body_edge(order, one, i).map_or_else(|| "?".to_owned(), |e| e.to_string());
-        let refusal = match &e {
-            Sm::Refused(r) | Sm::RefusedWithDiagnostic { refusal: r, .. } => Some(r),
-            _ => None,
-        };
-        let words = match refusal {
-            Some(Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. }) => Some(format!(
-                "offset: every face's offset by {} mm is trimmed away by its neighbours', so nothing would be left; use a smaller distance",
-                mm(d)
-            )),
-            Some(Ops::OffsetRefused { why: Why::SheetNonManifold { edge: e }, .. }) => Some(format!(
-                "offset: edge {} bounds three or more of the picked faces, so which offsets meet across it is not decided; \
-                 pick faces that meet two to an edge, or use corners \"apart\"",
-                e.map_or_else(|| "?".to_owned(), edge)
-            )),
-            Some(Ops::OffsetRefused { face: f, why: Why::SheetClosedBesideOpen }) => Some(format!(
-                "offset: face {} is in a closed set of the picked faces, offset with an open sheet apart from it; \
-                 offset the closed set and the open sheet one at a time",
-                f.map_or_else(|| "?".to_owned(), face)
-            )),
-            _ => None,
-        };
-        match words {
-            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
-            None => offset_refused(d, e),
+    ) -> Result<Joined> {
+        if crate::smlib_stopped(&e) {
+            return Err(sm("offset")(e));
+        }
+        Ok(Joined::Apart(kept_apart(&e, order, one, picked).unwrap_or_else(|| join_failed(&sm("offset")(e)))))
+    }
+
+    /// The note for faces moved apart because their joined offset stopped on the error `e`, its
+    /// words kept ([`OffsetKeptApart::JOIN_FAILED`]).
+    pub(super) fn join_failed(e: &KernelError) -> OffsetKeptApart {
+        OffsetKeptApart {
+            faces: Vec::new(),
+            defect: OffsetKeptApart::JOIN_FAILED.to_owned(),
+            stage: None,
+            cause: Some(e.to_string()),
+            unextended: None,
+            face: None,
+            edge: None,
         }
     }
 
@@ -3733,7 +3844,7 @@ mod imp {
     /// The chain carried through stations along `path` placed by [`crate::sweep_path`]'s laws for
     /// `ctl` (a station per degree the path and the twist turn), SMLib skinning its walls through
     /// the sections with open ends (`smlib_sweep_stations`).
-    pub(super) fn swept_stations(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Brep> {
+    pub(super) fn swept_stations(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Brep> {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
@@ -3963,6 +4074,48 @@ mod tests {
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
+    }
+
+    /// A stop or cancel in the joined offset (#32959) is passed on as a stop, never turned into
+    /// faces moved apart with a note: SMLib's cancel of the joined construction, and a stop met
+    /// grouping the faces or putting the components together. Any other error is a note with its
+    /// words.
+    #[test]
+    fn a_stop_in_the_joined_offset_is_passed_on_not_kept_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let words = "SMLib offset: cancelled".to_owned();
+        assert_eq!(unless_stopped(KernelError::Stopped(words.clone())).unwrap_err(), KernelError::Stopped(words));
+        let note = unless_stopped(KernelError::Failed("x".into())).unwrap();
+        assert_eq!((note.defect.as_str(), note.cause.as_deref()), (OffsetKeptApart::JOIN_FAILED, Some("the operation failed: x")));
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&plane, &[l], 0.0, 40.0).unwrap();
+        let one = Parts::of(l.record(), &[(0, false), (1, false)]).unwrap().canonical().unwrap();
+        let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))));
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+    }
+
+    /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
+    /// field, a 1e-2 mm tolerance, scale 1, no flips, normal projection, normal-to-normal map, the
+    /// whole body) is the one solidcore-ops defaults to, so a Morph saved without options runs the
+    /// same call it did when the app named solidcore's type.
+    #[test]
+    fn morph_options_default_is_solidcores() {
+        let api = MorphOptions::default();
+        assert_eq!(ops_morph(&api), solidcore_ops::morph::MorphOptions::default());
+        let pinned = MorphOptions {
+            projection: MorphProjection::Normal,
+            map_mode: MorphMapMode::NormalToNormal,
+            scale: 1.0,
+            flip_u: false,
+            flip_v: false,
+            swap_uv: false,
+            tolerance: 1e-2,
+            faces: None,
+        };
+        assert_eq!(api, pinned);
     }
 
     /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
@@ -4199,7 +4352,7 @@ mod tests {
     fn sweep_sheet_whole_curves_sweeps_one_wall_over_the_spans_of_one_curve() {
         let chain = vec![three_spans().to_vec()];
         let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }];
-        let plain = crate::SweepControl::default();
+        let plain = crate::SweepOptions::default();
         let apart = sweep_sheet_with(&Plane::XY, &chain, &up, &plain).unwrap();
         assert_eq!(apart.record().faces.len(), 3);
         let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &plain, &|_, _| true).unwrap();
@@ -4215,7 +4368,7 @@ mod tests {
         assert_eq!(whole.record().faces.len(), 2, "one wall each side of the mitre");
         let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
         assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
-        let twisted = crate::SweepControl { twist: 0.5, ..crate::SweepControl::default() };
+        let twisted = crate::SweepOptions { twist: 0.5, ..crate::SweepOptions::default() };
         let stations = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &twisted, &|_, _| true).unwrap();
         let before = sweep_sheet_with(&Plane::XY, &chain, &up, &twisted).unwrap();
         assert_eq!(stations.record().faces.len(), before.record().faces.len(), "a twist sweeps as before");
@@ -4452,7 +4605,7 @@ mod tests {
     /// line's length times the spline's: its length from its exact spans, not its samples.
     #[test]
     fn sweep_sheet_along_a_closed_spline_is_one_closed_wall() {
-        use crate::{PathPiece, PointPath, SpaceBezier, SweepControl};
+        use crate::{PointPath, PointPiece, SpaceBezier, SweepOptions};
         let ring = |z: &dyn Fn(usize) -> f64| -> Vec<Vec3> {
             (0..=8)
                 .map(|i| {
@@ -4463,10 +4616,10 @@ mod tests {
         };
         let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 5.0) }];
         let flat = ring(&|_| 0.0);
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit: flat.clone(), reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit: flat.clone(), reversed: false }] };
         // The profile stands on the path's start, square to it: x out from the centre, y up.
         let plane = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::X, y: Vec3::Z };
-        let band = sweep_sheet_point_path_with(&plane, std::slice::from_ref(&line), &path, &SweepControl::default()).unwrap();
+        let band = sweep_sheet_point_path_with(&plane, std::slice::from_ref(&line), &path, &SweepOptions::default()).unwrap();
         let length: f64 =
             solidcraft_geom::catmull_rom::beziers(&flat).unwrap().into_iter().map(|p| SpaceBezier::cubic(p).unwrap().length().unwrap()).sum();
         // One wall, its two ends one seam: the seam and the line's two ends round the path.
@@ -4476,10 +4629,10 @@ mod tests {
         // As the reported path: the fit points up and down by 5 in turn, a line out from it in
         // the plane of the path's start. Its frame closes round the path, so the wall does too.
         let wavy = ring(&|i| if i % 2 == 0 { 9.0 } else { 4.0 });
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit: wavy, reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit: wavy, reversed: false }] };
         let flat_at = Plane { origin: Vec3::new(0.0, 0.0, 9.0), x: Vec3::X, y: Vec3::Y };
         let radial = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(28.0, 0.0) }];
-        let wall = sweep_sheet_point_path_with(&flat_at, &[radial], &path, &SweepControl::default()).unwrap();
+        let wall = sweep_sheet_point_path_with(&flat_at, &[radial], &path, &SweepOptions::default()).unwrap();
         assert!(wall.is_surface() && wall.face_count() == 1 && wall.edge_count() == 3, "{} faces, {} edges", wall.face_count(), wall.edge_count());
     }
 
@@ -4496,7 +4649,7 @@ mod tests {
         assert!(sweep_sheet_points(&Plane::XY, std::slice::from_ref(&line), &[Vec3::ZERO]).is_err());
         assert!(sweep_sheet_points(&Plane::XY, std::slice::from_ref(&line), &[Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
         let nan = crate::PointPath::polyline(vec![Vec3::ZERO, Vec3::new(0.0, 0.0, f64::NAN), Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 10.0)]);
-        assert!(sweep_sheet_point_path_with(&Plane::XY, std::slice::from_ref(&line), &nan, &crate::SweepControl::default()).is_err());
+        assert!(sweep_sheet_point_path_with(&Plane::XY, std::slice::from_ref(&line), &nan, &crate::SweepOptions::default()).is_err());
     }
 
     /// A lofted sheet's walls face the side Surface Extrude's would at the first section: a cone

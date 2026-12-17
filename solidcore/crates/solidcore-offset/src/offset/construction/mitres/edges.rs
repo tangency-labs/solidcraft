@@ -1815,52 +1815,75 @@ fn trim_closed_ellipse(
     Ok((curve, final_ivl))
 }
 
-/// Trims a closed `BSplineCurve` across its seam `[t_hi, u_max]` joined with `[u_min, t_lo]`
-/// and orients it from `t0` to `t1`.
+/// Trims a closed `BSplineCurve` across its seam, `[t_hi, u_max]` joined with `[u_min, t_lo]`,
+/// and orients it from `start` to `end` (each a parameter and its foot on the curve).
+///
+/// A piece is left out only where it collapses as a span does in [`trim_curve_between_points`]:
+/// within the parameter bound and its ends within `tol` of each other in model units (the arc
+/// then ends at the seam, within `tol` of the foot asked for). The parameter bound alone
+/// scales with the parametrisation: on a closed circle's NURB 10 in radius it spans more than
+/// 3 `tol` at `tol` 1e-5, so a seam-crossing arc 3 `tol` long lost both pieces and came back as
+/// the whole loop (tangency-labs/solidcraft#32958). Where both pieces collapse, the arc is the longer one
+/// while the feet are more than `tol` apart, and collapses (an error) where they are not; a
+/// requested arc is never the loop.
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] where the arc collapses; propagates evaluation, trim, join and
+/// reversal errors.
 fn trim_closed_bspline_across_seam(
     k: &Kernel,
     bsp: &BSplineCurve,
     ivl: Extent1d,
-    t0: f64,
-    t1: f64,
+    start: (f64, Point3),
+    end: (f64, Point3),
     tol: f64,
 ) -> Result<(Curve, Extent1d)> {
     let u_min = ivl.min();
     let u_max = ivl.max();
     let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-    let (lo, hi, reverse) = if t0 <= t1 {
+    let ((t0, q0), (t1, q1)) = (start, end);
+    let (lo, hi, q_lo, q_hi, reverse) = if t0 <= t1 {
         // Crossing seam from `t0` down to `u_min` (= `u_max`) down to `t1`:
         // build `[t1, u_max] + [u_min, t0]` then reverse.
-        (t0, t1, true)
+        (t0, t1, q0, q1, true)
     } else {
         // Crossing seam from `t0` up to `u_max` (= `u_min`) up to `t1`:
         // build `[t0, u_max] + [u_min, t1]`.
-        (t1, t0, false)
+        (t1, t0, q1, q0, false)
     };
 
-    let has_upper = u_max - hi > param_tol;
-    let has_lower = lo - u_min > param_tol;
-    let mut joined = if has_upper && has_lower {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
-        upper
-    } else if has_upper {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        upper
-    } else if has_lower {
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        lower
-    } else {
-        bsp.clone()
+    let piece = |from: f64, to: f64| -> Result<BSplineCurve> {
+        let mut out = bsp.clone();
+        let mut span = Extent1d::from_min_max(from, to);
+        out.trim(k, &mut span, TrimMode::Silent)?;
+        Ok(out)
+    };
+    let upper_len = q_hi.distance(bsp.evaluate_point(u_max)?);
+    let lower_len = bsp.evaluate_point(u_min)?.distance(q_lo);
+    let upper_collapses = u_max - hi <= param_tol && upper_len <= tol;
+    let lower_collapses = lo - u_min <= param_tol && lower_len <= tol;
+    let mut joined = match (upper_collapses, lower_collapses) {
+        (false, false) => {
+            let mut upper = piece(hi, u_max)?;
+            let mut lower = piece(u_min, lo)?;
+            upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
+            upper
+        }
+        (false, true) => piece(hi, u_max)?,
+        (true, false) => piece(u_min, lo)?,
+        (true, true) => {
+            if q0.distance(q1) <= tol {
+                return Err(failed(OffsetFailure::Defect {
+                    why: "trim_curve_between_points collapsed a seam-crossing arc to a point",
+                }));
+            }
+            if upper_len >= lower_len {
+                piece(hi, u_max)?
+            } else {
+                piece(u_min, lo)?
+            }
+        }
     };
 
     let j_ivl = joined.natural_interval();
@@ -1955,12 +1978,14 @@ fn reanchor_closed_curve(
 /// (tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
 /// are within `tol` of each other in model units, as for a line; the parameter bound alone
 /// would scale with the parametrisation (on a closed circle's NURB 10 in radius it refused a
-/// span 3 `tol` long at `tol` 1e-5).
+/// span 3 `tol` long at `tol` 1e-5). Each piece of a seam-crossing arc on a closed B-spline is
+/// judged the same way, so that arc is never returned as the loop either.
 ///
 /// # Errors
 ///
 /// Propagates [`closest_param_on_curve`], `Curve::trim`, and reversal errors (never silently
-/// returns an untrimmed curve on error).
+/// returns an untrimmed curve on error); [`OffsetFailure::Defect`] for a span that collapses,
+/// or a seam-crossing arc that collapses.
 pub fn trim_curve_between_points(
     k: &Kernel,
     curve: &Curve,
@@ -2033,7 +2058,7 @@ pub fn trim_curve_between_points(
         };
         if take_wrap {
             if let CurveKind::BSpline(bsp) = curve.kind() {
-                return trim_closed_bspline_across_seam(k, bsp, ivl, t0, t1, tol);
+                return trim_closed_bspline_across_seam(k, bsp, ivl, (t0, q0), (t1, q1), tol);
             }
         }
     }
@@ -2326,13 +2351,18 @@ fn ruled_with_proved_analytic(
     }
 }
 
-/// The Euclidean control points of `rail`, or `None` where a weight of a rational rail is not
-/// finite and positive (its curve then need not lie in the points' hull).
+/// The Euclidean control points of `rail`, each with a bound on its distance from the true
+/// point, or `None` where a weight of a rational rail is not finite and positive (its curve
+/// then need not lie in the points' hull). A polynomial rail's points are its stored ones
+/// (bound 0). A rational rail's are the quotients of its homogeneous points by their weights,
+/// each coordinate rounded to within `ε / 2` of its value relative, so a point lies within
+/// about `ε / 2` times its length of the true one. Its bound is `ε` times the sum of its
+/// coordinates' magnitudes, at least twice that, which also holds the bound's own rounding.
 ///
 /// # Errors
 ///
 /// Propagates the rail's NURB access errors.
-fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
+fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<(Point3, f64)>>> {
     let rational = rail.is_rational()?;
     let mut out = Vec::new();
     for c in rail.nurb_ref()?.cpts() {
@@ -2340,9 +2370,11 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
             if !(c.w.is_finite() && c.w > 0.0) {
                 return Ok(None);
             }
-            out.push(Point3::new(c.x / c.w, c.y / c.w, c.z / c.w));
+            let p = Point3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+            let rounding = f64::EPSILON * (p.x.abs() + p.y.abs() + p.z.abs());
+            out.push((p, rounding));
         } else {
-            out.push(Point3::new(c.x, c.y, c.z));
+            out.push((Point3::new(c.x, c.y, c.z), 0.0));
         }
     }
     Ok(Some(out))
@@ -2350,10 +2382,12 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
 
 /// The plane through the control points `net` of a ruled surface's two rails (weights
 /// positive), with the bound on their distance from it, when that bound is within `tol`; else
-/// `None` (also for a net with no two directions). The bound is the largest distance measured
-/// in the net's own frame plus its rounding (`64 ε` times the net's extent from its first
-/// point), so it encloses the true distance even where the measured one is 0, and a net too
-/// long for that rounding to stay within `tol` gets no plane. A ruled surface of positive
+/// `None` (also for a net with no two directions). Each point comes with the bound on its own
+/// rounding ([`rail_net_points`]: a rational rail's points are divided by their weights). The
+/// bound is the largest distance measured in the net's own frame plus that point's rounding
+/// and the frame's (`64 ε` times the net's extent from its first point), so it encloses the
+/// true distance even where the measured one is 0, and a net too long or too far out for that
+/// rounding to stay within `tol` gets no plane. A ruled surface of positive
 /// weights lies in the convex hull of its control points, so it lies within the bound of the
 /// plane, which the caller records as the face's tolerance. The plane is made from the points
 /// rather than recognised from the net, whose recogniser needs square corners (a trapezoid or a
@@ -2366,13 +2400,13 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
 /// # Errors
 ///
 /// Propagates the plane's NURB construction errors.
-fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>> {
-    let Some(&origin) = net.first() else {
+fn plane_of_ruled_net(net: &[(Point3, f64)], tol: f64) -> Result<Option<(Surface, f64)>> {
+    let Some(&(origin, _)) = net.first() else {
         return Ok(None);
     };
     let far = net
         .iter()
-        .copied()
+        .map(|&(p, _)| p)
         .max_by(|a, b| a.distance(origin).total_cmp(&b.distance(origin)));
     let Some(far) = far else {
         return Ok(None);
@@ -2388,8 +2422,7 @@ fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>
     };
     let side = net
         .iter()
-        .copied()
-        .map(off)
+        .map(|&(p, _)| off(p))
         .max_by(|a, b| a.length().total_cmp(&b.length()));
     let Some(side) = side else {
         return Ok(None);
@@ -2403,9 +2436,9 @@ fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>
     let rounding = 64.0 * f64::EPSILON * len;
     let mut bound = rounding;
     let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for &p in net {
+    for &(p, point_rounding) in net {
         let d = p - origin;
-        let off_plane = d.dot(n).abs() + rounding;
+        let off_plane = d.dot(n).abs() + rounding + point_rounding;
         if !off_plane.is_finite() || off_plane > tol {
             return Ok(None);
         }
@@ -2664,4 +2697,51 @@ pub fn edgeuse_vertices(brep: &Brep, eu: EdgeuseId) -> Result<(VertexId, VertexI
     let vu1 = eu1::vertexuse(brep, mate)?.ok_or_else(missing_v)?;
     let v1 = vertexuse::vertex(brep, vu1)?.ok_or_else(missing_v)?;
     Ok((v0, v1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed square, 10 a side, as a degree-1 B-spline over `[0, 1]` with a span per side
+    /// (40 units of curve per unit of parameter), its seam at the corner `(0, 0)`. The points
+    /// at parameters `5e-7` and `1 - 5e-7` are `(2e-5, 0)` and `(0, 2e-5)`: `2.8e-5` apart,
+    /// more than `tol = 1e-5`, so distinct. The arc between them across the seam is the
+    /// shorter (`1e-6` of parameter against `1 - 1e-6`), two pieces each `2e-5` long and each
+    /// `5e-7` of parameter, under the cutoff `1e-6 (1 + 1) = 2e-6`. So the trim is that arc:
+    /// it starts at `(2e-5, 0)`, ends at `(0, 2e-5)` and its middle is the seam corner, never
+    /// the whole loop (whose middle is the far corner `(10, 10)`).
+    #[test]
+    fn a_short_arc_across_a_closed_splines_seam_is_not_the_whole_loop() {
+        let k = Kernel::default();
+        let corner = |x: f64, y: f64| CPoint::new(x, y, 0.0, 1.0);
+        let pw = [
+            corner(0.0, 0.0),
+            corner(10.0, 0.0),
+            corner(10.0, 10.0),
+            corner(0.0, 10.0),
+            corner(0.0, 0.0),
+        ];
+        let knots = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let square = Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &pw, &knots).unwrap());
+        let ivl = square.natural_interval();
+        let tol = 1e-5;
+        let p_start = Point3::new(2e-5, 0.0, 0.0);
+        let p_end = Point3::new(0.0, 2e-5, 0.0);
+        let (arc, arc_ivl) =
+            trim_curve_between_points(&k, &square, ivl, p_start, p_end, None, tol).unwrap();
+        let start = arc.evaluate_point(&k, arc_ivl.min()).unwrap();
+        let end = arc.evaluate_point(&k, arc_ivl.max()).unwrap();
+        assert!(start.distance(p_start) <= tol, "start {start:?}");
+        assert!(end.distance(p_end) <= tol, "end {end:?}");
+        // every point of the arc lies within its two ends' `2e-5` of the seam corner
+        for i in 0..=8 {
+            let t = arc_ivl.min() + arc_ivl.length() * f64::from(i) / 8.0;
+            let p = arc.evaluate_point(&k, t).unwrap();
+            assert!(
+                p.distance(Point3::new(0.0, 0.0, 0.0)) <= 2e-5 + tol,
+                "at {t}: {p:?}"
+            );
+        }
+    }
 }

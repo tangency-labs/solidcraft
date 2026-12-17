@@ -231,9 +231,11 @@ pub enum OffsetCorners {
 }
 
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
-/// joined (tangency-labs/solidcraft#32027): the kernel could not close the joined offset, so
-/// these faces are offset each on its own, as [`OffsetCorners::Apart`] moves them. Said with
-/// the result, never silently.
+/// joined (tangency-labs/solidcraft#32027): the joined offset could not be made of them (it
+/// could not be closed, would leave a face out, or the faces cannot be joined as they are: they
+/// face different ways, or three share an edge), so these faces are offset each on its own, as
+/// [`OffsetCorners::Apart`] moves them. Said with the result, never silently, and never a
+/// refusal of what the face-by-face offset builds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OffsetKeptApart {
     /// The picked faces moved apart, by index in the body's face order.
@@ -247,7 +249,8 @@ pub struct OffsetKeptApart {
     /// "the arrangement (S3)", ...); none for a face it would leave nothing of.
     pub stage: Option<String>,
     /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
-    /// none for a gap S2's closedness check found, or a face left with nothing.
+    /// none for a gap S2's closedness check found, or a face left with nothing. For
+    /// [`Self::JOIN_FAILED`], the error's own words.
     pub cause: Option<String>,
     /// Beside a gap S2's closedness check found: the kind of the failure that left an unmoved
     /// copy of a face there unextended (`offset_folds`, ...). Context, not the gap's proved
@@ -264,19 +267,57 @@ impl OffsetKeptApart {
     /// [`Self::defect`] for a face its neighbours' offsets would leave nothing of (the
     /// construction's `SheetFaceVanishes`).
     pub const FACE_VANISHES: &'static str = "SheetFaceVanishes";
+    /// [`Self::defect`] for neighbours that face different ways across the edge they share
+    /// ([`Self::edge`]); which of the two is turned is the user's to say, so no face is named.
+    pub const FACING_APART: &'static str = "FacesFacingApart";
+    /// [`Self::defect`] for an edge ([`Self::edge`]) three or more of the faces share (the
+    /// construction's `SheetNonManifold`), so which offsets meet across it is not decided.
+    pub const EDGE_OF_THREE: &'static str = "SheetNonManifold";
+    /// [`Self::defect`] for a closed set of the faces beside an open sheet of them (the
+    /// construction's `SheetClosedBesideOpen`): [`Self::face`] is in the closed set.
+    pub const CLOSED_BESIDE_OPEN: &'static str = "SheetClosedBesideOpen";
+    /// [`Self::defect`] for faces whose offsets would every one be trimmed away by their
+    /// neighbours' (the construction's `SheetOffsetEmpty`).
+    pub const NOTHING_LEFT: &'static str = "SheetOffsetEmpty";
+    /// [`Self::defect`] for a joined offset that stopped on an error of its own, not a stop or a
+    /// cancel: [`Self::cause`] holds the error's words.
+    pub const JOIN_FAILED: &'static str = "JoinFailed";
 }
 
 impl std::fmt::Display for OffsetKeptApart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
-        if self.defect == Self::FACE_VANISHES {
-            write!(f, "faces {} kept apart: joined, nothing of ", faces.join(", "))?;
-            return match self.face {
-                Some(face) => write!(f, "face {face}'s offset would be left"),
-                None => write!(f, "one face's offset would be left"),
-            };
+        let named = |what: &str, i: Option<usize>| i.map_or_else(|| format!("one {what}"), |i| format!("{what} {i}"));
+        write!(f, "faces {} kept apart: ", faces.join(", "))?;
+        match self.defect.as_str() {
+            Self::FACE_VANISHES => return write!(f, "joined, nothing of {}'s offset would be left", named("face", self.face)),
+            Self::FACING_APART => {
+                return match self.edge {
+                    Some(edge) => write!(f, "the faces either side of edge {edge} face different ways"),
+                    None => write!(f, "two neighbouring faces face different ways"),
+                }
+                .and_then(|()| write!(f, ", so their offsets cannot be joined there; Reverse Normal on one of them joins them"));
+            }
+            Self::EDGE_OF_THREE => {
+                return write!(f, "{} bounds three or more of them, so which offsets meet across it is not decided", named("edge", self.edge));
+            }
+            Self::CLOSED_BESIDE_OPEN => {
+                return write!(
+                    f,
+                    "{} is in a closed set of them beside an open sheet of them, which are not joined as one",
+                    named("face", self.face)
+                );
+            }
+            Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
+            Self::JOIN_FAILED => {
+                return match &self.cause {
+                    Some(words) => write!(f, "the joined offset could not be made ({words})"),
+                    None => write!(f, "the joined offset could not be made"),
+                };
+            }
+            _ => {}
         }
-        write!(f, "faces {} kept apart: the joined offset could not be closed", faces.join(", "))?;
+        write!(f, "the joined offset could not be closed")?;
         match (self.face, self.edge) {
             (Some(face), Some(edge)) => write!(f, " at edge {edge} of face {face}")?,
             (Some(face), None) => write!(f, " at face {face}")?,
@@ -591,6 +632,49 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
+    /// refused) say why in the user's words, naming the face or edge, and point at nothing the
+    /// Surface Offset window lacks.
+    #[test]
+    fn kept_apart_notes_for_faces_that_cannot_be_joined_say_why() {
+        let note = |defect: &str, face: Option<usize>, edge: Option<usize>, cause: Option<&str>| {
+            OffsetKeptApart {
+                faces: vec![0, 1, 2],
+                defect: defect.to_owned(),
+                stage: None,
+                cause: cause.map(str::to_owned),
+                unextended: None,
+                face,
+                edge,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            note(OffsetKeptApart::FACING_APART, None, Some(3), None),
+            "faces 0, 1, 2 kept apart: the faces either side of edge 3 face different ways, so their offsets cannot be joined \
+             there; Reverse Normal on one of them joins them"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::EDGE_OF_THREE, None, Some(4), None),
+            "faces 0, 1, 2 kept apart: edge 4 bounds three or more of them, so which offsets meet across it is not decided"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::CLOSED_BESIDE_OPEN, Some(2), None, None),
+            "faces 0, 1, 2 kept apart: face 2 is in a closed set of them beside an open sheet of them, which are not joined as one"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::NOTHING_LEFT, None, None, None),
+            "faces 0, 1, 2 kept apart: joined, every face's offset would be trimmed away by its neighbours'"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::JOIN_FAILED, None, None, Some("the operation failed: SMLib offset: check")),
+            "faces 0, 1, 2 kept apart: the joined offset could not be made (the operation failed: SMLib offset: check)"
+        );
+        for defect in [OffsetKeptApart::FACING_APART, OffsetKeptApart::EDGE_OF_THREE, OffsetKeptApart::CLOSED_BESIDE_OPEN] {
+            assert!(!note(defect, None, None, None).contains("apart\""), "no option the window lacks");
+        }
+    }
 
     /// A kept-apart note the construction's defect is recognised for keeps the readable words
     /// and adds the defect itself and the kernel error's kind (#33080: the stage and the cause
