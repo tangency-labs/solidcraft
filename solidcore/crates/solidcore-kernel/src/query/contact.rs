@@ -453,7 +453,11 @@ impl Prepared {
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
             let trims = trim_boxes_impl(k, b, f, keep_patches, poll)?;
-            let planar_box = planar_trim_box(b, f, &surface, origin)?;
+            let planar_box = if keep_patches {
+                None
+            } else {
+                planar_trim_box(b, f, &surface, origin)?
+            };
             faces.push(FacePieces {
                 planar_box,
                 face: f,
