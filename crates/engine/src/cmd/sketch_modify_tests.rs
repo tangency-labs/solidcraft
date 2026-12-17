@@ -11758,3 +11758,32 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
 }
+
+/// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
+/// shape. A scale factor outside 1e-9..1e6 is positive, so the refusal names the limits.
+#[test]
+fn a_point_or_scale_factor_out_of_range_is_named_as_out_of_range() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refusal = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).expect_err("refused").to_string();
+    let size = "of numbers (each below 1e9 in size)";
+    for (id, p, key) in [
+        ("sketch.move", json!({"entities": ["l1"], "translate": [1e12, 0]}), "translate"),
+        ("sketch.circle.two_point", json!({"p0": [1e12, 0], "p1": [5, 5]}), "p0"),
+    ] {
+        let err = refusal(&mut s, id, p);
+        assert!(err.contains(key) && err.contains(size), "{id}: {err}");
+    }
+    let limits = "between 1e-9 and 1e6";
+    for factor in [1e12, 1e-12, 1e6] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains(limits), "sketch.scale {factor}: {err}");
+        let err = refusal(&mut s, "sketch.transform", json!({"entities": ["l1"], "scale_x": factor}));
+        assert!(err.contains(limits), "sketch.transform {factor}: {err}");
+    }
+    // Not a size problem: zero, a negative and a word are still "positive".
+    for factor in [json!(0), json!(-2), json!("big")] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains("must be a positive number"), "{factor}: {err}");
+    }
+}
