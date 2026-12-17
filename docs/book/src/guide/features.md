@@ -763,6 +763,13 @@ still be added through `set`. The fields of the common features:
 
 For any other feature, `timeline.inspect` shows the fields.
 
+`timeline.inspect {features}` reads several features in one call: a list of feature ids, or
+`"all"` for every feature in timeline order. It replies with `document_id` and `revision`, as
+`document.revision` gives them, and with `features`, one item per feature. Each item is what
+`timeline.inspect {feature}` gives, plus `component`: the feature's component, 0 for the root.
+`missing` lists the ids that name no feature. The list takes ids only, not names, because a name
+is looked up in the active component.
+
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of
 `sheet.convert`), a script can give the face's name instead, as `model.faces` lists it:

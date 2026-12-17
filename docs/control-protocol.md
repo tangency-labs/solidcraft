@@ -999,6 +999,20 @@ lines then also carries `changes`:
   `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
   `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
+- To read several features in one call, give `timeline.inspect` a list of feature ids as
+  `features`, or `"all"` for every feature in timeline order. The reply is
+  `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones
+  `document.revision` gives, read in the same call, so every feature in the reply comes from that
+  revision. Each item in `features` is what `timeline.inspect {feature}` gives for that feature,
+  plus `component`: the id of the feature's component, 0 for the root. `missing` lists the ids
+  that name no feature, such as a feature deleted since; the call does not fail for them.
+  `features` takes ids only, not names, because a name is looked up in the active component.
+  It takes up to 10000 ids, and it is not given together with `feature` or `group`.
+
+  ```text
+  {"id":2,"method":"engine.execute","params":{"command":"timeline.inspect","params":{"features":[7,9]}},"token":"…"}
+  → {"id":2,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"features":[{"id":7,"component":0,"name":"Extrude1","type":"extrude",…}],"missing":[9]}}
+  ```
 - Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
   for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature
