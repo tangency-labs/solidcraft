@@ -255,17 +255,33 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
     .1)
 }
 
-/// Returns `(center, radius)` when `curve` is a full 360-degree circle (an analytic
-/// circular `Ellipse` or a rational B-spline full circle, never a polynomial B-spline).
+/// Returns `(center, radius)` when `curve` is proved to be a full 360-degree circle:
+/// either an exact analytic circular [`crate::curve::ellipse::Ellipse`] or a rational
+/// B-spline certified over its whole domain by [`crate::nurbs::certificate::on_circle`].
+/// Polynomial B-splines and uncertified curves return `Ok(None)` so the caller keeps the
+/// original section curve intact.
 fn full_circle_of(k: &crate::kernel::Kernel, curve: &Curve) -> Result<Option<(Point3, f64)>> {
     use crate::curve::curve::CurveKind;
     use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
+    use crate::nurbs::certificate::{on_circle, OnCircle};
 
-    if let CurveKind::BSpline(spline) = curve.kind() {
-        if spline.is_polynomial()? {
-            return Ok(None);
+    let exact_analytic_circle = matches!(
+        curve.kind(),
+        CurveKind::Ellipse(e) if e.is_circle_class() && e.x_radius() == e.y_radius()
+    );
+    let nurb = match curve.kind() {
+        _ if exact_analytic_circle => None,
+        CurveKind::BSpline(spline) => {
+            if spline.is_polynomial()? {
+                return Ok(None);
+            }
+            let Some(nurb) = spline.gw_nurb() else {
+                return Ok(None);
+            };
+            Some(nurb)
         }
-    }
+        _ => return Ok(None),
+    };
     let scale = match crate::error::ignored(curve.ends(k))? {
         Some(ends) => 1.0 + ends.start.max_dimension().max(ends.end.max_dimension()),
         None => 1.0,
@@ -275,20 +291,26 @@ fn full_circle_of(k: &crate::kernel::Kernel, curve: &Curve) -> Result<Option<(Po
         return Ok(None);
     };
     let sweep = (end_deg - start_deg).abs();
-    if (sweep - 360.0).abs() <= EFF_ZERO_DEG && radius.is_finite() && radius > EFF_ZERO {
-        Ok(Some((frame.origin(), radius)))
-    } else {
-        Ok(None)
+    if !((sweep - 360.0).abs() <= EFF_ZERO_DEG && radius.is_finite() && radius > EFF_ZERO) {
+        return Ok(None);
     }
+    if let Some(nurb) = nurb {
+        if on_circle(k, nurb, frame.origin(), frame.z_axis(), radius, tol)? != OnCircle::Within {
+            return Ok(None);
+        }
+    }
+    Ok(Some((frame.origin(), radius)))
 }
 
 /// Aligns a single-segment full-circle section loop's seam with the preceding section's
-/// full-circle loop using exact parallel transport of the radial seam vector from the
-/// previous circle's loop normal to this circle's loop normal (minimum twist).
+/// full-circle loop using rotation-minimizing parallel transport of the radial seam vector
+/// from the previous circle's loop normal to this circle's loop normal (minimum twist,
+/// following Bishop, "There is more than one way to frame a curve", *American Mathematical
+/// Monthly* 82(3):246-251, 1975).
 ///
-/// Returns `Ok(true)` when both `composite` and `previous` are full circles and the seam
-/// was either already aligned or rebuilt to match; `Ok(false)` otherwise so the caller can
-/// fall back to general loop alignment.
+/// Returns `Ok(true)` when both `composite` and `previous` are certified full circles and
+/// the seam was either already aligned or rebuilt to match; `Ok(false)` otherwise so the
+/// caller preserves the original section curve and falls back to general loop alignment.
 fn align_full_circle_seam(
     k: &crate::kernel::Kernel,
     composite: &mut CompositeCurve,
@@ -3052,5 +3074,75 @@ mod tests {
             .evaluate_point(aligned_off.natural_interval().min())
             .unwrap();
         assert!((start_off - Point3::new(10.0, 0.0, 20.0)).length() < 1e-12);
+    }
+
+    #[test]
+    fn full_circle_of_refuses_rational_spline_that_deviates_between_samples() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let exact = Ellipse::create_canonical_circle(&k, &frame, 5.0, None, Some(false)).unwrap();
+        let mut comp =
+            CompositeCurve::with_curves(3, vec![Curve::from(exact)], true, None, None).unwrap();
+        let mut bs = comp.make_composite_nurb().unwrap();
+        // True rational NURBS circle is certified OnCircle::Within.
+        assert!(full_circle_of(&k, &Curve::from(bs.clone()))
+            .unwrap()
+            .is_some());
+
+        // Refine knots at all 8 is_arc sample parameters (i / 7 for i in 1..7) and halfway
+        // inside the first span, then perturb a single interior control point whose support
+        // misses all 8 sample parameters so is_arc's sampled check still passes while the
+        // curve bulges off the circle between samples.
+        let ivl = bs.natural_interval();
+        let mut refined = bs.gw_nurb().unwrap().clone();
+        for i in 1..7 {
+            let t = ivl.evaluate(f64::from(i) / 7.0);
+            refined = refined.insert_knot(t, 2).unwrap();
+        }
+        // Extra span strictly inside (0, 1/7) whose midpoint control point misses every i/7.
+        for frac in [0.02, 0.12] {
+            let t = ivl.evaluate(frac);
+            refined = refined.insert_knot(t, 2).unwrap();
+        }
+        let n_cp = refined.cpts().len();
+        let mut bumped = false;
+        for idx in 1..n_cp.saturating_sub(1) {
+            let mut candidate = refined.clone();
+            let cp = &mut candidate.cpts_mut()[idx];
+            cp.x += 0.25 * cp.w;
+            let cand_curve = Curve::from(BSplineCurve::from_nurb(candidate, 3, false));
+            if cand_curve.is_arc(&k, 8, 1e-6).unwrap().is_some() {
+                bs = match cand_curve.kind() {
+                    crate::curve::curve::CurveKind::BSpline(b) => b.clone(),
+                    _ => unreachable!(),
+                };
+                bumped = true;
+                break;
+            }
+        }
+        assert!(
+            bumped,
+            "expected a local control-point bump that passes 8-sample is_arc"
+        );
+
+        let fake_curve = Curve::from(bs.clone());
+        assert!(
+            full_circle_of(&k, &fake_curve).unwrap().is_none(),
+            "whole-curve on_circle certificate must reject spline bulging between samples"
+        );
+        let mut fake_comp =
+            CompositeCurve::with_curves(3, vec![fake_curve], true, None, None).unwrap();
+        let prev = comp.make_composite_nurb().unwrap();
+        assert!(
+            !align_full_circle_seam(&k, &mut fake_comp, &prev, false).unwrap(),
+            "uncertified rational spline must not be replaced by a canonical circle"
+        );
     }
 }
