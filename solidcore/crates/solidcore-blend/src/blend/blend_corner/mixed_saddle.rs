@@ -120,7 +120,7 @@ fn reserve<T>(vec: &mut Vec<T>, count: usize) -> Result<()> {
 
 fn is_plane(b: &Brep, face: FaceId) -> Result<bool> {
     Ok(matches!(
-        face2::surface(b, face)?.map(crate::surface::surface::Surface::kind),
+        face2::surface(b, face)?.map(Surface::kind),
         Some(SurfaceKind::Plane(_))
     ))
 }
