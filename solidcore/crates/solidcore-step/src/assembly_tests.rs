@@ -1846,6 +1846,77 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     }
 }
 
+/// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to
+/// pole along a meridian is the sphere's seam, made the face's outer bound whichever bound was
+/// marked; it is left as read where a rim crosses it or goes round the axis. Any other slit loses
+/// the outer mark, and says which side of the rims the face is: where every rim runs clockwise and
+/// none goes round the axis the slit is put on, the face gets the sphere's seam as its outer
+/// bound; where one goes round it, the sphere is turned to have the slit at its upper pole, which
+/// that rim runs round counter-clockwise, for its seam to be added later. A rim that runs
+/// counter-clockwise bounds its own patch, and one that runs clockwise with the slit in its patch
+/// is written the wrong way round: either face is left as read.
+#[test]
+fn a_slit_beside_a_sphere_faces_rims_is_its_seam_or_says_which_side_the_face_is() {
+    use std::f64::consts::FRAC_PI_2;
+    let shells = vec![vec![(1, true)]];
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let (back, left) = ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    // The sphere face, its slit along the meridian through +x between the two latitudes first.
+    let face = |slit: [f64; 2], outer: usize, rims: &[([f64; 3], bool)]| {
+        let (mut asm, bounds) = ball_with_pole_loop([0.0, 0.0, 10.5], rims);
+        let ends = slit.map(|a| asm.add_vertex([10.5 * det::cos(a), 0.0, 10.5 * det::sin(a)]).unwrap());
+        let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: z }, radius: 10.5 };
+        let (e, along) = asm.add_edge(9, circle, slit, ends).unwrap();
+        let mut loops = vec![Bound::Edges(vec![(e, along), (e, !along)])];
+        loops.extend(bounds[1..].iter().cloned());
+        let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: y }, radius: 10.5 };
+        asm.add_face(2, sphere, loops, Some(outer), true).unwrap();
+        // The rims' edges bound this face and not the one the helper made.
+        asm.faces[0].loops.clear();
+        asm
+    };
+    let whole = [-FRAC_PI_2, FRAC_PI_2];
+    for (case, rims, outer) in [
+        ("two rims clear of the seam", vec![(y, true), (back, true)], 0),
+        ("a rim that runs the other way", vec![(y, false)], 0),
+        ("a rim across the seam", vec![(x, true)], 1),
+        ("a rim round the axis", vec![(z, true)], 1),
+    ] {
+        let mut asm = face(whole, 1, &rims);
+        let before = asm.faces[1].clone();
+        assert_eq!(asm.complete_slits(), Ok(0), "{case}");
+        assert_eq!(asm.faces[1].outer, Some(outer), "{case}");
+        assert_eq!((&asm.faces[1].loops, &asm.faces[1].surface), (&before.loops, &before.surface), "{case}: nothing else is changed");
+    }
+    let part = [-0.2, 0.3];
+    for (case, slit, rims, seams) in [
+        ("rims beside the slit", part, vec![(y, true), (left, true)], Some(true)),
+        ("a rim opposite the slit", part, vec![(back, true), (y, true)], Some(false)),
+        ("a rim that runs the other way", part, vec![(y, false)], None),
+        ("a rim round the file's axis", part, vec![(z, true), (y, true)], None),
+        ("the slit in the rim's patch", [-0.1, 0.15], vec![(x, true)], None),
+    ] {
+        let mut asm = face(slit, 0, &rims);
+        assert_eq!(asm.complete_slits(), Ok(0), "{case}");
+        assert_eq!(asm.faces[1].outer, None, "{case}: a slit is no outer bound");
+        let before = asm.faces[1].clone();
+        assert_eq!(asm.complete_outsides(&shells), Ok(usize::from(seams.is_some())), "{case}");
+        let after = &asm.faces[1];
+        let Some(own) = seams else {
+            assert_eq!((&after.loops, &after.surface, after.outer), (&before.loops, &before.surface, None), "{case}: left as read");
+            continue;
+        };
+        assert_eq!(after.loops.len(), before.loops.len() + usize::from(own), "{case}");
+        assert!(after.loops.ends_with(&before.loops), "{case}: the file's bounds are kept");
+        assert_eq!(after.outer, Some(usize::from(!own)), "{case}: the new seam, or the rim round the axis");
+        let BSurface::Sphere { frame, radius } = &after.surface else { panic!("{case}: {:?}", after.surface) };
+        let up = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+        let on_slit = Vec3::new(det::cos(0.05), 0.0, det::sin(0.05));
+        assert_eq!(*radius, 10.5, "{case}");
+        assert!(up.dist(on_slit) < 1e-12, "{case}: the upper pole is the slit's middle, {up:?}");
+    }
+}
+
 /// A sphere face bounded by the sphere's own seam and by one more bound, a hole's round rim or a
 /// point the face touches something at (#31933), keeps the axis the file gives it, which the seam
 /// is a meridian of. Two round rims are latitudes of the sphere and turn its axis onto theirs;
