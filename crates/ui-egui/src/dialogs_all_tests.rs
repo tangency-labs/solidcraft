@@ -6589,3 +6589,22 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
+
+#[test]
+fn command_registry_requires_classified_tool_modes_and_inputs() {
+    use solidcraft_ui_intent::form::registration;
+
+    let h = Harness::new();
+    let commands = solidcraft_engine_app::command_specs();
+    let report = registration::audit(
+        commands.iter().map(|spec| spec.id),
+        include_str!("../../../xtask/viewport-legacy.txt"),
+        crate::tools::REGISTRATIONS,
+        |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
+        |id| h.app.interactive(id),
+    )
+    .unwrap();
+    for note in report {
+        eprintln!("Viewport registration: {note}");
+    }
+}
