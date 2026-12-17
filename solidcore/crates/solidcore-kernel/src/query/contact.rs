@@ -2817,6 +2817,29 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_cone};
 
     #[test]
+    fn a_trim_curve_charges_for_extracting_its_bezier_spans() {
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        const SPANS: u32 = 32;
+        let points = (0..=SPANS)
+            .map(|x| CPoint::new(f64::from(x), 0.0, 0.0, NOW))
+            .collect();
+        let knots = [0.0]
+            .into_iter()
+            .chain((0..=SPANS).map(f64::from))
+            .chain([f64::from(SPANS)])
+            .collect();
+        let trim = Curve::new(points, 1, knots).unwrap();
+        let mut k = Kernel::default();
+        // After extraction each axis-aligned span takes two polls: one for
+        // the span and one for its single box. Extraction needs fuel too.
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(u64::from(2 * SPANS)));
+        let error = nurb_boxes(&trim, true, || k.check_cancelled("trim test")).unwrap_err();
+        assert!(error.is_out_of_fuel(), "{error}");
+    }
+
+    #[test]
     fn trim_preparation_polls_inside_one_loop() {
         use crate::topology::trimming_tools::create_uv_trim_curves;
 
