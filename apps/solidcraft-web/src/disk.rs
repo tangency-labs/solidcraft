@@ -307,6 +307,29 @@ pub fn save_as_path(name: &str, own: &[String], taken: impl Fn(&str) -> bool) ->
     if own.contains(&path) { path } else { free_path(&name, taken) }
 }
 
+/// The most names looked up in the browser's storage for one save.
+const MAX_LOOKUPS: usize = 10_000;
+
+/// [`save_as_path`], passing over names the browser's storage itself holds too: another tab may
+/// have stored a file since this one listed its files. `stored` looks a path up in the storage.
+pub async fn unused_save_path<F: std::future::Future<Output = Result<bool, String>>>(
+    name: &str,
+    own: &[String],
+    taken: impl Fn(&str) -> bool,
+    mut stored: impl FnMut(String) -> F,
+) -> Result<String, String> {
+    let mut found: Vec<String> = Vec::new();
+    while found.len() < MAX_LOOKUPS {
+        let path = save_as_path(name, own, |path| taken(path) || found.iter().any(|f| f == path));
+        // `taken` again: this tab may have queued a write to the path during the lookup.
+        if own.contains(&path) || (!stored(path.clone()).await? && !taken(&path)) {
+            return Ok(path);
+        }
+        found.push(path);
+    }
+    Err(format!("{name}: no free name in the browser's storage"))
+}
+
 /// Is `name` a file SolidCraft keeps in the browser's storage for itself?
 fn own_file(name: &str) -> bool {
     [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).any(|own| own == name) || crate::keep::parse_name(name).is_some()
@@ -795,6 +818,29 @@ mod tests {
         let own = ["/opfs/Bracket.sc".to_string()];
         assert_eq!(save_as_path("Bracket.sc", &own, taken), "/opfs/Bracket.sc");
         assert_eq!(save_as_path("Untitled.sc", &own, taken), "/opfs/Untitled (3).sc");
+    }
+
+    /// A file another tab stored is not in this tab's list: Save As looks in the storage itself.
+    #[test]
+    fn save_as_does_not_replace_a_design_another_tab_stored() {
+        fn now<T>(future: impl std::future::Future<Output = T>) -> T {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::pin::pin!(future).poll(&mut context) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("the lookup here never waits"),
+            }
+        }
+        let others = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"];
+        let stored = |path: String| std::future::ready(Ok::<_, String>(others.contains(&path.as_str())));
+        let unlisted = |_: &str| false;
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Untitled (3).sc"));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Plate.sc"));
+        let own = ["/opfs/Bracket.sc".to_string()];
+        assert_eq!(now(unused_save_path("Bracket.sc", &own, unlisted, stored)).as_deref(), Ok("/opfs/Bracket.sc"));
+        let listed = |path: &str| path == "/opfs/Untitled (3).sc";
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], listed, stored)).as_deref(), Ok("/opfs/Untitled (4).sc"));
+        let blocked = |_: String| std::future::ready(Err::<bool, _>("blocked".to_string()));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, blocked)), Err("blocked".to_string()));
     }
 
     /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or

@@ -42,6 +42,8 @@ pub enum Intent {
     Insert,
     /// Import it as a theme: it was dropped on Preferences' Import tile (#8226).
     Theme,
+    /// Open a design from the computer under the storage path it was given ([`keep_arrival`]).
+    Kept,
 }
 
 /// A stored design, as the file panel lists it.
@@ -446,6 +448,43 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
         }
         files.ready.set(true);
         files.wake();
+    });
+}
+
+/// Does the browser's storage itself hold a file at `path` now? Another tab's saves are in it,
+/// but not in this tab's files.
+async fn stored(path: String) -> Result<bool, String> {
+    let name = path.strip_prefix(OPFS).unwrap_or(&path);
+    if local_only() {
+        let key = crate::channel::key(&format!("{LOCAL_PREFIX}{name}"));
+        return local()?.get_item(&key).map(|v| v.is_some()).map_err(err);
+    }
+    match JsFuture::from(root().await?.get_file_handle(name)).await {
+        Ok(_) => Ok(true),
+        Err(e) => match Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).as_deref() {
+            Some("NotFoundError") => Ok(false),
+            // A folder of that name is in the way.
+            Some("TypeMismatchError") => Ok(true),
+            _ => Err(err(e)),
+        },
+    }
+}
+
+/// The path to keep the design `name` at in the browser's storage without replacing a file
+/// that is not the design's `own` ([`disk::unused_save_path`]).
+pub async fn unused_save_path(files: &Files, name: &str, own: &[String]) -> Result<String, String> {
+    disk::unused_save_path(name, own, |path| files.taken(path), stored).await
+}
+
+/// Give a design brought in from the computer an unused path in the browser's storage, then
+/// queue it again under that path.
+pub fn keep_arrival(files: &Rc<Files>, name: String, bytes: Vec<u8>) {
+    let files = files.clone();
+    spawn_local(async move {
+        match unused_save_path(&files, &name, &[]).await {
+            Ok(path) => files.arrive(path, bytes, Intent::Kept),
+            Err(e) => files.say(format!("{name}: {e}"), true),
+        }
     });
 }
 
