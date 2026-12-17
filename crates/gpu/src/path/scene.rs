@@ -164,8 +164,9 @@ fn grid_cell(pixel_mm: f64) -> f64 {
 
 fn origin_from_extent(extent: Extent, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
     let Some((lo, hi)) = extent.filter(|(lo, hi)| lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) else { return camera_target };
-    let centre = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
-    let half = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z) * 0.5;
+    let bounds = solidcraft_geom::Aabb3 { min: lo, max: hi };
+    let (centre, size) = (bounds.center(), bounds.size());
+    let half = size.x.max(size.y).max(size.z) * 0.5;
     let offset = camera_target - centre;
     let reach = offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
     let near = reach <= MAX_CAMERA_OFFSET_MM;
