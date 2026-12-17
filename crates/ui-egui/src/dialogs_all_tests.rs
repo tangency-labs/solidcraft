@@ -4692,6 +4692,39 @@ fn editing_a_height_sized_coil_reopens_as_it_was_made() {
     assert!(sizing.is_none());
 }
 
+/// #31143: a height-sized coil whose other given input is changed through the timeline, then
+/// opened in Edit and OK'd unchanged, keeps the turns and pitch it had before OK, in each Size by
+/// mode and for an overall height whose section size changed.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_a_timeline_edit_keeps_the_coil() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let numbers = |h: &Harness, kind: &FeatureKind| {
+        let doc = &h.app.session.doc;
+        let FeatureKind::Coil { turns, pitch, .. } = kind else { panic!("not a coil: {kind:?}") };
+        (doc.eval(turns, ExprKind::Unitless).unwrap(), doc.eval(pitch, ExprKind::Length).unwrap())
+    };
+    for (made, set) in [
+        (json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}), json!({"pitch": 6})),
+        (json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}), json!({"turns": 8})),
+        (json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"}), json!({"section_size": 3})),
+    ] {
+        let mut h = Harness::new();
+        let feature = h.app.run("solid.coil", made.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": set})).unwrap();
+        let (turns, pitch) = numbers(&h, &h.app.session.doc.feature(feature).unwrap().kind);
+        let d = for_feature(&h.app, feature, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        // The edited feature is the last one, whether the edit keeps its id or replaces it.
+        let (after_turns, after_pitch) = numbers(&h, &h.app.session.doc.features.last().unwrap().kind);
+        assert!(
+            (after_turns - turns).abs() < 1e-9 && (after_pitch - pitch).abs() < 1e-9,
+            "{made} then {set}: {turns} turns at {pitch} before OK, {after_turns} at {after_pitch} after"
+        );
+    }
+}
+
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {

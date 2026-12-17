@@ -1545,6 +1545,35 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
     Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
 }
 
+/// Whether a Coil's sizing record (#31021) still describes the coil: the centre-line height its
+/// height and measure give equals the coil's turns times its pitch, as now evaluated. A record
+/// that cannot be checked (its overall height needs a diameter picked from the model) does not
+/// hold. A coil without a record has nothing to hold.
+pub(super) fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
+    use solidcraft_doc::{CoilEndCut, CoilSection};
+    let FeatureKind::Coil { sizing: Some(sizing), sketch, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind else {
+        return true;
+    };
+    let Some(height) = &sizing.height else { return false };
+    let mut p = serde_json::json!({
+        "height_measure": sizing.height_measure,
+        "section_size": section_size,
+        "diameter": diameter,
+        "end_cut": if *end_cut == CoilEndCut::Square { "square" } else { "axial" },
+        "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
+        "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
+    });
+    if let Some(object) = p.as_object_mut() {
+        object.retain(|_, v| !v.is_null());
+    }
+    let Ok(centre) = overall_height(s, &p, "solid.coil", sketch.is_some(), Some(height.clone()), Some(pitch)) else { return false };
+    let centre = centre.unwrap_or_else(|| height.clone());
+    let (Ok(h), Ok(pt), Ok(n)) = (built_length(s, &centre), built_length(s, pitch), s.doc.eval(turns, Kind::Unitless)) else {
+        return false;
+    };
+    (n * pt - h).abs() <= 1e-6 * h.abs().max(1.0)
+}
+
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end
 /// face's round outline), `None` for a pick with no diameter of its own.
 fn coil_picked_diameter(s: &Session, geo: &solidcraft_doc::construct::GeoRef, cmd: &str) -> Result<Option<f64>> {
