@@ -35,7 +35,7 @@ use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -214,7 +214,7 @@ fn curved_rim_plan(
     // the rim, and that turn determines where the adjacent rails stop.
     let mut plane = None;
     for f in edge::faces(b, *e, None)? {
-        if let Some(SurfaceKind::Plane(p)) = face2::surface(b, f)?.map(|s| s.kind()) {
+        if let Some(SurfaceKind::Plane(p)) = face2::surface(b, f)?.map(Surface::kind) {
             let rim = crate::topology::face::p4::edges(b, f, None, false, None)?;
             if rim.len() == first.len() && first.iter().all(|&(_, e, _)| rim.contains(&e)) {
                 plane = Some((f, p.is_planar().1));
@@ -251,7 +251,7 @@ fn curved_rim_plan(
                 return Ok(MixedSaddlePlan::NotApplicable);
             }
             for f in walls {
-                let Some(SurfaceKind::Cone(c)) = face2::surface(b, f)?.map(|s| s.kind()) else {
+                let Some(SurfaceKind::Cone(c)) = face2::surface(b, f)?.map(Surface::kind) else {
                     return Ok(MixedSaddlePlan::NotApplicable);
                 };
                 if !(c.is_cylinder()
