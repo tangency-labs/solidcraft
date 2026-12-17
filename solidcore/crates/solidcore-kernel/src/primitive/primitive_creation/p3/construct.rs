@@ -1003,9 +1003,9 @@ impl PrimitiveCreation {
                     }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
-                if trace.is_some() && untraced.is_none() {
+                if untraced.is_none() {
                     let segments = edges.into_iter().map(Segment::Edge).collect();
-                    loop_spans.push((j, LoopSpans { breaks, segments }));
+                    loop_spans.push((j, LoopSpans::new(&composite, breaks, segments)?));
                 }
                 current_loops.push(joined.clone());
                 skin_curves.push(joined);
@@ -1031,7 +1031,7 @@ impl PrimitiveCreation {
         }
         // (the trace: where each section's knots went, when asked; the surface is the same
         // either way)
-        let want_maps = trace.is_some() && untraced.is_none();
+        let want_maps = untraced.is_none();
         // Not upstream: the directions square ends leave along, every layer alike. Free ends
         // ask nothing of the sections.
         let end_tangents = if ends == [SkinEnd::Free; 2] {
@@ -1255,7 +1255,20 @@ impl PrimitiveCreation {
             // (a B-spline surface just made: never lazy)
             let domain = surface.natural_uv_domain_if_built();
             // fork c8f6a31 (WR-662): SER(CreateFacesFromSurface(..)).
-            a.surface_faces(brep, surface, domain, &mut made)?;
+            // Only joins between exact line segments get the finer angle rule.
+            // Curved and fitted section joints retain ordinary continuity splits.
+            let vertices: Vec<f64> = loop_spans
+                .iter()
+                .filter(|(l, _)| *l == layer)
+                .zip(maps.iter().flatten())
+                .flat_map(|((_, spans), map)| {
+                    spans
+                        .linear_breaks
+                        .iter()
+                        .filter_map(move |&b| map.as_ref()?.get(b))
+                })
+                .collect();
+            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
