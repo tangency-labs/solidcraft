@@ -3544,9 +3544,14 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, not copies a pattern dropped.
-    let include_left_out =
-        |id: u64| include_left_out && !after_doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. }));
+    // plates it hasn't, and an Import's are records that failed to rebuild, not copies a pattern
+    // dropped.
+    let include_left_out = |id: u64| {
+        include_left_out
+            && !after_doc
+                .feature(id)
+                .is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::Import { .. }))
+    };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
         return newly_broken(before, after, &include_left_out);
     }

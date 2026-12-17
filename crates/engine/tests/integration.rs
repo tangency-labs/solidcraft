@@ -5,6 +5,8 @@
 
 #[path = "chamfer_no_size_builds.rs"]
 mod chamfer_no_size_builds;
+#[path = "linked_left_out_body.rs"]
+mod linked_left_out_body;
 #[path = "mesh_export_regressions.rs"]
 mod mesh_export_regressions;
 #[path = "pleat_regressions.rs"]

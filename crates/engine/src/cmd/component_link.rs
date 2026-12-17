@@ -3952,11 +3952,11 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
     if let Some(r) = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale) {
         let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
+        let slots = s.doc.feature(feature).map(|f| f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(feature))).unwrap_or_default();
         made.into_iter().zip(slots).filter(|(name, _)| alive.contains(name.as_str())).collect()
     } else {
         let names: Vec<String> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
+        let slots = s.doc.feature(feature).map(|f| f.body_name_slots_left_out(names.len(), state.pattern_left_out(feature))).unwrap_or_default();
         names.into_iter().zip(slots).collect()
     }
 }
@@ -7038,7 +7038,7 @@ fn feature_body_context_excluding(
         && let Some(r) = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale)
     {
         let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-        let slots = f.body_name_slots(made.len());
+        let slots = f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(feature));
         if let Some(last) = slots.last().copied()
             && effective.len() <= last
         {
@@ -7293,9 +7293,14 @@ impl RelinkRecords {
 fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, source: &[String], warnings: &mut Vec<String>) {
     // The feature's own build result names every body it made, in build order, which is what the
     // stored name slots follow; a later feature may have removed some of them from the model.
-    let made: Vec<String> =
-        s.model.result(feature).map(|r| r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()).unwrap_or_default();
-    let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
+    let (made, left_out): (Vec<String>, Vec<usize>) = s
+        .model
+        .result(feature)
+        .map(|r| {
+            (r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect(), r.state.pattern_left_out(feature).to_vec())
+        })
+        .unwrap_or_default();
+    let slots = s.doc.feature(feature).map(|f| f.body_name_slots_left_out(made.len(), &left_out)).unwrap_or_default();
     let alive: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
     let candidates: Vec<(String, usize, String)> = made
         .iter()
@@ -7501,11 +7506,12 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
     };
     let built: Vec<(usize, String)> = if let Some(r) = s.model.result(feature_id).filter(|r| r.error.is_none() && !r.skipped && !r.stale) {
         let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == feature_id).map(|b| b.name.clone()).collect();
-        f.body_name_slots(made.len()).into_iter().zip(made).collect()
+        f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(feature_id)).into_iter().zip(made).collect()
     } else {
-        let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature_id).map(|b| b.name.clone()).collect();
+        let state = s.model.state();
+        let made: Vec<String> = state.bodies.iter().filter(|b| b.feature == feature_id).map(|b| b.name.clone()).collect();
         if !made.is_empty() {
-            f.body_name_slots(made.len()).into_iter().zip(made).collect()
+            f.body_name_slots_left_out(made.len(), state.pattern_left_out(feature_id)).into_iter().zip(made).collect()
         } else {
             f.body_names
                 .iter()
@@ -7515,22 +7521,22 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
                 .collect()
         }
     };
-    let source_names: Vec<String> = match &f.kind {
+    let source_names: std::collections::HashMap<usize, String> = match &f.kind {
         FeatureKind::Import { step, records, .. } => {
             let imp = match records {
                 Some(r) => solidcraft_kernel::records_import_shared(r).ok(),
                 None if !step.is_empty() => solidcraft_kernel::step_import_shared(step).ok(),
                 None => None,
             };
-            imp.map(|imp| imp.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
+            imp.map(|imp| imp.bodies.iter().enumerate().map(|(k, b)| (b.record_index.unwrap_or(k), b.name.clone())).collect()).unwrap_or_default()
         }
-        FeatureKind::MeshImport { meshes, .. } => meshes.iter().map(|m| m.name.clone()).collect(),
-        _ => Vec::new(),
+        FeatureKind::MeshImport { meshes, .. } => meshes.iter().enumerate().map(|(k, m)| (k, m.name.clone())).collect(),
+        _ => std::collections::HashMap::new(),
     };
     built
         .into_iter()
         .map(|(slot, assembly)| {
-            let source = source_names.get(slot).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| assembly.clone());
+            let source = source_names.get(&slot).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| assembly.clone());
             (assembly, source)
         })
         .collect()

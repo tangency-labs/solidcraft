@@ -6583,13 +6583,13 @@ impl Feature {
     }
 
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
-    /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
-    /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
-    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
+    /// (`ModelState::pattern_left_out`): an Import skips both its `skip` indices and any record
+    /// slots that failed to rebuild, an Endplate Connector keeps slot `2·i` for end `i`'s plate
+    /// and `2·i + 1` for its face plate, and a Mirror of bodies keeps slot `i` for body `i`'s
+    /// copy, leaving suppressed sources empty so later bodies keep their names.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
-            FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
+            FeatureKind::Import { skip, .. } => skip.iter().copied().chain(left_out.iter().map(|s| *s as u64)).collect(),
             FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };

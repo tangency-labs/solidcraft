@@ -8464,6 +8464,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             hidden: k > 1,
             layer: None,
             material: None,
+            record_index: None,
         })
         .collect();
     heals.apply(&mut bodies);

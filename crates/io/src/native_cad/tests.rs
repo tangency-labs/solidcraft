@@ -291,6 +291,105 @@ fn records_that_make_no_body_are_refused_with_why() {
     assert!(!f.import.bodies.is_empty());
 }
 
+/// When a middle record fails during initial `records_import_feature`, stored `body_names`,
+/// `components`, and `flat_body_names` stay indexed by original record slot so later bodies do
+/// not shift down by one rank.
+#[test]
+fn records_import_feature_keeps_record_slots_when_a_middle_record_fails() {
+    let base = native_cad_records(BLOCK_FCSTD, "block.FCStd").unwrap();
+    let sample = base.records.bodies[0].clone();
+    let mut first = sample.clone();
+    first.name = "First".into();
+    let mut broken = sample.clone();
+    broken.name = "Broken".into();
+    broken.brep = None;
+    broken.mesh = None;
+    broken.face_origin.clear();
+    let mut third = sample;
+    third.name = "Third".into();
+
+    let tree = vec![solidcraft_kernel::StepNode {
+        name: "Root".into(),
+        occurrence: None,
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        metadata: Default::default(),
+        bodies: vec![0, 1, 2],
+        items: Vec::new(),
+        left_out: Vec::new(),
+        children: Vec::new(),
+    }];
+    let read = crate::RecordsRead {
+        records: solidcraft_kernel::ImportRecords::new(vec![first, broken, third], tree, Vec::new(), "FreeCAD".into()),
+        warnings: Vec::new(),
+        freecad: false,
+        preprocessor: String::new(),
+        description: String::new(),
+    };
+    let sf = crate::records_import_feature(read, "multi.FCStd", crate::StepNames::default()).unwrap();
+    assert_eq!(sf.import.bodies.len(), 2);
+    assert_eq!(sf.import.bodies[0].record_index, Some(0));
+    assert_eq!(sf.import.bodies[1].record_index, Some(2));
+    assert_eq!(sf.body_names.len(), 3);
+    assert_eq!(sf.body_names[0], "First");
+    assert_eq!(sf.body_names[2], "Third");
+    let solidcraft_doc::FeatureKind::Import { components, .. } = &sf.kind else {
+        panic!("expected Import feature");
+    };
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0].bodies, [0, 1, 2]);
+    assert_eq!(components[0].items, [0, 1, 2]);
+    assert!(components[0].left_out.is_empty());
+
+    let flat = crate::flat_body_names(&sf.import, &sf.body_names);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(flat[0], "First");
+    assert_eq!(flat[2], "Third");
+}
+
+#[test]
+fn records_import_feature_names_left_out_records_using_requested_naming() {
+    let base = native_cad_records(BLOCK_FCSTD, "block.FCStd").unwrap();
+    let sample = base.records.bodies[0].clone();
+    let mut left_out_rec = sample.clone();
+    left_out_rec.name = "Plate".into();
+    left_out_rec.path = vec!["Bracket".into()];
+    left_out_rec.brep = None;
+    left_out_rec.mesh = None;
+    left_out_rec.face_origin.clear();
+
+    let mut rebuilt = sample;
+    rebuilt.name = "Body1".into();
+    rebuilt.path = vec!["Plate".into()];
+
+    let node = |name: &str, body_idx: usize| solidcraft_kernel::StepNode {
+        name: name.into(),
+        occurrence: None,
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        metadata: Default::default(),
+        bodies: vec![body_idx],
+        items: Vec::new(),
+        left_out: Vec::new(),
+        children: Vec::new(),
+    };
+    let read = crate::RecordsRead {
+        records: solidcraft_kernel::ImportRecords::new(
+            vec![left_out_rec, rebuilt],
+            vec![node("Bracket", 0), node("Plate", 1)],
+            Vec::new(),
+            "FreeCAD".into(),
+        ),
+        warnings: Vec::new(),
+        freecad: false,
+        preprocessor: String::new(),
+        description: String::new(),
+    };
+    let sf = crate::records_import_feature(read, "assembly.FCStd", crate::StepNames::Product).unwrap();
+    assert_eq!(sf.body_names, ["Bracket", "Plate"]);
+
+    let evaluated = solidcraft_doc::import_body_names(&solidcraft_doc::ModelState::default(), &sf.body_names, &sf.import, &[]);
+    assert_eq!(evaluated, vec![Some("Plate".into())]);
+}
+
 fn types(d: &NativeDesign) -> Vec<&'static str> {
     d.doc.features.iter().map(|f| f.kind.type_name()).collect()
 }

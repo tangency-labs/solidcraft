@@ -118,6 +118,32 @@ impl ImportRecords {
         let computed = compute(self)?;
         Ok(self.digest.get_or_init(|| computed))
     }
+
+    /// Product tree with `bodies` kept as record indices into [`Self::bodies`] and each node's
+    /// `items` populated from `copy_of.unwrap_or(k)`. Stored in `FeatureKind::Import::components`
+    /// so record-indexed features distinguish themselves from legacy dense-indexed trees saved
+    /// when a record failed to rebuild.
+    pub fn component_tree(&self) -> Vec<StepNode> {
+        fn fill(nodes: &[StepNode], bodies: &[RecordBody]) -> Vec<StepNode> {
+            nodes
+                .iter()
+                .map(|n| {
+                    let items = n.bodies.iter().map(|&k| bodies.get(k).and_then(|r| r.copy_of).unwrap_or(k) as u64).collect();
+                    StepNode {
+                        name: n.name.clone(),
+                        occurrence: n.occurrence.clone(),
+                        transform: n.transform,
+                        metadata: n.metadata.clone(),
+                        bodies: n.bodies.clone(),
+                        items,
+                        left_out: n.left_out.clone(),
+                        children: fill(&n.children, bodies),
+                    }
+                })
+                .collect()
+        }
+        fill(&self.tree, &self.bodies)
+    }
 }
 
 /// Shared [`ImportRecords`] whose equality short-circuits on [`Arc::ptr_eq`]: `ImportRecords`

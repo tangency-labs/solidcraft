@@ -47,6 +47,11 @@ struct Plan {
     /// Body index → the slot it goes to, and the transform from that slot's frame to the import
     /// component's (where the Import feature builds it).
     bodies: Vec<(usize, usize, Mat)>,
+    /// Left-out record → the slot whose component owns the unbuilt body, and the transform a body
+    /// built there would have, for the day its record reads.
+    left_out: Vec<(usize, usize, Mat)>,
+    /// True when the import came from records (so `LeftOut.item` is a record slot, not a STEP entity id).
+    by_record: bool,
     /// Bodies not built: later instances.
     skip: Vec<u64>,
 }
@@ -178,13 +183,13 @@ impl Plan {
         }
         let slots = plan.slots.iter().take(made).map(|n| Slot { name: n.clone(), metadata: Default::default() }).collect();
         let bodies = plan.bodies.iter().enumerate().filter_map(|(b, slot)| slot.map(|s| (b, s, IDENTITY))).collect();
-        Some(Plan { slots, places, bodies, skip: Vec::new() })
+        Some(Plan { slots, places, bodies, left_out: Vec::new(), by_record: false, skip: Vec::new() })
     }
 
     /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
     /// keeps is the import's own component only when the file had no other root.
     fn of(imp: &StepImport, selected: bool) -> Plan {
-        let mut plan = Plan::default();
+        let mut plan = Plan { by_record: imp.bodies.iter().any(|b| b.record_index.is_some()), ..Plan::default() };
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)
         let roots: Vec<&StepNode> = imp.tree.iter().filter(|n| has_bodies(n, 0)).collect();
@@ -201,8 +206,22 @@ impl Plan {
         plan
     }
 
+    /// The records below `node` that were not built belong to slot `slot`. Only an import kept as
+    /// records: a STEP file's left-out item is an entity number, not a body's place.
+    fn leave_out(&mut self, node: &StepNode, slot: usize, offset: Mat) {
+        if self.by_record {
+            let mut left = Vec::new();
+            collect_left_out(node, &mut left, 0);
+            self.left_out.extend(left.into_iter().map(|k| (k, slot, offset)));
+        }
+    }
+
     fn walk(&mut self, imp: &StepImport, node: &StepNode, parent: Option<usize>, parent_world: &Mat, seen: &mut HashMap<u64, usize>, depth: usize) {
         if !has_bodies(node, 0) {
+            // No component is made for it: the nearest one above is told what is missing.
+            if let (Some(parent), Some(inverse)) = (parent, solidcraft_doc::mat_inverse(parent_world)) {
+                self.leave_out(node, parent, inverse);
+            }
             return;
         }
         let world = solidcraft_doc::mat_mul(parent_world, &node.transform);
@@ -218,7 +237,14 @@ impl Plan {
             // Another placement of a part already made: an occurrence of its component, and the
             // file's copy of its bodies is not built.
             self.places.push(Place { slot, parent, transform: node.transform, name: node.occurrence.clone() });
-            collect_bodies(node, &mut self.skip, 0);
+            let mut skipped = Vec::new();
+            collect_bodies(node, &mut skipped, 0);
+            self.skip.extend(skipped.into_iter().map(|b| imp.bodies.get(b as usize).and_then(|x| x.record_index).map_or(b, |r| r as u64)));
+            if self.by_record {
+                let mut skipped_left = Vec::new();
+                collect_left_out(node, &mut skipped_left, 0);
+                self.skip.extend(skipped_left.into_iter().map(|l| l as u64));
+            }
             return;
         }
         let slot = self.slots.len();
@@ -227,6 +253,11 @@ impl Plan {
         self.places.push(Place { slot, parent, transform: node.transform, name: node.occurrence.clone() });
         for b in &node.bodies {
             self.bodies.push((*b, slot, inverse));
+        }
+        if self.by_record {
+            for l in &node.left_out {
+                self.left_out.push((l.item as usize, slot, inverse));
+            }
         }
         for c in &node.children {
             self.walk(imp, c, Some(slot), &world, seen, depth + 1);
@@ -240,6 +271,7 @@ impl Plan {
         let mut all = Vec::new();
         collect_bodies(node, &mut all, 0);
         self.bodies.extend(all.into_iter().map(|b| (b as usize, parent, inverse)));
+        self.leave_out(node, parent, inverse);
     }
 }
 
@@ -256,6 +288,15 @@ fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
     if depth < 64 {
         for c in &node.children {
             collect_bodies(c, out, depth + 1);
+        }
+    }
+}
+
+fn collect_left_out(node: &StepNode, out: &mut Vec<usize>, depth: usize) {
+    out.extend(node.left_out.iter().map(|l| l.item as usize));
+    if depth < 64 {
+        for c in &node.children {
+            collect_left_out(c, out, depth + 1);
         }
     }
 }
@@ -395,6 +436,161 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
     Some(m)
 }
 
+/// Matches a stored `FeatureKind::Import::components` tree against `target`
+/// (`records.component_tree()`, whose `bodies` are record indices `0..record_count`), returning
+/// `old_for_record[k]` = the stored slot index in `f` that belonged to record `k` (`None` when
+/// record `k` was omitted in a legacy dense-indexed file). Returns `None` if the trees cannot be
+/// matched unambiguously (different product structure, out-of-range or duplicate indices, or
+/// disagreeing items).
+fn match_stored_to_records(stored: &[StepNode], target: &[StepNode], record_count: usize) -> Option<Vec<Option<usize>>> {
+    let mut old_for_record = vec![None; record_count];
+    let mut seen_records = vec![false; record_count];
+    let mut taken_old = std::collections::HashSet::new();
+    let mut pending: Vec<(&[StepNode], &[StepNode])> = vec![(stored, target)];
+    while let Some((was, tgt)) = pending.pop() {
+        if was.len() != tgt.len() {
+            return None;
+        }
+        for (a, t) in was.iter().zip(tgt) {
+            if a.name != t.name {
+                return None;
+            }
+            let has_items = !a.items.is_empty();
+            if has_items && a.items.len() != a.bodies.len() {
+                return None;
+            }
+            // Positions already left out in `records.tree` itself (not in `t.bodies`).
+            let base_left: std::collections::HashSet<usize> = t.left_out.iter().map(|l| l.at).collect();
+            // Extra `left_out` entries added by `records_import`'s `renumbered` when records failed.
+            let mut extra_left: HashMap<usize, u64> = HashMap::new();
+            for l in &a.left_out {
+                if base_left.contains(&l.at) {
+                    continue;
+                }
+                if extra_left.insert(l.at, l.item).is_some() {
+                    return None;
+                }
+            }
+            let mut stored_iter = a.bodies.iter().copied().enumerate();
+            let mut omitted_records: Vec<(usize, u64)> = Vec::new();
+            let mut at = 0usize;
+            for (&rec_idx, &expected_item) in t.bodies.iter().zip(&t.items) {
+                while base_left.contains(&at) {
+                    at = at.saturating_add(1);
+                }
+                if rec_idx >= record_count || seen_records[rec_idx] {
+                    return None;
+                }
+                seen_records[rec_idx] = true;
+                if let Some(left_item) = extra_left.remove(&at) {
+                    if left_item != rec_idx as u64 {
+                        return None;
+                    }
+                    omitted_records.push((rec_idx, expected_item));
+                } else {
+                    let (j, old) = stored_iter.next()?;
+                    if has_items && a.items.get(j).copied() != Some(expected_item) {
+                        return None;
+                    }
+                    if !taken_old.insert(old) {
+                        return None;
+                    }
+                    old_for_record[rec_idx] = Some(old);
+                }
+                at = at.saturating_add(1);
+            }
+            if !extra_left.is_empty() {
+                return None;
+            }
+            // Any remaining entries in `a.bodies` were appended by an earlier `#16857` realignment
+            // for left-out solids (keeping their names past `imp.bodies.len()`). Match them back
+            // to the omitted records by item when unambiguous.
+            let remaining: Vec<(usize, usize)> = stored_iter.collect();
+            if !remaining.is_empty() {
+                if !has_items {
+                    return None;
+                }
+                let mut used_rem = vec![false; remaining.len()];
+                for &(rec_idx, expected_item) in &omitted_records {
+                    let mut matches =
+                        remaining.iter().enumerate().filter(|(ri, (j, _))| !used_rem[*ri] && a.items.get(*j).copied() == Some(expected_item));
+                    let (Some((ri, &(_, old))), None) = (matches.next(), matches.next()) else {
+                        continue;
+                    };
+                    if !taken_old.insert(old) {
+                        return None;
+                    }
+                    used_rem[ri] = true;
+                    old_for_record[rec_idx] = Some(old);
+                }
+                if !used_rem.iter().all(|u| *u) {
+                    return None;
+                }
+            }
+            pending.push((&a.children, &t.children));
+        }
+    }
+    if !seen_records.iter().all(|s| *s) {
+        return None;
+    }
+    Some(old_for_record)
+}
+
+/// Realigns a records-backed `Import` feature to canonical record indices (`0..records.bodies.len()`):
+/// - no-op when `components` already matches `records.component_tree()`,
+/// - reorders complete trees saved by an older reader with reversed/permuted body indices, and
+/// - migrates legacy dense-indexed files saved when a record failed at insert time (or previously
+///   rotated by `#16857` realignment) without guessing when trees cannot be matched unambiguously.
+fn realign_records_import(f: &mut solidcraft_doc::Feature, records: &solidcraft_doc::kernel::ImportRecords, imp: &StepImport) -> bool {
+    let FeatureKind::Import { components, skip, body_index, .. } = &f.kind else { return false };
+    let target = records.component_tree();
+    if components.is_empty() || target.is_empty() || *components == target {
+        return false;
+    }
+    let Some(old_for_record) = match_stored_to_records(components, &target, records.bodies.len()) else {
+        return false;
+    };
+    let old_skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
+    let mut new_skip: std::collections::HashSet<u64> = Plan::of(imp, body_index.is_some()).skip.into_iter().collect();
+    let flat = new_skip.iter().any(|k| {
+        usize::try_from(*k).ok().and_then(|k| old_for_record.get(k).copied().flatten()).is_some_and(|old| !old_skip.contains(&(old as u64)))
+    });
+    if flat {
+        new_skip.clear();
+    }
+    let skip: Vec<u64> = (0..records.bodies.len())
+        .filter(|&k| match old_for_record.get(k).copied().flatten() {
+            Some(old) => old_skip.contains(&(old as u64)),
+            None => new_skip.contains(&(k as u64)),
+        })
+        .map(|k| k as u64)
+        .collect();
+    let names = (!f.body_names.is_empty()).then(|| by_new_index(&old_for_record, &f.body_names));
+    let links = (!f.link_faces.is_empty()).then(|| by_new_index(&old_for_record, &f.link_faces));
+    let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&old_for_record, &f.link_threads));
+    let unchanged = names.as_ref().is_none_or(|n| *n == f.body_names)
+        && links.as_ref().is_none_or(|l| *l == f.link_faces)
+        && threads.as_ref().is_none_or(|t| *t == f.link_threads)
+        && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == target && *stored == skip);
+    if unchanged {
+        return false;
+    }
+    if let Some(names) = names {
+        f.body_names = names;
+    }
+    if let Some(links) = links {
+        f.link_faces = links;
+    }
+    if let Some(threads) = threads {
+        f.link_threads = threads;
+    }
+    if let FeatureKind::Import { components, skip: stored, .. } = &mut f.kind {
+        *components = target;
+        *stored = skip;
+    }
+    true
+}
+
 /// An Import feature written against `imp`'s numbering of the file's bodies (#13382). The
 /// feature keeps its body names, skipped bodies and linked face names by body index, as the
 /// STEP reader that inserted the file numbered them. A later reader can number the same file's
@@ -409,6 +605,10 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
 /// Returns whether anything changed; the feature is left as it is when the trees can't be
 /// matched.
 pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> bool {
+    if let FeatureKind::Import { records: Some(records), .. } = &f.kind {
+        let records = records.clone();
+        return realign_records_import(f, &records, imp);
+    }
     let FeatureKind::Import { components, skip, .. } = &f.kind else { return false };
     if components.is_empty() || *components == imp.tree {
         return false;
@@ -744,6 +944,30 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
+    // Give left-out records unique free names and record their owning components before
+    // `s.refresh()` so they never steal an existing body's name or stale the evaluated model.
+    let mut body_names = body_names;
+    if !plan.left_out.is_empty() {
+        let left: std::collections::HashSet<usize> = plan.left_out.iter().map(|(k, ..)| *k).collect();
+        let mut taken: std::collections::HashSet<String> =
+            s.model.state().bodies.iter().map(|b| b.name.clone()).chain(s.doc.body_components.keys().cloned()).collect();
+        taken.extend(body_names.iter().enumerate().filter(|(k, _)| !left.contains(k)).map(|(_, n)| n.trim().to_string()));
+        for (k, ..) in &plan.left_out {
+            let Some(name) = body_names.get_mut(*k).filter(|n| !n.trim().is_empty()) else { continue };
+            let base = name.trim().to_string();
+            let free = if taken.contains(&base) { (2..).map(|i| format!("{base} ({i})")).find(|n| !taken.contains(n)) } else { Some(base) };
+            if let Some(free) = free {
+                taken.insert(free.clone());
+                *name = free;
+            }
+        }
+    }
+    let left_owners: Vec<(String, usize, Mat)> = plan
+        .left_out
+        .iter()
+        .filter_map(|(k, slot, offset)| Some((body_names.get(*k)?.trim().to_string(), *slot, *offset)))
+        .filter(|(n, ..)| !n.is_empty())
+        .collect();
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -768,6 +992,15 @@ pub(crate) fn add_into_component(
     let earlier: Vec<(String, Option<u64>, Option<Mat>)> =
         names.iter().flatten().map(|n| (n.clone(), s.doc.body_components.get(n).copied(), s.doc.body_offsets.get(n).copied())).collect();
     put_bodies(s, &names, &moves);
+    for (name, slot, offset) in left_owners {
+        if let Some(&comp) = comps.get(slot) {
+            let d = s.doc_mut();
+            if !solidcraft_doc::is_identity(&offset) {
+                d.body_offsets.insert(name.clone(), offset);
+            }
+            d.body_components.insert(name, comp);
+        }
+    }
     let rigid_group = if plan.places.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
     s.active_sketch = None;
     if let Some(prepared) = prepared {
@@ -1217,4 +1450,277 @@ impl Session {
 /// Repeated STEP assembly placements omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
     Plan::of(import, false).skip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_records_with_missing_sub_body() -> (solidcraft_kernel::SharedRecords, std::sync::Arc<solidcraft_kernel::StepImport>) {
+        sample_records(IDENTITY, false)
+    }
+
+    /// `MainComp` with a body, `SubComp` placed by `sub` with a body, and a record no body comes
+    /// from: in the file's root product with `at_root`, else in `SubComp`.
+    fn sample_records(sub: Mat, at_root: bool) -> (solidcraft_kernel::SharedRecords, std::sync::Arc<solidcraft_kernel::StepImport>) {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BuiltMain"})).unwrap();
+        let sample = s.model.state().bodies[0].body.clone();
+        let (base, _) = solidcraft_kernel::records_from_bodies(
+            "Src",
+            &[solidcraft_kernel::NativeRecordBody { name: "BuiltMain".into(), body: &sample, issues: Vec::new() }],
+        )
+        .unwrap();
+        let mut v = serde_json::to_value(&*base.0).unwrap();
+        let mut sub_good = v["bodies"][0].clone();
+        sub_good["name"] = json!("BuiltSub");
+        let mut broken = v["bodies"][0].clone();
+        let obj = broken.as_object_mut().unwrap();
+        obj["name"] = json!("MissingSub");
+        obj.remove("brep");
+        obj.remove("mesh");
+        obj.remove("face_origin");
+        v["bodies"].as_array_mut().unwrap().push(sub_good);
+        v["bodies"].as_array_mut().unwrap().push(broken);
+        let (root, below): (&[usize], &[usize]) = if at_root { (&[2], &[1]) } else { (&[], &[1, 2]) };
+        v["tree"] = json!([{
+            "name": "AsmRoot",
+            "transform": IDENTITY,
+            "bodies": root,
+            "items": root,
+            "children": [
+                {"name": "MainComp", "transform": IDENTITY, "bodies": [0], "items": [0], "children": []},
+                {"name": "SubComp", "transform": sub, "bodies": below, "items": below, "children": []}
+            ]
+        }]);
+        let records = solidcraft_kernel::SharedRecords::new(serde_json::from_value(v).unwrap());
+        let imp = solidcraft_kernel::records_import_shared(&records).unwrap();
+        (records, imp)
+    }
+
+    #[test]
+    fn add_into_component_records_component_for_left_out_body() {
+        let (records, imp) = sample_records_with_missing_sub_body();
+        assert_eq!(imp.bodies.len(), 2);
+
+        let body_names = vec!["BuiltMain".to_string(), "BuiltSub".to_string(), "MissingSub".to_string()];
+        let kind = FeatureKind::Import {
+            file: "two_comps.FCStd".into(),
+            step: "".into(),
+            components: imp.tree.clone(),
+            skip: Vec::new(),
+            records: Some(records),
+            body_index: None,
+        };
+        let mut s2 = Session::default();
+        let top2 = s2.doc_mut().add_component(Some("ImportedAsm"), 0).unwrap();
+        let top2_occ = s2.doc.occurrence_of(top2).unwrap().id;
+        let (_id, placed) =
+            add_into_component(&mut s2, top2, Some(top2_occ), kind, "TwoComps", body_names, &[], &[], &[], Tree::Step(&imp), false).unwrap();
+        assert_eq!(placed.components, 2);
+
+        let sub_comp = s2.doc.components.iter().find(|c| c.name == "SubComp").expect("SubComp created").id;
+        assert_eq!(s2.doc.body_components.get("MissingSub").copied(), Some(sub_comp));
+        let sub_occ = s2.doc.occurrences.iter().find(|o| o.component == sub_comp).expect("SubComp occurrence").id;
+        let props = s2.execute("occurrence.properties", &json!({"occurrence": sub_occ, "path": [top2_occ, sub_occ]})).unwrap();
+        let warnings: Vec<&str> = props["warnings"].as_array().expect("SubComp warning").iter().filter_map(|w| w.as_str()).collect();
+        assert!(warnings.iter().any(|w| w.contains("MissingSub") && w.contains("not imported")), "{warnings:?}");
+    }
+
+    /// The import put in a component of its own: the session, the component's occurrence, and
+    /// `SubComp`'s.
+    fn placed_sample(sub: Mat, at_root: bool) -> (Session, u64, u64) {
+        let (records, imp) = sample_records(sub, at_root);
+        let kind = FeatureKind::Import {
+            file: "two_comps.FCStd".into(),
+            step: "".into(),
+            components: imp.tree.clone(),
+            skip: Vec::new(),
+            records: Some(records),
+            body_index: None,
+        };
+        let names = vec!["BuiltMain".to_string(), "BuiltSub".to_string(), "MissingSub".to_string()];
+        let mut s = Session::default();
+        let top = s.doc_mut().add_component(Some("ImportedAsm"), 0).unwrap();
+        let top_occ = s.doc.occurrence_of(top).unwrap().id;
+        add_into_component(&mut s, top, Some(top_occ), kind, "TwoComps", names, &[], &[], &[], Tree::Step(&imp), false).unwrap();
+        let sub_comp = s.doc.components.iter().find(|c| c.name == "SubComp").unwrap().id;
+        let sub_occ = s.doc.occurrences.iter().find(|o| o.component == sub_comp).unwrap().id;
+        (s, top_occ, sub_occ)
+    }
+
+    /// A missing body of the import's own component has a known place: a subcomponent that is
+    /// whole doesn't name it, and the import doesn't call its component unknown.
+    #[test]
+    fn a_body_missing_from_the_imports_own_component_is_not_named_by_a_whole_subcomponent() {
+        let (mut s, top_occ, sub_occ) = placed_sample(IDENTITY, true);
+        let sub = s.execute("occurrence.properties", &json!({"occurrence": sub_occ, "path": [top_occ, sub_occ]})).unwrap();
+        assert!(sub["warnings"].as_array().is_none_or(|w| w.is_empty()), "SubComp is whole: {sub}");
+        let top = s.execute("occurrence.properties", &json!({"occurrence": top_occ})).unwrap();
+        let warnings: Vec<&str> = top["warnings"].as_array().expect("the import warns").iter().filter_map(|w| w.as_str()).collect();
+        assert!(warnings.iter().any(|w| w.contains("MissingSub") && !w.contains("unknown")), "{warnings:?}");
+    }
+
+    /// A missing body keeps the place a built one of its component has, for the day it reads.
+    #[test]
+    fn a_missing_body_keeps_the_offset_of_the_built_ones_of_its_component() {
+        let mut moved = IDENTITY;
+        moved[3][0] = 40.0;
+        let (s, ..) = placed_sample(moved, false);
+        let built = s.doc.body_offsets.get("BuiltSub").expect("SubComp is off the origin");
+        assert_eq!(s.doc.body_offsets.get("MissingSub"), Some(built));
+        assert_eq!(s.doc.body_components.get("MissingSub"), s.doc.body_components.get("BuiltSub"));
+    }
+
+    #[test]
+    fn user_body_keeps_its_component_when_import_has_unreadable_same_name() {
+        let (records, imp) = sample_records_with_missing_sub_body();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"})).unwrap();
+        let body_names = vec!["BuiltMain".to_string(), "BuiltSub".to_string(), "Plate".to_string()];
+        let kind = FeatureKind::Import {
+            file: "plate_clash.FCStd".into(),
+            step: "".into(),
+            components: imp.tree.clone(),
+            skip: Vec::new(),
+            records: Some(records),
+            body_index: None,
+        };
+        let top = s.doc_mut().add_component(Some("ImportedAsm"), 0).unwrap();
+        let top_occ = s.doc.occurrence_of(top).unwrap().id;
+        let (fid, _) =
+            add_into_component(&mut s, top, Some(top_occ), kind, "PlateClash", body_names, &[], &[], &[], Tree::Step(&imp), false).unwrap();
+
+        // The user's `Plate` in root (component 0) must not be reassigned to SubComp.
+        assert_ne!(s.doc.body_components.get("Plate").copied(), Some(s.doc.components.iter().find(|c| c.name == "SubComp").unwrap().id));
+        let sub_comp = s.doc.components.iter().find(|c| c.name == "SubComp").unwrap().id;
+        assert_eq!(s.doc.feature(fid).unwrap().body_names[2], "Plate (2)");
+        assert_eq!(s.doc.body_components.get("Plate (2)").copied(), Some(sub_comp));
+        // Measuring root still reports properties of root's own Plate.
+        let root_props = s.execute("component.properties", &json!({"component": 0})).unwrap();
+        assert_eq!(root_props["body_count"].as_u64(), Some(3), "{root_props}");
+    }
+
+    #[test]
+    fn importing_same_broken_design_twice_warns_each_subcomponent() {
+        let (records, imp) = sample_records_with_missing_sub_body();
+        let body_names = vec!["BuiltMain".to_string(), "BuiltSub".to_string(), "MissingSub".to_string()];
+        let mut s = Session::default();
+        let mut sub_occs = Vec::new();
+        let mut top_occs = Vec::new();
+        for n in 1..=2 {
+            let top = s.doc_mut().add_component(Some(&format!("Imp{n}")), 0).unwrap();
+            let top_occ = s.doc.occurrence_of(top).unwrap().id;
+            let kind = FeatureKind::Import {
+                file: format!("two_{n}.FCStd"),
+                step: "".into(),
+                components: imp.tree.clone(),
+                skip: Vec::new(),
+                records: Some(records.clone()),
+                body_index: None,
+            };
+            add_into_component(&mut s, top, Some(top_occ), kind, &format!("Imp{n}"), body_names.clone(), &[], &[], &[], Tree::Step(&imp), false)
+                .unwrap();
+            let sub_comp = s.doc.components.iter().rfind(|c| c.name == "SubComp").unwrap().id;
+            let sub_occ = s.doc.occurrences.iter().find(|o| o.component == sub_comp).unwrap().id;
+            top_occs.push(top_occ);
+            sub_occs.push(sub_occ);
+        }
+        for i in 0..2 {
+            let props = s.execute("occurrence.properties", &json!({"occurrence": sub_occs[i], "path": [top_occs[i], sub_occs[i]]})).unwrap();
+            let warnings: Vec<&str> = props["warnings"].as_array().expect("each SubComp warns").iter().filter_map(|w| w.as_str()).collect();
+            assert!(warnings.iter().any(|w| w.contains("MissingSub") && w.contains("not imported")), "import {i}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_part_with_missing_body_shares_one_component_and_builds_good_body_once() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"})).unwrap();
+        let sample = s.model.state().bodies[0].body.clone();
+        let (base, _) = solidcraft_kernel::records_from_bodies(
+            "Part",
+            &[solidcraft_kernel::NativeRecordBody { name: "Good".into(), body: &sample, issues: Vec::new() }],
+        )
+        .unwrap();
+        let mut v = serde_json::to_value(&*base.0).unwrap();
+        let mut broken = v["bodies"][0].clone();
+        broken["name"] = json!("Broken");
+        let obj = broken.as_object_mut().unwrap();
+        obj.remove("brep");
+        obj.remove("mesh");
+        obj.remove("face_origin");
+        let good_copy = json!({
+            "name": "Good",
+            "source_item": v["bodies"][0]["source_item"],
+            "hidden": false,
+            "placement": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]],
+            "brep": null,
+            "face_origin": [],
+            "sheet": false,
+            "copy_of": 0,
+            "mesh": null,
+            "unchecked_faces": []
+        });
+        let broken_copy = json!({
+            "name": "Broken",
+            "source_item": 0,
+            "hidden": false,
+            "placement": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]],
+            "brep": null,
+            "face_origin": [],
+            "sheet": false,
+            "copy_of": 1,
+            "mesh": null,
+            "unchecked_faces": []
+        });
+        v["bodies"] = json!([v["bodies"][0].clone(), broken, good_copy, broken_copy]);
+        v["tree"] = json!([{
+            "name": "Asm",
+            "transform": IDENTITY,
+            "bodies": [],
+            "items": [],
+            "children": [
+                {"name": "Bolt", "occurrence": "R1", "transform": IDENTITY, "bodies": [0, 1], "items": [0, 1], "children": []},
+                {"name": "Bolt", "occurrence": "R2", "transform": IDENTITY, "bodies": [2, 3], "items": [2, 3], "children": []}
+            ]
+        }]);
+        let records = solidcraft_kernel::SharedRecords::new(serde_json::from_value(v).unwrap());
+        let imp = solidcraft_kernel::records_import_shared(&records).unwrap();
+        let plan = Plan::of(&imp, false);
+        assert_eq!(plan.slots.len(), 1, "both placements must share one Bolt component");
+        assert_eq!(plan.places.len(), 2, "must create two Bolt occurrences");
+        assert_eq!(plan.bodies.len(), 1, "only the first placement's good body must be built");
+    }
+
+    #[test]
+    fn step_plan_skip_never_includes_left_out_entity_numbers() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"})).unwrap();
+        let sample = s.model.state().bodies[0].body.clone();
+        let (base, _) = solidcraft_kernel::records_from_bodies(
+            "Part",
+            &[solidcraft_kernel::NativeRecordBody { name: "Good".into(), body: &sample, issues: Vec::new() }],
+        )
+        .unwrap();
+        let mut v = serde_json::to_value(&*base.0).unwrap();
+        v["tree"] = json!([{
+            "name": "Asm",
+            "transform": IDENTITY,
+            "bodies": [],
+            "items": [],
+            "children": [
+                {"name": "Part", "occurrence": "P1", "transform": IDENTITY, "bodies": [0], "items": [101], "left_out": [{"at": 1, "item": 999}], "children": []},
+                {"name": "Part", "occurrence": "P2", "transform": IDENTITY, "bodies": [0], "items": [101], "left_out": [{"at": 1, "item": 999}], "children": []}
+            ]
+        }]);
+        let records = solidcraft_kernel::SharedRecords::new(serde_json::from_value(v).unwrap());
+        let mut imp = (*solidcraft_kernel::records_import_shared(&records).unwrap()).clone();
+        for b in &mut imp.bodies {
+            b.record_index = None;
+        }
+        let plan = Plan::of(&imp, false);
+        assert!(!plan.skip.contains(&999), "STEP LeftOut.item entity number must never enter plan.skip: {:?}", plan.skip);
+    }
 }

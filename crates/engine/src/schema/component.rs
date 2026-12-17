@@ -1070,8 +1070,8 @@ pub struct PhysicalProperties {
     /// name it.
     pub bodies: Vec<BodyProperties>,
     pub total: TotalProperties,
-    /// What was left out and why, one line per body that could not be measured. Omitted when
-    /// every body measured.
+    /// What was left out and why, one line per body that could not be measured or was not
+    /// imported. Omitted when every body imported and measured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// The bodies left out of every figure because the kernel could not measure them (not

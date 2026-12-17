@@ -980,7 +980,8 @@ fn sync_doc_inner(
                 .collect()
         } else {
             // Names the feature has not kept: the bodies it builds now, in the order it builds them.
-            let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
+            let left_out = state.map_or(&[][..], |st| st.pattern_left_out(feat));
+            let slots = d.feature(feat).map(|f| f.body_name_slots_left_out(built.len(), left_out)).unwrap_or_default();
             built.iter().map(|name| (*name).to_string()).zip(slots).collect()
         };
         // A suppressed feature builds nothing, so the names it kept may now be the names of bodies

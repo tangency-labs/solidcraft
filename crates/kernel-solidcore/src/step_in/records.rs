@@ -256,6 +256,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
             hidden: r.hidden,
             layer: None,
             material: None,
+            record_index: Some(k),
         });
     }
     if crate::watch::cancelled() {
@@ -433,6 +434,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             hidden: false,
             layer: None,
             material: None,
+            record_index: Some(k),
         });
     }
     let tree = vec![StepNode {

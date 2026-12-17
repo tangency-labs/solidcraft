@@ -347,6 +347,8 @@ struct KeptBody {
     layer: Option<String>,
     #[serde(default)]
     material: Option<FileMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_index: Option<usize>,
     /// The length of its encoded B-rep.
     bytes: u64,
     /// The shared display it shows (an index into [`Kept::shares`]) and where it places it, when
@@ -456,6 +458,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             hidden: b.hidden,
             layer: b.layer.clone(),
             material: b.material.clone(),
+            record_index: b.record_index,
             bytes: brep.len() as u64,
             share: shares.of(&b.body),
             measure: measure(&b.body),
@@ -599,6 +602,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
             hidden: b.hidden,
             layer: b.layer,
             material: b.material,
+            record_index: b.record_index,
         });
     }
     let checks = match kept.check {
@@ -728,6 +732,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
             hidden: b.hidden,
             layer: b.layer,
             material: b.material,
+            record_index: b.record_index,
         });
     }
     let checks = match kept.check {

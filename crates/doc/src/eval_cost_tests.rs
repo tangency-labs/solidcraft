@@ -14534,6 +14534,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
             bodies: Arc::from(Vec::new()),
             threads: Arc::from(Vec::new()),
             blocked: Arc::from(vec![format!("b{n}")]),
+            left_out: None,
         }),
         unchecked: None,
         results: None,
@@ -15150,7 +15151,8 @@ fn cached_feature_replay_clones_carried_bodies_once() {
     assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
 
     let imp_bodies = vec![ModelBody::new("ImportedA".into(), solid.clone(), 200), ModelBody::new("ImportedB".into(), solid, 200)];
-    let import_change = Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]) });
+    let import_change =
+        Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]), left_out: None });
     let (next_imp, c_imp) = body_clones(|| base.with_change(&import_change, 200).unwrap());
     assert_eq!(next_imp.bodies.len(), CARRIED + 2);
     assert_eq!(
@@ -19372,6 +19374,65 @@ fn cam_profile_uses_retained_curves() {
     let mut points = points;
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
+}
+
+#[test]
+fn an_import_building_no_bodies_changes_downstream_cache_digest_when_left_out_slots_grow() {
+    let sample = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let (base, _) = kernel::records_from_bodies("Src", &[kernel::NativeRecordBody { name: "B1".into(), body: &sample, issues: Vec::new() }]).unwrap();
+    let mut rec_val = serde_json::to_value(&*base.0).unwrap();
+    let obj = rec_val["bodies"][0].as_object_mut().unwrap();
+    obj.remove("brep");
+    obj.remove("mesh");
+    obj.remove("face_origin");
+    let broken_body = rec_val["bodies"][0].clone();
+    let one_rec = kernel::SharedRecords::new(serde_json::from_value(rec_val.clone()).unwrap());
+    rec_val["bodies"].as_array_mut().unwrap().push(broken_body);
+    let two_rec = kernel::SharedRecords::new(serde_json::from_value(rec_val).unwrap());
+
+    let mut doc = Document::new("zero-body import digest");
+    let imp_id = doc
+        .add_feature(
+            FeatureKind::Import {
+                file: "zero.sc".into(),
+                step: "".into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: Some(one_rec),
+                body_index: None,
+            },
+            Some("ZeroImport"),
+        )
+        .unwrap();
+    doc.feature_mut(imp_id).unwrap().body_names = vec!["B1".into()];
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: ["0".into(), "0".into(), "0".into()],
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        Some("After"),
+    )
+    .unwrap();
+
+    let mut warm = Model::new();
+    warm.evaluate(&doc);
+    assert_eq!(warm.state().pattern_left_out(imp_id), &[0]);
+
+    if let FeatureKind::Import { records, .. } = &mut doc.feature_mut(imp_id).unwrap().kind {
+        *records = Some(two_rec);
+    }
+    doc.feature_mut(imp_id).unwrap().body_names = vec!["B1".into(), "B2".into()];
+    warm.evaluate(&doc);
+
+    let mut cold = Model::new();
+    cold.evaluate(&doc);
+    assert_eq!(warm.state().pattern_left_out(imp_id), &[0, 1]);
+    assert_eq!(warm.state().pattern_left_out(imp_id), cold.state().pattern_left_out(imp_id));
 }
 
 /// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a

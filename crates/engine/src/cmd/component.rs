@@ -956,11 +956,11 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
     d.forget_input_marks(&gone_inputs);
     let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
-    let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
+    let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, left_out, owners)| {
         let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
-        (!skipped.is_empty()).then_some((feature, made, skipped))
+        (!skipped.is_empty()).then_some((feature, made, left_out, skipped))
     });
-    let imported: Vec<(u64, Vec<String>, Vec<u64>)> = imported.collect();
+    let imported: Vec<(u64, Vec<String>, Vec<usize>, Vec<u64>)> = imported.collect();
     let mut prune_candidates: std::collections::HashSet<String> = prev_links
         .into_iter()
         .filter(|(comp, _)| removed.components.contains(comp))
@@ -974,12 +974,12 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
-    for (feature, made, skipped) in imported {
+    for (feature, made, left_out, skipped) in imported {
         // A body an outside Import keeps building only drops its material and appearances when it
         // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
         // assigned.
         if let Some(f) = d.feature(feature) {
-            let slots = f.body_name_slots(made.len());
+            let slots = f.body_name_slots_left_out(made.len(), &left_out);
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
@@ -1001,7 +1001,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         }
         let Some(f) = d.feature_mut(feature) else { continue };
         // The bodies left keep the names they have now, though a skipped one had a name first.
-        f.pin_body_names(&made, &[], None);
+        f.pin_body_names(&made, &left_out, None);
         if let FeatureKind::Import { skip, .. } = &mut f.kind {
             skip.extend(skipped);
             skip.sort_unstable();
@@ -1058,19 +1058,21 @@ fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collecti
 /// STEP assembly's Import sits in the assembly's own component and builds every part's bodies
 /// there, so deleting a part's component deletes no feature of its own, and the Import is to skip
 /// the part instead. For each Import: its id, the names of the bodies it builds now (in the order
-/// it builds them), and for each the file's body index with the component it belongs to, read
-/// before a removal clears those.
-fn imported_body_owners(s: &Session) -> Vec<(u64, Vec<String>, Vec<(u64, Option<u64>)>)> {
+/// it builds them), its unbuilt record slots, and for each the file's body index with the
+/// component it belongs to, read before a removal clears those.
+fn imported_body_owners(s: &Session) -> Vec<(u64, Vec<String>, Vec<usize>, Vec<(u64, Option<u64>)>)> {
     let doc = &s.doc;
     doc.features
         .iter()
         .filter(|f| matches!(f.kind, FeatureKind::Import { .. }))
         .filter_map(|f| {
-            let made: Vec<String> = s.model.result(f.id)?.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
-            let slots = f.body_name_slots(made.len());
+            let r = s.model.result(f.id)?;
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+            let left_out = r.state.pattern_left_out(f.id).to_vec();
+            let slots = f.body_name_slots_left_out(made.len(), &left_out);
             let owners: Vec<(u64, Option<u64>)> =
                 slots.iter().zip(&made).map(|(k, name)| (*k as u64, doc.body_components.get(name).copied())).collect();
-            Some((f.id, made, owners))
+            Some((f.id, made, left_out, owners))
         })
         .collect()
 }

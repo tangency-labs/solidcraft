@@ -309,6 +309,9 @@ pub struct ImportedBody<B> {
     /// The physical material the file states for the body: on its solid's shape aspect, else on
     /// its part. `None` when it states none.
     pub material: Option<FileMaterial>,
+    /// Original index of this body in `ImportRecords::bodies` when imported from records (`None`
+    /// for direct STEP text imports, whose slots follow `StepImport::bodies` directly).
+    pub record_index: Option<usize>,
 }
 
 /// A physical material as a STEP file states it: its name, its density, or both.

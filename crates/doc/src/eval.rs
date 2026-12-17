@@ -2347,6 +2347,11 @@ impl ModelState {
         if !self.frame_members.is_empty() {
             serde_json::to_string(&self.frame_members).unwrap_or_default().hash(&mut h);
         }
+        // Patterns, mirrors, endplates, and imports whose slots were left unbuilt must affect
+        // downstream whole-state keys even when they built no bodies yet.
+        if !self.pattern_left_out.is_empty() {
+            self.pattern_left_out.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -4815,7 +4820,14 @@ impl ImportLayout {
     /// slot, a missing face lineage, or a name collision goes through the ordinary importer.
     fn append_subset(&self, old: &FeatureResult, f: &Feature, skip: &[u64], st: &mut ModelState) -> bool {
         use std::collections::HashSet;
-        if old.fingerprint != self.result || old.stale || old.unkept || old.skipped || old.error.is_some() || skip.len() <= self.skip.len() {
+        if old.fingerprint != self.result
+            || old.stale
+            || old.unkept
+            || old.skipped
+            || old.error.is_some()
+            || !old.state.pattern_left_out(f.id).is_empty()
+            || skip.len() <= self.skip.len()
+        {
             return false;
         }
         let skipped: HashSet<_> = skip.iter().copied().collect();
@@ -7697,6 +7709,8 @@ struct ImportChange {
     /// ([`import_names_stored`]). Replaying onto another state yields the exact same names when
     /// none of `bodies`'s names exist there and every name in `blocked` still exists there.
     blocked: Arc<[String]>,
+    /// Record slots left unbuilt by this import (`ModelState::pattern_left_out`).
+    left_out: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -7727,7 +7741,10 @@ impl Change {
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
-                made + c.bodies.len() * 64 + c.threads.len() * 128 + c.blocked.iter().map(|s| s.len() + 24).sum::<usize>()
+                made + c.bodies.len() * 64
+                    + c.threads.len() * 128
+                    + c.blocked.iter().map(|s| s.len() + 24).sum::<usize>()
+                    + c.left_out.as_ref().map_or(0, |l| l.len() * std::mem::size_of::<usize>())
             }
         }
     }
@@ -7803,16 +7820,15 @@ fn import_blocked_names(before: &ModelState, made: &[ModelBody], stored: &[bool]
 /// imports were read stores every name, so deleting a part whose name a later import's names were
 /// numbered after no longer reads that import's file again. A body whose stored name was taken,
 /// and so was numbered, still needs the names numbered before it.
-fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
-    let FeatureKind::Import { skip, .. } = &f.kind else {
+fn import_names_stored(f: &Feature, made: &[ModelBody], left_out: &[usize]) -> Vec<bool> {
+    if !matches!(&f.kind, FeatureKind::Import { .. }) {
         return vec![false; made.len()];
-    };
-    let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
-    (0u64..)
-        .filter(|k| !skip.contains(k))
+    }
+    f.body_name_slots_left_out(made.len(), left_out)
+        .into_iter()
         .zip(made)
         .map(|(k, b)| {
-            let stored = usize::try_from(k).ok().and_then(|k| f.body_names.get(k)).map(|n| n.trim());
+            let stored = f.body_names.get(k).map(|n| n.trim());
             stored.is_some_and(|n| !n.is_empty() && n == b.name)
         })
         .collect()
@@ -8024,7 +8040,7 @@ impl ModelState {
             && self.kept_separate == before.kept_separate
             && self.split_off == before.split_off
             && self.grown_pick == before.grown_pick
-            && self.pattern_left_out == before.pattern_left_out
+            && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && self.moved == before.moved
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
@@ -8050,8 +8066,9 @@ impl ModelState {
                 return None;
             }
         }
-        let blocked = import_blocked_names(before, added_bodies, &import_names_stored(f, added_bodies));
-        Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies.to_vec()), threads: Arc::from(added_threads.to_vec()), blocked }))
+        let blocked = import_blocked_names(before, added_bodies, &import_names_stored(f, added_bodies, self.pattern_left_out(feature)));
+        let left_out = self.pattern_left_out.get(&feature).cloned();
+        Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies.to_vec()), threads: Arc::from(added_threads.to_vec()), blocked, left_out }))
     }
 
     /// How feature `feature`, which read the bodies `read` of `before`, took it to this state
@@ -8195,6 +8212,10 @@ impl ModelState {
                 // Copy the rest of the state once instead of cloning every body a second time only to drop them.
                 let mut next = self.with_bodies(bodies);
                 next.threads.extend(imp.threads.iter().cloned());
+                next.pattern_left_out.remove(&feature);
+                if let Some(l) = &imp.left_out {
+                    next.pattern_left_out.insert(feature, l.clone());
+                }
                 return Some(next);
             }
             Change::Model(c) => c,
@@ -14681,7 +14702,8 @@ fn asked_names<'a, 's>(doc: &'a Document, state: &'s ModelState) -> impl Iterato
                 FeatureKind::Import { skip, .. } => *slots
                     .entry(m.id)
                     .or_insert_with(|| {
-                        let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
+                        let skip: std::collections::HashSet<u64> =
+                            skip.iter().copied().chain(state.pattern_left_out(m.id).iter().map(|s| *s as u64)).collect();
                         (0..m.body_names.len()).filter(|s| !skip.contains(&(*s as u64))).collect()
                     })
                     .get(k)?,
@@ -35416,15 +35438,21 @@ fn eval_feature_kind(
             let mut built_names: Vec<String> = Vec::new();
             // The parts the import's checks healed, when the model has them ([`ImportDigests::heals`]).
             let heals = IMPORT_HEALS.with(|h| h.borrow().clone());
+            st.pattern_left_out.remove(&f.id);
+            let import_left_out = import_left_out_slots(&imp, records.as_deref().map(|r| r.bodies.len()));
+            if !import_left_out.is_empty() {
+                st.pattern_left_out.insert(f.id, import_left_out);
+            }
             for (k, (b, name)) in imp.bodies.iter().zip(names).enumerate() {
                 let Some(name) = name else { continue };
-                let carried = f.link_faces.get(k).map_or(&[][..], Vec::as_slice);
+                let slot = b.record_index.unwrap_or(k);
+                let carried = f.link_faces.get(slot).map_or(&[][..], Vec::as_slice);
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
                 let source = healed.map(|h| h.face_source.as_slice());
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
                 let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
-                for record in f.link_threads.get(k).into_iter().flatten() {
+                for record in f.link_threads.get(slot).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()
                         || !record.end.is_finite()
@@ -35881,28 +35909,55 @@ fn mesh_bodies(meshes: &[crate::MeshData], prepared: Option<&PreparedMeshImport>
         .collect()
 }
 
+/// Record slots (`0..record_count`) that `imp` failed to rebuild, in ascending order. Empty for
+/// direct STEP text imports (which carry no `ImportRecords`) and when every record rebuilt.
+fn import_left_out_slots(imp: &kernel::StepImport, record_count: Option<usize>) -> Vec<usize> {
+    let Some(total) = record_count else {
+        return Vec::new();
+    };
+    if total == imp.bodies.len() && imp.bodies.iter().enumerate().all(|(k, b)| b.record_index == Some(k)) {
+        return Vec::new();
+    }
+    let mut present = vec![false; total];
+    for (k, b) in imp.bodies.iter().enumerate() {
+        if let Some(slot) = present.get_mut(b.record_index.unwrap_or(k)) {
+            *slot = true;
+        }
+    }
+    present.into_iter().enumerate().filter_map(|(k, ok)| (!ok).then_some(k)).collect()
+}
+
 /// The names an Import feature gives the file's bodies, added after the bodies of `st`, in the
 /// file's order: `None` for a body it skips (a later instance of a repeated part). `body_names`
-/// are the feature's stored names (by index), else the file's own; the ones past the file's
-/// bodies are kept for solids the reader left out.
+/// are the feature's stored names (by original record index when present, else by dense index),
+/// falling back to the file's own; stored names of slots with no rebuilt body are reserved so
+/// left-out solids keep their names.
 pub fn import_body_names(st: &ModelState, body_names: &[String], imp: &kernel::StepImport, skip: &[u64]) -> Vec<Option<String>> {
     let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
     // Files from board and assembly tools give thousands of bodies the same name: name them
     // from a set, not by searching the bodies for every candidate (cubic).
     let mut names = BodyNames::new(st);
-    // Names kept after the file's bodies belong to solids this reader leaves out (#16857): no
-    // other body takes them.
-    for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        names.taken.insert(kept.to_string());
+    // Names kept for slots that have no rebuilt body belong to solids this reader left out
+    // (#16857, or an unbuilt record in the middle of a link): no other body takes them.
+    let used_slots: std::collections::HashSet<usize> = imp.bodies.iter().enumerate().map(|(k, b)| b.record_index.unwrap_or(k)).collect();
+    for (i, kept) in body_names.iter().enumerate() {
+        if used_slots.contains(&i) || skip.contains(&(i as u64)) {
+            continue;
+        }
+        let kept = kept.trim();
+        if !kept.is_empty() {
+            names.taken.insert(kept.to_string());
+        }
     }
     imp.bodies
         .iter()
         .enumerate()
         .map(|(k, b)| {
-            if skip.contains(&(k as u64)) {
+            let slot = b.record_index.unwrap_or(k);
+            if skip.contains(&(slot as u64)) {
                 return None;
             }
-            let base = body_names.get(k).filter(|n| !n.trim().is_empty()).unwrap_or(&b.name);
+            let base = body_names.get(slot).filter(|n| !n.trim().is_empty()).unwrap_or(&b.name);
             Some(names.unique(base))
         })
         .collect()
