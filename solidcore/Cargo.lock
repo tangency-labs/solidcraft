@@ -578,6 +578,7 @@ dependencies = [
  "cad-geom",
  "cad-values",
  "solidcore-numerics",
+ "solidcore-par",
 ]
 
 [[package]]
@@ -652,6 +653,7 @@ dependencies = [
 name = "solidcore-sweep"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
 ]
 
