@@ -401,11 +401,7 @@ fn loops_clear(loops: &[Vec<P2>], clearance: f64, eps: f64) -> bool {
                 if gap == 1 || gap + 1 == s.n {
                     // Neighbours share a vertex; they must not run back over each other.
                     let next = if s.ix + 1 == s.n { 0 } else { s.ix + 1 };
-                    let (first, second) = if next == t.ix {
-                        (s, t)
-                    } else {
-                        (t, s)
-                    };
+                    let (first, second) = if next == t.ix { (s, t) } else { (t, s) };
                     let d1 = [first.b[0] - first.a[0], first.b[1] - first.a[1]];
                     let d2 = [second.b[0] - second.a[0], second.b[1] - second.a[1]];
                     let along = d1[0] * d2[0] + d1[1] * d2[1];
