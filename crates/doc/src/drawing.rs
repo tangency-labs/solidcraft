@@ -26,6 +26,7 @@
 //! - **Sketches** authored on sheets, in paper millimetres, stored with the shared sketch payload
 //!   ([`SheetSketch`]) and independent of every model sketch and view scale.
 //! - **Balloons** on its views, each pointing at a placed part by a named edge of it ([`balloon`]).
+//! - **Weld symbols** on its views, each showing a weld of the view's design at its joint ([`weld_symbol`]).
 //! - **Images** on its sheets, each file kept once however many places it sits ([`image`]).
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
@@ -104,6 +105,7 @@ pub mod table;
 pub mod template;
 pub mod thread_lines;
 pub mod view;
+pub mod weld_symbol;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -124,6 +126,7 @@ use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
 use view::{View, ViewLetters};
+use weld_symbol::WeldSymbol;
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -229,6 +232,9 @@ pub struct Drawing {
     pub dimensions: Vec<Arc<Dimension>>,
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub balloons: ById<Balloon>,
+    /// Its weld symbols, by id ([`weld_symbol`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub weld_symbols: ById<WeldSymbol>,
     /// The image files, once each however many places they sit.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub images: ById<ImageFile>,
@@ -308,6 +314,7 @@ const RECORD_FIELDS: &[&str] = &[
     "views",
     "dimensions",
     "balloons",
+    "weld_symbols",
     "images",
     "sheet_images",
     "sketches",
@@ -473,6 +480,8 @@ pub struct OnSheet {
     pub dimensions: Vec<u64>,
     /// The balloons in its views.
     pub balloons: Vec<u64>,
+    /// The weld symbols in its views.
+    pub weld_symbols: Vec<u64>,
     /// The images placed on it.
     pub images: Vec<u64>,
     /// The revision tags on it.
@@ -502,11 +511,12 @@ pub struct OnSheet {
 impl OnSheet {
     /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
     /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    fn kinds(&self) -> [&[u64]; 16] {
         let OnSheet {
             views,
             dimensions,
             balloons,
+            weld_symbols,
             images,
             tags,
             tables,
@@ -524,6 +534,7 @@ impl OnSheet {
             views,
             dimensions,
             balloons,
+            weld_symbols,
             images,
             tags,
             tables,
@@ -609,6 +620,7 @@ impl Drawing {
             views: Vec::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
+            weld_symbols: ById::default(),
             images: ById::default(),
             sheet_images: ById::default(),
             tables: ById::default(),
@@ -812,6 +824,7 @@ impl Drawing {
         d.add_views(views);
         d.add_dimensions(dimensions);
         d.balloons.put_in_order();
+        d.weld_symbols.put_in_order();
         d.images.put_in_order();
         d.sheet_images.put_in_order();
         d.tables.put_in_order();
@@ -927,6 +940,7 @@ impl Drawing {
         self.view(id).is_some()
             || self.dimension(id).is_some()
             || self.balloons.by_id(id).is_some()
+            || self.weld_symbols.by_id(id).is_some()
             || self.centre_mark(id).is_some()
             || self.centre_line(id).is_some()
             || self.centre_circle(id).is_some()
@@ -968,6 +982,7 @@ impl Drawing {
     pub fn with_contents(&self, views: Vec<u64>) -> OnSheet {
         let dimensions = self.dimensions.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
         let balloons = self.balloons.iter().filter(|b| views.binary_search(&b.view).is_ok()).map(|b| b.id).collect();
+        let weld_symbols = self.weld_symbols.iter().filter(|w| views.binary_search(&w.view).is_ok()).map(|w| w.id).collect();
         let notes = self.notes.iter().filter(|n| n.anchor.within(None, &views)).map(|n| n.id).collect();
         let placed_symbols = self.placed_symbols.iter().filter(|p| p.anchor.within(None, &views)).map(|p| p.id).collect();
         let centre_marks = self.centre_marks.iter().filter(|m| views.binary_search(&m.view).is_ok()).map(|m| m.id).collect();
@@ -987,6 +1002,7 @@ impl Drawing {
             centre_lines,
             centre_circles,
             balloons,
+            weld_symbols,
             images: Vec::new(),
             tags: Vec::new(),
             tables: Vec::new(),
@@ -1016,6 +1032,7 @@ impl Drawing {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
+        self.weld_symbols.retain(|w| objects.weld_symbols.binary_search(&w.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
         self.centre_lines.retain(|line| objects.centre_lines.binary_search(&line.id).is_err());
         self.centre_circles.retain(|circle| objects.centre_circles.binary_search(&circle.id).is_err());
@@ -1067,6 +1084,7 @@ impl Drawing {
             .chain(self.views.iter().map(|v| v.id))
             .chain(self.dimensions.iter().map(|d| d.id))
             .chain(self.balloons.iter().map(|b| b.id))
+            .chain(self.weld_symbols.iter().map(|w| w.id))
             .chain(self.images.iter().map(|i| i.id))
             .chain(self.sheet_images.iter().map(|i| i.id))
             .chain(self.tables.iter().map(|t| t.id))
@@ -1136,6 +1154,7 @@ impl Drawing {
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
+        self.check_weld_symbols()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1437,6 +1456,8 @@ struct DrawingWire<'a> {
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
     balloons: ById<Balloon>,
+    #[serde(default)]
+    weld_symbols: ById<WeldSymbol>,
     #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     images: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
@@ -1501,6 +1522,7 @@ impl DrawingWire<'_> {
             views: self.views,
             dimensions: self.dimensions,
             balloons: self.balloons,
+            weld_symbols: self.weld_symbols,
             images: ById::default(),
             sheet_images: ById::default(),
             tables: self.tables,
