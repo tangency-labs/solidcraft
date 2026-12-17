@@ -1394,10 +1394,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             ]);
             render(host, fields);
             // Counterbore and Countersink both size the recess by its top diameter: a switch
-            // between them keeps the one typed (owner, 2026-12-17). Depth and angle differ.
+            // between them keeps the one typed (owner, 2026-12-17). One still at its own default
+            // (Ø9 and Ø10, `hole_defaults`) was not typed and leaves the other type's own value,
+            // as Frame Member's profile switch does. Depth and angle differ.
+            let typed = |value: &String, default: &str| *value != length_default(&app.session, default);
             match (was_kind, *kind) {
-                (1, 2) => *cs_diameter = cb_diameter.clone(),
-                (2, 1) => *cb_diameter = cs_diameter.clone(),
+                (1, 2) if typed(cb_diameter, "9") => *cs_diameter = cb_diameter.clone(),
+                (2, 1) if typed(cs_diameter, "10") => *cb_diameter = cs_diameter.clone(),
                 _ => {}
             }
             opts.all = extent == 2;
