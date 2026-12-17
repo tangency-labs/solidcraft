@@ -278,8 +278,9 @@ pub struct KernelFeatureTime {
     pub id: u64,
     /// Its name in the timeline.
     pub name: String,
-    /// How long its last build took (ms). A design opened from a file keeps the times it was saved
-    /// with until the feature is built again; `null` when the feature has no result.
+    /// How long its last build took (ms); `null` when that is not known: the feature has no result,
+    /// or the design was opened from a file, which keeps no times, and the feature was not built
+    /// since.
     pub ms: Option<f64>,
 }
 
@@ -1015,7 +1016,8 @@ pub struct TimelineEntry {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// How long it took to evaluate (ms); `null` when it has no result.
+    /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
+    /// from a file, which keeps no times, and the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 
