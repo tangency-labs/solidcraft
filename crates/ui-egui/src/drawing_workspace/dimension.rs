@@ -603,7 +603,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     // With Pick edge on, the click sets the Rotated way along a straight edge instead of picking it.
     if clicked && lock(app).picking_edge {
-        match pick(app, sheet, point, band, true) {
+        match pick_with_flat(app, sheet, point, band, true) {
             Ok(Some((_, edge))) => match edge.on_view() {
                 Shape::Straight([a, b]) if a != b => take_edge(app, b - a),
                 _ => app.set_status(tr!("ui.drawing_dimension_tool.not_straight"), true),
