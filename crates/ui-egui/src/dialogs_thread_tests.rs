@@ -2063,6 +2063,42 @@ fn a_size_saved_in_another_spelling_still_refreshes_and_is_not_overwritten() {
     assert_eq!(saved_ten(&h), "Custom 12x1.75x60", "Overwrite writes nothing back");
 }
 
+/// A Designation typed that the rows can't show is an edit too: rows that still make the size's
+/// numbers must not let the newer size write over it (before the fix only the rows were
+/// compared, so the refresh replaced the typed Designation).
+#[test]
+fn a_designation_typed_over_a_picked_size_is_kept_when_the_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.thread = "Shop thread 7".into();
+    }
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows can't show the typed Designation");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let thread = match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.thread.clone(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(thread, "Shop thread 7", "the typed Designation stays");
+}
+
+/// A size deleted and saved again under the same name is another size: rows filled from the old
+/// one keep their numbers until it is picked (before the fix the refresh looked the name up and
+/// took the new size's 12 x 1.75).
+#[test]
+fn a_size_saved_again_after_a_delete_needs_a_new_pick() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    assert!(h.app.preferences.thread_sizes.remove("Ten"));
+    h.app.preferences.thread_sizes.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
 /// With Saved sizes collapsed, a size changed elsewhere still fills untouched rows, so OK applies
 /// the newer thread (before the fix the collapsed section returned before the check).
 #[test]

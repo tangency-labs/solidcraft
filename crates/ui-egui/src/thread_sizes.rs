@@ -67,7 +67,14 @@ impl Size {
 /// rows; the rows and every string are bounded.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct Library(Vec<Size>);
+pub struct Library(
+    Vec<Size>,
+    /// Sizes deleted in this session. Rows filled before a deletion never follow a size saved
+    /// later under the same name: that is another size, which needs a new pick (#6134 review).
+    /// Held in memory only, so the preference stays an array an older version reads.
+    #[serde(skip)]
+    u64,
+);
 
 impl<'de> Deserialize<'de> for Library {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -112,7 +119,7 @@ impl Library {
         self.find(name).and_then(|index| self.0.get(index))
     }
 
-    fn save(&mut self, name: &str, designation: Option<String>) -> Result<(), &'static str> {
+    pub(crate) fn save(&mut self, name: &str, designation: Option<String>) -> Result<(), &'static str> {
         let name = name.trim();
         if self.find(name).is_some() {
             return Err(NAME_EXISTS);
@@ -124,6 +131,14 @@ impl Library {
         size.validate()?;
         self.0.push(size);
         Ok(())
+    }
+
+    /// Deletes the size `name`; whether there was one.
+    pub(crate) fn remove(&mut self, name: &str) -> bool {
+        let Some(index) = self.find(name) else { return false };
+        self.0.remove(index);
+        self.1 = self.1.saturating_add(1);
+        true
     }
 
     /// Whether the rows now make another thread than the size picked.
@@ -181,15 +196,21 @@ pub(crate) fn rows(
     let now = r.portable(doc);
     // The value the rows were filled from or saved as, as the thread service writes it.
     let mut saved_as = r.saved_as.take();
-    // Whether the rows are still the numbers they were filled with: judged on what is typed, so
-    // a parameter put in a row is an edit even while it has the same value (#6134 review).
-    let untouched = saved_as.is_some() && r.authored(doc).and_then(|a| crate::dialogs_thread::canonical(&a)) == saved_as;
+    // The library's deletions when the rows were filled or saved.
+    let mut seen = r.saved_seen;
+    // Whether the rows and the Designation are still what they were filled with: judged on what
+    // is typed, so a parameter put in a row, or a Designation typed that the rows can't show, is
+    // an edit even while the rows have the same values (#6134 review).
+    let untouched = saved_as.is_some()
+        && r.authored(doc).and_then(|a| crate::dialogs_thread::canonical(&a)) == saved_as
+        && crate::dialogs_thread::canonical(designation) == saved_as;
     // The size picked was changed elsewhere (another tab saved over it) while the rows here are
     // still the ones it filled: take its new value, so the rows never offer to write the older
     // one back. Checked with the section collapsed too, since OK applies the rows either way.
+    // After a deletion the name may hold another size, so only a new pick fills the rows then.
     let newer = library
         .get(&r.saved.selected)
-        .filter(|size| size.unknown.is_empty() && untouched)
+        .filter(|size| size.unknown.is_empty() && untouched && seen == library.1)
         .and_then(|size| Some((size.designation.clone(), crate::dialogs_thread::canonical(&size.designation)?)))
         .filter(|(_, value)| Some(value) != saved_as.as_ref());
     let mut picked = false;
@@ -200,7 +221,7 @@ pub(crate) fn rows(
         picked = true;
     }
     if !open {
-        refill(r, designation, picked, saved_as);
+        refill(r, designation, picked, (saved_as, seen));
         return picked;
     }
     let state = &mut r.saved;
@@ -233,6 +254,7 @@ pub(crate) fn rows(
                     designation.clear();
                     designation.push_str(saved);
                     saved_as = crate::dialogs_thread::canonical(saved);
+                    seen = library.1;
                     picked = true;
                 }
                 Err(why) => state.error = Some(why),
@@ -245,6 +267,7 @@ pub(crate) fn rows(
         state.error = library.overwrite(&state.selected, now.clone()).err();
         if state.error.is_none() {
             saved_as = now;
+            seen = library.1;
         }
         state.confirming_delete = false;
     }
@@ -258,27 +281,26 @@ pub(crate) fn rows(
         state.error = None;
     }
     if intent.confirm {
-        if let Some(index) = library.find(&state.selected) {
-            library.0.remove(index);
-        }
+        library.remove(&state.selected);
         *state = PersonalState::default();
         saved_as = None;
     } else if intent.cancel {
         state.confirming_delete = false;
     }
-    refill(r, designation, picked, saved_as);
+    refill(r, designation, picked, (saved_as, seen));
     picked
 }
 
 /// The rows read again from the size picked, even when the designation did not change (a row
 /// edit that failed leaves it as it was), keeping the section's own state; and the value they
-/// now hold.
-fn refill(r: &mut CustomRows, designation: &str, picked: bool, saved_as: Option<String>) {
+/// now hold, with the library's deletions when they took it.
+fn refill(r: &mut CustomRows, designation: &str, picked: bool, (saved_as, seen): (Option<String>, u64)) {
     if picked && let Some(mut fresh) = CustomRows::of(designation) {
         fresh.saved = std::mem::take(&mut r.saved);
         *r = fresh;
     }
     r.saved_as = saved_as;
+    r.saved_seen = seen;
 }
 
 /// The custom rows of the open Thread dialog or of a new Hole's tapped thread, when the Custom
@@ -335,6 +357,7 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
             state.selected = prompt.name.trim().into();
             if !prompt.renaming {
                 r.saved_as = now;
+                r.saved_seen = library.1;
             }
         } else {
             state.prompt = Some(prompt);
