@@ -363,7 +363,7 @@ mod change_perf_tests;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
@@ -1465,7 +1465,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
     } else {
         app.tree.picked_components.clear();
         app.tree.picked_joints.clear();
-        let _ = app.run("select.set", json!({ "items": [sel] }));
+        let _ = app.run("select.set", json!({ "items": [sel.clone()] }));
+        // A sketch's or a feature's row shows its dimensions on the model, as a click on it
+        // there does (#6642).
+        if let Sel::Feature { .. } = sel {
+            crate::feature_dims::clicked(app, Some(&sel), None);
+        }
     }
 }
 
@@ -2484,6 +2489,7 @@ fn component_rows_inner(
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
+            exploded_view_rows(app, rows, d, acts);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -3202,6 +3208,133 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
     }
 }
 
+/// Whether the Browser has the Exploded Views folder: the design has a view, or placements of a
+/// deleted one are still shown. The Exploded View dialog's own preview doesn't count.
+pub fn has_exploded_views_folder(app: &SolveApp) -> bool {
+    !app.session.doc.assembly.exploded.is_empty() || (!app.session.exploded.is_empty() && !motion_preview_open(app))
+}
+
+/// The Exploded Views folder (#26898): an Assembled row and a row per exploded view of the
+/// design, the one shown marked. A click on a row's mark, or a double-click on the row, shows that
+/// view (Assembled shows the design's own placements). A shown view stays until another row is
+/// picked. Drawn only while the design has an exploded view, or a deleted view's placements are
+/// still shown (so Assembled can put the parts back), so designs without any look as they did.
+fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if !has_exploded_views_folder(app) {
+        return;
+    }
+    let key = "explodedviews";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.exploded_views"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    if !open {
+        return;
+    }
+    // A dialog's preview is no view of the design's, even with the same placements.
+    let shown = solidcraft_engine::shown_exploded_view(&app.session).filter(|_| !motion_preview_open(app));
+    // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
+    // once the parts are back where the design places them.
+    let apart = !app.session.exploded.is_empty();
+    let hint = tr!("ui.exploded_views_show");
+    let r = node_row(
+        rows,
+        Spec { key: "explodedview:assembled", ..Default::default() },
+        Row {
+            depth: depth + 1,
+            icon: "component",
+            label: tr!("ui.exploded_views_assembled"),
+            radio: Some(!apart),
+            radio_hint: hint,
+            ..Default::default()
+        },
+    );
+    publish_radio(&r, "explodedview:assembled");
+    if (r.radio || r.double) && apart {
+        show_exploded_view(app, None);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    let views: Vec<(u64, String)> = app.session.doc.assembly.exploded.iter().map(|v| (v.id, v.name.clone())).collect();
+    for (id, name) in views {
+        let row_key = format!("explodedview:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "explode",
+                label: &name,
+                name: true,
+                radio: Some(shown == Some(id)),
+                radio_hint: hint,
+                ..Default::default()
+            },
+        );
+        publish_radio(&r, &row_key);
+        if (r.radio || r.double) && shown != Some(id) {
+            show_exploded_view(app, Some(id));
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::ExplodedView { id }));
+        }
+    }
+}
+
+/// The scenario handle of a row's radio, `activate:<key>`, as placements publish theirs.
+fn publish_radio(r: &Hit, key: &str) {
+    if let Some(at) = r.radio_at {
+        crate::scenario::publish_handle(&format!("activate:{key}"), at);
+    }
+}
+
+/// Whether a motion dialog (Exploded View or Motion Study) is open: it shows its own preview in
+/// place of the occurrences' placements and puts back what was shown when it is cancelled, so
+/// the Exploded Views folder shows no view meanwhile (#26898).
+fn motion_preview_open(app: &SolveApp) -> bool {
+    use crate::dialogs_motion::Mo;
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Motion(Mo::Explode { .. } | Mo::MotionStudy { .. })))
+}
+
+/// Show exploded view `id`, or the design's own placements (None), as Show Exploded View does.
+pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
+    if motion_preview_open(app) {
+        return;
+    }
+    if let Err(e) = app.run("explode.show", json!({ "view": id })) {
+        app.set_status(e, true);
+    }
+}
+
+/// The menu of the Exploded Views folder (and its Assembled row): a new view, and back to the
+/// design's own placements while a view is shown.
+pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
+    let apart = !app.session.exploded.is_empty();
+    vec![
+        crate::context_menu::cmd(app, "explode.create", "Exploded View"),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart && !motion_preview_open(app)),
+    ]
+}
+
+/// The menu of one exploded view in the Exploded Views folder.
+pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let shown = solidcraft_engine::shown_exploded_view(&app.session) == Some(id);
+    vec![
+        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown && !motion_preview_open(app)),
+        Item::sep(),
+        Item::action("explode.delete", "Delete", "delete").with(json!({ "view": id })),
+    ]
+}
+
 /// Select a named selection's items again (#18716).
 pub fn apply_named_selection(app: &mut SolveApp, name: &str) {
     let _ = app.run("named_selection.apply", json!({ "selection": name }));
@@ -3400,7 +3533,6 @@ pub fn set_saved_section_shown(app: &mut SolveApp, name: &str, shown: bool) {
 
 /// Delete a saved section, and take its planes out of the section.
 pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
-    set_saved_section_shown(app, name, false);
     if let Err(why) = app.run("inspect.section.delete", json!({ "section": name })) {
         app.set_status(why, true);
     }
@@ -4862,6 +4994,11 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         .filter(|id| app.session.active_sketch != Some(*id))
     {
         let Some(ss) = st.sketch(id) else { continue };
+        // A sketch picked itself (not a feature or its face, whose values show instead), used up
+        // and so hidden: its lines under its dimensions, faint.
+        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+            sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
+        }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
@@ -4869,6 +5006,29 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
     crate::dim_view::set_model_drawn(drawn);
+}
+
+/// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
+/// (#6642): its geometry in the dimension colour, faint like a shadow so the model stays in front,
+/// and its construction, centre and projected lines fainter still, in the construction colour.
+fn sketch_shadow(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &cad_values::Plane,
+) {
+    let tk = Tokens::get();
+    let normal = Stroke::new(1.5, crate::prefs::dimension_colour(&app.preferences, false).gamma_multiply(0.4));
+    let reference = Stroke::new(1.0, tk.sketch_construction.gamma_multiply(0.3));
+    for (index, curve) in sk.curves.iter().enumerate() {
+        let points: Vec<egui::Pos2> = sk.polyline(index).into_iter().filter_map(|p| proj.to_screen(plane.to_world(p))).collect();
+        if points.len() < 2 {
+            continue;
+        }
+        let stroke = if curve.construction || curve.centerline || curve.link.is_some() { reference } else { normal };
+        painter.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
@@ -4934,14 +5094,14 @@ pub(crate) fn sketch_dims(
             crate::dim_view::count_prefix(c.count, asme)
                 + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
                 + tolerance.as_str(),
-            FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
+            crate::dim_view::model_value_font(app),
             col,
         );
-        let size = galley.size() + vec2(6.0, 2.0);
+        let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
         for line in &lay.lines {
-            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(1.0, col)));
+            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -4949,15 +5109,14 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
-            painter.rect_filled(r, tk.radius_sm / 2, back);
+            crate::dim_view::paint_model_value(painter, r, galley, col, fade);
             if basic {
                 painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
             }
-            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
             let turn = egui::emath::Rot2::from_angle(angle);

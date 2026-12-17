@@ -360,6 +360,21 @@ pub fn leader_series_over(
     Ok((l, t))
 }
 
+/// Not upstream (#20432): `s` cut to the leader's knots where it overlaps them. A probe box
+/// around a point on the net's end straddles the leader's end (by 2e-12 on `wr698`'s chamfer,
+/// 7.1e-15 on the 1 mm shell of #20432's coil), and [`knot_cuts`] refused it as a box past the
+/// knots, which left the offset's gap without a bound at the ends. The definition has no point
+/// past its leader's ends, so the cut box holds every point of the definition the whole box
+/// does. A box wholly past the knots, or with an end that is not finite, is left as it is, for
+/// `knot_cuts` to refuse.
+pub(crate) fn onto_leader_ends(l: &NurbsCurve, s: Ivl) -> Ivl {
+    let (first, last) = (knot(&l.u, l.p as isize), knot(&l.u, l.n as isize));
+    if !(s.lo.is_finite() && s.hi.is_finite()) || s.hi < first || s.lo > last {
+        return s;
+    }
+    Ivl::new(s.lo.max(first), s.hi.min(last))
+}
+
 /// [`leader_series_over`] over an `s` that may cross the leader's knots (not upstream): `s`
 /// cut at the knots strictly inside it, each part's series on its own piece, their hull
 /// coefficient by coefficient. Each coefficient encloses its derivative at every point of
@@ -2387,14 +2402,15 @@ struct PiecesAhead<'a> {
 impl<'a> PiecesAhead<'a> {
     /// The ahead of a level of `pieces` pieces; working nothing out ahead where `allowed` is
     /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
-    /// ([`crate::beside::declines`]).
+    /// ([`crate::beside::declines_within`]: a span worked out ahead beside others shares its
+    /// pieces over the same workers, [`crate::beside::work_beside_within`]).
     fn new(
         k: &'a Kernel,
         pieces: usize,
         allowed: bool,
         work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
     ) -> Self {
-        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
             k,
             work,
@@ -2414,7 +2430,8 @@ impl<'a> PiecesAhead<'a> {
         if i < self.from || i >= self.from + self.held.len() {
             let count = self.pieces.saturating_sub(i).min(pieces_ahead_batch());
             let work = self.work;
-            let Some(made) = crate::beside::work_beside(self.k, count, |wk, j| work(wk, i + j))
+            let Some(made) =
+                crate::beside::work_beside_within(self.k, count, |wk, j| work(wk, i + j))
             else {
                 self.on = false;
                 return None;
@@ -3452,7 +3469,8 @@ type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
 /// take, bit for bit: the level takes them in its own order, adds the work each counted as
 /// it takes it, and decides every piece as before; those past a piece where it stops are
 /// dropped, their work not counted. Nothing is worked out ahead for fewer than
-/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines ([`crate::beside::declines`]).
+/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines
+/// ([`crate::beside::declines_within`], as for [`PiecesAhead`]).
 struct FeetAhead<'a, 'l> {
     k: &'a Kernel,
     ft: FeetTm<'a, 'l>,
@@ -3466,8 +3484,9 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
     fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
         // a blend by its definition caches the stations it solves in its own copy, one
         // for the span: its models are taken in the level's order, not ahead
-        let on =
-            which.len() >= PIECES_AHEAD_FROM && fc.defs.is_none() && !crate::beside::declines(k);
+        let on = which.len() >= PIECES_AHEAD_FROM
+            && fc.defs.is_none()
+            && !crate::beside::declines_within(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3493,7 +3512,7 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
             .copied()
             .collect();
         let ft = self.ft;
-        let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
+        let made = crate::beside::work_beside_within(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
             Some(feet_tm(wk, &ft, inp, [None, None]))
         });
