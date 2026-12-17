@@ -1543,16 +1543,31 @@ impl Session {
         }
         let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
+        // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
+        // not keep its tools.
+        let takes_away = |name: &str, removed: &mut std::collections::BTreeSet<String>| {
+            if !kept.contains(name) && shown.body(name).is_some() {
+                removed.insert(name.to_string());
+            }
+        };
         for feature in self.doc.features.iter().skip(marker).filter(|f| !f.suppressed) {
-            if let FeatureKind::Remove { bodies } = &feature.kind {
-                removed.extend(bodies.iter().filter(|b| !kept.contains(b.0.as_str()) && shown.body(&b.0).is_some()).map(|b| b.0.clone()));
-            } else {
-                // A feature that builds a body again after a Remove took it away — Remove
-                // History's base import does, right after its Remove — leaves the body in the
-                // design at the end of the timeline, so it is not removed later and stays shown.
-                for name in &feature.body_names {
-                    if !name.is_empty() {
-                        removed.remove(name);
+            match &feature.kind {
+                FeatureKind::Remove { bodies } => bodies.iter().for_each(|b| takes_away(&b.0, &mut removed)),
+                FeatureKind::Combine { tools, keep_tools: false, .. } => tools.iter().for_each(|b| takes_away(&b.0, &mut removed)),
+                _ => {
+                    // A feature that builds a body again after a Remove took it away — Remove
+                    // History's base import does, right after its Remove — leaves the body in
+                    // the design at the end of the timeline, so it is not removed later and stays
+                    // shown. An import's `skip` names the bodies it does not build: those stay
+                    // removed.
+                    let skip: &[u64] = match &feature.kind {
+                        FeatureKind::Import { skip, .. } => skip,
+                        _ => &[],
+                    };
+                    for (index, name) in feature.body_names.iter().enumerate() {
+                        if !name.is_empty() && !skip.contains(&(index as u64)) {
+                            removed.remove(name);
+                        }
                     }
                 }
             }
