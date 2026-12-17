@@ -389,6 +389,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = &replace {
         move_uses(s, &name, r);
     }
-    s.doc_mut().user_materials.remove(i);
+    let d = s.doc_mut();
+    d.user_materials.remove(i);
+    // Its contact properties go with it: a material made later under the name starts without them.
+    d.material_contacts.retain(|n, _| !n.eq_ignore_ascii_case(&name));
     reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })
 }

@@ -1039,6 +1039,12 @@ fn physics_writes_a_materials_contact_as_a_physics_material() {
         assert!((value_after(&text, at, line)[0] - want).abs() < 1e-6, "{text}");
     }
     assert_eq!(text.matches("rel material:binding:physics").count(), 2, "{text}");
+    // A design material deleted takes its contact properties with it.
+    run(&mut s, "material.create", json!({"name": "Grip", "density_g_cm3": 1.2}));
+    run(&mut s, "material.contact", json!({"material": "Grip", "static_friction": 1.0, "dynamic_friction": 0.8}));
+    run(&mut s, "material.delete", json!({"material": "Grip"}));
+    run(&mut s, "material.create", json!({"name": "grip", "density_g_cm3": 1.2}));
+    assert!(!s.doc.material_contacts.keys().any(|n| n.eq_ignore_ascii_case("grip")), "{:?}", s.doc.material_contacts);
     run(&mut s, "material.contact", json!({"material": "Steel", "clear": true}));
     run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
     assert!(!std::fs::read_to_string(&path).unwrap().contains("PhysicsMaterialAPI"));
