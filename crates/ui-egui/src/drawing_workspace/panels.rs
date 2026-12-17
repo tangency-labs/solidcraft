@@ -37,6 +37,8 @@ pub(super) enum Tool {
     Datum(Option<u64>),
     PartsList(Option<u64>),
     Balloon(Option<u64>),
+    /// A weld symbol: the tool, or the card of a placed one (W50, #24180).
+    Weld(Option<u64>),
     RevisionTag(Option<u64>),
     CentreMark,
     CentreLine,
@@ -54,7 +56,14 @@ impl Tool {
     pub(super) fn carded(self) -> bool {
         matches!(
             self,
-            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+            Self::PartsList(_)
+                | Self::Detail(_)
+                | Self::Balloon(_)
+                | Self::Weld(_)
+                | Self::RevisionTag(_)
+                | Self::CentreMark
+                | Self::CentreLine
+                | Self::Image
         )
     }
 
@@ -69,6 +78,7 @@ impl Tool {
             | Self::Datum(object)
             | Self::PartsList(object)
             | Self::Balloon(object)
+            | Self::Weld(object)
             | Self::RevisionTag(object)
             | Self::Detail(object) => object,
         }
@@ -86,6 +96,7 @@ impl Tool {
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.balloon" => Some(Self::Balloon(None)),
+            "drawing.weld" => Some(Self::Weld(None)),
             "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
             "drawing.centre_mark" => Some(Self::CentreMark),
             "drawing.centre_line" => Some(Self::CentreLine),
@@ -109,6 +120,7 @@ impl Tool {
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
+            Self::Weld(_) => tr!("ui.drawing_panel.weld"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
             Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
             Self::CentreLine => tr!("ui.drawing_panel.center_line"),
@@ -191,6 +203,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::Gdt(_)
         | Tool::Datum(_)
         | Tool::Balloon(_)
+        | Tool::Weld(_)
         | Tool::RevisionTag(_)
         | Tool::CentreMark
         | Tool::CentreLine

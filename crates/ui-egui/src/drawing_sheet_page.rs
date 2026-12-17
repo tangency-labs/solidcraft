@@ -922,6 +922,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
     }
+    let placing_weld = owns_tools && crate::drawing_workspace::placing_weld(app);
+    if placing_weld && let Some(point) = on_paper {
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::weld::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
     let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
     if placing_image && let Some(point) = on_paper {
         crate::drawing_workspace::insert_image::on_sheet(app, &placement_painter, at, sheet, point, response.clicked());
@@ -960,6 +965,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_parts_list
         || placing_dimension
         || placing_balloon
+        || placing_weld
         || placing_image
         || placing_centre_mark
         || placing_centre_line
@@ -1013,6 +1019,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 | ObjectKind::Dimension
                 | ObjectKind::Note
                 | ObjectKind::Balloon
+                | ObjectKind::WeldSymbol
                 | ObjectKind::PartsList
                 | ObjectKind::RevisionTable
                 | ObjectKind::RevisionTag
@@ -1158,6 +1165,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::CentreLine => "centre_line",
         ObjectKind::ViewLabel => "view_label",
         ObjectKind::Balloon => "balloon",
+        ObjectKind::WeldSymbol => "weld_symbol",
         ObjectKind::RevisionTag => "revision_tag",
         ObjectKind::TitleBlock => "title_block",
         ObjectKind::PartsList => "parts_list",

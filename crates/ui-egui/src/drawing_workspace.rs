@@ -35,6 +35,7 @@ pub(crate) mod section;
 pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
+pub(crate) mod weld;
 
 use panels::Tool;
 
@@ -64,6 +65,8 @@ pub struct State {
     dimension_edit: Option<panels::DimensionEdit>,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
+    weld: Option<weld::Draft>,
+    weld_edit: Option<weld::Edit>,
     /// The picture Insert Image places next (#19031).
     image: Option<insert_image::Draft>,
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
@@ -149,6 +152,8 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
+        app.drawing_workspace.weld = None;
+        app.drawing_workspace.weld_edit = None;
         app.drawing_workspace.image = None;
         app.drawing_workspace.parts_list = None;
         app.drawing_workspace.shown_for = None;
@@ -431,10 +436,14 @@ pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Balloon(None))
 }
 
-/// Drops the picks of the tool in hand, Dimension's, Balloon's or Center Line's, and keeps the tool:
+pub(crate) fn placing_weld(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Weld(None))
+}
+
+/// Drops the picks of the tool in hand, Dimension's, Balloon's, Weld's or Center Line's, and keeps the tool:
 /// the first Esc, as in a sketch. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
-    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
+    dimension::clear_picks(app) || balloon::clear_picks(app) || weld::clear_picks(app) || centre_line::clear_picks(app)
 }
 
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
@@ -567,6 +576,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.centre_line = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
+    app.drawing_workspace.weld = None;
+    app.drawing_workspace.weld_edit = None;
     app.drawing_workspace.image = None;
     app.drawing_workspace.parts_list = None;
     app.drawing_workspace.shown_for = None;
@@ -706,6 +717,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
+        "drawing.weld" => "drawing.weld.add",
         "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.centre_line" => "drawing.center_line.add",
         "drawing.image" => "drawing.image.add",
@@ -923,6 +935,8 @@ pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, objec
         Some("note")
     } else if drawing.balloons.by_id(object).is_some() {
         Some("balloon")
+    } else if drawing.weld_symbols.by_id(object).is_some() {
+        Some("weld_symbol")
     } else if let Some(table) = drawing.tables.by_id(object) {
         Some(match table.kind {
             Kind::PartsList(_) => "parts_list",
@@ -945,6 +959,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
         "balloon" => ("drawing.balloon.edit", "balloon"),
+        "weld_symbol" => ("drawing.weld.edit", "symbol"),
         "parts_list" | "revision_table" => ("drawing.table.edit", "table"),
         "revision_tag" => ("drawing.revision.tag.edit", "tag"),
         "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
@@ -969,6 +984,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
         "balloon" => Tool::Balloon(Some(object)),
+        "weld_symbol" => Tool::Weld(Some(object)),
         "revision_tag" => Tool::RevisionTag(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
@@ -1589,6 +1605,8 @@ pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
         Some(Tool::Image) => insert_image::card(app, ctx),
         Some(Tool::Balloon(None)) => balloon::card(app, ctx),
         Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
+        Some(Tool::Weld(None)) => weld::card(app, ctx),
+        Some(Tool::Weld(Some(placed))) => weld::editor(app, ctx, placed),
         Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),
         Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
         _ => {}
@@ -2870,6 +2888,7 @@ mod tests {
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
             ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
+            ("DRAWING ANNOTATE", "drawing.weld", Tool::Weld(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
             ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),
