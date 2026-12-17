@@ -3118,11 +3118,11 @@ fn an_axis_from_an_edge_or_a_cylinder_turns_with_the_body() {
     run(&mut s, "solid.move", json!({"bodies": ["Cyl"], "translate": [-60, 0, 0]}));
     run(&mut s, "solid.move", json!({"bodies": ["Cyl"], "translate": [0, 0, 0], "axis": [1, 0, 0], "angle": "spin"}));
     let turned = |v: Vec3, deg: f64| {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
     };
     let tipped = |v: Vec3, deg: f64| {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         Vec3::new(v.x, v.y * cos - v.z * sin, v.y * sin + v.z * cos)
     };
     let mid = turned(Vec3::X * 20.0, 10.0);

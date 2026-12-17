@@ -575,7 +575,8 @@ fn an_axis_handle_stands_where_an_inch_design_builds_the_axis() {
         h.frames(2);
         let tip = h.at(&json!({"handle": "arrow"})).unwrap();
         let built = h.at(&json!({"world": [0, 25.4, 0]})).unwrap();
-        assert!((tip[0] - built[0]).hypot(tip[1] - built[1]) < 1.0, "{text}: the arrow ends at {tip:?}, the axis is built at {built:?}");
+        let (dx, dy) = (tip[0] - built[0], tip[1] - built[1]);
+        assert!(dx * dx + dy * dy < 1.0, "{text}: the arrow ends at {tip:?}, the axis is built at {built:?}");
     }
     *axis_value(&mut h, "across") = "spacing - 1".into();
     h.frames(1);
