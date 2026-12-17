@@ -1,1 +1,0 @@
-sketch: a driving dimension on a curve of an offset (the length of an offset side) is solved with the offset following its source, where the offset was held in place and the dimension refused (#32863)

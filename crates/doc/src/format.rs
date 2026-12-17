@@ -1164,6 +1164,10 @@ fn finish_decode(
         d.features.iter().map(|f| f.id).chain(d.components.iter().map(|c| c.id)).chain(d.occurrences.iter().map(|o| o.id)).max().unwrap_or(0);
     let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("damaged design: the id space is exhausted".into()))?;
     d.next_id = d.next_id.max(floor).max(1);
+    // Repair saved user parameter groups before they contribute to `next_item_id`, so bogus or
+    // exhausted group ids (such as `u64::MAX` / `u64::MAX - 1`) are dropped with a warning while
+    // valid group ids still raise the shared counter floor before `normalise` allocates new ids.
+    d.validate_user_parameter_groups();
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
@@ -2092,6 +2096,21 @@ mod tests {
             let error = read(&file.to_string()).unwrap_err().to_string();
             assert!(error.contains("`unit_word_params` is not a short list"), "{error}");
         }
+    }
+
+    #[test]
+    fn namespace_legacy_unit_rename_keeps_limit_sized_expressions_readable() {
+        let mut file: Value = serde_json::from_str(&Document::new("Old").to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["params"] = serde_json::json!([
+            {"name":"g","expr":"2","unit":""},
+            {"name":"total","expr":format!("g{} + 1"," ".repeat(4091)), "unit":""}
+        ]);
+        let opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.param("total").unwrap().expr, "g_param + 1");
+        assert_eq!(opened.param_values().0["total"].v, 3.0);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
     }
 
     /// An older design whose parameters, feature inputs and dimensions are named after what are

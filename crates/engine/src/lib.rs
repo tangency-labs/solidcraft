@@ -61,6 +61,7 @@ pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
 pub mod schema;
+pub mod script_api;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod slicer_files;
@@ -110,6 +111,7 @@ pub use cmd::find_command;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion::shown_exploded_view;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
@@ -1248,6 +1250,9 @@ impl Preview {
     }
 }
 
+/// The world [`Session::drawn_world_state`] drew the beads on, the beads, and the world with them.
+type DrawnWorld = (Arc<solidcraft_doc::ModelState>, Arc<[solidcraft_doc::ModelBody]>, Arc<solidcraft_doc::ModelState>);
+
 /// Prepared world geometry depends on design/model identity and placement context, not
 /// selection or the view revision. Retained Arcs prevent pointer reuse after a design closes.
 #[derive(Clone)]
@@ -1696,6 +1701,9 @@ pub struct Session {
     /// not a move of the design's, so the placements the design reports and Capture Position
     /// keeps leave it out ([`Session::uncaptured_moves`]).
     pub exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The exploded view `explode.show` showed last, by id, kept when it is left: with `exploded`
+    /// it tells apart views that move the same way ([`shown_exploded_view`], #26898).
+    pub exploded_view: Option<u64>,
     /// The poses shown in place of the design's own (`Assembly::poses`) for the copies that
     /// flexible occurrences of linked subassemblies have of their parts: display only, as an
     /// entry of `pending_moves` is for an occurrence. Such a copy is no occurrence, so no move
@@ -1750,6 +1758,9 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
+    /// The world the beads were last drawn on, the beads, and that world with them
+    /// ([`Session::drawn_world_state`] of a design with occurrences).
+    drawn_cache: std::sync::Mutex<Option<DrawnWorld>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2765,6 +2776,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -2774,6 +2786,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -3605,6 +3618,40 @@ impl Session {
     /// through its occurrence or folder), in the world's order.
     pub(crate) fn shown_body_names(&self) -> Result<Vec<String>> {
         Ok(self.world_state()?.bodies.iter().filter(|b| self.body_visible(&b.name)).map(|b| b.name.clone()).collect())
+    }
+
+    /// The welds' beads, display only for the Welds folder: not bodies of the model, so they are
+    /// not in [`Session::world_state`], mass properties or exports.
+    pub fn weld_beads(&self) -> Arc<[solidcraft_doc::ModelBody]> {
+        self.model.weld_beads()
+    }
+
+    /// What the viewport draws: [`Session::world_state`] with the welds' beads after its bodies
+    /// ([`solidcraft_doc::Model::drawn_state`]), for drawing only.
+    pub fn drawn_world_state(&self) -> Result<Arc<solidcraft_doc::ModelState>> {
+        if self.doc.occurrences.is_empty() {
+            return Ok(self.model.drawn_state());
+        }
+        let world = self.world_state()?;
+        let beads = self.model.weld_beads();
+        if beads.is_empty() {
+            return Ok(world);
+        }
+        // A weld is no feature of a component, so its beads are the root's, placed where the
+        // root is (the identity), as when they were bodies of the model. Kept while the world and
+        // the beads are the same, so the viewport meshes them once.
+        if let Ok(c) = self.drawn_cache.lock()
+            && let Some((w, b, drawn)) = c.as_ref()
+            && Arc::ptr_eq(w, &world)
+            && Arc::ptr_eq(b, &beads)
+        {
+            return Ok(drawn.clone());
+        }
+        let drawn = Arc::new(world.with_bodies(world.bodies.iter().cloned().chain(beads.iter().cloned()).collect()));
+        if let Ok(mut c) = self.drawn_cache.lock() {
+            *c = Some((world, beads, drawn.clone()));
+        }
+        Ok(drawn)
     }
 
     /// The model placed in the world through component occurrences (and uncaptured moves): what
@@ -5046,6 +5093,7 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
+                || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
@@ -5736,8 +5784,9 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
-        let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
+        let world_picks = frames::take_host_world_picks() || outermost;
+        let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
+        let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
@@ -6480,6 +6529,7 @@ impl Session {
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
@@ -6490,6 +6540,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -6728,6 +6779,7 @@ impl Session {
             pending_joint_bases: Default::default(),
             last_capture_state: None,
             exploded: Default::default(),
+            exploded_view: None,
             pending_poses: None,
             config_baseline: None,
             study_model_baseline: None,
@@ -6737,6 +6789,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -7014,9 +7067,6 @@ impl Session {
         if let Some(before) = prepared.computed.undo.first_mut() {
             before.visibility.clone_from(&self.visibility);
         }
-        // Only joints newly hidden by the computation (e.g. an import's rigid group) join
-        // the live view. A joint shown meanwhile must not inherit the worker's old hide.
-        prepared.computed.visibility.hidden_joints.retain(|joint| !prepared.source.visibility.hidden_joints.contains(joint));
         for step in &prepared.steps {
             crash::accepted_command(self, &step.before, &step.after, &step.id, &step.params, step.changed);
             // Computed off the window thread on a scratch copy, which counts nothing: each command
@@ -7162,7 +7212,6 @@ impl Session {
         let all_bodies = self.selection_all_bodies;
         let redo_watch = self.redo_watch.clone();
         let ids = self.ids.clone();
-        original.visibility.hidden_joints.clear();
         // The editor's original authored snapshot carries an old session token.
         // Cancelling restores its bytes, while remaining a fresh traversal.
         original.design_revision = solidcraft_doc::ids::new_design_revision();
@@ -7476,6 +7525,9 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
         }
+        // The rest of what is shown, in the copy's names, before the remap below takes this
+        // session's hidden bodies into it.
+        let own = computed.visibility.clone();
         // This session's hidden bodies, and the computation's start, follow its renames; then
         // what the computation hid or showed is compared in its own names.
         // What the copy itself changed of the display opacity, in its names for the bodies, for
@@ -7653,17 +7705,13 @@ impl Session {
         self.pending_joint_bases = computed.pending_joint_bases;
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
+        self.exploded_view = computed.exploded_view;
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
         self.row_failures = computed.row_failures;
         self.kept_sketches = computed.kept_sketches;
-        // Joints the computation hid (an import's rigid group) stay hidden.
-        for j in computed.visibility.hidden_joints {
-            if !self.visibility.hidden_joints.contains(&j) {
-                self.visibility.hidden_joints.push(j);
-            }
-        }
+        merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.sketch_by_person = computed.sketch_by_person;
         self.prepared_edit_source = computed.prepared_edit_source;
@@ -8096,6 +8144,39 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
     live.extend(hid);
 }
 
+/// What a computation that began at `start` and ended at `ran` changed of the sketches, origin
+/// items, joints, profiles, dimensions, locks and Isolate, on top of `live`'s own.
+/// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
+fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
+    merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
+    // A sketch is hidden, shown although a feature uses it, or neither: one that the computation
+    // moved between these takes both of its flags from the computation, so it is never in both.
+    let flags = |v: &Visibility, id: u64| (v.hidden_sketches.contains(&id), v.shown_sketches.contains(&id));
+    let moved: std::collections::HashSet<u64> = [&start.hidden_sketches, &start.shown_sketches, &ran.hidden_sketches, &ran.shown_sketches]
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|id| flags(start, *id) != flags(&ran, *id))
+        .collect();
+    live.hidden_sketches.retain(|id| !moved.contains(id));
+    live.shown_sketches.retain(|id| !moved.contains(id));
+    live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
+    live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
+    merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
+    merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
+    merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
+    merge_hidden(&mut live.locked_bodies, &start.locked_bodies, &ran.locked_bodies);
+    if ran.origin_hidden != start.origin_hidden {
+        live.origin_hidden = ran.origin_hidden;
+    }
+    // Isolate going on or off in the computation is its own. Names inside the record follow the
+    // computation's renames while this session has left the record as it was.
+    if ran.before_isolate.is_some() != start.before_isolate.is_some() || live.before_isolate == start.before_isolate {
+        live.before_isolate = ran.before_isolate;
+    }
+}
+
 /// A computation's undo snapshot `step` (which began at `start`) with `live`'s changes since:
 /// `live`, with what the computation had hid or showed by that step.
 fn rebase_hidden<T: Eq + std::hash::Hash + Clone>(step: &mut Vec<T>, live: &[T], start: &[T]) {
@@ -8281,6 +8362,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         metadata,
         params,
         text_params,
+        user_parameter_groups,
         features: _,
         marker,
         next_id,
@@ -8352,6 +8434,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params
+        && *user_parameter_groups == b.user_parameter_groups
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
