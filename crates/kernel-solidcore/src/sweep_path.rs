@@ -331,24 +331,11 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
 /// of the path's end and how much of the path it covers, never rounded up to the whole path
 /// (solidcraft#33928); otherwise the share of the path whose planes it did reach.
 fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) -> KernelError {
-    let mut run = Vec::with_capacity(pts.len());
-    let mut total = 0.0;
-    for (k, p) in pts.iter().enumerate() {
-        if let Some(prev) = k.checked_sub(1).and_then(|j| pts.get(j)) {
-            total += prev.dist(*p);
-        }
-        run.push(total);
-    }
+    let end = rail.last().copied().unwrap_or_default();
+    let (total, ends_between, reached) =
+        if rail.is_empty() { (0.0, None, 0.0) } else { cad_geom::polyline::polyline_stop_between(pts, tangents, i, end) };
     let tail = "the rail has to run the whole length of the path";
     let percent = |s: f64| if total > 0.0 { (100.0 * s / total).clamp(0.0, 99.9) } else { 0.0 };
-    // The rail's end, measured from each of the two planes along the path's direction there.
-    let ends_between = i.checked_sub(1).and_then(|h| {
-        let end = *rail.last()?;
-        let along = |k: usize| Some((end - *pts.get(k)?).dot(tangents.get(k)?.normalized()?));
-        let (a, b) = (along(h)?, along(i)?);
-        let (ra, rb) = (*run.get(h)?, *run.get(i)?);
-        (a >= 0.0 && b < 0.0).then(|| ra + (rb - ra) * a / (a - b))
-    });
     match ends_between {
         Some(s) => {
             let short = format!("{:.3}", total - s);
@@ -358,10 +345,7 @@ fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) ->
                 percent(s)
             ))
         }
-        None => {
-            let reached = i.checked_sub(1).and_then(|h| run.get(h)).copied().unwrap_or(0.0);
-            KernelError::Invalid(format!("a guide rail reaches the path's plane only {:.1}% of the way along it: {tail}", percent(reached)))
-        }
+        None => KernelError::Invalid(format!("a guide rail reaches the path's plane only {:.1}% of the way along it: {tail}", percent(reached))),
     }
 }
 
