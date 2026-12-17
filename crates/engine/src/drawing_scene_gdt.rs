@@ -73,7 +73,14 @@ pub(super) type DimensionLines = BTreeMap<u64, Vec<Vec<Vec2>>>;
 /// point of it nearest `toward` (the box's centre), so the leader drops square to it; on a curved
 /// edge its middle; an outline's saved place; on a dimension with `dimension` lines the point of
 /// them nearest `toward`; none for a dimension without them or a lost reference.
-fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2, dimension: Option<&[Vec<Vec2>]>) -> Option<Vec2> {
+pub(super) fn leader_end(
+    s: &Session,
+    drawing: &Drawing,
+    frame: &ViewFrame,
+    controls: &Controls,
+    toward: Vec2,
+    dimension: Option<&[Vec<Vec2>]>,
+) -> Option<Vec2> {
     let point = |c: &Controls| s.doc.resolve_controls(&s.model, drawing, c).1.map(|p| frame.to_paper(p));
     match controls {
         Controls::Face { end, .. } => Some(Vec2::new(end[0], end[1])),
@@ -148,8 +155,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
 
 fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
     match result {
-        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why) },
+        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, fonts: Vec::new(), pending: false },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false },
     }
 }
 

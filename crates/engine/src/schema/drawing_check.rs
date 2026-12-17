@@ -96,6 +96,7 @@ pub enum CheckedKind {
     RevisionTag,
     FeatureFrame,
     DatumFeature,
+    WeldAnnotation,
 }
 
 /// The record a finding names.

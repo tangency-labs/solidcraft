@@ -143,6 +143,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             ObjectKind::PlacedSymbol => CheckedKind::Symbol,
             ObjectKind::FeatureFrame if !invalid.contains(&failure.object) => CheckedKind::FeatureFrame,
             ObjectKind::DatumFeature => CheckedKind::DatumFeature,
+            ObjectKind::WeldAnnotation => CheckedKind::WeldAnnotation,
             _ => return None,
         };
         Some(finding(FindingKind::Failed, sheet, object(kind, failure.object), failure.reason))
@@ -273,6 +274,7 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::RevisionTag => Some(CheckedKind::RevisionTag),
         ObjectKind::FeatureFrame => Some(CheckedKind::FeatureFrame),
         ObjectKind::DatumFeature => Some(CheckedKind::DatumFeature),
+        ObjectKind::WeldAnnotation => Some(CheckedKind::WeldAnnotation),
         ObjectKind::PartsList | ObjectKind::RevisionTable => Some(CheckedKind::Table),
         ObjectKind::SheetImage => Some(CheckedKind::Image),
         ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::Provenance => None,
