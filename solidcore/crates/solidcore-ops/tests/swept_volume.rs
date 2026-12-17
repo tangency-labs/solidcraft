@@ -1588,11 +1588,11 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
     let section = |h: f64| (3.0 - 2.0 * h * t) * (4.0 - 2.0 * h * t);
     let volume = 2.0 * 4.0 / 6.0 * (section(0.0) + 4.0 * section(2.0) + section(4.0));
     let from_above: Vec<[f64; 2]> = corners.iter().map(|p| [p[0], p[1]]).collect();
-    for (by, shadow) in [
-        (n.map(|x| 3.0 * x), 12.0),
-        ([0.0, 0.0, 3.0], hull_area(&from_above)),
+    // (`n` is a unit vector, so both slides are 3 long)
+    for (by, d, shadow) in [
+        (n.map(|x| 3.0 * x), 3.0, 12.0),
+        ([0.0, 0.0, 3.0], 3.0, hull_area(&from_above)),
     ] {
-        let d = (by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt();
         let truth = volume + d * shadow;
         let swept = swept_volume(&bar, &Motion::Slide { by }).unwrap();
         let v = swept.volume(1e-9).unwrap();
