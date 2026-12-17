@@ -539,9 +539,9 @@ desktop app only:
   `tab_id`, `title`, `path`, `active`, `connected`, `running`, `queued`, `waiting_approvals_count`,
   `revision` and `shared_session`. A tab whose design lies outside the server's folders
   (`--allow-path`) is not listed.
-- `assistant_read {document?, since?, limit?, summary_only?, include_model_summary?}` returns the
-  tab's state, a page of its transcript (`items` with their monotonic `index`; `next` is the
-  `since` of the next page; `truncated` is true when items ahead of `since` were evicted from the
+- `assistant_read {document?, conversation?, since?, limit?, summary_only?, include_model_summary?}`
+  returns the tab's state, a page of its transcript (`items` with their monotonic `index`; `next` is
+  the `since` of the next page; `truncated` is true when items ahead of `since` were evicted from the
   transcript buffer; without `since` the newest `limit`), `changes` (the summary of each turn's
   changes), `waiting_approvals`, `failures` (failed tool calls and error notices, with `command`,
   `params`, `error`, `document_id` and `revision`) and `feature_errors` (the features that fail to
@@ -549,27 +549,34 @@ desktop app only:
   and pending approvals in `items` (skipping intermediate tool-call noise). Pass
   `include_model_summary: true` to include a compact `model` snapshot (`document_revision`,
   `bodies_count`, `features_count`, `failed_features`). `document` is a document id, tab id, path
-  or title; the active tab when left out.
-- `assistant_send {prompt, document?}` sends a prompt as if it had been typed in that tab's
-  Assistant: it starts at once when the Assistant is ready, queues behind a running turn, and starts
-  the agent first when it is not running. It returns at once with a `status`; wait for completion
-  with `assistant_wait` or read the outcome with `assistant_read`. A lost reply is never sent again
-  by the server, so read the conversation before sending twice.
-- `assistant_stop {document?}` stops the running turn, as the Stop button does. A lost reply is
-  never sent again by the server so a stale stop cannot cancel a later turn.
-- `assistant_reset {document?, agent?}` stops any running turn, declines pending approvals and
-  clears the tab's conversation to a fresh zero-context session (leaving the person's unsent
-  composer draft and the design geometry/undo history untouched), and optionally switches the tab's
-  agent profile by id or display name (refusing unknown names with the available list). A lost
-  reply is never sent again by the server.
-- `assistant_wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
-  waits without polling until the watched Assistant tab(s) settle (idle, failed, exited, sign-in
-  required, or paused awaiting approval), emit items past `since`, close, or `timeout_ms` elapses
-  (0 to 120000 ms, default 30000). Single-tab returns the `assistant_read` snapshot (automatically
-  including `model` when settled, or whenever `include_model_summary: true`) plus `timed_out`,
-  `closed` and `awaiting_approval`; multi-tab (`documents`, 1 to 64 tabs, mutually exclusive with
-  `document` and `since`) returns `{timed_out, shared_session, tabs}` as soon as any watched tab
-  settles, asks for approval or closes.
+  or title; the active tab when left out. `conversation` (`"main"` or `"dedicated"`) selects which
+  conversation on that tab to address (`"main"` targets the shared Main conversation when Keep one
+  chat across design tabs is on, or that tab's own conversation when off; `"dedicated"` refuses if
+  no dedicated assistant is open on that tab; when left out, addresses the dedicated assistant if
+  open, else Main).
+- `assistant_send {prompt, document?, conversation?}` sends a prompt as if it had been typed in that
+  conversation: it starts at once when ready, queues behind a running turn, and starts the agent
+  first when it is not running. It returns at once with a `status`; wait for completion with
+  `assistant_wait` or read the outcome with `assistant_read`. A lost reply is never sent again by
+  the server, so read the conversation before sending twice.
+- `assistant_stop {document?, conversation?}` stops the running turn in the selected conversation, as
+  the Stop button does. A lost reply is never sent again by the server so a stale stop cannot cancel
+  a later turn.
+- `assistant_reset {document?, conversation?, agent?}` stops any running turn, declines pending
+  approvals and clears the selected conversation to a fresh zero-context session (leaving the
+  person's unsent composer draft and the design geometry/undo history untouched), and optionally
+  switches that conversation's agent profile by id or display name (refusing unknown names with the
+  available list). A lost reply is never sent again by the server.
+- `assistant_wait {document?, documents?, conversation?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
+  waits without polling until the watched Assistant conversation(s) settle (idle, failed, exited,
+  sign-in required, or paused awaiting approval), emit items past `since`, close, or `timeout_ms`
+  elapses (0 to 120000 ms, default 30000). With `documents`, `conversation` applies to every watched
+  tab; an accepted wait stays bound to the initially chosen conversation. Single-tab returns the
+  `assistant_read` snapshot (automatically including `model` when settled, or whenever
+  `include_model_summary: true`) plus `timed_out`, `closed` and `awaiting_approval`; multi-tab
+  (`documents`, 1 to 64 tabs, mutually exclusive with `document` and `since`) returns
+  `{timed_out, shared_session, tabs}` as soon as any watched conversation settles, asks for
+  approval or closes.
 
 `assistant_read` returns the conversation as the Assistant had it, including its tool inputs and
 outputs, which may name files the Assistant reached with its own permissions rather than this

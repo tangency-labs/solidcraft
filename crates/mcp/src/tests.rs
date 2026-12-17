@@ -6623,11 +6623,16 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     assert!(!is_err, "{r}");
     assert_eq!((app_methods(&b), &b.calls[0].1), (["assistant.list"].to_vec(), &json!({})));
 
-    let (b, r, is_err) =
-        app_tool("assistant_read", json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
+    let (b, r, is_err) = app_tool(
+        "assistant_read",
+        json!({"document": "Bracket", "conversation": "main", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}),
+    );
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.read"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
+    assert_eq!(
+        b.calls[0].1,
+        json!({"document": "Bracket", "conversation": "main", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true})
+    );
     let (b, _r, is_err) = app_tool("assistant_read", json!({}));
     assert!(!is_err);
     assert_eq!(b.calls[0].1, json!({}));
@@ -6636,10 +6641,11 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     assert!(!is_err);
     assert_eq!(b.calls[0].1, json!({"document": 3}));
 
-    let (b, r, is_err) = app_tool("assistant_send", json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    let (b, r, is_err) =
+        app_tool("assistant_send", json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket", "conversation": "dedicated"}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.send"]);
-    assert_eq!(b.calls[0].1, json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket"}));
+    assert_eq!(b.calls[0].1, json!({"prompt": "Fillet the top edges by 2 mm", "document": "Bracket", "conversation": "dedicated"}));
     let (b, _r, is_err) = app_tool("assistant_send", json!({"prompt": "go"}));
     assert!(!is_err);
     assert_eq!(b.calls[0].1, json!({"prompt": "go"}));
@@ -6649,33 +6655,41 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
         assert!(r["content"][0]["text"].as_str().unwrap().contains("non-empty"), "{r}");
     }
 
-    let (b, r, is_err) = app_tool("assistant_stop", json!({"document": "Bracket"}));
+    let (b, r, is_err) = app_tool("assistant_stop", json!({"document": "Bracket", "conversation": "main"}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.stop"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket"}));
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "main"}));
 
-    let (b, r, is_err) = app_tool("assistant_reset", json!({"document": "Bracket", "agent": "agent-a"}));
+    let (b, r, is_err) = app_tool("assistant_reset", json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a"}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.reset"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a"}));
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "conversation": "dedicated", "agent": "agent-a"}));
     let (b, r, is_err) = app_tool("assistant_reset", json!({"agent": "   "}));
     assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
 
     let (b, r, is_err) = app_tool(
         "assistant_wait",
-        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true}),
+        json!({"document": "Bracket", "conversation": "main", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true}),
     );
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.wait"]);
     assert_eq!(
         b.calls[0].1,
-        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true})
+        json!({"document": "Bracket", "conversation": "main", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true})
     );
-    let (b, r, is_err) = app_tool("assistant_wait", json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
+    let (b, r, is_err) = app_tool(
+        "assistant_wait",
+        json!({"documents": ["Bracket", 2], "conversation": "dedicated", "timeout_ms": 1_000, "include_model_summary": true}),
+    );
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.wait"]);
-    assert_eq!(b.calls[0].1, json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
-    for bad in [json!({"document": "A", "documents": ["A"]}), json!({"documents": ["A"], "since": 0}), json!({"timeout_ms": 120_001})] {
+    assert_eq!(b.calls[0].1, json!({"documents": ["Bracket", 2], "conversation": "dedicated", "timeout_ms": 1_000, "include_model_summary": true}));
+    for bad in [
+        json!({"document": "A", "documents": ["A"]}),
+        json!({"documents": ["A"], "since": 0}),
+        json!({"timeout_ms": 120_001}),
+        json!({"conversation": "other"}),
+    ] {
         let (b, r, is_err) = app_tool("assistant_wait", bad.clone());
         assert!(is_err && b.calls.is_empty(), "invalid assistant_wait must not be sent: {bad} -> {r}");
     }

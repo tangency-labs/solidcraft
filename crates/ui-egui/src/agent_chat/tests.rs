@@ -11869,6 +11869,7 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
         crate::control_params::AssistantSend {
             prompt: "hello dedicated".into(),
             document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())),
+            conversation: None,
         },
     )
     .unwrap();
@@ -11886,14 +11887,20 @@ fn bridge_recognizes_and_routes_dedicated_tabs_in_shared_mode() {
     .unwrap();
     assert!(read["items"].as_array().unwrap().iter().any(|i| i["text"] == "hi from dedicated"), "{read}");
 
-    let stopped =
-        bridge::stop(&mut app, crate::control_params::AssistantStop { document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())) })
-            .unwrap();
+    let stopped = bridge::stop(
+        &mut app,
+        crate::control_params::AssistantStop { document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())), conversation: None },
+    )
+    .unwrap();
     assert_eq!(stopped["dedicated_chat"], true);
 
     let reset = bridge::reset(
         &mut app,
-        crate::control_params::AssistantReset { document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())), agent: None },
+        crate::control_params::AssistantReset {
+            document: Some(crate::control_params::IdOrName::Name(tab_b_id.clone())),
+            conversation: None,
+            agent: None,
+        },
     )
     .unwrap();
     assert_eq!(reset["reset"], true);
@@ -12846,7 +12853,7 @@ fn bridge_reset_of_parked_dedicated_groups_its_undo_on_the_working_child() {
 
     let reset = bridge::reset(
         &mut app,
-        crate::control_params::AssistantReset { document: Some(crate::control_params::IdOrName::Name(owner_id)), agent: None },
+        crate::control_params::AssistantReset { document: Some(crate::control_params::IdOrName::Name(owner_id)), conversation: None, agent: None },
     )
     .unwrap();
     assert_eq!(reset["dedicated_chat"], true, "{reset}");
