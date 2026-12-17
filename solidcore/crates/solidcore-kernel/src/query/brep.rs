@@ -1021,6 +1021,53 @@ pub struct FaceHit {
 /// and the seam and pole checks; [`QueryFailure::Defect`] for a solved point at no finite
 /// distance along the ray.
 pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
+    face_hits_kept(k, b, ray, &mut KeptRays::default())
+}
+
+/// What [`face_hits_kept`] keeps from one ray to the next on one B-rep: the B-rep's queries
+/// ([`BrepQuery::of_brep`]), whose cache (the spatial trees of its vertices, edges and faces)
+/// [`face_hits`] would otherwise build afresh for every ray to place its hits. The cache is a
+/// function of the B-rep's topology and 3D geometry; the only change the rays make to the
+/// B-rep, missing UV trim curves made by the solves, touches neither, and the kept trimmed
+/// face caches inside the queries are checked against what they were built from before each
+/// read ([`FaceCaches`]). The queries are dropped and made again when the B-rep's faces are not
+/// the ones they were made for, or the B-rep is another value (a copy, a body put in its
+/// place), so a caller that keeps this across a change of B-rep gets fresh queries, not stale
+/// ones.
+#[derive(Default)]
+pub struct KeptRays {
+    /// The B-rep value `query` was made for ([`Brep::value_identity`]): two bodies with the
+    /// same face ids are still two bodies.
+    body: Option<crate::topology::stamped::Origin>,
+    /// The faces (`GetFaces` order) of the B-rep `query` was made for.
+    faces: Vec<FaceId>,
+    /// The B-rep's queries, made by the first ray that needed them.
+    query: Option<BrepQuery<'static>>,
+}
+
+impl core::fmt::Debug for KeptRays {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeptRays")
+            .field("body", &self.body.is_some())
+            .field("faces", &self.faces.len())
+            .field("query", &self.query.is_some())
+            .finish()
+    }
+}
+
+/// [`face_hits`], keeping the B-rep's queries in `kept` for the next ray ([`KeptRays`]): a
+/// caller casting many rays at one B-rep (a scan) builds its cache once, not once a ray. The
+/// hits are [`face_hits`]'.
+///
+/// # Errors
+///
+/// [`face_hits`]'.
+pub fn face_hits_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    ray: Ray,
+    kept: &mut KeptRays,
+) -> Result<Vec<FaceHit>> {
     let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
     let distances = corners.map(|c| c.distance(ray.origin));
     // (checked one by one: `f64::max` below passes a NaN over)
@@ -1093,7 +1140,13 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     }
     // each hit with its face's place in `faces`, for ties
     let mut hits: Vec<(Option<usize>, FaceHit)> = Vec::new();
-    let query = BrepQuery::of_brep(b);
+    let body = b.value_identity();
+    if kept.body.as_ref() != Some(&body) || kept.faces != faces {
+        kept.body = Some(body);
+        kept.faces.clone_from(&faces);
+        kept.query = None;
+    }
+    let query: &BrepQuery<'static> = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
     let on_stretch = |face: FaceId, at: f64| {
         stretches
             .iter()
@@ -2665,6 +2718,86 @@ mod tests {
         let r = 3.0_f64.sqrt();
         for (hit, want) in hits.iter().zip([5.0, 15.0, 25.0 - r, 25.0 + r]) {
             assert!((hit.0 - want).abs() < 1e-9, "{hits:?}");
+        }
+    }
+
+    /// [`face_hits_kept`] answers every ray as [`face_hits`] does, while the rays make the
+    /// B-rep's missing UV trim curves (every one taken off first), and its kept queries are not
+    /// read for another B-rep: a scan over a cylinder, then over a box with a sphere on top
+    /// (two lumps), with one [`KeptRays`] for both, hit for hit (distance, point, face) as
+    /// fresh rays on copies of each; between them a narrower cylinder whose faces have the
+    /// cylinder's ids, so only the body's identity tells its queries from the cylinder's. Rays
+    /// along and across the axes, through edges, seams and poles and past the bodies.
+    #[test]
+    fn rays_kept_on_one_brep_hit_as_fresh_rays_do() {
+        let mut k = Kernel::default();
+        let strip = |b: &mut Brep| {
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+            }
+        };
+        let cylinder = |k: &mut Kernel| {
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 5.0, 20.0).unwrap()
+        };
+        // the same faces by id as `cylinder`'s, another body
+        let narrower = |k: &mut Kernel| {
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 3.0, 20.0).unwrap()
+        };
+        let two = |k: &mut Kernel| {
+            let block = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-5.0, -5.0, 0.0),
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            let ball = crate::primitive::api_primitives::create_sphere(
+                k,
+                Point3::new(0.0, 0.0, 20.0),
+                2.0,
+            )
+            .unwrap();
+            crate::boolean::api_brep::boolean_union(k, block, ball).unwrap()
+        };
+        let mut rays = Vec::new();
+        for i in -6..=6 {
+            for j in -6..=6 {
+                let (a, c) = (f64::from(i), f64::from(j));
+                rays.push((Point3::new(-30.0, a, 10.0 + c), Vec3::new(1.0, 0.0, 0.0)));
+                rays.push((Point3::new(a, c, -30.0), Vec3::new(0.0, 0.0, 1.0)));
+                rays.push((
+                    Point3::new(a, -30.0, 20.0 + 0.5 * c),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ));
+                rays.push((Point3::new(a, c, 10.0), Vec3::new(1.0, 1.0, 0.5)));
+            }
+        }
+        let hits = |h: Vec<FaceHit>| {
+            h.into_iter()
+                .map(|h| (h.distance, h.point, h.face))
+                .collect::<Vec<_>>()
+        };
+        let mut kept = KeptRays::default();
+        for make in [&cylinder as &dyn Fn(&mut Kernel) -> Brep, &narrower, &two] {
+            let (mut scanned, mut fresh) = (make(&mut k), make(&mut k));
+            strip(&mut scanned);
+            strip(&mut fresh);
+            for &(o, d) in &rays {
+                let ray = Ray::new(o, d).unwrap();
+                let want = hits(face_hits(&k, &mut fresh, ray).unwrap());
+                let got = hits(face_hits_kept(&k, &mut scanned, ray, &mut kept).unwrap());
+                assert_eq!(got, want, "ray from {o:?} along {d:?}");
+            }
+            assert!(kept.query.is_some());
+            assert!(
+                scanned
+                    .edgeuses()
+                    .iter()
+                    .any(|(_, u)| u.uv_trim_curve.is_some()),
+                "the rays made no UV trim curves: the case does not test them"
+            );
         }
     }
 
