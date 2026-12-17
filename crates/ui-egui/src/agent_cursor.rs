@@ -210,6 +210,11 @@ impl AgentCursor {
         self.job.as_ref().filter(|j| j.stops.is_empty()).and_then(|j| j.ahead.as_ref()).map(|a| a.steps.clone())
     }
 
+    /// The agent did something at `now`: a hidden pointer shows again, where it was.
+    pub(crate) fn acted(&mut self, now: f64) {
+        self.last_active = now;
+    }
+
     /// Follow the pointer input an agent sends itself (`ui.move`, `ui.click`, `ui.drag`,
     /// `ui.scroll`), as it reaches the app: the pointer goes where the input lands, and a press
     /// leaves a ripple. A request being acted out keeps the pointer meanwhile.
@@ -219,7 +224,7 @@ impl AgentCursor {
         }
         self.pos = Some(at);
         self.anchor = None;
-        self.last_active = now;
+        self.acted(now);
         if press {
             self.ripples.push((at, now));
         }
@@ -422,6 +427,14 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let (method, params, reply) = (req.method.as_str(), &req.params, &req.reply);
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
+    // A design change of the agent's brings a hidden pointer back, acted out or not
+    // (`"animate": false`, the Assistant's). A Plugins-menu run is the user's own.
+    if matches!(method, "engine.execute" | "command" | "engine.batch")
+        && !crate::control_job::is_read_only_request(req)
+        && !crate::plugin_menu::is_menu_run(app, req.serial)
+    {
+        app.agent.acted(app.now);
+    }
     if !s.show
         || app.agent.busy()
         || crate::control_job::is_read_only_request(req)
@@ -457,7 +470,6 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
             app.agent.pos = Some(*last);
             app.agent.anchor = *world;
             app.agent.ripples.push((*last, app.now));
-            app.agent.last_active = app.now;
         }
         return false;
     }
@@ -513,9 +525,15 @@ pub fn step(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.agent.ripples.is_empty() {
         ctx.request_repaint();
     }
-    // A request of the agent still running or computing, acted out or not, keeps the pointer.
-    if app.agent.job.is_some() || app.control_job.is_some() || !app.control_answering.is_empty() {
-        app.agent.last_active = now;
+    // A request of the agent still running or computing, acted out or not, keeps the pointer:
+    // over the control channel or from the Assistant.
+    if app.agent.job.is_some()
+        || app.control_job.is_some()
+        || !app.control_answering.is_empty()
+        || app.chat_jobs.job.is_some()
+        || !app.chat_jobs.answering.is_empty()
+    {
+        app.agent.acted(now);
     }
     // An idle window draws no frames: one is asked for when the fade is due, and each of the fade.
     if app.ui.agent_cursor.show && app.agent.pos.is_some() {
@@ -912,6 +930,37 @@ mod tests {
         h.frames(4);
         assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at the next action");
         assert_eq!(h.app.agent.pos, Some(pos2(500.0, 400.0)));
+    }
+
+    /// Any action of the agent's brings it back, not only pointer input: a key, text, or a design
+    /// change it runs without acting it out.
+    #[test]
+    fn a_key_text_or_an_unanimated_command_brings_the_pointer_back() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.agent_cursor", json!({"show": true}))["ok"], true);
+        h.call("ui.move", json!({"x": 420, "y": 380}));
+        h.frames(2);
+        let gone = |h: &mut crate::scenario::Harness| {
+            h.frames_at_rest(IDLE + 1.0, 0.01);
+            assert_eq!(h.app.agent.shown(h.app.now), 0.0);
+        };
+        gone(&mut h);
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at a key");
+        assert_eq!(h.app.agent.pos, Some(pos2(420.0, 380.0)), "where it was");
+        gone(&mut h);
+        h.call("ui.text", json!({"text": "a"}));
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at text");
+        gone(&mut h);
+        // The app hands every request to `intercept` first; this one it lets run as it is.
+        let box10 = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}, "animate": false});
+        let (req, _rx) = crate::control::ControlRequest::new("engine.execute", box10.clone());
+        assert!(!intercept(&mut h.app, &req));
+        assert_eq!(h.call("engine.execute", box10)["ok"], true);
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at a command not acted out");
     }
 
     /// However long a request of the agent takes, the pointer acting it out stays.
