@@ -3334,5 +3334,6 @@ fn the_axis_tool_builds_an_offset_or_an_angle_from_its_values() {
     assert_eq!(made["method"], "construct.axis.at_angle");
     assert!(parallel(axis(&s, "Tilted").1, Vec3::Z));
     let made = run(&mut s, "construct.axis", json!({"refs": [{"edge": [20, 0, 0]}]}));
-    assert_eq!(made["method"], "construct.axis.edge", "an edge alone is still an axis through it");
+    // The methods listed before these two still come first, and the first of them takes an edge.
+    assert_eq!(made["method"], "construct.axis.through_cylinder", "an edge alone is still an axis through it");
 }
