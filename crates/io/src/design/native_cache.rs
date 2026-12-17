@@ -1089,6 +1089,7 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
             color: entry.body.color(),
             corner_normals: entry.body.triangle_corner_normals().unwrap_or_default().iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         validate_mesh(&displayed)?;
         preview.meshes.push(displayed);

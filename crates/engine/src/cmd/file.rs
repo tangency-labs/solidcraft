@@ -4616,6 +4616,7 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
                 color: s.doc.body_color(body),
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }),
             None => {
                 alike.push((preview.meshes.len(), body, mesh.clone()));
@@ -4657,6 +4658,7 @@ pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: 
         color: doc.body_color(body),
         corner_normals: mesh.triangles.iter().flatten().filter_map(|&i| mesh.normals.get(i as usize)).flat_map(|n| [n.x, n.y, n.z]).collect(),
         fan_diagonals: fan_diagonal_data(body, mesh),
+        placement: None,
     }
 }
 

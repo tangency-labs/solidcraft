@@ -920,6 +920,7 @@ fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),

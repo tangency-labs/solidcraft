@@ -48,6 +48,18 @@ impl ModelBody {
         true
     }
 
+    /// The body this one is drawn from, the placement that moves it here, and a key that every
+    /// body drawn from the same triangles shares: for a rigid placed copy (an occurrence, a
+    /// pattern copy) the body it copies, else this body and the identity. A link keeps the copies
+    /// of a mesh body as one set of triangles and each copy's placement (#24539).
+    pub fn drawn_from(&self) -> (usize, &Body, crate::Mat) {
+        let key = std::ptr::from_ref(self.reference_cell()) as usize;
+        match self.mesh_placement.as_deref() {
+            Some(placed) => (key, &placed.body, placed.transform),
+            None => (key, &self.body, crate::IDENTITY),
+        }
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> Arc<Mesh> {
@@ -480,7 +492,7 @@ impl PlacedMeasure {
 
 /// Only proper rotations and translations preserve triangle winding, normal lengths and the
 /// reference chord tolerance. Scale, shear, reflection and malformed matrices use the mesher.
-fn proper_rigid(m: &crate::Mat) -> bool {
+pub(super) fn proper_rigid(m: &crate::Mat) -> bool {
     if m.iter().flatten().any(|v| !v.is_finite()) || m[0][3] != 0. || m[1][3] != 0. || m[2][3] != 0. || m[3][3] != 1. {
         return false;
     }

@@ -3324,6 +3324,30 @@ fn settle_pending_import_checks(part: &mut Session) {
     part.settle_import_checks();
 }
 
+/// The triangles of the mesh body `body` as a link keeps them: indexed, with the corner normals
+/// and fan diagonals it has (#26924); `None` for a body that is not a mesh. Named and coloured by
+/// the caller.
+fn link_mesh_arrays(body: &solidcraft_kernel::Body) -> Option<MeshData> {
+    let (positions, triangles) = body.triangle_mesh()?;
+    Some(MeshData {
+        name: String::new(),
+        positions: positions.iter().flat_map(|point| [point.x, point.y, point.z]).collect(),
+        triangles: triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: body
+            .triangle_corner_normals()
+            .unwrap_or_default()
+            .iter()
+            .flatten()
+            .flat_map(|normal| [normal.x, normal.y, normal.z])
+            .collect(),
+        // The placed body's diagonals name the same vertices as its triangles, so the link keeps
+        // them and the copy draws the same edges (#26924).
+        fan_diagonals: body.fan_diagonals().unwrap_or_default().iter().flat_map(|d| d.iter().copied()).collect(),
+        placement: None,
+    })
+}
+
 /// The solid bodies of `part`, the design saved as `shown`, as an Import feature.
 ///
 /// With `structure`, a design that places components also gives its structure
@@ -3478,34 +3502,40 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     }
     // Placed bodies already carry indexed triangles in world coordinates. Their display meshes
     // duplicate shared vertices and have generated normals even when the source has none.
-    let (mesh_sources, meshes): (Vec<_>, Vec<_>) = world
-        .bodies
-        .iter()
-        .filter_map(|body| {
-            let (positions, triangles) = body.body.triangle_mesh()?;
-            if !linked(body) {
-                return None;
+    // A link that keeps the design as one component holds each placed copy of a mesh body: a
+    // copy keeps the triangles of the body it copies, shared with the other copies, and its own
+    // placement, so the design file holds them once (#24539). A link that keeps the components
+    // takes one placement of each, as it is.
+    let mut originals: std::collections::HashMap<usize, MeshData> = std::collections::HashMap::new();
+    let mut mesh_sources = Vec::new();
+    let mut meshes = Vec::new();
+    for body in &world.bodies {
+        if !linked(body) {
+            continue;
+        }
+        let copy = source.is_empty().then(|| body.drawn_from());
+        let held = copy.and_then(|(key, _, _)| originals.get(&key));
+        let (triangles_of, placement) = match copy {
+            Some((key, original, m)) if held.is_some() || original.triangle_mesh().is_some() => {
+                (Some((key, original)), (!solidcraft_doc::is_identity(&m)).then_some(m))
             }
-            let mesh = MeshData {
-                name: body.name.clone(),
-                positions: positions.iter().flat_map(|point| [point.x, point.y, point.z]).collect(),
-                triangles: triangles.iter().flatten().copied().collect(),
-                color: part.doc.body_color(body),
-                corner_normals: body
-                    .body
-                    .triangle_corner_normals()
-                    .unwrap_or_default()
-                    .iter()
-                    .flatten()
-                    .flat_map(|normal| [normal.x, normal.y, normal.z])
-                    .collect(),
-                // The placed body's diagonals name the same vertices as its triangles, so the
-                // link keeps them and the copy draws the same edges (#26924).
-                fan_diagonals: body.body.fan_diagonals().unwrap_or_default().iter().flat_map(|d| d.iter().copied()).collect(),
-            };
-            Some((body, mesh))
-        })
-        .unzip();
+            _ => (None, None),
+        };
+        let arrays = match (held, triangles_of) {
+            (Some(held), _) => held.clone(),
+            (None, Some((key, original))) => {
+                let Some(arrays) = link_mesh_arrays(original) else { continue };
+                originals.insert(key, arrays.clone());
+                arrays
+            }
+            (None, None) => {
+                let Some(arrays) = link_mesh_arrays(&body.body) else { continue };
+                arrays
+            }
+        };
+        meshes.push(MeshData { name: body.name.clone(), color: part.doc.body_color(body), placement, ..arrays });
+        mesh_sources.push(body);
+    }
     // Each kept solid and mesh body's component and the frame that takes it from where the design
     // shows it into that component's own frame, in the order its feature builds it (#25326).
     if !source.is_empty() {
@@ -10589,32 +10619,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A design linked as one component keeps the copies of a mesh body it places as one set of
+    /// indexed triangles and a placement each: the bodies stand where the design has them, and the
+    /// saved file holds the triangles once, also after it is opened again (#24539).
     #[test]
     fn linked_meshes_keep_their_indexed_vertices_and_placement() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("part.sc");
+        let assembly_file = dir.path().join("assembly.sc");
         let stl = dir.path().join("Chip.stl");
         std::fs::write(&stl, tetra_stl()).unwrap();
+        // Each mesh body's box, rounded, in order: where the bodies stand.
+        let boxes = |s: &Session| -> Vec<[i64; 6]> {
+            let world = s.world_state().unwrap();
+            let mut boxes: Vec<[i64; 6]> = world
+                .bodies
+                .iter()
+                .filter(|b| b.body.is_mesh())
+                .map(|b| {
+                    let (points, _) = b.body.triangle_mesh().unwrap();
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    for p in points.iter() {
+                        for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                            lo[k] = lo[k].min(v);
+                            hi[k] = hi[k].max(v);
+                        }
+                    }
+                    let r = |v: f64| (v * 1e6).round() as i64;
+                    [r(lo[0]), r(lo[1]), r(lo[2]), r(hi[0]), r(hi[1]), r(hi[2])]
+                })
+                .collect();
+            boxes.sort_unstable();
+            boxes
+        };
 
         let mut source = Session::default();
         run(&mut source, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
         run(&mut source, "file.insert_mesh", json!({"path": stl}));
-        run(&mut source, "occurrence.copy", json!({"component": "Chip", "translate": [30, 0, 0]}));
+        let copy = run(&mut source, "occurrence.copy", json!({"component": "Chip", "translate": [30, 0, 0]}));
+        run(&mut source, "occurrence.copy", json!({"component": "Chip", "translate": [0, 40, 0]}));
+        run(&mut source, "occurrence.move", json!({"occurrence": copy["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true}));
         run(&mut source, "file.save", json!({"path": part}));
+        let placed = boxes(&source);
+        assert_eq!(placed.len(), 3, "{placed:?}");
 
         let mut assembly = Session::default();
         let inserted = run(&mut assembly, "component.insert_design", json!({"path": part}));
         let comp = inserted["component"].as_u64().unwrap();
         let held = link_meshes(&assembly, comp, &assembly.doc.links[&comp]);
-        assert_eq!(held.len(), 2);
+        assert_eq!(held.len(), 3);
         for mesh in held {
             assert_eq!(mesh.positions.len(), 12, "a tetrahedron has four indexed vertices");
             assert_eq!(mesh.triangles.len(), 12, "a tetrahedron has four triangles");
             assert!(mesh.corner_normals.is_empty(), "the STL has no authored corner normals");
+            assert!(std::sync::Arc::ptr_eq(&mesh.positions, &held[0].positions), "the copies share one set of triangles");
         }
-        let mut starts: Vec<_> = held.iter().map(|mesh| mesh.positions.iter().step_by(3).copied().fold(f64::INFINITY, f64::min)).collect();
-        starts.sort_by(f64::total_cmp);
-        assert_eq!(starts, [0., 30.]);
+        assert_eq!(held.iter().filter(|mesh| mesh.placement.is_some()).count(), 2, "the copies moved from the first have a placement");
+        assert_eq!(boxes(&assembly), placed, "the copies stand where the design has them");
+
+        // Saved, the triangles are one mesh entry; opened again, the copies share them and stand
+        // where they did.
+        run(&mut assembly, "file.save", json!({"path": assembly_file}));
+        let archive = zip::ZipArchive::new(std::fs::File::open(&assembly_file).unwrap()).unwrap();
+        let entries = archive.file_names().filter(|name| name.as_ref().is_ok_and(|name| name.ends_with(".mesh"))).count();
+        assert_eq!(entries, 1, "one mesh entry for three copies");
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": assembly_file}));
+        let comp = reopened.doc.links.keys().copied().next().unwrap();
+        let held = link_meshes(&reopened, comp, &reopened.doc.links[&comp]);
+        assert!(held.iter().all(|mesh| std::sync::Arc::ptr_eq(&mesh.positions, &held[0].positions)), "read again, the copies share their triangles");
+        assert_eq!(boxes(&reopened), placed);
     }
 
     /// A mesh the user moved into a linked component is the user's, not the link's: Update Links
@@ -14695,6 +14769,7 @@ mod tests {
                 corner_normals,
                 fan_diagonals: Default::default(),
                 color: Some([0.2, 0.4, 0.6]),
+                placement: None,
             };
 
             remember_read_parts(
@@ -14722,6 +14797,7 @@ mod tests {
                 corner_normals: std::sync::Arc::from([0.0, -0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
                 fan_diagonals: Default::default(),
                 color: Some([0.2, 0.4, 0.6]),
+                placement: None,
             };
             assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[equivalent]).is_some());
 

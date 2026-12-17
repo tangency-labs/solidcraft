@@ -3123,6 +3123,7 @@ fn shared_imported_mesh_inputs_keep_payload_identity_and_invalidate_replacements
                     color: None,
                     corner_normals: Default::default(),
                     fan_diagonals: Default::default(),
+                    placement: None,
                 }],
             },
             None,
@@ -3171,6 +3172,7 @@ fn mesh_import_reuses_the_validated_body_only_for_its_input_arrays() {
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
         color: None,
+        placement: None,
     };
     let mut doc = Document::default();
     let id = doc.add_feature(FeatureKind::MeshImport { file: "triangle.stl".into(), meshes: vec![mesh.clone()] }, None).unwrap();
@@ -3432,6 +3434,7 @@ fn comparing_a_copied_mesh_does_not_read_its_shared_arrays() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     let copy = mesh.clone();
     assert!(copy == mesh, "a copy shares the arrays and is the same mesh without reading them");
@@ -6244,6 +6247,7 @@ fn targeted_holes_and_their_copies_classify_only_the_plate() {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(FeatureKind::MeshImport { file: "reference.stl".into(), meshes: vec![reference] }, Some("Reference")).unwrap();
     let plate = doc
@@ -6444,6 +6448,7 @@ fn imported_meshes() -> Document {
             color: Some([0.2, 0.4, 0.6]),
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         })
         .collect();
     let id = doc.add_feature(FeatureKind::MeshImport { file: "tetrahedra.stl".into(), meshes }, Some("Meshes")).unwrap();

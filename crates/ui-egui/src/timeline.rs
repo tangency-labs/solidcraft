@@ -3820,6 +3820,7 @@ mod tests {
             color: None,
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
+            placement: None,
         };
         let imported = doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Import Scan")).unwrap();
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());

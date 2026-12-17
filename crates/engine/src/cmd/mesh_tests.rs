@@ -51,6 +51,7 @@ fn mesh_session(solids: &[solidcraft_kernel::Body]) -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),

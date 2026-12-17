@@ -1098,6 +1098,7 @@ pub fn mesh_import_feature_in_prepared(
             color: object.color,
             corner_normals: object.corner_normals.into_iter().flatten().flat_map(<[f64; 3]>::from).collect(),
             fan_diagonals: object.fan_diagonals.into_iter().flatten().collect(),
+            placement: None,
         })
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
