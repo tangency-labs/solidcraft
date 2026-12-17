@@ -588,6 +588,35 @@ fn wedge_samples(
     Ok(out)
 }
 
+/// Whether both faces of edge `id` are of a kind a chamfer held station by station is built
+/// between (`LinearCrossSectionFsg::definition_surface`'s supports: planes, B-splines,
+/// revolved and extruded surfaces, cones, spheres and tori). A face with no surface is not.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn station_supports(b: &crate::Brep, id: EdgeId) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    for face in edge::faces(b, id, None)? {
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            surface.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::BSpline(_)
+                | SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
 fn wedge_at(k: &Kernel, b: &mut crate::Brep, u0: EdgeuseId, u1: EdgeuseId, t: f64) -> Result<f64> {
     let o = BinormalOptions::default();
@@ -1245,6 +1274,14 @@ impl FilletSession<'_> {
                     let id = edges.get(other).copied().ok_or_else(|| {
                         defect(OP_ALONG, "the chain's members are indices of the edges")
                     })?;
+                    // the station-by-station chamfer's surface is built only between faces the
+                    // section's definition takes (`definition_surface`: planes, B-splines,
+                    // revolved, extruded, cones, spheres and tori); on any other (a round's
+                    // face) the chain keeps its one offset, as before
+                    if !station_supports(target, id)? {
+                        runs_out = true;
+                        break;
+                    }
                     for w in wedge_samples(k, target, id, size, wedges.get(other).copied())? {
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                             Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
