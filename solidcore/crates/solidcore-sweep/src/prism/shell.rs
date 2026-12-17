@@ -34,7 +34,7 @@ use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::p3::brep_copy;
-use crate::{Brep, FaceId, Kernel};
+use crate::{Brep, FaceId, Kernel, SolidError};
 use solidcore_kernel::boolean::api_brep as sm;
 use solidcore_kernel::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
 use solidcore_kernel::intersect::point_class::{PointClassType, PointClassification};
@@ -45,17 +45,32 @@ use solidcore_kernel::EntityRef;
 const MAX_SEGMENTS: usize = 64;
 
 /// The shell of `b` with the face `open` opened and a wall of `wall` (> 0) inward from the rest,
-/// when `b` is a prism the route covers (see the module): `None` otherwise, `b` untouched.
+/// when `b` is a prism the route covers (see the module): `None` otherwise, `b`'s shape
+/// untouched. A route that fails on the way (the section, the inset prism, a classification or
+/// the boolean refusing) is `None` too, so the caller's general shell builds what it built
+/// before: the route only ever makes a shell sooner, never refuses one.
 ///
 /// # Errors
-/// The kernel's, from the section, the inset prism, the classification or the boolean.
+/// Only a stop: the kernel's [`SolidError::Cancelled`] or [`SolidError::OutOfFuel`], which the
+/// general shell would meet too.
 pub fn prism_shell(
     k: &mut Kernel,
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
 ) -> crate::Result<Option<Brep>> {
-    Ok(route(k, b, open, wall)?.ok())
+    match route(k, b, open, wall) {
+        Ok(made) => Ok(made.ok()),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the route fails with a kernel error once it has proved the prism, to show the
+    /// failure falls through to the general shell.
+    static FAIL_AFTER_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`prism_shell`], with why the route is not taken where it is not.
@@ -77,6 +92,13 @@ pub(crate) fn route(
     let Some(s) = measure::section(k, b, &frame) else {
         return Ok(Err("not proved a uniform prism along the opened face"));
     };
+    #[cfg(test)]
+    if FAIL_AFTER_SECTION.with(std::cell::Cell::get) {
+        return Err(SolidError::invalid_input(
+            "prism::shell",
+            "a failure the test forces",
+        ));
+    }
     let tol = s.tolerance.max(b.tolerance());
     if !s.region.holes.is_empty()
         || s.region.outer.segs.is_empty()
@@ -397,5 +419,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(route(&mut k, &mut b, &[side], 1.0).unwrap().is_err());
+    }
+    /// A route that fails on the way (here forced, once the prism is proved) is no shell and no
+    /// error: the caller's general shell then builds as before.
+    #[test]
+    fn a_route_that_fails_falls_through_to_the_general_shell() {
+        let mut k = Kernel::default();
+        k.fixes.linear_sweep_arc_is_cylinder = true;
+        let mut b = extrude_region(&mut k, &xy(), &section(20.0, 20.0, 3.0), 0.0, 10.0).unwrap();
+        let top = only_face(&k, &mut b, Vec3::new(10.0, 10.0, 10.0), 1e-6)
+            .unwrap()
+            .unwrap();
+        assert!(
+            prism_shell(&mut k, &mut b, &[top], 1.0).unwrap().is_some(),
+            "the route takes it"
+        );
+        FAIL_AFTER_SECTION.with(|f| f.set(true));
+        let forced = prism_shell(&mut k, &mut b, &[top], 1.0);
+        FAIL_AFTER_SECTION.with(|f| f.set(false));
+        assert!(matches!(forced, Ok(None)), "{forced:?}");
+        assert!(
+            matches!(route(&mut k, &mut b, &[top], 1.0), Ok(Ok(_))),
+            "nothing was left changed"
+        );
     }
 }
