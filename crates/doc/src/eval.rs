@@ -16643,15 +16643,10 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
 /// when `allow_nearest` is set (an unnamed blend pinned to an explicit target body, or when its
 /// body is the only solid body), a pick with a unique nearest edge within a quarter of the body
 /// diagonal follows it with a warning. Otherwise points with no matching edge are skipped with a
-/// warning, never moved onto an unrelated edge.
-fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_nearest: bool, warning: &mut Option<String>) -> Result<Vec<(usize, Vec3)>> {
-    resolve_edges_marked(b, pts, refs, allow_nearest, warning, &mut Vec::new())
-}
-
-/// [`resolve_edges`], which also puts in `near` the index in `pts` of each pick that lies on no
-/// edge and was carried to the nearest one by distance alone (not found on its edge, nor by the
-/// place it had in the body's box).
-fn resolve_edges_marked(
+/// warning, never moved onto an unrelated edge. `near` takes the index in `pts` of each pick that
+/// lies on no edge and was carried to the nearest one by distance alone (not found on its edge, nor
+/// by the place it had in the body's box).
+fn resolve_edges(
     b: &Body,
     pts: &[Vec3],
     refs: &[Option<&EdgeRef>],
@@ -17159,7 +17154,7 @@ pub(crate) fn blend_edges_on(
         let mut warning = None;
         let mut near = Vec::new();
         let points: Vec<(usize, Vec3)> =
-            resolve_edges_marked(&mb.body, &pts, &refs, allow_nearest, &mut warning, &mut near)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
+            resolve_edges(&mb.body, &pts, &refs, allow_nearest, &mut warning, &mut near)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
         let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
@@ -17188,7 +17183,7 @@ pub(crate) fn blend_edges_on(
                 unnamed_lost += 1;
                 lost.push(i);
                 notes.push(skipped.into());
-            } else if let Ok(q) = resolve_edges_marked(&mb.body, &[p], &refs, allow_nearest, &mut w, &mut near_here) {
+            } else if let Ok(q) = resolve_edges(&mb.body, &[p], &refs, allow_nearest, &mut w, &mut near_here) {
                 if !near_here.is_empty() {
                     by_proximity.push(i);
                 }
@@ -39396,23 +39391,23 @@ mod blend_reference_hardening_tests {
         let mut warn = None;
         // Midpoint of the right face is 5 mm from the top/bottom edges (within old 0.25 * size
         // and equidistant between two edges): refused both without and with `allow_nearest`.
-        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], false, &mut warn).is_err());
-        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], false, &mut warn, &mut Vec::new()).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
         let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0) };
-        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn).is_err());
-        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 
         // An edge pick actually on the body still resolves cleanly.
-        let hit = resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 10.0)], &[], false, &mut warn).unwrap();
+        let hit = resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 10.0)], &[], false, &mut warn, &mut Vec::new()).unwrap();
         assert_eq!(hit, vec![(0, Vec3::new(40.0, 15.0, 10.0))]);
         assert_eq!(warn, None);
 
         // A pick 4 mm past x = 40 (outside reach 2.55 mm) is refused without `allow_nearest`,
         // but follows the unique nearest edge when `allow_nearest` is set (explicit target body).
-        assert!(resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], false, &mut warn).is_err());
-        let moved = resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], true, &mut warn).unwrap();
+        assert!(resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], false, &mut warn, &mut Vec::new()).is_err());
+        let moved = resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], true, &mut warn, &mut Vec::new()).unwrap();
         assert_eq!(moved, vec![(0, Vec3::new(40.0, 15.0, 10.0))]);
         assert!(warn.as_deref().is_some_and(|w| w.contains("re-found on the nearest edge")), "{warn:?}");
     }
