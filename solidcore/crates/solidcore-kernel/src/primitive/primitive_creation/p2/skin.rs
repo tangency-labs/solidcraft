@@ -26,9 +26,10 @@
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::math::{NOW, NOZ};
@@ -336,14 +337,26 @@ fn skin_with_scratch(
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
     matched: bool,
-    mut trace: Option<&mut SkinTrace>,
+    trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
+    // Loop provenance is needed for wall construction even without a sources request.
+    let mut local_trace = SkinTrace::default();
+    let mut trace = Some(trace.unwrap_or(&mut local_trace));
     a.set_editing(scratch, true)?;
 
     let mut count = 0usize;
     let mut faces: Vec<FaceRef> = Vec::new();
     let mut profile_faces: Vec<FaceId> = Vec::new();
     let mut nurbs = Vec::new();
+
+    // The composite join retains each segment's parameter width. Give every input
+    // spline the same width as the analytic segments before joining, so a knot
+    // span chosen by the caller cannot move the corresponding section corners.
+    for curve in curves.iter_mut().flatten() {
+        if let CurveKind::BSpline(spline) = curve.kind_mut() {
+            spline.edit_parameterization(&Extent1d::from_min_max(0.0, 1.0))?;
+        }
+    }
 
     let wire_profiles = has_nonplanar_wire(a.kernel(brep)?, curves_in_each_profile, curves, tol)?;
 
@@ -479,7 +492,8 @@ fn skin_with_scratch(
                     .into_iter()
                     .map(|i| i.map_or(Segment::GapLine, |i| Segment::Curve(profile_start + i)))
                     .collect();
-                t.open_loops.push(LoopSpans { breaks, segments });
+                t.open_loops
+                    .push(LoopSpans::new(&composite, breaks, segments)?);
                 nurbs.push(joined);
             } else {
                 nurbs.push(composite.make_composite_nurb()?);

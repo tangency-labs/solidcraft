@@ -167,6 +167,13 @@ struct App {
     /// Brackets the touchpad's swipes (winit sends pixels only for it, #15353).
     #[cfg(target_os = "windows")]
     wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
+    /// Hosts the Windows OpenGL surface in a borderless child HWND so its attachment state can be
+    /// reconciled after device recovery or surface recreation (#2063).
+    #[cfg(target_os = "windows")]
+    gl_surface_host: Option<std::sync::Arc<native_frame::GlChildSurfaceHost>>,
+    /// Whether the active window adapter is OpenGL (updated at startup and in `device_recreated`).
+    #[cfg(target_os = "windows")]
+    gl_backend_active: bool,
 }
 
 /// Flushes the stored settings with the background effect off; false when none was stored.
@@ -300,6 +307,8 @@ impl eframe::App for App {
         if system_quit::requested() {
             self.solve.quit_requested = true;
         }
+        #[cfg(target_os = "windows")]
+        self.reconcile_gl_titlebar(ctx);
         // The window shows with its first frame: the starting page, before the slow setup.
         let mut setup = std::mem::take(&mut self.setup);
         let starting = setup.logic(self, ctx);
@@ -780,8 +789,14 @@ fn graphics_restart_program(
 }
 
 /// Keep launch-scoped settings through a UI restart. Safe mode and the sample are one-shot;
-/// original file arguments are replaced by the current saved tabs at shutdown.
+/// original file arguments are replaced by the current saved tabs at shutdown. A launch for a
+/// `solidcraft://` link ([`startup::open_url_argument`]) applied none of its other arguments, so
+/// its restart keeps none either.
 fn graphics_restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if startup::open_url_argument(args.iter().map(std::ffi::OsString::from)).is_some() {
+        return Vec::new();
+    }
     let mut retained = Vec::new();
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
@@ -920,9 +935,35 @@ impl App {
         self.recovery.setup = Some(setup);
         self.solve.graphics.replaced = self.recovery.losses;
         self.solve.graphics.software = software;
+        #[cfg(target_os = "windows")]
+        {
+            self.gl_backend_active = rs.adapter.get_info().backend == eframe::wgpu::Backend::Gl;
+            let ctx = self.ctx.clone();
+            self.reconcile_gl_titlebar(&ctx);
+        }
         let message = self.recovery.message(self.recovery.switched);
         log::warn!("graphics: {message}");
         self.solve.set_status(message, false);
+    }
+
+    /// Reconciles custom title-bar state after startup (device recovery or surface recreation):
+    /// if a Windows OpenGL surface fell back to presenting directly on the parent window, drop the
+    /// custom title bar and restore OS decorations (#2063, #22530).
+    #[cfg(target_os = "windows")]
+    fn reconcile_gl_titlebar(&mut self, ctx: &egui::Context) {
+        if !self.solve.custom_titlebar || !self.gl_backend_active {
+            return;
+        }
+        let hosted = self.gl_surface_host.as_ref().is_some_and(|host| host.root_hosted());
+        if startup::system_title_bar_for_adapter(true, eframe::wgpu::Backend::Gl, hosted) {
+            self.solve.custom_titlebar = false;
+            self.solve.native_resize_border = false;
+            if let Some(window) = &self.native_window {
+                native_frame::uninstall(window.as_ref());
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            solidcraft_engine::note!("SolidCraft window: OpenGL child surface unavailable; using the system title bar");
+        }
     }
 
     /// The 3D view's setup on a new device, a step a frame until it is done (`view_step`).
@@ -2373,12 +2414,16 @@ pub fn run() -> eframe::Result {
     native_crash_macos::install();
     #[cfg(target_os = "macos")]
     watchdog::start_helper(solidcraft_engine::crash::native_paths().map(|(native, _)| native), restart.as_ref());
-    // Windows with only OpenGL to start: the system title bar instead of ours (#2063).
+    // Our own runner runs the window, unless eframe is asked for or safe mode is on (`own_runner::chosen`).
+    let own_runner = own_runner::chosen(safe);
+    // Windows with only OpenGL to start and no child surface host (eframe): the system title bar
+    // instead of ours (#2063). On our own runner, `native_frame::GlChildSurfaceHost` hosts OpenGL
+    // inside a borderless child HWND so the custom title bar stays in place.
     let started = match &wgpu_options.wgpu_setup {
         eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backends,
         _ => eframe::wgpu::Backends::all(),
     };
-    let custom_titlebar = CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started);
+    let custom_titlebar = CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started, own_runner);
     solidcraft_engine::crash::phase("window");
     // The control channel's wake (#743): eframe's event loop proxy, handed over when the loop
     // starts, so the control server serves requests without waiting for a GUI frame.
@@ -2463,13 +2508,15 @@ pub fn run() -> eframe::Result {
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
     mark("run_native");
-    // Our own runner runs the window, unless eframe is asked for or safe mode is on (`own_runner::chosen`).
-    let own_runner = own_runner::chosen(safe);
     #[cfg(all(unix, not(target_os = "macos")))]
     let own_x11 = x11;
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let own_x11 = false;
     let own_wake = wake.clone();
+    #[cfg(target_os = "windows")]
+    let gl_surface_host = own_runner.then(|| std::sync::Arc::new(native_frame::GlChildSurfaceHost::default()));
+    #[cfg(target_os = "windows")]
+    let gl_surface_host_in_app = gl_surface_host.clone();
     // `native_window`: the main window when our own runner made it, whose `CreationContext` has
     // none (`own_runner`); eframe's `CreationContext` has it otherwise.
     let make = move |cc: &eframe::CreationContext<'_>,
@@ -2495,10 +2542,14 @@ pub fn run() -> eframe::Result {
         desktop_chooser::start(&cc.egui_ctx);
         let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
-        // Windows with OpenGL picked among every backend (the standard GPU startup): the
-        // system title bar after all, as an OpenGL-only start gets it (#22530, #2063).
+        // Windows with OpenGL picked among every backend (or when the child surface host could not
+        // attach, e.g. eframe): fall back to the system title bar (#22530, #2063).
+        #[cfg(target_os = "windows")]
+        let gl_surface_hosted = gl_surface_host_in_app.as_ref().is_some_and(|host| host.hosts_viewport(egui::ViewportId::ROOT));
+        #[cfg(not(target_os = "windows"))]
+        let gl_surface_hosted = false;
         let picked = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
-        let opengl_window = picked.is_some_and(|b| startup::system_title_bar_for_adapter(cfg!(target_os = "windows"), b));
+        let opengl_window = picked.is_some_and(|b| startup::system_title_bar_for_adapter(cfg!(target_os = "windows"), b, gl_surface_hosted));
         let switch_to_system = custom_titlebar && opengl_window;
         let custom_titlebar = custom_titlebar && !opengl_window;
         if switch_to_system {
@@ -2799,11 +2850,20 @@ pub fn run() -> eframe::Result {
             window_move,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: gl_surface_host_in_app,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: picked == Some(eframe::wgpu::Backend::Gl),
         })
     };
+    #[cfg(target_os = "windows")]
+    let surface_host: Option<std::sync::Arc<dyn solidcraft_window_gpu::SurfaceHost>> =
+        gl_surface_host.map(|host| host as std::sync::Arc<dyn solidcraft_window_gpu::SurfaceHost>);
+    #[cfg(not(target_os = "windows"))]
+    let surface_host: Option<std::sync::Arc<dyn solidcraft_window_gpu::SurfaceHost>> = None;
     let mut kept = None;
     let result = if own_runner {
-        own_runner::run(options, make, own_x11, &own_wake, &mut kept)
+        own_runner::run(options, make, own_x11, &own_wake, surface_host, &mut kept)
     } else {
         eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)))
     };
