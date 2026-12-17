@@ -39,7 +39,7 @@ mod pointer_stream;
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod unnamed_keys;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
 mod usage;

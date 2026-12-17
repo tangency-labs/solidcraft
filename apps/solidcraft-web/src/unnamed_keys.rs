@@ -9,17 +9,24 @@
 //! its hidden text input, stops such an event there. The handwritten text still arrives through
 //! the `input` event, which this leaves alone. (A shim here, not a patch to eframe.)
 
+fn named_key(key: Option<&str>, code: Option<&str>) -> bool {
+    key.is_some() && code.is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
 pub use web::install;
 
+#[cfg(target_arch = "wasm32")]
 mod web {
+    use super::named_key;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
     /// Stop every `keydown` and `keyup` without a readable `key` and `code` before eframe sees it.
     pub fn install(window: &web_sys::Window) {
         let on = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
-            let is_string = |field: &str| js_sys::Reflect::get(e.as_ref(), &field.into()).is_ok_and(|v| v.is_string());
-            if !(is_string("key") && is_string("code")) {
+            let string = |field: &str| js_sys::Reflect::get(e.as_ref(), &field.into()).ok().and_then(|v| v.as_string());
+            if !named_key(string("key").as_deref(), string("code").as_deref()) {
                 e.stop_immediate_propagation();
             }
         });
@@ -30,5 +37,20 @@ mod web {
         }
         // The listener lives as long as the page.
         on.forget();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_keys_with_both_string_fields_are_kept() {
+        assert!(named_key(Some("a"), Some("KeyA")));
+        assert!(named_key(Some("Unidentified"), Some("")));
+        assert!(named_key(Some("Process"), Some("")));
+        assert!(!named_key(None, Some("KeyA")));
+        assert!(!named_key(Some("a"), None));
+        assert!(!named_key(None, None));
     }
 }
