@@ -27610,3 +27610,72 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// The 45-degree bevel z = 11 + y meets the top at y = 4. A bore of
+/// radius 4 at the origin touches that upper edge at one point. Reflecting
+/// the plate changes the order in which the four edges meet there.
+#[test]
+fn a_bore_touching_the_top_of_a_bevel_rounds_through_both_ball_contacts() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface;
+    all_fixes();
+    for sign in [1.0, -1.0] {
+        let y0 = if sign > 0.0 { 0.0 } else { -20.0 };
+        let plate = make_box([-20., y0, 0.], [40., 20., 15.]).unwrap();
+        let edge = edge_at(&plate, [0., 0., 15.]);
+        blend(&plate, Blend::Chamfer, &[edge], &[4.], &[], Corners::Filled).unwrap();
+        let bore = make_cylinder([0., 0., -1.], 4., 17.).unwrap();
+        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let pick = edge_at(&body, [2.4, sign * 3.2, 14.2]);
+        let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.).unwrap();
+        assert_eq!(chain.members.len(), 4);
+        let r = 0.2;
+        let made = blend(
+            &body,
+            Blend::Round,
+            &chain.members,
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert_eq!(made.dropped, vec![false; 4]);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        // At each three-face contact the centre is r below the top,
+        // r outside the bore and r behind the bevel. Thus the ball
+        // centres lie on the centre circle of the joining torus.
+        let z = 15. - r;
+        let y = 4. + (std::f64::consts::SQRT_2 - 1.) * r;
+        let x = ((4. + r) * (4. + r) - y * y).sqrt();
+        let (record, _) = body.to_record().unwrap();
+        let mut contacts = Vec::new();
+        let mut bridges = 0;
+        for face in &record.faces {
+            match &face.surface {
+                Surface::Torus {
+                    frame,
+                    major_radius,
+                    minor_radius,
+                    ..
+                } => {
+                    assert!((major_radius - (4. + r)).abs() < 1e-8);
+                    assert!((minor_radius - r).abs() < 1e-8);
+                    assert!((Vec3::from(frame.origin) - Vec3::new(0., 0., z)).length() < 1e-8);
+                    bridges += 1;
+                }
+                Surface::BallPatch { center, radius } => {
+                    assert!((radius - r).abs() < 1e-8);
+                    contacts.push(Vec3::from(*center));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((bridges, contacts.len()), (1, 2));
+        for expected in [x, -x] {
+            let at = Vec3::new(expected, sign * y, z);
+            assert!(contacts.iter().any(|&p| (p - at).length() < 1e-8));
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}

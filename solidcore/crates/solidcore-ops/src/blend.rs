@@ -79,7 +79,7 @@ use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
-use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
+use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound, Travel};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -3311,7 +3311,7 @@ fn blend_impl_in(
             });
         }
     }
-    // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
+    // (#26813) rounds whose chain passes a vertex where two faces only touch: the round
     // between those faces first, then the chain on what it left
     if kind == Blend::Round
         && in_turn == InTurn::No
@@ -3880,7 +3880,7 @@ fn crossing_in_turns(
 }
 
 /// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at
-/// which two plane faces only touch ([`touching_plan`]): a cone cut by an upright flat that
+/// which two faces only touch ([`touching_plan`]). For example, a cone cut by an upright flat that
 /// just touches its top rim, the flat's outline and the rim rounded as one tangent chain.
 /// Four picked edges leave that vertex along one line, the line the flat and the top cross
 /// in, and the faces between them close to points there. The ball rolling along either edge
@@ -3899,15 +3899,17 @@ fn crossing_in_turns(
 /// Rounding a convex body's edges with one ball is its opening by that ball, and the opening
 /// of an intersection is the opening of the intersection with one part opened first, so the
 /// two steps build the body one rolling ball leaves (the kernel's `blend::touching_faces`).
-/// `body` takes the result; the cylinder's face is among [`Blended::made`].
+/// For a flat and a perpendicular bore the same construction sweeps the section around
+/// the bore axis instead. The intervening round is part of a torus.
+/// `body` takes the result; the swept round face is among [`Blended::made`].
 ///
 /// `None`, `body` untouched, where no vertex is planned (the rounds are then built together,
 /// as before).
 ///
 /// # Errors
 /// The refusal of the chain's rounds on the cut body, which is the answer: it names what does
-/// not fit. [`Error::CornerUnsupported`] at a planned vertex whose cylinder is not cut: the
-/// difference fails or leaves something else than the cylinder as one face between its two
+/// not fit. [`Error::CornerUnsupported`] at a planned vertex whose round is not cut: the
+/// difference fails or leaves something else than the round as one face between its two
 /// rails with two end edges, or an asked edge is not found again. The rounds are not built
 /// together there: that corner is not the rolling ball's, and builds or fails the result's
 /// check as the radius changes. A cancellation, and the session running out of fuel.
@@ -3936,11 +3938,11 @@ fn touching_faces_first(
         Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
     });
     let rounds: Vec<TouchingRound> = planned??;
-    // past the plan, the cylinder is cut or the corner is refused where it stands, with
+    // past the plan, the round is cut or the corner is refused where it stands, with
     // what stopped the cut where a routine's error did
     let not_cut = |round: &TouchingRound, cause: Option<&Error>| {
         let mut why = String::from(
-            "two flat faces only touch at this corner, and the round between them, which \
+            "two faces only touch at this corner, and the round between them, which \
              the edges' rounds end on, could not be cut ahead of them",
         );
         if let Some(cause) = cause {
@@ -4006,14 +4008,23 @@ fn touching_faces_first(
                 end: xyz(round.corner),
             },
         ];
-        let sliver = crate::sweep::extrude(
-            &section,
-            xyz(round.axis),
-            round.length,
-            0.0,
-            crate::sweep::DraftCorner::default(),
-            true,
-        );
+        let sliver = match round.travel {
+            Travel::Circular { origin } => crate::sweep::revolve(
+                &section,
+                xyz(origin),
+                xyz(round.reference),
+                std::f64::consts::PI,
+                true,
+            ),
+            Travel::Straight { length } => crate::sweep::extrude(
+                &section,
+                xyz(round.axis),
+                length,
+                0.0,
+                crate::sweep::DraftCorner::default(),
+                true,
+            ),
+        };
         // every face of the sliver marked: what the cut leaves of them carries the mark
         let sliver = sliver.and_then(|sliver| {
             with_body("blend_touching_faces", &sliver, |_, b| {
@@ -4042,15 +4053,15 @@ fn touching_faces_first(
             Err(e) => return Err(not_cut(round, Some(&e))),
         };
         // the sliver holds nothing but the wedge between the two faces: of its faces the cut
-        // leaves the cylinder's and no other. Material of the body that enters the sliver
+        // leaves the round face and no other. Material of the body that enters the sliver
         // elsewhere (through an end of it, on a body that is not convex there) would be cut
         // away with it, and leaves a piece of the sliver's end or of its flat sides behind
         if marked(&out)? != nth.saturating_add(1) {
             return Err(not_cut(round, None));
         }
     }
-    // the chain on the cut body: what is left of each asked edge, and each cylinder's ends
-    let found = with_body("blend_touching_faces", &out, |_, b| {
+    // the chain on the cut body: what is left of each asked edge, and each round's ends
+    let found = with_body("blend_touching_faces", &out, |k, b| {
         let native = b.edge_list().to_vec();
         let (mut at, mut sizes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
         let mut of: Vec<usize> = Vec::new();
@@ -4074,7 +4085,7 @@ fn touching_faces_first(
         }
         let end_turn = turns.iter().max_by_key(|et| et.group).copied();
         for round in &rounds {
-            let Some((face, ends)) = round_face(b, round)? else {
+            let Some((face, ends)) = round_face(k, b, round)? else {
                 return Ok(Ok(Err(round)));
             };
             for e in ends {
@@ -4090,7 +4101,7 @@ fn touching_faces_first(
                     turns.push(et);
                 }
             }
-            // the cylinder's face is the one the cut left of the sliver's
+            // the round face is the one the cut left of the sliver's
             if !b
                 .entity_attributes(EntityRef::Face(face))
                 .iter()
