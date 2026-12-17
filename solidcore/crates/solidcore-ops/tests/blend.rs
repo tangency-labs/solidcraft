@@ -27161,6 +27161,7 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
 
 #[test]
 fn variable_sphere_rim_closed_chain() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp};
     all_fixes();
