@@ -192,6 +192,25 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
         assert_eq!(record.shells.len(), 1);
         assert!(volume(&body) < before, "R{radius}");
         assert_eq!(free_faces(&body), rim_only, "R{radius}");
+        // Both rounds along the mitres are kept as definitions that a reader proves again.
+        let read = Body::from_smb(body.to_smb(false).unwrap(), false).unwrap();
+        let check = read.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius} read back: {check:?}");
+        assert_eq!(free_faces(&read), rim_only, "R{radius} read back");
+        let (rk, rb) = kernel_copy(&read);
+        let mut rounds = 0;
+        for &f in rb.face_list() {
+            let bounds = face_bounding_box(&rk, &rb, f, true).unwrap();
+            let surface = rb.face(f).unwrap().surface.as_ref().unwrap();
+            if let (true, SurfaceKind::ProceduralBlend(blend)) =
+                (bounds.max().z > 11.5 + brep.tolerance(), surface.kind())
+            {
+                let proved = blend.recertify(&rk).unwrap();
+                assert!(proved <= blend.bound(), "R{radius}: {proved:e}");
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 2, "R{radius}");
 
         // Halfway up the straight wall, the ball centre lies on the two offset
         // circles. In the scallop's frame their centres are (0, 0) and (0, 20).
