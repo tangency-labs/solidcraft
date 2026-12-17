@@ -1,0 +1,1 @@
+blend: a uv point is on its domain's boundary only when its other coordinate lies within that side, so a point far outside one side but level with another is no longer called on the boundary and clamped into the domain (#33735 entry 152)

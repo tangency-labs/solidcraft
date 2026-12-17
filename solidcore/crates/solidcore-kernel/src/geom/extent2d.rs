@@ -635,23 +635,34 @@ impl Extent2d {
     /// Whether `p` is within `tol` of a boundary, and a vector pointing inward from
     /// the (first) boundary found per coordinate (`IsPoint2dOnBoundary`; upstream
     /// default `tol = SM_EFF_ZERO`).
+    ///
+    /// A side counts only when `p`'s other coordinate lies within that side, to
+    /// `tol` (`[min - tol, max + tol]`). Upstream tests each coordinate alone, so a
+    /// point far outside in u whose v is on a side's line was "on the boundary"
+    /// (and [`Extent2d::inversion`] then clamped it into the domain).
     #[must_use]
     pub fn is_point_on_boundary(&self, p: Point2, tol: f64) -> (bool, Vec2) {
+        let in_u = p.x >= self.min.x - tol && p.x <= self.max.x + tol;
+        let in_v = p.y >= self.min.y - tol && p.y <= self.max.y + tol;
         let mut on = false;
         let (mut du, mut dv) = (0.0, 0.0);
-        if (p.x - self.min.x).abs() <= tol {
-            on = true;
-            du = 1.0;
-        } else if (p.x - self.max.x).abs() <= tol {
-            on = true;
-            du = -1.0;
+        if in_v {
+            if (p.x - self.min.x).abs() <= tol {
+                on = true;
+                du = 1.0;
+            } else if (p.x - self.max.x).abs() <= tol {
+                on = true;
+                du = -1.0;
+            }
         }
-        if (p.y - self.min.y).abs() <= tol {
-            on = true;
-            dv = 1.0;
-        } else if (p.y - self.max.y).abs() <= tol {
-            on = true;
-            dv = -1.0;
+        if in_u {
+            if (p.y - self.min.y).abs() <= tol {
+                on = true;
+                dv = 1.0;
+            } else if (p.y - self.max.y).abs() <= tol {
+                on = true;
+                dv = -1.0;
+            }
         }
         (on, Vec2::new(du, dv))
     }
@@ -1076,6 +1087,79 @@ mod tests {
         assert_eq!(e.point_boundaries(p(0.5, 0.5), EFF_ZERO), SS_NONE);
         assert_eq!(e.contains_point_dist(p(4.0, 5.0), 0.0), (false, 5.0));
         assert_eq!(e.contains_point_dist(p(0.5, 0.5), 0.0), (true, 0.0));
+    }
+
+    /// A point is on the boundary only when it is on a side line AND its other
+    /// coordinate lies within that side (within `tol`): a point far outside in one
+    /// coordinate whose other coordinate is on a side's line is not on the boundary,
+    /// and domain mapping must not clamp it into the domain (#33735 entry 152).
+    #[test]
+    fn point_on_boundary_needs_the_other_coordinate_in_range() {
+        let e = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0);
+        let tol = 1e-3;
+        // Far outside, one coordinate on a side's line: not on the boundary.
+        for q in [
+            p(100.0, 0.0),
+            p(-100.0, 2.0),
+            p(0.0, 50.0),
+            p(1.0, -50.0),
+            p(1.0 + 2.0 * tol, 0.0),
+            p(0.5, 2.0 + 2.0 * tol),
+        ] {
+            assert_eq!(
+                e.is_point_on_boundary(q, tol),
+                (false, Vec2::new(0.0, 0.0)),
+                "{q:?}"
+            );
+        }
+        // On each side, within range: on, pointing inward.
+        assert_eq!(
+            e.is_point_on_boundary(p(0.0, 1.0), tol),
+            (true, p(1.0, 0.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(1.0, 1.0), tol),
+            (true, p(-1.0, 0.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(0.5, 0.0), tol),
+            (true, p(0.0, 1.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(0.5, 2.0), tol),
+            (true, p(0.0, -1.0))
+        );
+        // Corners: on both sides.
+        assert_eq!(
+            e.is_point_on_boundary(p(0.0, 0.0), tol),
+            (true, p(1.0, 1.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(1.0, 2.0), tol),
+            (true, p(-1.0, -1.0))
+        );
+        // Within tol just outside, along a side and past a corner: still on.
+        let h = 0.5 * tol;
+        assert_eq!(e.is_point_on_boundary(p(-h, 1.0), tol), (true, p(1.0, 0.0)));
+        assert_eq!(
+            e.is_point_on_boundary(p(0.5, 2.0 + h), tol),
+            (true, p(0.0, -1.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(1.0 + h, -h), tol),
+            (true, p(-1.0, 1.0))
+        );
+        // Interior: off.
+        assert!(!e.is_point_on_boundary(p(0.5, 1.0), tol).0);
+        // Domain mapping refuses the far point instead of clamping it in.
+        assert!(e.inversion(p(100.0, 0.0), EFF_ZERO).is_err());
+        assert!(e
+            .point_map_to_domain(
+                p(100.0, 0.0),
+                &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                false
+            )
+            .is_err());
     }
 
     #[test]
