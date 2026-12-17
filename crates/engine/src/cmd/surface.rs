@@ -3792,7 +3792,8 @@ mod tests {
             .fold((f64::INFINITY, [0.0; 2]), |a, b| if b.0 < a.0 { b } else { a });
         assert!((least - 0.448).abs() < 1e-3, "{least} at {tightest:?}");
         assert!((limit - least).abs() < 0.01, "{e}: the least radius is {least}");
-        let off = ((named[0] - tightest[0]).powi(2) + (named[1] - tightest[1]).powi(2)).sqrt();
+        let (dx, dy) = (named[0] - tightest[0], named[1] - tightest[1]);
+        let off = (dx * dx + dy * dy).sqrt();
         assert!(off < 0.05 && (named[2] - 5.0).abs() <= 5.0, "{e}: the least radius {least} is at {tightest:?}, {off} away");
     }
 
