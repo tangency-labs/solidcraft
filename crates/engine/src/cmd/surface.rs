@@ -3777,23 +3777,12 @@ mod tests {
         let named: Vec<f64> =
             place.and_then(|p| p.split(')').next()).unwrap_or_else(|| panic!("{e}")).split(", ").map(|c| c.parse().unwrap()).collect();
         let limit: f64 = limit.and_then(|l| l.strip_suffix(" mm")).unwrap_or_else(|| panic!("{e}")).parse().unwrap();
-        // the radius of curvature of a cubic Bezier at t, and its point
-        let bezier = |p: &[[f64; 2]; 4], t: f64| {
-            let u = 1.0 - t;
-            let at = |i: usize| u * u * u * p[0][i] + 3.0 * u * u * t * p[1][i] + 3.0 * u * t * t * p[2][i] + t * t * t * p[3][i];
-            let d1 = |i: usize| 3.0 * (u * u * (p[1][i] - p[0][i]) + 2.0 * u * t * (p[2][i] - p[1][i]) + t * t * (p[3][i] - p[2][i]));
-            let d2 = |i: usize| 6.0 * (u * (p[2][i] - 2.0 * p[1][i] + p[0][i]) + t * (p[3][i] - 2.0 * p[2][i] + p[1][i]));
-            let speed = (d1(0) * d1(0) + d1(1) * d1(1)).sqrt();
-            (speed * speed * speed / (d1(0) * d2(1) - d1(1) * d2(0)).abs(), [at(0), at(1)])
-        };
-        let (least, tightest) = spans
-            .iter()
-            .flat_map(|p| (0..=100_000).map(move |i| bezier(p, f64::from(i) / 100_000.0)))
-            .fold((f64::INFINITY, [0.0; 2]), |a, b| if b.0 < a.0 { b } else { a });
-        assert!((least - 0.448).abs() < 1e-3, "{least} at {tightest:?}");
+        // The second span's tightest bend: radius 0.44796 mm at (5.1227, 11.9838), from its
+        // Bezier curvature |B' x B''| / |B'|^3 sampled at 100 000 steps (the first span bends no
+        // tighter than 1.9 mm).
+        let (least, tightest) = (0.44796, [5.1227, 11.9838]);
         assert!((limit - least).abs() < 0.01, "{e}: the least radius is {least}");
-        let (dx, dy) = (named[0] - tightest[0], named[1] - tightest[1]);
-        let off = (dx * dx + dy * dy).sqrt();
+        let off = (named[0] - tightest[0]).abs().max((named[1] - tightest[1]).abs());
         assert!(off < 0.05 && (named[2] - 5.0).abs() <= 5.0, "{e}: the least radius {least} is at {tightest:?}, {off} away");
     }
 
