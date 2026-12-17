@@ -4785,6 +4785,38 @@ fn split_body_edit_keeps_the_side_names_of_saved_planes_and_surface_tools() {
 }
 
 #[test]
+fn split_body_edit_preserves_an_offset_plane_between_the_saved_sides() {
+    use solidcraft_engine::doc::{FeatureKind, PlaneRef};
+
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[0,0,0],"length":10,"width":4,"height":5,"body_name":"Block"}},
+        {"command":"parameters.add","params":{"name":"trim_end","expression":"7 mm"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":2,"name":"Start"}}
+    ]));
+    let params = json!({
+        "body":"Block","trim_planes":["Start",{"origin":[7,0,0],"normal":[1,0,0]}],"trim_piece":{"sides":[true,false]}
+    });
+    let id = app.session.execute("solid.split_body", &params).unwrap()["feature"].as_u64().unwrap();
+    // A saved design can carry an offset directly, without a construction feature to pick.
+    let FeatureKind::Split { plane_trim: Some(trim), .. } = &mut app.session.doc_mut().feature_mut(id).unwrap().kind else { panic!() };
+    trim.planes[1] = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "trim_end".into() };
+    let saved = trim.clone();
+    app.session.refresh();
+    app.edit_feature(id);
+    let d = app.dialog.take().unwrap();
+    assert_eq!(d.inputs[1].items.len(), 2);
+    let preview = crate::dialogs::preview_commands(&app, &d).unwrap();
+    assert_eq!(app.session.preview(&preview).unwrap().after.bodies.len(), 3);
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let FeatureKind::Split { plane_trim: Some(trim), .. } = &app.session.doc.feature(id).unwrap().kind else { panic!() };
+    assert_eq!(trim, &saved);
+    app.session.execute("parameters.change", &json!({"name":"trim_end","expression":"8 mm"})).unwrap();
+    let state = app.session.model.state();
+    let bounds = state.body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 2.0).abs() < 1e-6 && (bounds.max.x - 8.0).abs() < 1e-6, "{bounds:?}");
+}
+
+#[test]
 fn split_body_edit_preserves_the_saved_name_point_in_a_placed_component() {
     let mut app = app_with(json!([
         {"command":"component.create","params":{"name":"Part","grounded":false}},
@@ -4867,10 +4899,10 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
     let parts = |v: [f64; 2]| v.iter().zip([437.5, 562.5]).all(|(a, b)| (a - b).abs() < 1e-6);
 
     let mut d = start(&mut app, vec![Sel::Body { name: "Cube".into() }, first], "solid.split_body");
-    d.kind = Kind::Split { sheet: 2 };
+    d.kind = Kind::Split { sheet: 2, trim: false };
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!((p["tool_sheet"].as_str(), p.get("tool_faces")), (Some("body"), None), "{p}");
-    d.kind = Kind::Split { sheet: 1 };
+    d.kind = Kind::Split { sheet: 1, trim: false };
     let mut more = crate::selection::SelInput::new(SPLIT_TOOL_FACES, crate::selection::FACES, true);
     more.items = vec![second];
     d.inputs.push(more);
@@ -4882,7 +4914,7 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
 
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
-    assert!(matches!(d.kind, Kind::Split { sheet: 1 }));
+    assert!(matches!(d.kind, Kind::Split { sheet: 1, trim: false }));
     let refilled = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_FACES).map(|inp| inp.items.clone()).unwrap_or_default();
     assert!(matches!(refilled.as_slice(), [Sel::Face { index, .. }] if *index == second_index), "{refilled:?}");
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
@@ -4926,7 +4958,7 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
     let parts = |v: Vec<f64>| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
 
     let mut d = start(&mut app, vec![Sel::Body { name: "Cube".into() }, tool.clone()], "solid.split_body");
-    d.kind = Kind::Split { sheet: 2 };
+    d.kind = Kind::Split { sheet: 2, trim: false };
     let mut more = crate::selection::SelInput::new(SPLIT_TOOL_BODIES, crate::selection::BODIES, true);
     more.items = vec![Sel::Body { name: "AtX8".into() }, tool, Sel::Body { name: "AtY6".into() }];
     d.inputs.push(more);
@@ -4937,7 +4969,7 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
 
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
-    assert!(matches!(d.kind, Kind::Split { sheet: 2 }));
+    assert!(matches!(d.kind, Kind::Split { sheet: 2, trim: false }));
     let refilled = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.clone()).unwrap_or_default();
     assert_eq!(refilled, vec![Sel::Body { name: "AtX8".into() }, Sel::Body { name: "AtY6".into() }]);
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
@@ -4999,7 +5031,7 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     // A bent sheet picked whole cuts with both its faces, whatever the Cut with choice says.
     let d = tool_pick(&mut app, "Bend");
     assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "Bend".into() }]);
-    assert!(matches!(d.kind, Kind::Split { sheet: 0 }), "no default changes");
+    assert!(matches!(d.kind, Kind::Split { sheet: 0, trim: false }), "no default changes");
     let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!((p["tool"]["body"].as_str(), p["tool_sheet"].as_str(), p.get("tool_bodies")), (Some("Bend"), Some("body"), None), "{p}");
     app.session.execute(&command, &p).unwrap();
@@ -5021,7 +5053,7 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     // Edited, it shows as a face of the tool with "Whole surface body" and the other bodies.
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
-    assert!(matches!(d.kind, Kind::Split { sheet: 2 }));
+    assert!(matches!(d.kind, Kind::Split { sheet: 2, trim: false }));
     assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "AtX3"), "{:?}", d.inputs[1].items);
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
     app.editing_state = None;
