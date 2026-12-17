@@ -26,6 +26,9 @@ fn a_sweep_replies_as_its_output_schema_says() {
                 b: "B".into(),
                 min_clearance: Some(0.0),
                 at: Some(10.0),
+                from: Some([10.0, 5.0, 5.0]),
+                to: Some([15.0, 5.0, 5.0]),
+                lower_bound_mm: Some(2.5),
                 overlap_intervals: vec![[15.0, 25.0]],
                 first_contact: Some(10.5),
                 unchecked_steps: 0,
@@ -35,6 +38,9 @@ fn a_sweep_replies_as_its_output_schema_says() {
                 b: "C".into(),
                 min_clearance: None,
                 at: None,
+                from: None,
+                to: None,
+                lower_bound_mm: None,
                 overlap_intervals: Vec::new(),
                 first_contact: None,
                 unchecked_steps: 7,
@@ -46,6 +52,7 @@ fn a_sweep_replies_as_its_output_schema_says() {
         measurements: 14,
         refinement_truncated: false,
         elapsed_ms: 1.0,
+        warnings: vec!["a pair may have been closer between two positions".into()],
         param_warnings: Vec::new(),
     };
     let v = serde_json::to_value(&reply).unwrap();
