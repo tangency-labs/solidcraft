@@ -161,7 +161,7 @@ fn wall_of(k: &Kernel, b: &Brep, w: FaceId, up: Vec3) -> Result<Option<Wall>> {
                 origin,
                 axis,
                 radius,
-            }))
+            }));
         }
         None => {}
     }
@@ -513,7 +513,9 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
     }
-    let corners = brep_bounding_box(k, b, false)?.corners();
+    // the body's box, read once the first wall loop is found: a plan that finds none (most
+    // calls) costs only the faces' plane tests and their concave edges' wall checks
+    let mut corners = None;
     let mut columns: Vec<WallColumn> = Vec::new();
     let mut seen: Vec<FaceId> = Vec::new();
     for &e in picked {
@@ -549,6 +551,10 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
             }
             let Some(found) = loops(b, &feet)? else {
                 continue;
+            };
+            let corners = match corners {
+                Some(c) => c,
+                None => *corners.insert(brep_bounding_box(k, b, false)?.corners()),
             };
             let below = corners
                 .iter()
