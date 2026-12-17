@@ -511,7 +511,9 @@ mod tests {
         use solidcraft_ui_egui::prefs::SpaceMouseMotion;
         use solidcraft_ui_egui::space_mouse::{Axes, DriverMapping, navigate_frame};
         let line = "{\"t\":\"motion\",\"tx\":0.5,\"ty\":-0.25,\"tz\":0.1,\"rx\":0.4,\"ry\":-0.3,\"rz\":0.2}\n";
-        let cap = Axes { translation: [185, -103, 53], rotation: [152, -119, 86] };
+        // The raw units these shares become (`share_axes`: each group's push placed along its own
+        // direction past the round dead zone), so both paths read the same numbers.
+        let cap = Axes { translation: [183, -91, 37], rotation: [147, -110, 73] };
         for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
             for reverse in [[false; 6], [false, true, false, false, false, true]] {
                 let mut bridge = NavBridge::inactive();
