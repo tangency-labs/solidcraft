@@ -189,8 +189,20 @@ mod tests {
                 RepairRefusal::LoopsLeft(CheckFailure {
                     failures: 2,
                     tests: vec![
-                        FailedTest { name: "SmTrimmingTools::Test #3 Loop Orientation".into(), number: Some(3), owners: Vec::new(), edges: Vec::new(), times: 1 },
-                        FailedTest { name: "SmTrimmingTools::Test #4 Loop Orientation".into(), number: Some(4), owners: Vec::new(), edges: Vec::new(), times: 1 },
+                        FailedTest {
+                            name: "SmTrimmingTools::Test #3 Loop Orientation".into(),
+                            number: Some(3),
+                            owners: Vec::new(),
+                            edges: Vec::new(),
+                            times: 1,
+                        },
+                        FailedTest {
+                            name: "SmTrimmingTools::Test #4 Loop Orientation".into(),
+                            number: Some(4),
+                            owners: Vec::new(),
+                            edges: Vec::new(),
+                            times: 1,
+                        },
                     ],
                 })
                 .to_string(),

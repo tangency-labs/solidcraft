@@ -575,9 +575,10 @@ fn has_loop_failure(check: &CheckFailure) -> bool {
 /// #2–#4`), and it fails some.
 pub(crate) fn only_loop_failures(check: &CheckFailure) -> bool {
     !check.tests.is_empty()
-        && check.tests.iter().all(|t| {
-            matches!(kind(&t.name).as_deref(), Some("SmTrimmingTools::Test #2" | "SmTrimmingTools::Test #3" | "SmTrimmingTools::Test #4"))
-        })
+        && check
+            .tests
+            .iter()
+            .all(|t| matches!(kind(&t.name).as_deref(), Some("SmTrimmingTools::Test #2" | "SmTrimmingTools::Test #3" | "SmTrimmingTools::Test #4")))
 }
 
 /// Heals the face loops SMLib's check refuses as running the wrong way or enclosing no area

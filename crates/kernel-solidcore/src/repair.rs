@@ -2142,9 +2142,9 @@ mod tests {
         (0..r.faces.len())
             .find(|&f| {
                 r.faces[f].loops.iter().all(|l| match l {
-                    b::Loop::Edges { edges } => edges.iter().all(|u| {
-                        r.edges[u.edge as usize].vertices.iter().all(|&v| (r.vertices[v as usize].point[2] - z).abs() < 1e-9)
-                    }),
+                    b::Loop::Edges { edges } => {
+                        edges.iter().all(|u| r.edges[u.edge as usize].vertices.iter().all(|&v| (r.vertices[v as usize].point[2] - z).abs() < 1e-9))
+                    }
                     b::Loop::Vertex { .. } => false,
                 })
             })
@@ -2187,15 +2187,15 @@ mod tests {
         });
         let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
         r.faces[top].loops.push(b::Loop::Edges {
-            edges: vec![
-                b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() },
-                b::OrientedEdge { edge, forward: false, pcurve },
-            ],
+            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
         });
         let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
         let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the slit");
-        assert!(before.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")), "{before}");
+        assert!(
+            before.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")),
+            "{before}"
+        );
 
         let (fixed, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let healed = report.loop_healed.as_ref().expect("the loop heal ran");
