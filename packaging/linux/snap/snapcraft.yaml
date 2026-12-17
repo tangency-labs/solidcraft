@@ -78,6 +78,9 @@ parts:
     source: stage
     organize:
       bin/: usr/bin/
+      # The crash symbol index and Insert > McMaster-Carr's window (solidcraft-mcmaster), which the
+      # app looks for in ../lib/solidcraft; the gnome extension supplies the WebKitGTK it needs.
+      lib/: usr/lib/
       share/: usr/share/
     override-pull: |
       craftctl default

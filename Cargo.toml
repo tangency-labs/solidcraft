@@ -96,6 +96,7 @@ solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
 solidcraft-window-gpu = { path = "crates/window-gpu" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
+solidcraft-mcmaster = { path = "crates/mcmaster" }
 solidcraft-mcp = { path = "crates/mcp", default-features = false }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
 solidcraft-control = { path = "crates/control" }

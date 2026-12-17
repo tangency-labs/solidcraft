@@ -87,6 +87,7 @@ pub const DOCUMENTED: &[&str] = &[
     "explode.create",
     "face.delete",
     "file.insert_gerber",
+    "file.insert_mcmaster",
     "file.insert_mesh",
     "file.insert_step",
     "file.save_mesh",

@@ -41,6 +41,9 @@ overrides:
       - mesa-vulkan-drivers
       - libegl-mesa0
       - xdg-desktop-portal
+      # Insert > McMaster-Carr's window only (/usr/lib/solidcraft/solidcraft-mcmaster), so not a
+      # dependency: without it the app installs and runs, and the button opens the browser.
+      - libwebkit2gtk-4.1-0
   rpm:
     # Soname provides rather than package names, so the same requirements resolve on Fedora/RHEL
     # and openSUSE.
@@ -57,6 +60,7 @@ overrides:
     recommends:
       - mesa-vulkan-drivers
       - xdg-desktop-portal
+      - libwebkit2gtk-4.1.so.0()(64bit)
 
 # xz instead of nfpm's default gzip: the .deb and .rpm are about 20 MB smaller, and every dpkg and
 # rpm reads it.
@@ -72,9 +76,11 @@ contents:
   - src: ${STAGE}/usr/bin/solidcraft-cli
     dst: /usr/bin/solidcraft-cli
     file_info: { mode: 0755 }
-  - src: ${STAGE}/usr/lib/solidcraft/SolidCraft.sym.gz
-    dst: /usr/lib/solidcraft/SolidCraft.sym.gz
-    file_info: { mode: 0644 }
+  # The crash symbol index, and Insert > McMaster-Carr's window (solidcraft-mcmaster) when the
+  # build had WebKitGTK's headers (package.sh): the folder as staged.
+  - src: ${STAGE}/usr/lib/solidcraft/
+    dst: /usr/lib/solidcraft/
+    type: tree
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

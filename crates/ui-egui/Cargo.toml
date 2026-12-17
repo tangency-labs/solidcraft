@@ -75,6 +75,9 @@ egui = { workspace = true }
 egui-wgpu = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-space-mouse = { workspace = true, features = ["serde"] }
+# Insert > McMaster-Carr: part names, the recent list and the window's events (`mcmaster_ui`); the
+# window itself is the app's, with the crate's `webview` feature.
+solidcraft-mcmaster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }

@@ -42,6 +42,8 @@ modules:
     build-commands:
       - install -Dm755 bin/solidcraft /app/bin/solidcraft
       - install -Dm755 bin/solidcraft-cli /app/bin/solidcraft-cli
+      # Not lib/solidcraft/solidcraft-mcmaster (Insert > McMaster-Carr's window): the freedesktop
+      # runtime has no WebKitGTK, so here the button opens mcmaster.com in the browser instead.
       - install -Dm644 share/applications/io.tangencylabs.solidcraft.desktop /app/share/applications/io.tangencylabs.solidcraft.desktop
       # solidcraft:// links (hidden entry; Flatpak exports it with the app id prefix it already has).
       - install -Dm644 share/applications/io.tangencylabs.solidcraft.workshop-links.desktop /app/share/applications/io.tangencylabs.solidcraft.workshop-links.desktop

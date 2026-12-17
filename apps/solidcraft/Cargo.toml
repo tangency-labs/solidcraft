@@ -36,6 +36,11 @@ cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir"]
 # test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
 # outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
 kernel-stub = []
+# Insert > McMaster-Carr's window on the system's web view (crates/mcmaster, wry). Always on for
+# Windows (WebView2) and macOS (WKWebView), which need nothing installed (the dependency below).
+# On Linux only with this feature for now: WebKitGTK (libwebkit2gtk-4.1) would have to be present
+# for the app itself to start. Without it the button opens mcmaster.com in the system's browser.
+mcmaster = ["solidcraft-mcmaster/webview"]
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that src/open_documents.rs
 # (macOS file-open events), src/native_crash.rs (Windows exception filter), src/native_crash_macos.rs
@@ -78,6 +83,8 @@ solidcraft-ui-egui = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
+# Insert > McMaster-Carr: the window's folders, its launcher and (feature `mcmaster`) the window.
+solidcraft-mcmaster = { workspace = true }
 solidcraft-theme = { workspace = true }
 solidcraft-space-mouse = { workspace = true }
 # "clipboard" is not a default here: eframe 0.37 builds egui-winit without it, and then every
@@ -200,3 +207,8 @@ solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
+
+# Insert > McMaster-Carr's window, always built on Windows and macOS (see the `mcmaster` feature).
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies.solidcraft-mcmaster]
+workspace = true
+features = ["webview"]

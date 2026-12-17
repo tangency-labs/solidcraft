@@ -923,8 +923,19 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "INSERT",
         panel: "LIBRARY",
-        promoted: 3,
-        ids: &["parts.fastener", "parts.library", "parts.resize", "gear.insert", "parts.insert", "gear.edit", "pulley.insert", "generator.insert"],
+        promoted: 4,
+        // McMaster-Carr: mcmaster.com in a window of its own, whose STEP downloads go in as parts.
+        ids: &[
+            "parts.fastener",
+            "parts.library",
+            "file.insert_mcmaster",
+            "parts.resize",
+            "gear.insert",
+            "parts.insert",
+            "gear.edit",
+            "pulley.insert",
+            "generator.insert",
+        ],
     },
     Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
     // Notes (#1631) sit with Measure: both mark up the model where you point, for review.

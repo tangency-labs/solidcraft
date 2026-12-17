@@ -212,7 +212,8 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream zsync
+          # libwebkit2gtk-4.1-dev: the McMaster-Carr window (packaging/linux/package.sh builds it when present).
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream zsync libwebkit2gtk-4.1-dev
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
