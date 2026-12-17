@@ -232,7 +232,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::parameter_completions;
+pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -296,6 +296,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
@@ -954,6 +955,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
+    v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
