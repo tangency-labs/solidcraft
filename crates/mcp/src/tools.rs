@@ -623,6 +623,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` selects the tab's dedicated assistant (refused if none is open), `main` selects the shared Main conversation (or that tab's own conversation when Keep one chat across design tabs is off). When left out, addresses the tab's dedicated assistant if open, else Main."},
                     "since": {"type": "integer", "minimum": 0, "description": "The first transcript item to return, by `index` (default: the newest `limit` items); also limits `changes` and `failures` to the newer ones"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Most items to return (default 100)"},
                     "summary_only": {"type": "boolean", "description": "true: keep only the latest assistant reply, error notices and pending approvals in `items`, skipping intermediate tool calls and thoughts (default false)"},
@@ -648,6 +649,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "prompt": {"type": "string", "minLength": 1, "description": "The task, in plain words"},
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` or `main` (`main` addresses the shared Main conversation when Keep one chat across design tabs is on, or that tab's own conversation when off; refused for `dedicated` if none is open on that tab)"},
                 }),
                 &["prompt"],
             ),
@@ -663,6 +665,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` or `main` (`main` addresses the shared Main conversation when Keep one chat across design tabs is on, or that tab's own conversation when off; refused for `dedicated` if none is open on that tab)"},
                 }),
                 &[],
             ),
@@ -680,6 +683,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation on the resolved tab: `dedicated` or `main` (`main` addresses the shared Main conversation when Keep one chat across design tabs is on, or that tab's own conversation when off; refused for `dedicated` if none is open on that tab)"},
                     "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name to switch this tab to"},
                 }),
                 &[],
@@ -707,6 +711,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                         "maxItems": 64,
                         "description": "Tabs to watch at once (1 to 64; mutually exclusive with `document` and `since`): wakes as soon as any tab settles, asks for approval or closes",
                     },
+                    "conversation": {"type": "string", "enum": ["main", "dedicated"], "description": "Optional conversation to watch (`main` selects the shared Main conversation when Keep one chat across design tabs is on, or the tab's own conversation when off; `dedicated` selects the tab's dedicated assistant and refuses if none is open). Applies to every tab when `documents` is given; an accepted wait stays bound to the initially chosen conversation."},
                     "since": {"type": "integer", "minimum": 0, "description": "Single-tab only: wake early if transcript items past this index exist or arrive while the turn is running (mutually exclusive with `documents`)"},
                     "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "description": "Maximum wait time in milliseconds (0 to 120000; default 30000)"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Single-tab only: most transcript items to return (default 100)"},
@@ -1987,12 +1992,19 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
     }
     let (method, keys): (&str, &[&str]) = match tool {
         "assistant_list" => ("assistant.list", &[]),
-        "assistant_read" => ("assistant.read", &["document", "since", "limit", "summary_only", "include_model_summary"]),
-        "assistant_send" => ("assistant.send", &["prompt", "document"]),
-        "assistant_reset" => ("assistant.reset", &["document", "agent"]),
-        "assistant_wait" => ("assistant.wait", &["document", "documents", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"]),
-        _ => ("assistant.stop", &["document"]),
+        "assistant_read" => ("assistant.read", &["document", "conversation", "since", "limit", "summary_only", "include_model_summary"]),
+        "assistant_send" => ("assistant.send", &["prompt", "document", "conversation"]),
+        "assistant_reset" => ("assistant.reset", &["document", "conversation", "agent"]),
+        "assistant_wait" => {
+            ("assistant.wait", &["document", "documents", "conversation", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"])
+        }
+        _ => ("assistant.stop", &["document", "conversation"]),
     };
+    if let Some(v) = a.get("conversation").filter(|v| !v.is_null())
+        && !matches!(v.as_str(), Some("main" | "dedicated"))
+    {
+        return Err(format!("{tool}: `conversation` must be \"main\" or \"dedicated\""));
+    }
     if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
         return Err("assistant_send: `prompt` must be a non-empty string".into());
     }
