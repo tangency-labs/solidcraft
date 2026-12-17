@@ -293,6 +293,14 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// Whether the last [`boolean`] on this thread gave no body after taking two faces a real
+/// distance apart for coincident (closer than the operands' accuracy can tell); cleared by
+/// reading. Read it straight after the `Ok(None)` it explains.
+#[must_use]
+pub fn take_empty_near_coincident() -> bool {
+    solidcraft_kernel_solidcore::take_empty_near_coincident()
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's

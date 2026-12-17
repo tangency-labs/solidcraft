@@ -39,6 +39,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     })
 }
 
+/// Whether the last [`boolean`] on this thread gave no body after taking two faces a real
+/// distance apart for coincident, as they were closer than the operands' accuracy can tell
+/// (cleared by reading). A cut that removes the whole body, or a body cut by an exact copy of
+/// itself, gives `false`.
+#[must_use]
+pub fn take_empty_near_coincident() -> bool {
+    solidcore_ops::boolean::take_empty_near_coincident()
+}
+
 /// A boolean's result with each edge cut where its crease turns over
 /// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
 /// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails

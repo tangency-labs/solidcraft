@@ -58,7 +58,7 @@ pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, 
 pub use offset_backend::transform_face;
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
-pub use ops::boolean;
+pub use ops::{boolean, take_empty_near_coincident};
 pub use point_path::sweep_point_path_with;
 pub use polyhedron::{draft, offset_faces, shell};
 pub use prism::extrude_planar_regions;

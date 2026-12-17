@@ -190,7 +190,10 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
+    EMPTY_NEAR_COINCIDENT.with(|n| n.set(false));
+    let near = AtomicBool::new(false);
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
+        let near_before = k.work_counters.near_coincident_faces();
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
@@ -203,9 +206,29 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
         };
-        finish_or_refute_empty(k, res, witnesses, expect, contract)
+        let done = finish_or_refute_empty(k, res, witnesses, expect, contract)?;
+        if matches!(done, Done::Empty) && k.work_counters.near_coincident_faces() > near_before {
+            near.store(true, Ordering::Relaxed);
+        }
+        Ok(done)
     })?;
+    EMPTY_NEAR_COINCIDENT.with(|n| n.set(near.load(Ordering::Relaxed)));
     result(d, Ok(None))
+}
+
+thread_local! {
+    /// Whether the last [`boolean_with`] on this thread ended with no body after taking a pair of
+    /// parallel planar faces that lie a real distance apart for coincident (within the
+    /// boolean's tolerance): the faces were closer than the operands' accuracy can tell.
+    static EMPTY_NEAR_COINCIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last [`boolean_with`] on this thread (and so [`boolean`]) returned no body after
+/// taking two faces a real distance apart for coincident, as they were closer than the operands'
+/// accuracy can tell; cleared by reading. An empty result of anything else, a cut that removes
+/// the whole body, or a body cut by an exact copy of itself, is `false`.
+pub fn take_empty_near_coincident() -> bool {
+    EMPTY_NEAR_COINCIDENT.with(|n| n.replace(false))
 }
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a

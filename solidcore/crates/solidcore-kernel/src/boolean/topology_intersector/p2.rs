@@ -1900,6 +1900,22 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 };
                 let (are_coincident, _coincident_distance) =
                     surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
+                // Parallel planes taken as coincident that are not in the same plane: the faces
+                // lie apart by less than the tolerance and are one face to what follows. A
+                // Combine that then leaves no body says so (its caller reads this count).
+                if are_coincident {
+                    if let Some((p1, p2)) = brep
+                        .surface(surf1)
+                        .and_then(plane_of)
+                        .zip(brep.surface(surf2).and_then(plane_of))
+                    {
+                        if p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO
+                            && p1.1.dot(p2.0 - p1.0).abs() > 0.0
+                        {
+                            k.work_counters.add_near_coincident_face();
+                        }
+                    }
+                }
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,

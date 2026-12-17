@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 82;
+const COUNTERS: usize = 83;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -353,6 +353,7 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    near_coincident_faces: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1035,6 +1036,13 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Pairs of parallel planar faces a boolean took as coincident although they lie a real
+    /// distance apart, within the boolean's tolerance (not in the fork).
+    #[must_use]
+    pub fn near_coincident_faces(&self) -> u64 {
+        self.near_coincident_faces.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1119,6 +1127,7 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.near_coincident_faces.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1433,6 +1442,13 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one pair of parallel planar faces a boolean took as coincident although they lie a
+    /// real distance apart, within the boolean's tolerance.
+    pub(crate) fn add_near_coincident_face(&self) {
+        self.near_coincident_faces
+            .set(self.near_coincident_faces.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1531,6 +1547,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            near_coincident_faces,
         } = self;
         [
             face_pairs,
@@ -1615,6 +1632,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            near_coincident_faces,
         ]
     }
 

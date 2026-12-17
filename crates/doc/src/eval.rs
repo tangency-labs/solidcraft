@@ -14596,9 +14596,15 @@ fn warn_empty_cut(
     Ok(())
 }
 
+/// What a Combine says when it left no body and two of the faces it worked on lay a real
+/// distance apart but closer than the accuracy of the file they came from: the boolean took them
+/// for one face.
+const EMPTY_BY_ACCURACY: &str = "Combine left no body; two faces were closer than the file accuracy";
+
 thread_local! {
     /// What the feature being evaluated says about targets it found joined into another body
-    /// ([`joined_into`]); [`eval_feature`] adds them to its warning.
+    /// ([`joined_into`]), and about a cut that left no body for the file's accuracy
+    /// ([`EMPTY_BY_ACCURACY`]); [`eval_feature`] adds them to its warning.
     static JOINED_TARGETS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The heals of the import being evaluated, as its fingerprint has them
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
@@ -15036,7 +15042,9 @@ fn apply_traced_with(
             // Each outcome carries the material the cut took from the target, when it keeps it.
             enum CutOutcome {
                 Replace(Box<Traced>, Option<Traced>),
-                Remove(Option<Traced>),
+                /// The body is gone; the flag is whether its faces and the tools' were taken for
+                /// coincident across a real gap (closer than the file's accuracy).
+                Remove(Option<Traced>, bool),
             }
             let run_one = |&(ti, into): &(usize, Option<Mat>)| -> Result<CutOutcome> {
                 let Some(target) = state.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
@@ -15062,6 +15070,7 @@ fn apply_traced_with(
                     }
                     None => None,
                 };
+                drop(kernel::take_empty_near_coincident());
                 let acc = target.cut(local_tools, bop)?;
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
@@ -15077,12 +15086,12 @@ fn apply_traced_with(
                     if named || met {
                         return Err(empty_intersection(f, &[target.name.as_str()]));
                     }
-                    return Ok(CutOutcome::Remove(None));
+                    return Ok(CutOutcome::Remove(None, false));
                 }
                 match acc {
                     Some(b) => Ok(CutOutcome::Replace(Box::new(b), removed)),
                     None if op == Operation::Cut && !more::tools_may_cover(&target.body, local_tools) => Err(more::failed_cut(&target.name)),
-                    None => Ok(CutOutcome::Remove(removed)),
+                    None => Ok(CutOutcome::Remove(removed, kernel::take_empty_near_coincident())),
                 }
             };
             let outcomes: Vec<Result<CutOutcome>> = if jobs.len() > 1 {
@@ -15114,7 +15123,10 @@ fn apply_traced_with(
                             }
                         }
                     }
-                    CutOutcome::Remove(removed) => {
+                    CutOutcome::Remove(removed, near) => {
+                        if near {
+                            JOINED_TARGETS.with(|n| n.borrow_mut().push(EMPTY_BY_ACCURACY.to_string()));
+                        }
                         if let (Some(removed), Some(mb)) = (removed, state.bodies.get(ti)) {
                             kept_whole.push((mb.clone(), removed));
                         }
