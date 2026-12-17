@@ -1176,3 +1176,35 @@ fn a_notes_wrap_width_is_added_edited_and_taken_off() {
     let (wide, high) = tall(&one_line);
     assert!(wide > 60.0 && high < 5.0, "{one_line}: one line again");
 }
+
+/// C1: add and edit take a note's content styled, as it saves: the styles come back from inspect
+/// and the file, unstyled content saves as plain parts as before, and styled content is held to
+/// its limits and to fields a sheet reads, as a file is.
+#[test]
+fn add_and_edit_take_styled_content() {
+    let (mut s, _, _, _) = placed();
+    let styled = json!([
+        {"runs": [{"content": {"text": "DEBURR "}}, {"content": {"text": "ALL"}, "style": {"bold": false, "underline": true, "size_mm": 5.0}}], "list": "letter"},
+        {"runs": [{"content": {"field": {"source": "sheet", "key": "number"}}, "style": {"italic": true, "colour": "#c01020"}}], "align": "right"}
+    ]);
+    let reply = run(&mut s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [120, 60], "content": styled}));
+    let note = reply["note"].as_str().unwrap().to_string();
+    let record = &run(&mut s, INSPECT, json!({"note": note}))["record"]["content"];
+    assert_eq!(record[0]["runs"][1]["style"], json!({"underline": true, "size_mm": 5.0}), "{record}");
+    assert_eq!(record[0]["list"], "letter", "{record}");
+    assert_eq!(record[1]["runs"][0]["style"]["colour"], "#c01020", "{record}");
+    assert!(saved(&s).contains("\"underline\": true"), "the file keeps the styles");
+    // Edit takes it too, and plain text back saves as plain parts.
+    let bigger = json!([{"runs": [{"content": {"text": "DEBURR"}, "style": {"strike": true}}]}]);
+    run(&mut s, EDIT, json!({"note": note, "set": {"content": bigger}}));
+    assert_eq!(run(&mut s, INSPECT, json!({"note": note}))["record"]["content"][0]["runs"][0]["style"], json!({"strike": true}));
+    run(&mut s, EDIT, json!({"note": note, "set": {"content": "DEBURR"}}));
+    assert_eq!(run(&mut s, INSPECT, json!({"note": note}))["record"]["content"], json!([{"text": "DEBURR"}]));
+    // Over its limits, or naming a field no sheet reads: refused, and nothing changes.
+    let before = saved(&s);
+    let deep = json!([{"runs": [{"content": {"text": "x"}}], "indent": 99}]);
+    assert!(refused(&mut s, EDIT, json!({"note": note, "set": {"content": deep}})).contains("indented"));
+    let unknown = json!([{"runs": [{"content": {"field": {"source": "sheet", "key": "no_such_key"}}, "style": {"bold": true}}]}]);
+    refused(&mut s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [120, 60], "content": unknown}));
+    assert_eq!(saved(&s), before);
+}

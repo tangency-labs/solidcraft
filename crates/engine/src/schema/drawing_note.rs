@@ -8,6 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::rich_content::RichContent;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
 use super::drawing_dimension::{ArrowResult, CandidateResult, CornerParam, EdgeParam};
@@ -36,22 +37,25 @@ impl JsonSchema for NoteIdParam {
     }
 }
 
-/// What a note says: plain text, or a list of text and field parts.
+/// What a note says: plain text, a list of text and field parts, or paragraphs of styled runs of
+/// them (#27221), as a note saves them.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ContentParam(pub Content);
+pub struct ContentParam(pub RichContent);
 
 impl<'de> Deserialize<'de> for ContentParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Value::deserialize(d)? {
-            Value::String(text) => Ok(ContentParam(Content(vec![Part::Text(text)]))),
-            parts => {
-                let content: Content = serde_json::from_value(parts).map_err(D::Error::custom)?;
-                // Refused when given; a drawing saved with one still opens, and the field reads unknown.
-                match solidcraft_doc::drawing::fields::unknown_field(&content) {
-                    Some(why) => Err(D::Error::custom(why)),
-                    None => Ok(ContentParam(content)),
-                }
-            }
+        let content = match Value::deserialize(d)? {
+            Value::String(text) => return Ok(ContentParam(Content(vec![Part::Text(text)]).into())),
+            // Plain parts or paragraphs of styled runs, as a note saves them.
+            saved => serde_json::from_value::<RichContent>(saved).map_err(D::Error::custom)?,
+        };
+        // Its limits, as a note read from a file is held to them; and a field it names that no
+        // sheet reads is refused when given (a drawing saved with one still opens, the field
+        // reading unknown).
+        content.check().map_err(D::Error::custom)?;
+        match solidcraft_doc::drawing::fields::unknown_field(&content.joined()) {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(ContentParam(content)),
         }
     }
 }
@@ -62,7 +66,7 @@ impl JsonSchema for ContentParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "What a note says: plain text, or a list of {text} and {field: {source: component|drawing|sheet|revision, key, format?}}.",
+            "description": "What a note says: plain text, a list of {text} and {field: {source: component|drawing|sheet|revision, key, format?}}, or a list of paragraphs [{runs: [{content: {text} or {field}, style?: {bold?, italic?, underline?, strike?, size_mm?, colour?: \"#rrggbb\", baseline?: super|sub}}], align?: left|center|right, list?: bullet|number|letter, indent?: 0..8 steps, line_spacing?: a multiple of a line}].",
             "anyOf": [{"type": "string"}, {"type": "array"}]
         })
     }

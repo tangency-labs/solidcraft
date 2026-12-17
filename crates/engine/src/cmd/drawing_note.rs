@@ -11,7 +11,6 @@ use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
-use solidcraft_doc::drawing::rich_content::RichContent;
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
@@ -121,7 +120,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         id: 0,
         anchor,
         at: request.at,
-        content: request.content.0.into(),
+        content: request.content.0,
         cap_mm: request.cap_mm,
         wrap_mm: request.wrap_mm,
         align,
@@ -223,7 +222,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.at = place;
             changed.push("at".to_string());
         }
-        if let Some(content) = request.set.content.map(|content| RichContent::from(content.0)).filter(|content| *content != note.content) {
+        if let Some(content) = request.set.content.map(|content| content.0).filter(|content| *content != note.content) {
             note.content = content;
             changed.push("content".to_string());
         }
