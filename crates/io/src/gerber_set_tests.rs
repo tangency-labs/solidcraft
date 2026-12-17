@@ -61,6 +61,17 @@ fn what_a_file_says_wins_over_its_name() {
     assert_eq!(roles(&set(&[("board-PTH.drl", &kicad)])), [("board-PTH.drl", SetRole::Drill)]);
 }
 
+/// Another command may follow the file function on its line, as the format allows: the layer is
+/// still the one the function names, not "other" because of what came after the `*`.
+#[test]
+fn a_file_function_followed_by_more_commands_on_its_line_still_gives_the_layer() {
+    let top = format!("%TF.FileFunction,Copper,L1,Top*%%TF.FilePolarity,Positive*%\n{GERBER}");
+    let bottom_mask = format!("%TF.FileFunction,Soldermask,Bot*%%TF.FilePolarity,Negative*%{GERBER}");
+    let silk = "G04 #@! TF.FileFunction,Legend,Top*%FSLAX46Y46*%%MOMM*%\nD10*\nM02*\n".to_string();
+    let s = set(&[("a.gbr", &top), ("b.gbr", &bottom_mask), ("c.gbr", &silk)]);
+    assert_eq!(roles(&s), [("a.gbr", SetRole::TopCopper), ("b.gbr", SetRole::BottomMask), ("c.gbr", SetRole::TopSilk)]);
+}
+
 /// A board's files picked among many others (a Downloads folder) are still found: pictures and
 /// documents are left unread, and a folder with more files than a set has is not refused.
 #[cfg(not(target_arch = "wasm32"))]
