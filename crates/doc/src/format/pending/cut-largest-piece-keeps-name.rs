@@ -2,8 +2,8 @@
 //! then splits one body, the id of the feature that made the body and the least name of the faces
 //! it cut on the piece that kept the body's name, its largest piece (`[[id, "name"]]`, at most one
 //! entry); from then on the name stays on that piece, whatever an upstream edit does to the sizes.
-//! If it first splits several bodies, the field is dropped and the cut names their pieces by their
-//! faces. Older designs have no such field, and their cuts keep naming pieces by their faces
+//! If it first splits several bodies, or one of several bodies one feature made, the field is
+//! dropped and the cut names their pieces by their faces. Older designs have no such field, and their cuts keep naming pieces by their faces
 //! (`lineage::order_lumps`), as their stored names mean, so no step is needed. The last release
 //! opens a design that has the field with a warning about the newer format, ignores the field and
 //! may give the name to the piece its own order picks.

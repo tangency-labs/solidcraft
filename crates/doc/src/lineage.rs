@@ -1626,8 +1626,8 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 ///
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
-/// first splits several bodies, or one of several bodies one feature made, keeps the face order. Returns what the session stores in a record
-/// still empty: the body's feature and the key of the piece that kept the name, nothing for the
+/// first splits several bodies, or one of several bodies one feature made, keeps the face order.
+/// Returns what the session stores in a record still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
 /// `origin` is the feature that made them, for naming their faces.
 pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) -> Option<Vec<(u64, String)>> {

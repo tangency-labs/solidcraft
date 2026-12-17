@@ -6432,9 +6432,9 @@ pub struct Feature {
     /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
     /// after which the name stays on that piece; a cut whose one split body cannot be measured
     /// (open, or the measure fails) stays `Some([])`. If it first splits several bodies, or one of
-    /// several bodies one feature made, the record becomes `None`. `None` on cuts that first split
-    /// several bodies, older cuts and other features, and for a body split only after the record
-    /// was stored: their pieces are ordered by their faces alone.
+    /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
+    /// features too. Those, and a body split only after the record was stored, have their pieces
+    /// ordered by their faces alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
