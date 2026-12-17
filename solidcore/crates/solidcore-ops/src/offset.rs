@@ -1085,6 +1085,17 @@ pub enum Unclassified {
         /// The record faces: the moved one, then the neighbour.
         faces: [usize; 2],
     },
+    /// A record face of other than one loop that loses edges: whether it closes is not
+    /// followed.
+    Loops {
+        /// The record face.
+        face: usize,
+    },
+    /// A record face with no known side, so which way it faces is not known.
+    Orientation {
+        /// The record face.
+        face: usize,
+    },
 }
 
 impl LocalEvents {
@@ -1156,6 +1167,10 @@ impl LocalEvents {
                     LocalUnclassified::Motion => Unclassified::Motion,
                     LocalUnclassified::OutOfRange { vertex: x } => {
                         Unclassified::OutOfRange { vertex: vertex(x)? }
+                    }
+                    LocalUnclassified::Loops { face: x } => Unclassified::Loops { face: face(x)? },
+                    LocalUnclassified::Orientation { face: x } => {
+                        Unclassified::Orientation { face: face(x)? }
                     }
                     LocalUnclassified::OutOfRangeFaces { faces: [x, y] } => {
                         Unclassified::OutOfRangeFaces {
