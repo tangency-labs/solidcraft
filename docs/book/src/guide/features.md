@@ -746,7 +746,7 @@ being towards out. The distance starts at the origin, at the start of an edge or
 the `point` you give. In the window, the arrows and rings in the view drag the same values.
 
 ```json
-{"cmd": "construct.axis.offset", "params": {"axis": "X", "across": "apothem - 3 mm", "out": "plate_thickness / 2"}}
+{"cmd": "construct.axis.offset", "params": {"axis": "X", "across": "spacing - 3 mm", "out": "thickness / 2"}}
 {"cmd": "construct.axis.at_angle", "params": {"axis": "Z", "angle": "tilt", "distance": "height / 2"}}
 ```
 
