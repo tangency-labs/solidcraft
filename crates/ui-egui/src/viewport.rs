@@ -23530,7 +23530,8 @@ mod tests {
     }
 
     /// Measurement (manual): a whole model scene's build against patching it, on the design in
-    /// `SOLIDCRAFT_SCALE_DESIGN`: what a camera move costs the window thread either way. On
+    /// `SOLIDCRAFT_SCALE_DESIGN` (else a row of `SOLIDCRAFT_SCALE_ROW` cylinders): what a camera move
+    /// costs the window thread either way. On
     /// grid100 (56,100 bodies, ~3,600 blocks) it printed a cold build of 2,784 ms, a warm one of
     /// 136 ms (the one a camera move did before the patch), 1.1 ms for a patch of one body in one
     /// block and 658 ms when all 56,099 bodies' steps changed at once. It also prints the slowest
@@ -23541,9 +23542,18 @@ mod tests {
     #[ignore = "manual timing on a design file"]
     fn scene_rebuild_cost() {
         use solidcraft_engine::doc::display_quality::current;
-        let Some(path) = std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") else { return };
+        // The design in `SOLIDCRAFT_SCALE_DESIGN`, else `SOLIDCRAFT_SCALE_ROW` separate cylinders
+        // (3,000 by default), so it also runs where no large design is at hand.
         let mut h = crate::scenario::Harness::new();
-        h.app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+        match std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") {
+            Some(path) => {
+                h.app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+            }
+            None => {
+                let n = std::env::var("SOLIDCRAFT_SCALE_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+                h.app = Box::new(row_of_cylinders(n));
+            }
+        }
         let st = h.app.session.world_state().unwrap();
         st.warm_meshes(|| true);
         for b in &st.bodies {
