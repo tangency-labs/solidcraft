@@ -20,6 +20,8 @@
 #[cfg(not(target_os = "macos"))]
 use solidcraft_viewport::app_icon;
 #[cfg(target_os = "windows")]
+mod cli_close;
+#[cfg(target_os = "windows")]
 mod cli_console;
 #[cfg(test)]
 mod clipboard_tests;
@@ -1963,7 +1965,10 @@ pub fn run() -> eframe::Result {
     // (they are delay-loaded, build.rs), so it also runs on Server Core.
     if solidcraft_cli::invoked_as_cli() {
         #[cfg(target_os = "windows")]
-        cli_console::attach_to_the_launchers_console();
+        {
+            cli_console::attach_to_the_launchers_console();
+            cli_close::answer_close_requests();
+        }
         cli_exit(solidcraft_cli::run());
     }
     // The agent chat starts this executable with `--cli` as its agent's MCP server.

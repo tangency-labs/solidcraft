@@ -1,0 +1,1 @@
+offset: Surface Extend checks the whole imprint curve for crossings away from the shared edge, including short pieces on open edges (#33005)
