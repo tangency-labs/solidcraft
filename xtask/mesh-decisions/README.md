@@ -27,9 +27,6 @@ value a mesh gave.
 
 | Test | What changed with the other tessellation |
 |---|---|
-| `thread_tests::a_thread_runs_up_to_a_plane_or_a_point` | the thread's end is read off the mesh: 8.00015 instead of 8 |
-| `thread_tests::placed_thread_up_to_point_off_the_surface_maps_into_the_faces_frame` | as above, for a placed thread |
-| `thread_tests::placed_thread_up_to_xyz_object_maps_like_an_array` | as above |
 | `cmd::joints::face_tests::a_round_origin_saved_without_an_end_takes_the_end_it_took_before` | a joint origin on a round face takes the other end |
 | `cmd::shaft_spline::tests::what_opens_in_a_shaft_stays_open_when_the_spline_resizes_it` | a picked side is lost and has to be picked again |
 | `cmd::sketch_project::tests::intersect_keeps_its_exact_cuts` | projected sketch geometry moves |
