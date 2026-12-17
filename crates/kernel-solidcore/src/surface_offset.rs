@@ -462,6 +462,24 @@ mod tests {
         assert!(e.contains("stitch"), "{e}");
     }
 
+    /// The top and the front of a 10 × 1 × 1 box moved in by 1: the top goes to z = 0, the front
+    /// (y = 0) to y = 1, and the top's far edge and the front's bottom edge both become
+    /// (x, 1, 0), x 0…10, end to end. The faces share an edge, (x, 0, 1), but turn by 90° across
+    /// it, so its images ((x, 0, 0) on the top, (x, 1, 1) on the front) lie 2·1·sin 45° = √2
+    /// apart, far beyond the stitch's 0.01: the coinciding edges are not its image and are not
+    /// sewn (main and 0.66.0 sew them: one shell of 7 edges). Two shells of 4 free edges,
+    /// 10 + 10 = 20.
+    #[test]
+    fn faces_meeting_sharply_are_not_sewn_where_their_free_edges_coincide() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 1.0, 1.0)).unwrap();
+        let faces = [face_at(&b, Vec3::new(5.0, 0.5, 1.0)), face_at(&b, Vec3::new(5.0, 0.0, 0.5))];
+        let out = offset_surface(&b, &faces, -1.0, 0.01).unwrap();
+        assert!(rel(measure(&out).unwrap().area, 20.0) < 1e-9);
+        assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8));
+        assert_eq!(sewn_soundly(&out), (true, 8));
+        offsets_of(&out, &faces);
+    }
+
     /// All six faces of the same box moved in (tangency-labs/solidcraft#33025): by −10 top and
     /// bottom land on z = 10, by −30 the two 100 × 20 sides land on y = 30, by −20 each side's
     /// corners land on the moved top's and bottom's edges. The faces' shared edges move to

@@ -1446,9 +1446,10 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance)).collect::<Result<Vec<_>>>()?;
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
-    let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance))?;
+    let tol = tolerance.max(c.brep.tolerance);
+    let (result, h) = imp::stitched_offsets(&c.brep, tol)?;
     if picked.len() > 1 {
-        let sewing = Sewing::of(r, picked, &c, &offsets, result.record(), h.as_ref());
+        let sewing = Sewing::of(body, picked, distance, tol, &c, &offsets, result.record(), h.as_ref());
         if !sewing.faithful {
             let groups = if regroup { sewing.groups(picked.len()) } else { (0..picked.len()).map(|k| vec![k]).collect() };
             return offsets_apart(body, picked, &groups, distance, tolerance);
@@ -1506,10 +1507,13 @@ fn side_by_side(body: &Body, mut made: Vec<Body>) -> Result<Body> {
 /// is in two sewn edges, as the stitch's history says; without a history, the record's edge uses
 /// did not grow: a whole-edge seam makes one use on each of two edges two uses of one edge, a cut
 /// adds a use), gave no edge more than two uses, sewed no two faces whose sources share no edge
-/// (where its history names the faces; without one that is not told), and joined no faces into
-/// a shell at a vertex alone (each shell's faces are connected through its seams). No tolerance of
-/// its own: what coincides is the stitch's call; the check only refuses what the sources'
-/// topology does not join. Linear in the records' edges and faces.
+/// that turns gently enough for its two images to lie within the stitch's tolerance (a seam the
+/// history does not trace to two moved faces, or no history at all, is not told sound, so it is
+/// not kept), and joined no faces into a shell at a vertex alone (each shell's faces are
+/// connected through its seams). No tolerance of its own: what coincides is the stitch's call,
+/// and the turn allowed follows from that tolerance and the distance; the check only refuses
+/// what the sources' topology does not join. Linear in the records' edges and faces, with one
+/// smoothness test of the picked faces' shared edges.
 struct Sewing {
     faithful: bool,
     /// The pairs of moved faces (positions in `picked`, ascending) sewn along an edge whose
@@ -1518,9 +1522,11 @@ struct Sewing {
 }
 
 impl Sewing {
-    /// The stitch `sewn` (with its history `h` over `c`) of the faces `picked` of `r` moved,
-    /// joined in `c` (each moved record's parts where `offsets` says).
-    fn of(r: &Brep, picked: &[usize], c: &Canonical, offsets: &Offsets, sewn: &Brep, h: Option<&History>) -> Sewing {
+    /// The stitch `sewn` (with its history `h` over `c`) at `tol` of the faces `picked` of `body`
+    /// moved by `distance`, joined in `c` (each moved record's parts where `offsets` says).
+    #[allow(clippy::too_many_arguments)]
+    fn of(body: &Body, picked: &[usize], distance: f64, tol: f64, c: &Canonical, offsets: &Offsets, sewn: &Brep, h: Option<&History>) -> Sewing {
+        let r = body.record();
         let uses = |rec: &Brep| -> usize {
             rec.faces
                 .iter()
@@ -1555,16 +1561,48 @@ impl Sewing {
                 _ => None,
             }
         };
-        // The pairs of the body's faces that share an edge.
+        // The pairs of the body's faces that share an edge whose two images can coincide. The
+        // images of a point of an edge lie `|distance|` from it along each face's normal, so
+        // faces turning by θ there put them 2·|distance|·sin(θ/2) apart: the stitch can sew them
+        // only where θ ≤ 2·asin(tol / (2·|distance|)) all along the edge. A shared edge with a
+        // sharper turn has images apart, so a seam between those faces is not its image. Where
+        // that bound reaches a right angle (|distance| ≤ tol/√2) every turn up to it sews, and
+        // the pair is taken as main takes it; so is an edge solidcore leaves undecided.
+        let picked_set: BTreeSet<usize> = picked.iter().copied().collect();
+        let mut shared: Vec<(usize, (usize, usize))> = Vec::new();
         let mut neighbours: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for e in &r.edges {
-            for (i, u) in e.uses.iter().enumerate() {
-                for v in e.uses.iter().skip(i + 1) {
-                    let (a, z) = (u.face.min(v.face) as usize, u.face.max(v.face) as usize);
-                    if a != z {
-                        neighbours.insert((a, z));
+        for (k, e) in r.edges.iter().enumerate() {
+            let pair = |u: &b::EdgeUseRef, v: &b::EdgeUseRef| (u.face.min(v.face) as usize, u.face.max(v.face) as usize);
+            match e.uses.as_slice() {
+                [u, v] if u.face != v.face => {
+                    let (a, z) = pair(u, v);
+                    if picked_set.contains(&a) && picked_set.contains(&z) {
+                        shared.push((k, (a, z)));
                     }
                 }
+                many => {
+                    for (i, u) in many.iter().enumerate() {
+                        for v in many.iter().skip(i + 1) {
+                            let (a, z) = pair(u, v);
+                            if a != z {
+                                neighbours.insert((a, z));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let sin_half = tol / (2.0 * distance.abs());
+        let turns = if sin_half < std::f64::consts::FRAC_1_SQRT_2 && !shared.is_empty() {
+            let angle = 2.0 * sin_half.det_asin();
+            // A body solidcore cannot read for the test leaves every edge undecided.
+            crate::blend::edges_within(body, &shared.iter().map(|(k, _)| *k).collect::<Vec<_>>(), angle).unwrap_or_else(|_| vec![None; shared.len()])
+        } else {
+            vec![None; shared.len()]
+        };
+        for ((_, pair), within) in shared.iter().zip(turns) {
+            if within != Some(false) {
+                neighbours.insert(*pair);
             }
         }
         let sources_meet = |a: usize, z: usize| match (picked.get(a), picked.get(z)) {
@@ -1580,8 +1618,10 @@ impl Sewing {
                     match (moved(u.face as usize), moved(v.face as usize)) {
                         (Some(a), Some(z)) if a == z => {}
                         (Some(a), Some(z)) if sources_meet(a, z) => joined.push([a.min(z), a.max(z)]),
-                        (Some(_), Some(_)) => faithful = false,
-                        _ => {}
+                        // Faces whose sources share no edge the seam can be the image of, or
+                        // a seam the history does not trace to its moved faces: not told sound,
+                        // so not kept.
+                        _ => faithful = false,
                     }
                 }
                 many if many.len() > 2 => faithful = false,
@@ -5559,5 +5599,35 @@ mod tests {
             }
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
+    }
+
+    /// Without the stitch's history no seam can be traced to the moved faces it joins, so none is
+    /// told sound (#33587). A line (−20, 0)–(0, 0) and an arc tangent to it at (0, 0) (centre
+    /// (0, −10), radius 10), 10 high, moved by 2: the shared edge turns by 0, under the
+    /// 2·asin(0.01 / 4) the stitch's tolerance allows at that distance, and the history traces the
+    /// one seam to moved faces 0 and 1, so the stitch is faithful with that seam. The same stitch
+    /// read without its history is not, and its groups are the single faces.
+    #[test]
+    fn a_stitch_without_its_history_keeps_no_seam() {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(0.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(0.0, -10.0), radius: 10.0, start: std::f64::consts::FRAC_PI_2, sweep: -std::f64::consts::FRAC_PI_2 },
+        ];
+        let body = extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
+        let (picked, d) = ([0, 1], 2.0);
+        let r = body.record();
+        let moved = picked.iter().map(|f| imp::offset_face(r, *f, d)).collect::<Result<Vec<_>>>().unwrap();
+        let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>()).unwrap();
+        let c = parts.canonical().unwrap();
+        let tol = 0.01f64.max(c.brep.tolerance);
+        let (sewn, h) = imp::stitched_offsets(&c.brep, tol).unwrap();
+        assert!(h.is_some());
+        let with = Sewing::of(&body, &picked, d, tol, &c, &offsets, sewn.record(), h.as_ref());
+        assert!(with.faithful);
+        assert_eq!(with.joined, vec![[0, 1]]);
+        let without = Sewing::of(&body, &picked, d, tol, &c, &offsets, sewn.record(), None);
+        assert!(!without.faithful);
+        assert_eq!(without.groups(2), vec![vec![0], vec![1]]);
     }
 }
