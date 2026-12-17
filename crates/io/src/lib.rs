@@ -1068,10 +1068,22 @@ pub fn mesh_import_feature_in_prepared(
     if mm_per_unit != 1.0 {
         let limit = solidcraft_doc::point_cloud::MAX_COORD;
         for o in &mut objects {
+            // The file's own largest coordinate, to say how far it reaches if it does not fit.
+            let reach = o.positions.iter().flat_map(|p| [p.x, p.y, p.z]).filter(|v| v.is_finite()).fold(0.0_f64, |m, v| m.max(v.abs()));
             for p in &mut o.positions {
                 *p = *p * mm_per_unit;
                 if ![p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= limit) {
-                    return Err(IoError::Invalid(format!("mesh `{}` is out of range at this unit", o.name)));
+                    let name = &o.name;
+                    return Err(IoError::Invalid(if ![p.x, p.y, p.z].iter().all(|v| v.is_finite()) {
+                        format!("mesh `{name}` has a coordinate that is not a finite number at this unit")
+                    } else {
+                        format!(
+                            "mesh `{name}` is out of range at this unit: its largest coordinate is {reach} file units, {} mm at 1 unit = {mm_per_unit} mm, \
+                             and coordinates must stay within {limit} mm; choose a smaller unit (for 1 unit up to {} mm, e.g. mm) or move the part nearer the origin",
+                            reach * mm_per_unit,
+                            limit / reach,
+                        )
+                    }));
                 }
             }
         }
@@ -3227,6 +3239,12 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 0.0).is_err());
         assert!(mesh_import_feature_in(&stl, "x.stl", f64::NAN).is_err());
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
+        // #34250: the refusal names how far the file reaches, the limit and a unit that fits.
+        let far = stl_of(&[[[4.0e6, 0.0, 0.0], [4_000_010.0, 0.0, 0.0], [4.0e6, 10.0, 0.0]]]);
+        let e = mesh_import_feature_in(&far, "far.stl", 1000.0).err().map(|e| e.to_string()).expect("4e6 m is past the limit");
+        assert!(e.contains("out of range at this unit") && e.contains("4000010") && e.contains("1000000000 mm"), "{e}");
+        assert!(e.contains("choose a smaller unit"), "{e}");
+        assert!(mesh_import_feature_in(&far, "far.stl", 1.0).is_ok());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
     }
