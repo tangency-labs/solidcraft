@@ -147,7 +147,7 @@ fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
 
     // At y = 0 each concave round is a quarter circle with centre one radius in
     // from the wall and above the floor. The two diagonal probes lie at squared
-    // distances 0.72 and 1.28 times r² from that centre.
+    // distances 0.72 and 1.28 times rÂ² from that centre.
     for sign in [-1.0, 1.0] {
         for (diagonal, class) in [(0.6, Outside), (0.8, Inside)] {
             let x = half_width - radius + diagonal * radius;
@@ -383,7 +383,7 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
             .collect();
         // Each of the four three-round corners is one exact analytic ring torus (major R - r = 1.5,
         // minor r = 0.5, stored as `SurfaceKind::SurfaceOfRevolution` / `Surface::Blend` in the
-        // record) joining the vertical R2 cylinder to the R0.5 bottom rounds — zero B-spline
+        // record) joining the vertical R2 cylinder to the R0.5 bottom rounds â€” zero B-spline
         // setback patches.
         assert_eq!(tori.iter().filter(|&&is_torus| is_torus).count(), 4);
         assert!(record.faces.iter().all(|face| !matches!(
@@ -1299,7 +1299,7 @@ fn post_foot_blends_do_not_report_a_limit_with_an_obstructed_sweep() {
                     let made = result.unwrap();
                     assert_eq!(made.dropped, [false, false]);
                     assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
-                    // This boss stays separate from the two strips and contributes 4 mm³.
+                    // This boss stays separate from the two strips and contributes 4 mmÂ³.
                     assert!(rel(volume(&body), 12_904.0 + 20.0 * section * asked * asked) < 1e-9);
                     assert!(body.check(CheckLevel::All).unwrap().is_valid());
                     continue;
@@ -2273,6 +2273,104 @@ fn a_rim_round_runs_through_a_near_tangent_corner() {
             - 2.0 * (5.0 / 6.0 - PI / 4.0) * det::powi(r, 3) * half_turns;
         let off = before - b.volume(1e-10).unwrap();
         assert!(rel(off, want) < 1e-9, "r {r}: {off} off, want {want}");
+    }
+}
+
+/// A block 20 x 20 x 10 whose top is the plane z = 10 running on tangentially into a cylinder of
+/// radius 20 that curves down to the bottom: their seam is the line through (`x0`, 0, 10) turned
+/// 30 degrees about z off the y axis, toward -x along +y, so the top's front edge (y = 0) meets
+/// the seam at x = `x0`. Made of a box and one extruded cut.
+fn block_with_a_slanted_tangent_seam(x0: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (s, c) = det::sin_cos((-30.0_f64).to_radians());
+    let radius = 20.0;
+    // (u, along, z): u across the seam on the top, toward the cylinder; along the seam
+    let at = |u: f64, along: f64, z: f64| [x0 + u * c + along * s, -u * s + along * c, z];
+    let from = -40.0;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a[0], from, a[1]),
+        end: at(b[0], from, b[1]),
+    };
+    // the cut: what lies above the cylinder beyond the seam
+    let zc = 10.0 - radius;
+    let profile = vec![
+        line([0.0, 10.0], [0.0, 20.0]),
+        line([0.0, 20.0], [30.0, 20.0]),
+        line([30.0, 20.0], [30.0, zc]),
+        line([30.0, zc], [radius, zc]),
+        Curve::Arc {
+            center: at(0.0, from, zc),
+            axis: [-s, -c, 0.0],
+            reference: [c, -s, 0.0],
+            radius,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+    ];
+    let cut = extrude(
+        &profile,
+        [s, c, 0.0],
+        80.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+    boolean(block, cut, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// A round's edge split where its ball's contact crosses a tangent seam
+/// ([`solidcore::blend::contact_crossings`]). On [`block_with_a_slanted_tangent_seam`], the top's
+/// front edge runs from x 0 to x0, where the seam meets it. Rounded r, its ball's contact on the
+/// top runs along y = r and crosses the seam, from the plane onto the cylinder, at
+/// x = x0 - r tan 30 degrees: strictly inside the edge. The crossing is found there, or past it
+/// by no more than the B-rep's tolerance across the seam (the contact still counts as on the
+/// plane within it), and the edge is split there into two pieces, the lower one ending at it. A part from the app
+/// showed the need first (a round along a sliver beside a tunnel, refused); that part is not
+/// included, and the code-built shapes tried did not reproduce its refusal, so this checks the
+/// split the fix rests on.
+#[test]
+fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
+    use solidcore::blend::contact_crossings::{contact_crossings, split_at_contact_crossings};
+    all_fixes();
+    let x0 = 12.0;
+    for r in [0.5, 1.0, 2.0] {
+        let b = block_with_a_slanted_tangent_seam(x0);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let front = edge_at(&b, [x0 / 2.0, 0.0, 10.0]);
+        let (mut k, mut brep) = kernel_copy(&b);
+        let e = brep.edge_list()[front];
+        let want = x0 - r * det::tan(PI / 6.0);
+        // the contact counts as on the plane until it is the B-rep's tolerance past the seam:
+        // along the edge, that tolerance over cos 30 degrees beyond the closed form
+        let band = brep.tolerance() / det::cos(PI / 6.0) + 1e-9;
+        let within = |x: f64| x - want >= -1e-9 && x - want <= band;
+        let point = |k: &Kernel, brep: &solidcore::topology::Brep, e: EdgeId, t: f64| {
+            let curve = edge::evaluation_curve(brep, e).unwrap().unwrap();
+            curve.evaluate(k, t, 0, true, false).unwrap()[0]
+        };
+        let ts = contact_crossings(&k, &mut brep, e, r)
+            .unwrap()
+            .unwrap_or_else(|| panic!("r {r}: no ball along the edge"));
+        assert_eq!(ts.len(), 1, "r {r}: crossings {ts:?}");
+        let p = point(&k, &brep, e, ts[0]);
+        assert!(
+            within(p.x) && p.y.abs() <= 1e-9 && (p.z - 10.0).abs() <= 1e-9,
+            "r {r}: crossing at {p:?}, want x {want} (+ {band})"
+        );
+        let pieces = split_at_contact_crossings(&mut k, &mut brep, &[e], &[r])
+            .unwrap()
+            .unwrap_or_else(|| panic!("r {r}: the edge is not split"));
+        assert_eq!(pieces.len(), 1, "r {r}: {pieces:?}");
+        assert_eq!(pieces[0].len(), 2, "r {r}: pieces {pieces:?}");
+        let low = pieces[0][0];
+        let end = edge::interval(&brep, low).unwrap().max();
+        let q = point(&k, &brep, low, end);
+        assert!(
+            within(q.x),
+            "r {r}: split at {q:?}, want x {want} (+ {band})"
+        );
     }
 }
 
@@ -3441,7 +3539,7 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     }
 }
 
-/// The Ø40 x 60 cylinder of #24995, its top rim rounded R2, a Ø4.8 notch 20 deep cut into the
+/// The Ã˜40 x 60 cylinder of #24995, its top rim rounded R2, a Ã˜4.8 notch 20 deep cut into the
 /// rim at +y (90 degrees from the seam), and the tangent chain of the notch's edge in the top
 /// face: that edge, the two on the round and the two down the side, all on the notch's wall.
 fn notched_rounded_rim() -> (Body, Vec<usize>) {
@@ -4359,7 +4457,7 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
 
 /// A kernel that writes a body to its record reads that record back without certifying its blends
 /// again: every blend face of a body is certified within its bound (docs/definitions-and-certificates.md
-/// §7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
+/// Â§7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
 /// reader would prove. Each fillet in SolidCraft gave its result back as a record that the next
 /// step (its own check, its bounds) read again, proving the round's net a second and a third time
 /// (T-1613: 1.5 s of a 2 s fillet). The body read back is the one written; a kernel with the memo
@@ -4522,7 +4620,7 @@ fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
     );
 }
 
-/// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
+/// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` Â§3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated
 /// numerically (SolidCraft's `variable_radius_with_a_corner_through_a_middle_point` for the
@@ -4821,11 +4919,11 @@ impl LawPieces {
     }
 
     /// How far `p` is off the envelope of the balls of radius `r(y)` centred at
-    /// C(y) = from + y along + r(y) inward: h(y) = |p − C(y)|² − r(y)² is at least 0 for
+    /// C(y) = from + y along + r(y) inward: h(y) = |p âˆ’ C(y)|Â² âˆ’ r(y)Â² is at least 0 for
     /// every y exactly where p is outside every ball, and 0 where it touches one. For a linear
-    /// `r` it is a quadratic in y whose leading coefficient is |along|² + r′² > 0 (the edge is
+    /// `r` it is a quadratic in y whose leading coefficient is |along|Â² + râ€²Â² > 0 (the edge is
     /// square to its faces' normals), so a ternary search over the edge and a length past each
-    /// end finds its least value, which is 2 r (|p − C| − r) to first order: halved over r, a
+    /// end finds its least value, which is 2 r (|p âˆ’ C| âˆ’ r) to first order: halved over r, a
     /// distance.
     fn off(&self, p: Vec3, r: impl Fn(f64) -> f64) -> f64 {
         let h = |y: f64| {
@@ -5456,9 +5554,9 @@ fn slotted_plate_top_rim(body: &Body) -> [usize; 2] {
     ]
 }
 
-/// The pair builds, valid, one solid, nothing dropped, at 1 mm — the reported refusal —
-/// and at 0.5 mm; the straight edge alone removes its bands' exact volume: a 45° chamfer
-/// of distance d takes a d²/2 section along a straight rim, here 8 d²/2.
+/// The pair builds, valid, one solid, nothing dropped, at 1 mm â€” the reported refusal â€”
+/// and at 0.5 mm; the straight edge alone removes its bands' exact volume: a 45Â° chamfer
+/// of distance d takes a dÂ²/2 section along a straight rim, here 8 dÂ²/2.
 #[test]
 fn a_chamfer_wider_than_half_the_slot_builds_on_the_arc_and_its_straight() {
     all_fixes();
@@ -6346,7 +6444,7 @@ fn a_kernel_unsupported_after_a_no_room_note_is_its_own_cause() {
 /// An L of legs 40 and width 20, 10 high: its inner upright edge at (20, 20) is concave between
 /// two flat faces and ends on the flat top and bottom, so a round can be carried on past
 /// either face: each is named by its index, with the slab's frame at the edge's start, the
-/// edge's 10 along it, and `along` × `across` the face's outward normal (+x or +y). A convex
+/// edge's 10 along it, and `along` Ã— `across` the face's outward normal (+x or +y). A convex
 /// edge has none; an index past the edges and a radius that is not positive are refused before
 /// the kernel.
 #[test]
@@ -7504,7 +7602,7 @@ fn a_round_ending_where_a_slanted_wall_overhangs_its_plate_ends_on_the_wall() {
 }
 
 /// The box [-50, 50] x [-25, 25] x [0, 10] with a block on top: its top face's outline
-/// extruded 10 up with a 52° draft outward, so the block overhangs the box on all four
+/// extruded 10 up with a 52Â° draft outward, so the block overhangs the box on all four
 /// sides (solidcore#3330).
 fn box_under_overhang() -> Body {
     let base = make_box([-50.0, -25.0, 0.0], [100.0, 50.0, 10.0]).unwrap();
@@ -7534,15 +7632,15 @@ fn box_under_overhang() -> Body {
 
 /// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
 /// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
-/// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the
-/// kite of side t less the sector of 52°, of area A = r t - r^2 θ / 2; a chamfer's is the
-/// triangle of sides 2 and 2 at 128°. At each of E's ends four edges meet: E, the next
+/// wedge of 180Â° - 52Â°, so a round's rails lie t = r tan 26Â° from E and its section is the
+/// kite of side t less the sector of 52Â°, of area A = r t - r^2 Î¸ / 2; a chamfer's is the
+/// triangle of sides 2 and 2 at 128Â°. At each of E's ends four edges meet: E, the next
 /// concave edge of the loop, the box's upright corner edge and the block's tapered corner
 /// edge (both convex). Neither end face holds the other's corner edge, so the cap lies on the
 /// first side's face round the vertex, extended, and the other rail ends on it: at x = 50 on
-/// the box's end x = 50, at x = -50 on the block's tapered end x = -50 - (z - 10) tan θ.
-/// Each section point (y, z) is then material from x = -50 - (z - 10) tan θ to 50, so the
-/// blend adds 100 A + M tan θ, M the section's first moment about z = 10. The cap meets the
+/// the box's end x = 50, at x = -50 on the block's tapered end x = -50 - (z - 10) tan Î¸.
+/// Each section point (y, z) is then material from x = -50 - (z - 10) tan Î¸ to 50, so the
+/// blend adds 100 A + M tan Î¸, M the section's first moment about z = 10. The cap meets the
 /// other corner edge only at the vertex. The whole loop, which has no such End, is the
 /// control.
 #[test]
@@ -7560,7 +7658,7 @@ fn a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyo
     assert_eq!(b.counts().unwrap(), [10, 20, 12]);
     assert!(rel(b.volume(1e-12).unwrap(), input) < 1e-11);
     // the round's section about E, u = -25 - y out from the box, w = z - 10: the triangles
-    // E (0, -t) C and E C (t sin θ, t cos θ), C = (r, -t) the ball's centre, less its sector
+    // E (0, -t) C and E C (t sin Î¸, t cos Î¸), C = (r, -t) the ball's centre, less its sector
     let round = |r: f64| {
         let t = r * (th / 2.0).tan();
         let area = r * t - r * r * th / 2.0;
@@ -9210,7 +9308,7 @@ fn half_torus_rim_blend_takes(a: f64, b: f64, r: f64, side: f64, chamfer: bool) 
 }
 
 /// #18270: a round or a chamfer of both rims of a half torus's flat face took minutes on a
-/// Ø300 / Ø80 ring and did not finish at Ø3000 / Ø800 or on the Ø1000 / Ø1 ring, the time
+/// Ã˜300 / Ã˜80 ring and did not finish at Ã˜3000 / Ã˜800 or on the Ã˜1000 / Ã˜1 ring, the time
 /// growing with the edges' length in tolerances; the rims are circles, so the blend is exact
 /// (#19190). Each ring is the issue's (blend size 0.05 x the tube's diameter) and takes the
 /// closed-form volume.
@@ -11140,8 +11238,8 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
 /// 0.0635 sin 0.5; the round still cuts the side face, so it is the round's own to take and the
 /// round builds, to its closed form. The round's centre circle has radius a = r - rf = 21 and
 /// lies rf - h = 0.5 below the bottom face; with u the height above it (0.5 to 2) the body keeps
-/// rho <= a + s(u) past a, s = sqrt(rf² - u²): V = pi a² h + pi (2 a S1 + S2),
-/// S1 = [u s / 2 + rf² / 2 asin(u / rf)], S2 = [rf² u - u³ / 3], both from 0.5 to 2.
+/// rho <= a + s(u) past a, s = sqrt(rfÂ² - uÂ²): V = pi aÂ² h + pi (2 a S1 + S2),
+/// S1 = [u s / 2 + rfÂ² / 2 asin(u / rf)], S2 = [rfÂ² u - uÂ³ / 3], both from 0.5 to 2.
 #[test]
 fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
     rig_fixes();
@@ -11165,7 +11263,7 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
         })
         .unwrap();
     let d = Vec3::new(start[0], start[1], 0.0) * (1.0 / r);
-    // turned about k = z × d: d goes down to d cos t - z sin t (Rodrigues), k stays
+    // turned about k = z Ã— d: d goes down to d cos t - z sin t (Rodrigues), k stays
     let k = Vec3::new(0.0, 0.0, 1.0).cross(d);
     let turn = |v: Vec3| {
         v * det::cos(tilt) + k.cross(v) * det::sin(tilt) + k * (k.dot(v) * (1.0 - det::cos(tilt)))
@@ -12658,16 +12756,16 @@ fn a_hex_rim_rounded_at_its_corner_rounds_radius_closes_on_six_spheres() {
     );
 }
 
-/// #19502: a 1 thick wall (x 0…50, z 9…10) joined on a 1 thick plate (x −1…0, z 0…10), the
+/// #19502: a 1 thick wall (x 0â€¦50, z 9â€¦10) joined on a 1 thick plate (x âˆ’1â€¦0, z 0â€¦10), the
 /// wall's end flush with the plate's side (y = 0) and its top with the plate's top (z = 10).
 /// Both long edges of the wall's end, rounded half its thickness, are a full round: the two
 /// rounds' rails meet along z = 9.5 from x = 0 to 50, where the lower round ends on the
-/// plate, while the top round runs on over the plate's top to x = −1. Each round takes
-/// (1 − π/4) r² of the section along its edge (51 and 50 long), so the volume is
-/// 1200 − (1 − π/4) r² · 101 at every r up to 0.5, the full round included.
+/// plate, while the top round runs on over the plate's top to x = âˆ’1. Each round takes
+/// (1 âˆ’ Ï€/4) rÂ² of the section along its edge (51 and 50 long), so the volume is
+/// 1200 âˆ’ (1 âˆ’ Ï€/4) rÂ² Â· 101 at every r up to 0.5, the full round included.
 ///
-/// With a second plate at the wall's other end (x 50…51) the top round runs 52 long and its
-/// rail meets the lower one's in its middle third: 1400 − (1 − π/4) r² · 102. Both in either
+/// With a second plate at the wall's other end (x 50â€¦51) the top round runs 52 long and its
+/// rail meets the lower one's in its middle third: 1400 âˆ’ (1 âˆ’ Ï€/4) rÂ² Â· 102. Both in either
 /// order of the edges.
 #[test]
 fn a_full_round_whose_rails_meet_along_part_of_one_of_them() {
@@ -13233,11 +13331,11 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
 /// It is the cylinder plus the box, less what they share (half the cylinder's disc under
 /// the top, less half the segment the near side cuts off it), plus the round. The round
 /// fills, over the top, the spandrel between the cylinder, the top and the ball: at the
-/// radius `rho` from the axis, from `R` to `R + r`, its height is `r − sqrt(r² − (R + r −
-/// rho)²)`, over the angles the box's top holds there, `asin(R / rho)` towards the tangent
-/// side and `asin((R − d) / rho)` towards the other (a right angle where the side is past
-/// `rho`). With `rho = R + r − r sin(phi)` the integrand is smooth, and it is summed by
-/// Gauss–Legendre's 5-point rule on 400 panels of `phi` (800 panels move it by 1.4e-14).
+/// radius `rho` from the axis, from `R` to `R + r`, its height is `r âˆ’ sqrt(rÂ² âˆ’ (R + r âˆ’
+/// rho)Â²)`, over the angles the box's top holds there, `asin(R / rho)` towards the tangent
+/// side and `asin((R âˆ’ d) / rho)` towards the other (a right angle where the side is past
+/// `rho`). With `rho = R + r âˆ’ r sin(phi)` the integrand is smooth, and it is summed by
+/// Gaussâ€“Legendre's 5-point rule on 400 panels of `phi` (800 panels move it by 1.4e-14).
 fn tangent_box_round_volume(d: f64) -> f64 {
     tangent_box_round_volume_of(TangentBox {
         big: 12.5,
@@ -13320,7 +13418,7 @@ fn tangent_box_round_volume_of(shape: TangentBox) -> f64 {
 /// from 1e-10 on (it built before its rib was certified, up to 1e-7, and failed with a bare
 /// status from 1e-6). Each row builds one closed, valid solid facing out with the closed-form
 /// volume within 1e-9 relative (the round's end moves by at most the standoff, 1e-5 over an
-/// end face under 15 mm²: 3e-9 of the volume at most, measured under 6e-11).
+/// end face under 15 mmÂ²: 3e-9 of the volume at most, measured under 6e-11).
 #[test]
 fn a_round_ends_on_a_side_a_hair_off_its_cylinders_tangent_plane() {
     rig_fixes();
@@ -13368,12 +13466,12 @@ fn a_round_ends_on_a_side_a_hair_off_its_cylinders_tangent_plane() {
 /// Rows: #20421's shape scaled 1.64 (R 20.5, the first size reported refused) and the
 /// issue's own shape (R 28 about x = 100 from z = -10 to 48, the box from x = 0 to 100,
 /// 56 wide and 38 high, r 6 on the half circle where its top meets the cylinder, from
-/// (100, 28, 38) through (72, 0, 38) to (100, -28, 38); its ends close at (100, ±28, 44)).
+/// (100, 28, 38) through (72, 0, 38) to (100, -28, 38); its ends close at (100, Â±28, 44)).
 /// Each builds one closed, valid solid with the closed-form volume within 2e-7 relative:
 /// every face is within the round's 4e-5 tolerance of the exact shape, over the round (at
-/// most `(pi/2) r * pi (R + r)`: 1006.7 mm² for R 28, r 6; 384.9 for R 20.5, r 3.28) and its
-/// two end faces (each inside `r * sqrt((R + r)² - R²)`: 115.7 and 39.5 mm²), so the volume
-/// is off by under 4.96e-2 of more than 308 857 mm³ (1.6e-7) and 1.86e-2 of more than
+/// most `(pi/2) r * pi (R + r)`: 1006.7 mmÂ² for R 28, r 6; 384.9 for R 20.5, r 3.28) and its
+/// two end faces (each inside `r * sqrt((R + r)Â² - RÂ²)`: 115.7 and 39.5 mmÂ²), so the volume
+/// is off by under 4.96e-2 of more than 308 857 mmÂ³ (1.6e-7) and 1.86e-2 of more than
 /// 219 000 (8.5e-8). (On the issue's design the built volume met the closed form within
 /// 1e-16.)
 #[test]
@@ -13436,9 +13534,9 @@ fn a_round_ends_on_a_side_in_its_cylinders_tangent_plane_at_any_size() {
 /// kernel cases `28037-fillet-ledge-tangent-ends` (R3) and `...-r2-5` (R2.5): a cylinder R62.5
 /// stands on a 5 mm base whose straight sides are tangent to it in plan, and the round on the
 /// concave arc where the wall meets the ledge ends on each side plane, where its section is
-/// tangent to it. At each end, `x = ∓sqrt(62.5² − 25²)`, the side touches the wall along the
-/// line through `(x, −25)`, so the rib runs from the wall's rail there, `z = 5 + r`, to the
-/// ledge's rail on the side line, `sqrt((62.5 + r)² − 62.5²)` along it at `z = 5`. The rib of
+/// tangent to it. At each end, `x = âˆ“sqrt(62.5Â² âˆ’ 25Â²)`, the side touches the wall along the
+/// line through `(x, âˆ’25)`, so the rib runs from the wall's rail there, `z = 5 + r`, to the
+/// ledge's rail on the side line, `sqrt((62.5 + r)Â² âˆ’ 62.5Â²)` along it at `z = 5`. The rib of
 /// the built round against each side, four ribs in all, with the round's tolerance 4e-5 and
 /// contact order 2 (a circle's section tangent to a plane): every span, the first one too,
 /// is bounded within the tolerance (`TangentEndRib::bound`), and it is the rib of the
@@ -13589,8 +13687,8 @@ fn a_chamfer_between_a_wall_and_a_cone_an_earlier_chamfer_made_builds() {
     assert!((0.264..=0.445).contains(&off), "the chamfer took off {off}");
 }
 
-/// #19724, the case #19789 did not cover. Rounding the 15° root together with a rib-end
-/// edge splits that round. The rib's cone is one 12° span. Read off its tangent leg, the
+/// #19724, the case #19789 did not cover. Rounding the 15Â° root together with a rib-end
+/// edge splits that round. The rib's cone is one 12Â° span. Read off its tangent leg, the
 /// centre misses the axis by more than the reload allows, the support was stored without
 /// its cone label, and the split round's net would not certify: the body could not be
 /// measured, and a later fillet of the unrelated rim was refused. The chord and the
@@ -13608,7 +13706,7 @@ fn a_round_meeting_a_short_rib_s_end_reads_back() {
             .unwrap_or_else(|e| panic!("{step} does not read back: {e}"))
             .0
     };
-    // The frustum (radius 24 at x = 0, 36 at x = 48) and the 12° rib. Each revolve is
+    // The frustum (radius 24 at x = 0, 36 at x = 48) and the 12Â° rib. Each revolve is
     // read back before the join, as a feature's result is.
     let cone = read_back(
         revolve(
@@ -13626,7 +13724,7 @@ fn a_round_meeting_a_short_rib_s_end_reads_back() {
         .unwrap(),
         "the frustum",
     );
-    // The rib profile turned −6° about X, so a 12° revolve is centred on the seam.
+    // The rib profile turned âˆ’6Â° about X, so a 12Â° revolve is centred on the seam.
     let tri = [
         [18.0, 28.343_874_018, -2.979_061_203],
         [26.743_129, 33.170_913_336, -3.486_403_479],
@@ -13651,7 +13749,7 @@ fn a_round_meeting_a_short_rib_s_end_reads_back() {
         boolean(cone, rib, BooleanOp::Union).unwrap().unwrap(),
         "the join",
     );
-    // The 15° root, and the two edges where the rib's ends meet the cone (their mids).
+    // The 15Â° root, and the two edges where the rib's ends meet the cone (their mids).
     let root = nearest_edge(&b, [18.0, 28.5, 0.0]);
     let end_a = nearest_edge(&b, [22.685_428_5, 29.508_814, -3.101_501]);
     let end_b = nearest_edge(&b, [22.685_428_5, 29.508_814, 3.101_501]);
@@ -13685,7 +13783,7 @@ fn a_round_meeting_a_short_rib_s_end_reads_back() {
         }
     }
     let b = read_back(b, "the meeting fillet");
-    // (0, 0, −24) is also the cone's seam. A quarter turn away is only the sharp rim.
+    // (0, 0, âˆ’24) is also the cone's seam. A quarter turn away is only the sharp rim.
     let rim = edge_at(&b, [0.0, 24.0, 0.0]);
     blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled)
         .unwrap_or_else(|e| panic!("the rim fillet builds: {e}"));
@@ -13853,10 +13951,10 @@ fn assert_open_end_refusal_and_fit(
     fit
 }
 
-/// SolidCraft #21938: r=5 shaft with a flat cut by the plane x = 3 + z tan 8°. Both ends of
+/// SolidCraft #21938: r=5 shaft with a flat cut by the plane x = 3 + z tan 8Â°. Both ends of
 /// the open arc lie on the bottom cap, so each side edge's far vertex lies back on the
 /// fillet's other face G. Rounds of 4 and 5.05 name the cylinder-rim interior peak
-/// `8 cos 8° / (1 + cos 8°) - FitMargin` (~3.970 mm) and chamfers of 1 and 2 name ~0.977 mm
+/// `8 cos 8Â° / (1 + cos 8Â°) - FitMargin` (~3.970 mm) and chamfers of 1 and 2 name ~0.977 mm
 /// instead of ~1e-12 mm or a bare corner edge error; every named size builds a valid solid.
 #[test]
 fn open_shaft_flat_end_refusals_name_the_interior_peak_that_fits() {
@@ -13926,7 +14024,7 @@ fn open_shaft_flat_end_refusals_name_the_interior_peak_that_fits() {
     assert!((c1 - c2).abs() < 1e-6, "chamfer fits {c1} vs {c2}");
 }
 
-/// SolidCraft #21938: r=3 boss with a 30° sloped top and a side slot x in [s0, s1]. The side
+/// SolidCraft #21938: r=3 boss with a 30Â° sloped top and a side slot x in [s0, s1]. The side
 /// edge across the sloped top connects the two endpoints of the open rim arc (both on the
 /// cylinder), so its interior peak is `3 - s0`. Rounds of 2, 2.5 and 3.05 name `3 - s0 -
 /// FitMargin` (1.49 and 0.99 mm) and the 2..2.6 chamfer of 1 names ~0.832 mm instead of
@@ -13994,7 +14092,7 @@ fn open_sloped_boss_end_refusals_name_the_interior_peak_that_fits() {
     }
 }
 
-/// SolidCraft #21938: frustum (r=6 to r=1, height 10) with a 25° sloped top at z = 9 and slot
+/// SolidCraft #21938: frustum (r=6 to r=1, height 10) with a 25Â° sloped top at z = 9 and slot
 /// x in [0.5, 1]. Round 1.5 builds; round 2.0 names the interior peak (~1.78 mm) instead of
 /// ~9e-13 mm, and retrying at that radius builds a valid solid.
 #[test]
@@ -14247,14 +14345,14 @@ fn delete_fillet_chain_takes_a_round_off_where_its_end_is_tangent_to_the_cylinde
 
 /// SolidCraft: Delete Face on two separate rounds picked together. The cylinder of radius
 /// 12.5 about the z axis runs from z = -5 to 25, the box from x = -50 to the axis, 24 wide
-/// (its sides at y = ±12, so they cut the cylinder) and 18 high, and the arcs where its top and
+/// (its sides at y = Â±12, so they cut the cylinder) and 18 high, and the arcs where its top and
 /// its bottom meet the cylinder are rounded 3. The two rounds share no edge: each was taken off
 /// alone, but picked together they were read as one chain and refused (`NotOneTangentChain`,
 /// which SolidCraft showed as "select all the round faces").
 ///
 /// Expected: both go, one closed, valid solid with the sharp body's closed-form volume: the
 /// cylinder and the box less what they share, the part of the cylinder's disc between the
-/// sides on the box's side of the axis, `a sqrt(R² - a²) + R² asin(a / R)` for the half width
+/// sides on the box's side of the axis, `a sqrt(RÂ² - aÂ²) + RÂ² asin(a / R)` for the half width
 /// `a` = 12, over the box's height.
 #[test]
 fn delete_fillet_chain_takes_separate_rounds_off_together() {
@@ -15715,7 +15813,7 @@ fn lobed_disc(height: f64, bulge: f64) -> Body {
 /// past one of its vertices, by Pappus about the lobe's axis: at each station past the vertex
 /// the round takes the section between its rail on the top face (`R - r` from the axis) and
 /// the spline's edge (`rho` from the axis), above the torus, whose first moment about the
-/// axis is `m(rho) = ∫_{R-r}^{rho} x (r - sqrt(r^2 - (x - R + r)^2)) dx` in closed form;
+/// axis is `m(rho) = âˆ«_{R-r}^{rho} x (r - sqrt(r^2 - (x - R + r)^2)) dx` in closed form;
 /// integrated over the spline's angle from the vertex back to where the spline reaches the
 /// rail (the End on the end face: the rail crosses the spline's edge there) or, where it
 /// never does, to its nearest approach to the axis (the capped End: cut square to the rail
@@ -16493,7 +16591,7 @@ fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
 ///   `(V(-1) + V(+1)) / 2 == A_closed + 6 - 2*pi/3` (concave) and
 ///   `(V(-1) + V(+1)) / 2 == A_closed + 2*pi/3` (convex); and
 /// - normal-flip symmetry of the `TightCorner` offset deviation between the 2 concave and 4 convex
-///   corners once the exact analytic `(r ± 1, R ± 1)` plane/cylinder offset volume is subtracted.
+///   corners once the exact analytic `(r Â± 1, R Â± 1)` plane/cylinder offset volume is subtracted.
 #[test]
 fn tight_corner_filleted_parts_shell_in_both_directions() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -16711,11 +16809,11 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
 /// inside out.
 ///
 /// The wall is closed form in the inward distance d below the rounds' least radius of
-/// curvature: the faces but the top, area A, swept inward d, less half of d² per unit of mean
+/// curvature: the faces but the top, area A, swept inward d, less half of dÂ² per unit of mean
 /// curvature on the rounds (each turns a quarter over the height 30: 30 pi in all), less the
-/// d by d overlap along the bottom face's rim (its perimeter P, square edges), plus the d³ pi
+/// d by d overlap along the bottom face's rim (its perimeter P, square edges), plus the dÂ³ pi
 /// that overlap counts twice where the rim follows the rounds (a quarter turn each):
-/// `W = d A - 30 pi d² - P d² + pi d³`.
+/// `W = d A - 30 pi dÂ² - P dÂ² + pi dÂ³`.
 #[test]
 fn a_box_with_curvature_continuous_upright_edges_shells_to_its_wall() {
     all_fixes();
@@ -18178,12 +18276,12 @@ fn a_capped_tube_s_foot_rounds_across_a_crease_beside_its_cap_s_seam_edge() {
     }
 }
 
-/// SolidCraft #24773: a 4 × 3 pocket with r = 0.5 rounded corners cut 1 mm deep into a
+/// SolidCraft #24773: a 4 Ã— 3 pocket with r = 0.5 rounded corners cut 1 mm deep into a
 /// cylinder of radius 10 along Z has an 8-edge tangent-chain rim whose pocket walls wrap
-/// around +Z and −Z while the outer cylinder stays perpendicular to Z. `chamfer_sides_facing`
+/// around +Z and âˆ’Z while the outer cylinder stays perpendicular to Z. `chamfer_sides_facing`
 /// must propagate one coherent side around the tangent chain rather than flipping per edge,
-/// so distance+angle chamfers (45°, 30°, 60°, both +Z and −Z) and asymmetric two-distance
-/// chamfers build cleanly — including when seeded from a vertical side edge.
+/// so distance+angle chamfers (45Â°, 30Â°, 60Â°, both +Z and âˆ’Z) and asymmetric two-distance
+/// chamfers build cleanly â€” including when seeded from a vertical side edge.
 #[test]
 fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_side() {
     use solidcore_ops::boolean::boolean;
@@ -18252,7 +18350,7 @@ fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_sid
         "equal-distance reference volume {v_eq}"
     );
 
-    // 45°, 30°, 60° distance-and-angle + asymmetric two-distance, with both +Z and -Z facing,
+    // 45Â°, 30Â°, 60Â° distance-and-angle + asymmetric two-distance, with both +Z and -Z facing,
     // plus seeding on a vertical tie edge (y = +1.5, z = 0).
     let cases: [(&str, [f64; 3], ChamferSecond, [f64; 3]); 8] = [
         (
@@ -19722,7 +19820,7 @@ fn adjacent_rounds_at_four_edge_step_corner_refuse_as_corner_unsupported() {
 }
 
 /// SolidCraft #24772: a slot cut into a ring using an intersection with a wide planar slab
-/// (±2000 or asymmetric [-500, 3500]) tilted at 60° produces exact-class fillets supported by
+/// (Â±2000 or asymmetric [-500, 3500]) tilted at 60Â° produces exact-class fillets supported by
 /// that wide plane. Re-importing the filleted body through its record must keep the plane's
 /// exact placement so `adopt_definitions` / `check_exact_net` certifies every face without
 /// corner-derivation drift.
@@ -19744,7 +19842,7 @@ fn fillet_on_slot_cut_by_wide_planar_sheet_reimports_and_certifies() {
             u * x_dir[2] + v * y_dir[2] + w * normal[2],
         ]
     };
-    // Profile rotated -90° about +Z so a +180° revolve is symmetric about `y_dir`.
+    // Profile rotated -90Â° about +Z so a +180Â° revolve is symmetric about `y_dir`.
     let pt_rot = |u: f64, v: f64| -> [f64; 3] {
         [
             u * x_dir[0] + v * normal[0],
@@ -19833,11 +19931,11 @@ fn fillet_on_slot_cut_by_wide_planar_sheet_reimports_and_certifies() {
     }
 }
 
-/// SolidCraft #2797: a 170° revolved frustum (inner cylinder r = 20, outer cone from r = 24 at
-/// z = 0 to r = 26 at z = 10) has a straight plane-cone edge at 170°. Asymmetric two-distance
-/// chamfers (1.0 × 0.1, 1.0 × 0.2) and steep distance+angle chamfers (1.0 × 10°) produce a
+/// SolidCraft #2797: a 170Â° revolved frustum (inner cylinder r = 20, outer cone from r = 24 at
+/// z = 0 to r = 26 at z = 10) has a straight plane-cone edge at 170Â°. Asymmetric two-distance
+/// chamfers (1.0 Ã— 0.1, 1.0 Ã— 0.2) and steep distance+angle chamfers (1.0 Ã— 10Â°) produce a
 /// rational ruled chamfer surface whose rail weights differ ~23-fold; `surface_plane_curve` must
-/// halve its step when the initial linear UV predictor overshoots `v ∈ [0, 1]` instead of
+/// halve its step when the initial linear UV predictor overshoots `v âˆˆ [0, 1]` instead of
 /// failing with `PlaneCurveLeavesDomain`.
 #[test]
 fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
@@ -19875,7 +19973,7 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
 
     let base = make_part();
     let v_base = base.volume(1e-8).unwrap();
-    // Analytic volume of a 170° frustum with r_in = 20, r_out: 24 -> 26, h = 10:
+    // Analytic volume of a 170Â° frustum with r_in = 20, r_out: 24 -> 26, h = 10:
     //   V = (170/360) * pi * 10 * ((24^2 + 24*26 + 26^2)/3 - 20^2)
     let v_expected = (170.0 / 360.0)
         * PI
@@ -19977,7 +20075,7 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
             "{label}: expected 6 base faces + 1 chamfer face"
         );
         let removed = v_base - part.volume(1e-8).unwrap();
-        // The cone meets the meridional end plane at 90° everywhere along the straight generator.
+        // The cone meets the meridional end plane at 90Â° everywhere along the straight generator.
         // Offset-plane setback along the flat end is ~ d_plane + d_cone^2 / (2 R) (R in [24, 26]).
         let nominal = 0.5 * d_cone * (d_plane + d_cone * d_cone / (2.0 * 25.0)) * edge_len;
         assert!(
@@ -20180,7 +20278,7 @@ fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere()
 }
 
 /// SolidCraft #27122 (stress-corpus S7545), the cones above past the notch's radius: the same
-/// frustum and Ø0.24 notch, the rim and the notch's edge on the top rounded R0.05 to R0.2. With
+/// frustum and Ã˜0.24 notch, the rim and the notch's edge on the top rounded R0.05 to R0.2. With
 /// the notch beside the cone's seam, R0.13 to R0.16 failed ("Unable to map new Fillet Edge
 /// back to Edge in Target Brep"): the notch edge's round ends on the cone across its seam, and
 /// that end curve's trace stopped at the seam 0.0033 (R0.14) from the rim round's rail end,
@@ -20806,11 +20904,11 @@ fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
 
 /// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
 ///
-/// 1. On a clean 90° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
-///    volume `6750`, perimeter `L0 = 120`, 5 convex and 1 reflex 90° corners), rounding all 6 top
+/// 1. On a clean 90Â° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
+///    volume `6750`, perimeter `L0 = 120`, 5 convex and 1 reflex 90Â° corners), rounding all 6 top
 ///    edges (`Mitre`, group 0) together with all 6 bottom edges + the convex vertical edge at
 ///    `(30, 15)` (`Auto`, group 1) at `r = 2` keeps the top reflex corner `(15, 15, 10)` Mitred
-///    while sweeping the bottom reflex corner `(15, 15, 0)` as a 90° horn torus; flipping the
+///    while sweeping the bottom reflex corner `(15, 15, 0)` as a 90Â° horn torus; flipping the
 ///    groups sweeps top and mitres bottom.
 ///    Closed-form volume: with `A = 1 - pi/4` and `M = 5/6 - pi/4`, a Mitred loop removes
 ///    `120 r^2 A - 8 r^3 M`, a Swept loop removes `120 r^2 A - (10 - pi/2) r^3 M`, and the
@@ -20876,8 +20974,8 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
 
     // Reflex corner B at (15, 15): material bisector (-1/sqrt(2), -1/sqrt(2)).
     // At radial distance s = 1 along that bisector (r = 2, u = 1/sqrt(2)):
-    // - Swept 90° horn torus sits at z = 8 + sqrt(3) (top) / 2 - sqrt(3) (bottom);
-    // - Mitred cylinders meet at z = 8 + sqrt(4 - (2 - u)^2) ≈ 9.5246 (top) / 0.4754 (bottom).
+    // - Swept 90Â° horn torus sits at z = 8 + sqrt(3) (top) / 2 - sqrt(3) (bottom);
+    // - Mitred cylinders meet at z = 8 + sqrt(4 - (2 - u)^2) â‰ˆ 9.5246 (top) / 0.4754 (bottom).
     let r = 2.0_f64;
     let a = 1.0 - PI / 4.0;
     let m = 5.0 / 6.0 - PI / 4.0;
@@ -21002,7 +21100,7 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
         Err(Error::TurnRefused { room: true, .. })
     ));
 
-    // Case 3: reverse — top = Auto (group 0, sweeps reflex Corner B), bottom + Corner C = Mitre
+    // Case 3: reverse â€” top = Auto (group 0, sweeps reflex Corner B), bottom + Corner C = Mitre
     // (group 1).
     let b2 = make_l_block();
     let mut edges2: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b2, p)).collect();
@@ -21292,7 +21390,7 @@ fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
         let area = 21.0 * 9.0 - top * side * (1.0 - PI / 4.0);
         let volume = 13.0 * area;
         let got_volume = body.volume(1e-10).unwrap();
-        eprintln!("block setbacks {distances:?}, flip {flip}: volume {got_volume:.9} mm³");
+        eprintln!("block setbacks {distances:?}, flip {flip}: volume {got_volume:.9} mmÂ³");
         assert!(
             (got_volume - volume).abs() < 1e-4,
             "{got_volume} vs {volume}"
@@ -21309,7 +21407,7 @@ fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
             .collect();
         assert_eq!(sections.len(), 2);
         for got_area in sections {
-            eprintln!("block end section: {got_area:.9} mm²");
+            eprintln!("block end section: {got_area:.9} mmÂ²");
             assert!((got_area - area).abs() < 1e-5, "{got_area} vs {area}");
         }
         if top == side {
@@ -21330,8 +21428,8 @@ fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
     assert!((original.volume(1e-10).unwrap() - 21.0 * 13.0 * 9.0).abs() < 1e-9);
 }
 
-/// The removed meridian has area ab(1 - π/4) and first moment about the rim
-/// a²b(5/6 - π/4), from integrating its height b(1 - sqrt(1 - ((x-a)/a)²)).
+/// The removed meridian has area ab(1 - Ï€/4) and first moment about the rim
+/// aÂ²b(5/6 - Ï€/4), from integrating its height b(1 - sqrt(1 - ((x-a)/a)Â²)).
 #[test]
 fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
     all_fixes();
@@ -21343,7 +21441,7 @@ fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
     let moment = a * a * b * (5.0 / 6.0 - PI / 4.0);
     let volume = PI * radius * radius * height - 2.0 * PI * (radius * area - moment);
     let got = body.volume(1e-10).unwrap();
-    eprintln!("cylinder rim: volume {got:.9} mm³");
+    eprintln!("cylinder rim: volume {got:.9} mmÂ³");
     assert!((got - volume).abs() < 1e-4, "{got} vs {volume}");
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
     edge_at(&body, [0.0, radius - a, height]);
@@ -21351,7 +21449,7 @@ fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
 }
 
 /// #15243: the base rim of a cone takes a two-distance fillet, as a cylinder's rim does, for a
-/// narrowing cone (an acute wedge of 71.6°) and a widening one (108.4°). Before the change the
+/// narrowing cone (an acute wedge of 71.6Â°) and a widening one (108.4Â°). Before the change the
 /// exact path refused every cone ("the selected edge does not admit an exact conic blend").
 ///
 /// The expected volume comes from the section alone. A cone is straight in the meridian, so the
@@ -21404,13 +21502,13 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
         let mut moment = 0.0;
         for (i, p) in boundary.iter().enumerate() {
             let q = boundary[(i + 1) % boundary.len()];
-            // ∮ x²/2 dz over the boundary is the first moment ∫ x dA about the axis.
+            // âˆ® xÂ²/2 dz over the boundary is the first moment âˆ« x dA about the axis.
             moment += (p.0 * p.0 + p.0 * q.0 + q.0 * q.0) / 6.0 * (q.1 - p.1);
         }
         let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
         let volume = cone - 2.0 * PI * moment.abs();
         let got = body.volume(1e-10).unwrap();
-        eprintln!("cone rim, top {top}: volume {got:.9} mm³, expected {volume:.9}");
+        eprintln!("cone rim, top {top}: volume {got:.9} mmÂ³, expected {volume:.9}");
         assert!((got - volume).abs() < 1e-4, "top {top}: {got} vs {volume}");
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
         edge_at(&body, [0.0, radius - on_base, 0.0]);
@@ -21418,11 +21516,11 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
     }
 }
 
-/// #31223: the base rim of a pointed cone (an acute wedge of 56.3°) takes a two-distance fillet
+/// #31223: the base rim of a pointed cone (an acute wedge of 56.3Â°) takes a two-distance fillet
 /// with unequal setbacks. There the offsets' meeting point lies past one face (for 2 / 1 mm the
 /// offset from the cone's side is (1 - 2 cos w) / sin w = -0.131 mm), and the step refused it
 /// ("these setbacks put the offset intersection outside the faces' wedge"); lifting only that
-/// refusal built the wrong conic (1552.43 mm³ against 1543.88 for 2 / 1 mm), because the
+/// refusal built the wrong conic (1552.43 mmÂ³ against 1543.88 for 2 / 1 mm), because the
 /// section's weight was taken from a normal that pointed out of the wedge.
 ///
 /// The expected volume is derived as in `two_distance_fillet_of_a_cone_rim_revolves_the_conic`:
@@ -21477,7 +21575,7 @@ fn two_distance_fillet_of_a_pointed_cone_rim_takes_unequal_setbacks() {
         let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
         let volume = cone - 2.0 * PI * moment.abs();
         let got = body.volume(1e-10).unwrap();
-        eprintln!("pointed cone rim {a} / {b}: volume {got:.9} mm³, expected {volume:.9}");
+        eprintln!("pointed cone rim {a} / {b}: volume {got:.9} mmÂ³, expected {volume:.9}");
         assert!((got - volume).abs() < 1e-4, "{a} / {b}: {got} vs {volume}");
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
         edge_at(&body, [0.0, radius - on_base, 0.0]);
@@ -21485,14 +21583,14 @@ fn two_distance_fillet_of_a_pointed_cone_rim_takes_unequal_setbacks() {
     }
 }
 
-/// #31223: a straight edge of 50° between two planes takes a two-distance fillet with unequal
+/// #31223: a straight edge of 50Â° between two planes takes a two-distance fillet with unequal
 /// setbacks (the straight-spine path of the same conic section). The prism is the triangle
-/// (0, 0), (30, 0), 30 (cos 50°, sin 50°) extruded 10 along z, filleted on its edge at the
-/// origin. For 2 / 1 mm the offset from one face is (1 - 2 cos 50°) / sin 50° = -0.373 mm, so
+/// (0, 0), (30, 0), 30 (cos 50Â°, sin 50Â°) extruded 10 along z, filleted on its edge at the
+/// origin. For 2 / 1 mm the offset from one face is (1 - 2 cos 50Â°) / sin 50Â° = -0.373 mm, so
 /// the step refused it before.
 ///
 /// The removed section is derived without the kernel: the unit-setback circular arc of the
-/// wedge (radius tan 25°, tangent to both sides at distance 1), stretched along the two sides by
+/// wedge (radius tan 25Â°, tangent to both sides at distance 1), stretched along the two sides by
 /// the setbacks, integrated by Green's theorem; the volume is the prism's less that area times
 /// the length. The face each setback runs along is the one the new edges are found on, and the
 /// volume is checked for that order.
@@ -21588,7 +21686,7 @@ fn two_distance_fillet_of_an_acute_straight_edge_takes_unequal_setbacks() {
         edge_at(&body, [b * u2[0], b * u2[1], 0.5 * length]);
         let volume = prism - removed(a, b) * length;
         let got = body.volume(1e-10).unwrap();
-        eprintln!("acute straight edge {d1} / {d2}: volume {got:.9} mm³, expected {volume:.9}");
+        eprintln!("acute straight edge {d1} / {d2}: volume {got:.9} mmÂ³, expected {volume:.9}");
         assert!(
             (got - volume).abs() < 1e-4,
             "{d1} / {d2}: {got} vs {volume}"
@@ -21599,7 +21697,7 @@ fn two_distance_fillet_of_an_acute_straight_edge_takes_unequal_setbacks() {
 
 /// #31223 review (CodeRabbit): in an acute wedge with unequal setbacks one offset is negative,
 /// and the room check of the conic must still find the far boundary of the other face. The prism
-/// is the triangle (0, 0), (30, 0), 0.5 (0.6, 0.8) (a wedge of 53.1° with a 0.5 mm face), extruded
+/// is the triangle (0, 0), (30, 0), 0.5 (0.6, 0.8) (a wedge of 53.1Â° with a 0.5 mm face), extruded
 /// 10 along z, filleted on its edge at the origin with setbacks 2 / 1: the 1 or 2 mm setback on
 /// the 0.5 mm face puts that rail past the face's far edge, whichever face the first distance
 /// runs along. For 2 along the long face and 1 along the short one the offset from the long face
@@ -21711,8 +21809,8 @@ fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
 }
 
 /// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
-/// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30°`, `45°`,
-/// `60°`, `90°`, `120°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
+/// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30Â°`, `45Â°`,
+/// `60Â°`, `90Â°`, `120Â°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
 /// top legs first rounded `r = 2` with `Turn::Mitre`):
 ///
 /// 1. At `R = r = 2`, the sequential blend matches the exact closed-form volume of the
@@ -21722,11 +21820,11 @@ fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
 ///    `  - (H - r) r^2 (cot(theta) - (pi/2 - theta)) - r^3 (cot(theta) - (pi - 2*theta)/3)`,
 ///    exact topology `[10, 21, 13]`, and exact distances to `S` on the sphere patch and vertical
 ///    cylinder.
-/// 2. On the 45° acute corner, every `R` in `{1.0, 1.5, 1.7, 1.8, 1.9, 1.95, 1.98, 1.99, 1.995,
+/// 2. On the 45Â° acute corner, every `R` in `{1.0, 1.5, 1.7, 1.8, 1.9, 1.95, 1.98, 1.99, 1.995,
 ///    2.0}` builds a valid manifold solid (`CheckLevel::All`, `[10, 21, 13]`), with strictly
 ///    decreasing volume `V(R)` converging smoothly to `V(2.0)` and exact distances to `S` on the
 ///    vertical cylinder, horizontal join arc at `z = H - r`, and top crest `(r / sin(theta), 0, H)`.
-/// 3. Across all wedge angles `30°..120°`, `R in {0.85 r, 0.90 r, 0.975 r, 0.995 r, r}` all build
+/// 3. Across all wedge angles `30Â°..120Â°`, `R in {0.85 r, 0.90 r, 0.975 r, 0.995 r, r}` all build
 ///    valid manifold solids (`[10, 21, 13]`, exact distances to `S`).
 #[test]
 fn sequential_fillet_over_acute_convex_mitre_seam() {
@@ -21824,7 +21922,7 @@ fn sequential_fillet_over_acute_convex_mitre_seam() {
         body
     };
 
-    // 1. Full R <= r sweep on the 45° acute corner, spanning all three previously broken bands:
+    // 1. Full R <= r sweep on the 45Â° acute corner, spanning all three previously broken bands:
     //    - R = 1.70..1.995: `fillet_geom::p6` opposite-rail closest-point drop snapped to the
     //      shared crest (`GatheredBothSides` / `Status(1005)`);
     //    - R = 1.80..1.98:  `band_cuts::section_points` evaluated raw wrapped UV on the base
@@ -21886,7 +21984,7 @@ fn sequential_fillet_over_acute_convex_mitre_seam() {
         }
     }
 
-    // 2. General wedge-angle sweep: acute (30°, 60°), right (90°), and obtuse equal-radius (120°).
+    // 2. General wedge-angle sweep: acute (30Â°, 60Â°), right (90Â°), and obtuse equal-radius (120Â°).
     let angle_cases: &[(f64, &[f64])] = &[
         (30.0, &[1.7, 1.9, 1.99, 2.0]),
         (60.0, &[1.7, 1.9, 2.0]),
@@ -22100,24 +22198,24 @@ fn cone_with_a_flat_touching_its_rim() -> (Body, Vec<usize>) {
 /// The volume of [`cone_with_a_flat_touching_its_rim`] with its chain rounded at whole radii
 /// 1 to 20, by hand (index r - 1), and of the body before, 1 602 067.7916.
 ///
-/// The body is convex: K = {rho <= 100 - z/2} ∩ {y <= 50} ∩ {z <= 100} ∩ {z >= 0}. Rounding
+/// The body is convex: K = {rho <= 100 - z/2} âˆ© {y <= 50} âˆ© {z <= 100} âˆ© {z >= 0}. Rounding
 /// convex edges with one ball is the opening by that ball, the union of the balls of radius r
-/// inside (docs/generic-blend.md §3.2); the bottom's edges are not rounded, so it is the
+/// inside (docs/generic-blend.md Â§3.2); the bottom's edges are not rounded, so it is the
 /// opening of K without its bottom, cut at z = 0. The balls' centres fill
-/// E = {rho <= a - z/2} ∩ {y <= b} ∩ {z <= c}, a = 100 - r sqrt(5)/2, b = 50 - r, c = 100 - r
+/// E = {rho <= a - z/2} âˆ© {y <= b} âˆ© {z <= c}, a = 100 - r sqrt(5)/2, b = 50 - r, c = 100 - r
 /// (each face moved in by r). E has three edges above the bottom: the rim circle of radius
 /// rho0 = a - c/2 at z = c, where y <= b; the hyperbola x^2 = (a - z/2)^2 - b^2 on y = b, both
 /// branches below z = c; and, between them, the segment |x| <= x0 = sqrt(rho0^2 - b^2) on
 /// y = b, z = c, although the flat and the top share no edge of K: its balls roll on those two
-/// planes alone. It has two vertices, (±x0, b, c), whose balls touch all three faces.
+/// planes alone. It has two vertices, (Â±x0, b, c), whose balls touch all three faces.
 ///
 /// A point of K outside the opening is q + d n, q its nearest point of E, on one of those
 /// edges or vertices, n a unit normal of E there and r < d <= D(q, n), where the ray leaves K
 /// (and z >= 0). So the volume removed is, over the three edges,
-/// ∫∫ [d^2/2 - k d^3/3] from r to D dphi ds (s the edge's arc length, phi the angle of n
+/// âˆ«âˆ« [d^2/2 - k d^3/3] from r to D dphi ds (s the edge's arc length, phi the angle of n
 /// between the two faces' normals, k the edge's curvature vector's part along n; zero on the
 /// segment, -cos(angle to the horizontal)/rho0 on the rim), plus over each vertex
-/// ∫ (D^3 - r^3)/3 domega on the spherical triangle of the three faces' normals. D is the
+/// âˆ« (D^3 - r^3)/3 domega on the spherical triangle of the three faces' normals. D is the
 /// least positive root of the three faces' equations along the ray, a quadratic at most. The
 /// integrals were taken by adaptive quadrature to 1e-4 mm^3. At r = 10: hyperbola 952.8072,
 /// rim 1728.6328, segment 694.5434, vertices 41.6478, together 3417.6312.
@@ -23124,8 +23222,8 @@ fn mixed_valence3_saddle_torus_exact_volume() {
     }
 }
 
-/// The upper half of a torus (centre circle radius 500, tube Ø1, turned 90° about Z) with a
-/// Ø0.12 notch 0.25 deep centred on the outer rim of its flat face, and that rim and the notch's
+/// The upper half of a torus (centre circle radius 500, tube Ã˜1, turned 90Â° about Z) with a
+/// Ã˜0.12 notch 0.25 deep centred on the outer rim of its flat face, and that rim and the notch's
 /// edge on the flat face rounded at 0.05, as SolidCraft builds it (its
 /// `issue_871_tests::a_small_round_on_a_large_thin_ring_is_not_refused_as_crossed`). The rim
 /// round ends on the notch's wall. Each trim of an edge use runs over its edge's interval
@@ -23229,7 +23327,7 @@ fn a_rim_round_ending_on_a_notch_of_a_large_ring_keeps_its_trims_on_its_edges() 
 
 /// T-4956 (<https://tickets.solidcraft.io/t/4956>, the reporter's design, shared as a test
 /// case): a housing 174 x 110 with R20 upright corners and its bottom edges rounded R20, so each
-/// bottom corner is a ball of R20 about (±67, ±35, 20) meeting the rounds of the long and short
+/// bottom corner is a ball of R20 about (Â±67, Â±35, 20) meeting the rounds of the long and short
 /// sides tangentially, shelled, with a flange at each corner whose top is z = 12. At the corner
 /// about (67, -35) the flange's top is rounded into the housing R5: that concave round touches
 /// the ball along the circle z = 17.6 (its ball's centre is at z = 17, 25 from the corner's
@@ -23362,15 +23460,15 @@ fn a_round_ending_where_a_ball_runs_on_smoothly_past_its_side_edge_ends_on_the_b
 /// planar face and a distinct-radius perpendicular edge `R != r` build in two passes:
 ///
 /// 1. `R > r`: exact analytic ring torus (major radius `R - r`, minor radius `r`) matching
-///    the closed-form Pappus volume to `< 1e-9` relative error across acute (`30°`, `45°`,
-///    `60°`, `75°`), right (`90°`), and obtuse (`120°`, `150°`) convex wedges — `[10, 22, 14]`,
+///    the closed-form Pappus volume to `< 1e-9` relative error across acute (`30Â°`, `45Â°`,
+///    `60Â°`, `75Â°`), right (`90Â°`), and obtuse (`120Â°`, `150Â°`) convex wedges â€” `[10, 22, 14]`,
 ///    zero B-spline setback splices.
-/// 2. `R < r`: exact rational biquadratic `TightCorner` patch across acute (`30°`, `45°`,
-///    `60°`, `75°`), right (`90°`), and obtuse (`120°`) convex wedges — including small ratios
-///    like `R = 0.5, r = 2.0` on `30°/45°/60°` where `overflow_first` previously split the
-///    `TightCorner` bridge from its flanks — `[10, 21, 13]`, strictly monotonic volume.
-/// 3. All-concave 90° pocket corners (`R < r` and `R > r`) and a 6-sided notched block mixing
-///    convex (`45°`, `90°`) and concave (`45°`) valence-3 corners in one call all build valid
+/// 2. `R < r`: exact rational biquadratic `TightCorner` patch across acute (`30Â°`, `45Â°`,
+///    `60Â°`, `75Â°`), right (`90Â°`), and obtuse (`120Â°`) convex wedges â€” including small ratios
+///    like `R = 0.5, r = 2.0` on `30Â°/45Â°/60Â°` where `overflow_first` previously split the
+///    `TightCorner` bridge from its flanks â€” `[10, 21, 13]`, strictly monotonic volume.
+/// 3. All-concave 90Â° pocket corners (`R < r` and `R > r`) and a 6-sided notched block mixing
+///    convex (`45Â°`, `90Â°`) and concave (`45Â°`) valence-3 corners in one call all build valid
 ///    manifold solids (`CheckLevel::All`).
 #[test]
 fn same_convexity_valence3_unequal_radii_exact_corners() {
@@ -23491,7 +23589,7 @@ fn same_convexity_valence3_unequal_radii_exact_corners() {
         }
     }
 
-    // 3. All-concave 90° pocket corner (R < r and R > r).
+    // 3. All-concave 90Â° pocket corner (R < r and R > r).
     for &big_r in &[1.0_f64, 3.0] {
         let outer = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 20.0]).unwrap();
         let cavity = make_box([10.0, 10.0, 8.0], [30.0, 30.0, 20.0]).unwrap();
@@ -23523,8 +23621,8 @@ fn same_convexity_valence3_unequal_radii_exact_corners() {
         assert_eq!(b.counts().unwrap(), want_counts);
     }
 
-    // 4. Six-sided notched block combining 45° convex (Corner A), 45° concave (Corner B),
-    //    90° convex R > r (Corner C), and 90° convex R == r (Corner D) on one top rim.
+    // 4. Six-sided notched block combining 45Â° convex (Corner A), 45Â° concave (Corner B),
+    //    90Â° convex R > r (Corner C), and 90Â° convex R == r (Corner D) on one top rim.
     let pts = [
         [0.0, 0.0, 0.0],
         [0.0, -40.0, 0.0],
@@ -23846,8 +23944,8 @@ fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
     assert_eq!(b.counts().unwrap()[0], 10);
 }
 
-/// solidcraft#28695: a 16.5 mm thick slab bounded by two large-radius cylinders (R ≈ 937.5 mm
-/// and R ≈ 980.19 mm) at imported STEP tolerance (`zone_tol_3d = 1e-5`, from STEP uncertainty
+/// solidcraft#28695: a 16.5 mm thick slab bounded by two large-radius cylinders (R â‰ˆ 937.5 mm
+/// and R â‰ˆ 980.19 mm) at imported STEP tolerance (`zone_tol_3d = 1e-5`, from STEP uncertainty
 /// `2e-5`) fillets cleanly along the bottom edge across radii that fit its faces (`9.3..16.0 mm`).
 /// Previously `end_sections_fit` checked a trailing tangent stub against `approx_tol` (`4e-5`)
 /// instead of the classification's edge intersection tolerance (`approx_tol + edge_tol = 5e-5`),
@@ -23925,8 +24023,8 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
             let mut near_verts = Vec::new();
             let mut far_verts = Vec::new();
             // Match the sub-nanometre STEP x-drift on the two vertical edges of the +X face:
-            // Δx = 1.0e-10 mm (near) and 1.4e-10 mm (far) yield tangent stub lengths
-            // Δz ≈ sqrt(2 * r * Δx) in (4e-5, 5e-5] for r = 9.4..14.0 mm — strictly above
+            // Î”x = 1.0e-10 mm (near) and 1.4e-10 mm (far) yield tangent stub lengths
+            // Î”z â‰ˆ sqrt(2 * r * Î”x) in (4e-5, 5e-5] for r = 9.4..14.0 mm â€” strictly above
             // approx_tol (4e-5) yet within the curve classifier's boundary xsect_tol_3d (5e-5).
             for (idx, v) in rec.vertices.iter_mut().enumerate() {
                 if (v.point[0] - 16.5).abs() < 1e-4 {
@@ -24239,8 +24337,8 @@ fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
 }
 
 /// Regression for #30044: a hole-rim chamfer on a 0.3 mm bossed plate that uses up the 0.01 mm
-/// flat ring beside a 0.03 mm rim round — where the boss seam (0.6131 rad) and hole seam
-/// (0.613 rad) sit 1.1e-5 mm apart on the shared r = 0.11 circle — must build a valid closed
+/// flat ring beside a 0.03 mm rim round â€” where the boss seam (0.6131 rad) and hole seam
+/// (0.613 rad) sit 1.1e-5 mm apart on the shared r = 0.11 circle â€” must build a valid closed
 /// solid matching the exact analytical volume, along with narrow-ring and scaled variants.
 #[test]
 fn hole_rim_chamfer_meeting_rim_round_on_small_boss_builds() {
@@ -24493,12 +24591,12 @@ fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
     }
 }
 
-/// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30°, 2 high, half-angle 30°) cut by
+/// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30Â°, 2 high, half-angle 30Â°) cut by
 /// a plane 0.3 in from its side turned `e` off the generator, the cut's edge rounded 0.5. Near
 /// the generator the offsets' section is an ellipse or hyperbola whose centre runs off to
 /// thousands of times the spine's size (`B pn / L`), and its segments, built about that
-/// centre, carried rounding the exact check of the spine refused: e = 1e-10, ±1e-7, 1e-5 and
-/// 1e-4 failed, where e = 0 (a parabola), 3e-4 and ±1e-3 built. Now every e builds a valid
+/// centre, carried rounding the exact check of the spine refused: e = 1e-10, Â±1e-7, 1e-5 and
+/// 1e-4 failed, where e = 0 (a parabola), 3e-4 and Â±1e-3 built. Now every e builds a valid
 /// body, and the volume the round removes is smooth in e: within 2e-11 of the quadratic
 /// through what main built at e = -1e-3, 0 and 1e-3 (2.919221423e-4, 2.900958351e-4 and
 /// 2.882961231e-4), whose curvature term is 1.3e-8 at 1e-3 and whose next would be far below.
@@ -24511,7 +24609,7 @@ fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() 
     let t30 = s30 / c30;
     let a = 9.7;
     let p0x = a - 0.3 / c30;
-    // what main removed at e = 0, its slope and curvature from e = ±1e-3
+    // what main removed at e = 0, its slope and curvature from e = Â±1e-3
     let (r0, slope, curve) = (
         2.900_958_351_119_698e-4,
         -1.813_009_589_568_537e-3,
@@ -24525,7 +24623,7 @@ fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() 
         let map = rotation([p0x, 0.0, 0.0], [0.0, 1.0, 0.0], PI / 6.0 + e).unwrap();
         cutter.transform(&map).unwrap();
         let body = boolean(cone, cutter, BooleanOp::Subtract).unwrap().unwrap();
-        // the cut's edge at height 1: x = p0x + z tan 30°, on the cone's radius a + z tan 30°
+        // the cut's edge at height 1: x = p0x + z tan 30Â°, on the cone's radius a + z tan 30Â°
         let (z, r) = (1.0, a + t30);
         let x = p0x + z * t30;
         let edge = nearest_edge(&body, [x, ((r - x) * (r + x)).sqrt(), z]);
