@@ -3343,7 +3343,12 @@ fn a_capsule_cut_by_a_leaning_plane_keeps_the_dome_up_to_the_inner_wall() {
 /// (#34220): they keep the bridged rim, and are not refused. A plane leaning in so far that its
 /// inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset cuts none of
 /// it; and a flat nearer the axis than the wall is thick, whose inset has passed the dome's pole.
+///
+/// Bridged, the side ends square where the dome begins: its cavity, within the radius 5 - t, runs
+/// from z = t to 10, and the whole dome above is taken off, each up to the plane moved `t` inward.
+/// With the rim kept up to the inner wall more is left, the part of the dome outside that radius.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
 fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
     all_fixes();
     for (turn, d, lean, t) in [
@@ -3353,13 +3358,24 @@ fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
         (0.3, 1.0, 0.0, 2.0),
     ] {
         let b = less(capsule([0.0; 3]), beyond_flat(turn, d, lean));
+        let moved = d - t * (1.0 + lean * lean).sqrt();
+        let inside = |part: Body| volume(&less(part, beyond_flat(turn, moved, lean)));
+        let below = make_cylinder([0.0, 0.0, t], 5.0 - t, 10.0 - t).unwrap();
+        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
+        let dome = less(capsule([0.0; 3]), side);
+        let want = volume(&b) - inside(below) - inside(dome);
         let o = order(&b);
-        let dome = on_the_dome(&b, &o);
-        if let Err(e) = shell(&b, &o, &dome, -t) {
+        let open = on_the_dome(&b, &o);
+        if let Err(e) = shell(&b, &o, &open, -t) {
             panic!("turned {turn}, at {d} leaning {lean}, wall {t}: {e:?}");
         }
         assert!(b.is_manifold_solid().unwrap(), "{turn} {d} {lean} {t}");
         assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "turned {turn}, at {d} leaning {lean}, wall {t}: {} {want}",
+            volume(&b)
+        );
     }
 }
 

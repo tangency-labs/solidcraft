@@ -61,7 +61,6 @@ use super::{
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::Ellipse;
 use crate::error::Result;
-use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::NurbsCurve;
@@ -407,7 +406,7 @@ impl Section {
         let sign = Di::constant(if along > 0.0 { 1.0 } else { -1.0 });
         match moved {
             Exact::Plane(_) | Exact::Quadric(Implicit::Cone { .. }) => Ok(Some(Self {
-                rest: rest_of_circle(k, b, e, &cn)?,
+                rest: rest_of_circle(k, b, e, &cn, tolerance)?,
                 cn,
                 interval,
                 moved,
@@ -459,36 +458,63 @@ impl Section {
 }
 
 /// Where the curve `cn` of edge `e` is an arc of a circle, the rest of that circle: on from the
-/// arc's last point, the way the arc runs, to its first. `None` for another curve, and for a
-/// whole circle.
+/// arc's last point, the way the arc runs, to its first. It is the arc's own circle, with its
+/// placement and radius, over the angles the arc leaves out, and is proved to go on from the arc
+/// within `tolerance` at both ends and the same way round. `None` where it is not, for another
+/// curve, and for a whole circle.
+///
+/// What the certificate reads of it ([`super::opening_sides`]) carries no error of its own: a
+/// point of the crossing is where a line of the wall's offset meets the open face's surface, so
+/// it lies on both, wherever near the circle the line was drawn from.
 ///
 /// # Errors
 ///
-/// Those of the arc's enclosures and of making the rest; a failure to make it is `None`.
-fn rest_of_circle(k: &Kernel, b: &Brep, e: EdgeId, cn: &NurbsCurve) -> Result<Option<NurbsCurve>> {
+/// Those of the curves' enclosures; a failure to make the rest is `None`.
+fn rest_of_circle(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    cn: &NurbsCurve,
+    tolerance: f64,
+) -> Result<Option<NurbsCurve>> {
     let Some(CurveKind::Ellipse(arc)) = edge::curve(b, e)?.map(Curve::kind) else {
         return Ok(None);
     };
-    let rest = 360.0 - (arc.end_angle_deg() - arc.start_angle_deg()).abs();
+    let (start, end) = (arc.start_angle_deg(), arc.end_angle_deg());
     let round = arc.radius_x.to_bits() == arc.radius_y.to_bits();
-    if !(round && rest > k.tolerances.ang_tol_deg && rest < 360.0) {
+    let left = 360.0 - (end - start);
+    if !(round && start < end && left > k.tolerances.ang_tol_deg) {
         return Ok(None);
     }
-    let Some(&last) = cn.u.get(cn.n) else {
-        return Ok(None);
-    };
-    let Some((p, t)) = point_and_tangent(cn, Ivl::from(last))? else {
-        return Ok(None);
-    };
-    let at = |v: Dv| crate::geom::vector3d::Vec3::new(v.x.v.mid(), v.y.v.mid(), v.z.v.mid());
-    let centre = arc.position().origin();
-    let frame = Axis2Placement::new(centre, at(p) - centre, at(t));
-    let span = Extent1d::from_min_max(0.0, rest);
-    let made = Ellipse::create_canonical_circle(k, &frame, arc.radius_x, Some(&span), None);
+    let made = Ellipse::create_canonical_circle(
+        k,
+        arc.position(),
+        arc.radius_x,
+        Some(&Extent1d::from_min_max(end, start + 360.0)),
+        Some(arc.inside_out()),
+    );
     let Some(made) = crate::error::ignored(made)? else {
         return Ok(None);
     };
-    crate::error::ignored(NurbsCurve::of(made.base()))
+    let Some(rest) = crate::error::ignored(NurbsCurve::of(made.base()))? else {
+        return Ok(None);
+    };
+    let ends = |curve: &NurbsCurve| -> Result<Option<[(Dv, Dv); 2]>> {
+        let (Some(&first), Some(&last)) = (curve.u.get(curve.p), curve.u.get(curve.n)) else {
+            return Ok(None);
+        };
+        let first = point_and_tangent(curve, Ivl::from(first))?;
+        let last = point_and_tangent(curve, Ivl::from(last))?;
+        Ok(first.zip(last).map(|(first, last)| [first, last]))
+    };
+    let (Some([first, last]), Some([from, to])) = (ends(cn)?, ends(&rest)?) else {
+        return Ok(None);
+    };
+    let goes_on = |(p, t): (Dv, Dv), (q, u): (Dv, Dv)| {
+        let gap = q.sub(p);
+        gap.dot(gap).v.hi <= tolerance * tolerance && t.dot(u).v.lo > 0.0
+    };
+    Ok((goes_on(last, from) && goes_on(to, first)).then_some(rest))
 }
 
 /// A certified crossing of a wall's offset with the open face's surface.
