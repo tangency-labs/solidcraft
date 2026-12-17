@@ -327,12 +327,15 @@ fn an_axis_from_an_axis_starts_with_the_selected_sketch_line() {
         h.app.run("sketch.finish", json!({})).unwrap();
         let sketch = h.app.session.doc.find_feature("Lines").unwrap().id;
         let circle = h.app.session.doc.sketch(sketch).unwrap().curves.last().unwrap().id.clone();
-        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: circle }];
-        h.app.start(command);
-        h.frames(1);
-        let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
-        assert!(axis.items.is_empty(), "{command}: {:?}", axis.items);
-        h.app.dialog = None;
+        // As a click in the view selects it, and as a command names it.
+        for sel in [Sel::ExternalSketchCurve { sketch, id: circle.clone() }, Sel::SketchCurve { id: circle, sketch: Some(sketch) }] {
+            h.app.session.selection = vec![sel];
+            h.app.start(command);
+            h.frames(1);
+            let axis = &h.app.dialog.as_ref().unwrap().inputs[0];
+            assert!(axis.items.is_empty(), "{command}: {:?}", axis.items);
+            h.app.dialog = None;
+        }
         h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
         h.app.start(command);
         h.frames(1);

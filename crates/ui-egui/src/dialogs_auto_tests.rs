@@ -566,10 +566,22 @@ fn an_axis_handle_stands_where_an_inch_design_builds_the_axis() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("document.units", json!({"units": "in"})).unwrap();
     h.app.run("parameters.add", json!({"name": "spacing", "expression": "2 in"})).unwrap();
+    h.call("ui.view", json!({"view": "home"}));
+    h.app.start("construct.axis.offset");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     for text in ["spacing - 1", "spacing - 1 in", "1"] {
-        let read = crate::length_input::eval_built(&h.app.session.doc, text, super::super::ValueKind::Length).unwrap();
-        assert!((read - 25.4).abs() < 1e-9, "{text}: {read}");
+        *axis_value(&mut h, "across") = text.into();
+        h.frames(2);
+        let tip = h.at(&json!({"handle": "arrow"})).unwrap();
+        let built = h.at(&json!({"world": [0, 25.4, 0]})).unwrap();
+        assert!((tip[0] - built[0]).hypot(tip[1] - built[1]) < 1.0, "{text}: the arrow ends at {tip:?}, the axis is built at {built:?}");
     }
+    *axis_value(&mut h, "across") = "spacing - 1".into();
+    h.frames(1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert!((one_axis(&h).0.y - 25.4).abs() < 1e-9, "{:?}", one_axis(&h));
 }
 
 /// In perspective a value can put its handle behind the eye. Its box stays in the view, so the

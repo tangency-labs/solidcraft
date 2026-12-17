@@ -2158,11 +2158,13 @@ impl Dialog {
                 Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
                 _ => true,
             };
+            let measured = axis_values::measures(&d.kind);
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
-                    && (as_curve.is_none()
-                        || i.accept & CURVES != 0
-                        || (i.accept == AXIS_PICKS && axis_values::measures(&d.kind) && is_sketch_line(s, sel)))
+                    && match sel {
+                        Sel::SketchCurve { sketch: Some(_), .. } if measured && i.accept == AXIS_PICKS => is_sketch_line(s, sel),
+                        _ => as_curve.is_none() || i.accept & CURVES != 0,
+                    }
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
