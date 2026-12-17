@@ -297,6 +297,7 @@ fn a_square_bar_on_its_edge_swung() {
 /// solid's section is the area that polygon sweeps; integrated over height that is 1609.881864
 /// (the slice truth of tangency-labs/scx's catalogue, `creased-bar-turned-refused`).
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's bar and closed form, not ops computing geometry
 fn a_creased_bar_turned_280_degrees() {
     let t = det::tan(degrees(2.0));
     let (s, c) = det::sin_cos(degrees(20.0));
@@ -310,8 +311,9 @@ fn a_creased_bar_turned_280_degrees() {
             corner(10.0 + d, 2.0 - d),
         ])
     };
-    let bar = solidcore_ops::sweep::loft(&[rectangle(-4.0), rectangle(0.0), rectangle(4.0)], 1, true)
-        .unwrap();
+    let bar =
+        solidcore_ops::sweep::loft(&[rectangle(-4.0), rectangle(0.0), rectangle(4.0)], 1, true)
+            .unwrap();
     let v = bar.volume(1e-10).unwrap();
     assert!((v - 88.385_868_831).abs() <= 1e-6 * v, "bar volume {v}");
     let swept = swept_volume(
@@ -323,9 +325,7 @@ fn a_creased_bar_turned_280_degrees() {
         },
     )
     .unwrap();
-    let report = swept
-        .check(solidcore_ops::check::CheckLevel::All)
-        .unwrap();
+    let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     let v = swept.volume(1e-10).unwrap();
     assert!((v - 1_609.881_864).abs() <= 1e-6 * v, "swept volume {v}");
