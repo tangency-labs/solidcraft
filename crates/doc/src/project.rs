@@ -5372,8 +5372,9 @@ fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Op
 /// The persistent name of the model edge each end of `pieces`, the section of face `face` of
 /// `body` by `plane`, lies on, one pair per piece: the kernel's own reading of the same section
 /// says which edge ([`solidcraft_kernel::revolved_face_section_edges`]), and is used only when it
-/// gives these very pieces. An end no one edge owns (a corner, a circle, an edge the plane holds)
-/// or an edge no name follows exactly gives an empty name. Empty for a mesh body, or when the
+/// gives these very pieces. An end at a corner is named by all its edges, sorted and joined by `+`.
+/// An end no edge owns (a circle, an edge the plane holds) or one with an edge no name follows
+/// gives an empty name. Empty for a mesh body, or when the
 /// two readings differ.
 fn section_end_edges(body: &crate::ModelBody, plane: &Plane, face: u32, pieces: &[solidcraft_kernel::AxialPiece]) -> Vec<[String; 2]> {
     if body.body.is_mesh() {

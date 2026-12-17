@@ -53,8 +53,9 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
     }
 }
 
-/// [`revolved_face_section`] with, for each piece, the edge of `body` each of its two ends lies
-/// on (`None` where no single edge owns the end).
+/// [`revolved_face_section`] with, for each piece, the edges of `body` each of its two ends lies
+/// on: one where a single edge is crossed there, each of the edges that meet at a corner, and
+/// none where no crossing made the end (a circle's, a cone's base) or an edge in the plane meets it.
 ///
 /// # Errors
 /// As [`axial_face_section`].

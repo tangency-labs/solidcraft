@@ -7801,6 +7801,14 @@ fn a_link_saved_without_its_ends_is_read_as_before() {
 }
 
 #[test]
+fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away() {
+    let mut s = tied_end_wall();
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 12.0).abs() < 1e-3, "the end's edge is gone: the line stays where it was, it does not jump to another end: {at:?}");
+}
+
+#[test]
 fn a_tie_to_the_end_of_a_section_holds_through_undo_and_reopening() {
     let mut s = tied_end_wall();
     run(&mut s, "parameters.change", json!({"name":"gz","expression":"11.8 mm"}));

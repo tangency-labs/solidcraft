@@ -2744,6 +2744,7 @@ impl Sketch {
             } else if in_name_order
                 && one_for_one
                 && let Some(mapping) = named_point_map(cur, &old, &lay.curves, &lay.pts)
+                && self.ends_hold(id, &points, &lay, &mapping)
                 && loop_roles.as_ref().is_none_or(|roles| {
                     (0..points.len())
                         .all(|k| mapping.get(k).is_some_and(|fresh| roles.old.get(k).is_some_and(|old| roles.fresh.get(*fresh) == Some(old))))
@@ -2868,6 +2869,7 @@ impl Sketch {
                 }
                 if curve_map.len() == cur.len()
                     && mapping.len() == points.len()
+                    && self.ends_hold(id, &points, &lay, &mapping)
                     && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
                     // Pieces paired by their faces keep their faces: a nearest place that puts a curve on
                     // another face's piece (two faces that swapped by a small move) does not stand.
@@ -2948,7 +2950,7 @@ impl Sketch {
                 "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
             ));
         }
-        if same && !unmatched {
+        if same && !unmatched && self.ends_hold(id, &points, &lay, &order) {
             for (k, pi) in points.iter().enumerate() {
                 let p = order.get(k).and_then(|li| lay.pts.get(*li)).copied();
                 if let (Some(p), Some(sp)) = (p, self.points.get_mut(*pi)) {

@@ -638,6 +638,15 @@ impl Sketch {
         (proved, unproved)
     }
 
+    /// Whether moving the points of link `id` in place, each to the layout point `dest` gives it,
+    /// agrees with the edges its saved ends lie on: no saved end is unproved, and each proved one
+    /// goes where its edge says. True for a link that saved no ends. When false the link is
+    /// rebuilt, which matches by those edges.
+    pub(super) fn ends_hold(&self, id: &str, points: &[usize], lay: &Layout, dest: &[usize]) -> bool {
+        let (proved, unproved) = self.proved_ends(id, points, lay);
+        unproved.is_empty() && proved.iter().all(|(k, j)| dest.get(*k) == Some(j))
+    }
+
     /// Say which edge each end of the pieces of the reading the next update of link `id` is made
     /// from lies on ([`Link::fresh_ends`]), one pair per piece in the order they are given.
     pub fn set_link_fresh_ends(&mut self, id: &str, ends: Vec<[String; 2]>) {
