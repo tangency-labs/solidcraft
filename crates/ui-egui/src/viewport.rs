@@ -18292,7 +18292,7 @@ mod tests {
             ("Floor", 2000.0, [0.0, 0.0, -25.0]),
         ] {
             let height = if size > 100.0 { 10.0 } else { size };
-            s.execute("solid.box", &json!({"length": size, "width": size, "height": height, "center": centre, "operation": "new", "name": name}))
+            s.execute("solid.box", &json!({"length": size, "width": size, "height": height, "center": centre, "operation": "new", "body_name": name}))
                 .unwrap();
         }
         match scenario {
