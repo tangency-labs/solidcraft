@@ -9,7 +9,9 @@
 //! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 //! The line's two points snap (#33230): onto the end, middle or centre of the line under the pointer,
 //! the view's centre or a centre mark's; the second also onto the horizontal or vertical path through
-//! the first. The sketch's suppress-snap keys turn that off.
+//! the first. The two snap points the pointer rested on last are tracked, as in a sketch: the paths
+//! through them guide both points too, and where two cross. The sketch's suppress-snap keys turn
+//! that off.
 
 use cad_geom::paper_snap::{PaperSnap, paper_snap};
 use egui::Stroke;
@@ -52,6 +54,9 @@ pub(crate) struct Draft {
     pub(crate) parent: Option<u64>,
     /// Half chosen in the panel: the second click is the line's turn and the third its end.
     pub(crate) half: bool,
+    /// The two snap points the pointer rested on last, newer first: the horizontal and vertical
+    /// paths through them guide the line's points ([`crate::inference::remember_recent`]).
+    pub(crate) tracked: [Option<Vec2>; 2],
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -107,13 +112,18 @@ fn snapped(app: &mut SolveApp, at: OnScreen, objects: &[SheetObject], sheet: u64
 }
 
 /// Shows what a snap took: a ring on the point, and a dashed guide from each point whose path it
-/// lies on.
-fn paint_snap(painter: &egui::Painter, at: OnScreen, snap: PaperSnap, from: &[Vec2]) {
+/// lies on; and a small cross on each tracked point.
+fn paint_snap(painter: &egui::Painter, at: OnScreen, snap: PaperSnap, from: &[Vec2], tracked: &[Vec2]) {
     let to = at.screen(snap.at);
     if snap.point.is_some() {
         crate::tools::highlight_point(painter, to);
     }
-    let stroke = Stroke::new(1.0, Tokens::get().accent);
+    let tokens = Tokens::get();
+    let (stroke, arm) = (Stroke::new(1.0, tokens.accent), tokens.space_4);
+    for point in tracked.iter().map(|&p| at.screen(p)) {
+        painter.line_segment([point - egui::vec2(arm, 0.0), point + egui::vec2(arm, 0.0)], stroke);
+        painter.line_segment([point - egui::vec2(0.0, arm), point + egui::vec2(0.0, arm)], stroke);
+    }
     for start in snap.held.iter().flatten().filter_map(|&i| from.get(i)) {
         painter.extend(ui_kit::dashed_line(&[at.screen(*start), to], painter.clip_rect(), stroke, 5.0, 3.0));
     }
@@ -190,11 +200,20 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let snap = |app: &mut SolveApp, view: Option<u64>, from: &[Vec2]| {
         if off { PaperSnap { at: point, point: None, held: [None, None] } } else { snapped(app, at, objects, sheet, view, point, from) }
     };
+    // A snap point the pointer rests on is tracked for the next moves.
+    let track = |draft: &mut Draft, snap: PaperSnap| {
+        if snap.point.is_some() {
+            let [newer, older] = &mut draft.tracked;
+            crate::inference::remember_recent(newer, older, snap.at);
+        }
+    };
+    let tracked: Vec<Vec2> = draft.tracked.iter().flatten().copied().collect();
     match (draft.start, draft.end) {
         (None, _) => {
             let view = draft.parent.or_else(|| view_near(objects, point));
-            let snap = snap(app, view, &[]);
-            paint_snap(painter, at, snap, &[]);
+            let snap = snap(app, view, &tracked);
+            paint_snap(painter, at, snap, &tracked, &tracked);
+            track(&mut draft, snap);
             if clicked {
                 match view {
                     Some(view) => draft.start = Some((view, snap.at)),
@@ -207,8 +226,11 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             let b = if shift {
                 end_at(a, point, true)
             } else {
-                let snap = snap(app, Some(view), &[a]);
-                paint_snap(painter, at, snap, &[a]);
+                // The first point's paths, then the tracked points' (the first point among them once).
+                let from: Vec<Vec2> = std::iter::once(a).chain(tracked.iter().copied().filter(|&p| p != a)).collect();
+                let snap = snap(app, Some(view), &from);
+                paint_snap(painter, at, snap, &from, &tracked);
+                track(&mut draft, snap);
                 snap.at
             };
             preview(painter, at, SectionKind::Full, &[a, b], None);
@@ -468,6 +490,51 @@ mod tests {
         let held = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
         on_sheet(&mut h.app, &held, at, &objects, sheet, Vec2::new(124.0, 146.0), true);
         assert!(starts_at(&h, Vec2::new(124.0, 146.0)), "snaps off: {:?}", h.app.drawing_workspace.section);
+    }
+
+    /// Snap points the pointer rests on are tracked, as a sketch's are (#33230): the two most recent,
+    /// and the horizontal and vertical lines through them guide the pointer. Resting on the front
+    /// view's top-left corner, then clicking left of the view level with it, starts the line level
+    /// with the corner. A line started below the view ends, after a rest on that corner, where the
+    /// vertical through the corner crosses the horizontal through the first point. Two are kept: going
+    /// back to the older swaps them, a third drops the oldest. The suppress-snap keys track nothing.
+    #[test]
+    fn tracked_points_guide_the_lines_points() {
+        let (mut h, sheet, front, objects) = front_view();
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        let at = OnScreen::for_test();
+        let draft = |h: &Harness| h.app.drawing_workspace.section.unwrap_or_default();
+        let (corner, centre, far_corner) = (Vec2::new(125.0, 145.0), Vec2::new(150.0, 150.0), Vec2::new(175.0, 155.0));
+
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(124.0, 146.0), false);
+        assert_eq!(draft(&h).tracked, [Some(corner), None], "resting on the corner tracks it");
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(100.0, 145.8), true);
+        assert_eq!(draft(&h).start.map(|(_, p)| p), Some(Vec2::new(100.0, 145.0)), "level with the corner");
+
+        h.app.drawing_workspace.section = None;
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(100.0, 170.0), true);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(124.0, 146.0), false);
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(125.7, 169.4), true);
+        assert_eq!(draft(&h).end, Some(Vec2::new(125.0, 170.0)), "below the corner, level with the start");
+
+        h.app.drawing_workspace.section = None;
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        for rest in [Vec2::new(124.0, 146.0), Vec2::new(151.0, 151.0), Vec2::new(124.0, 146.0)] {
+            on_sheet(&mut h.app, &painter, at, &objects, sheet, rest, false);
+        }
+        assert_eq!(draft(&h).tracked, [Some(corner), Some(centre)], "going back to the older swaps them");
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(174.0, 154.0), false);
+        assert_eq!(draft(&h).tracked, [Some(far_corner), Some(corner)], "a third drops the oldest");
+
+        h.app.drawing_workspace.section = None;
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput { modifiers: egui::Modifiers::ALT, ..Default::default() });
+        let held = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
+        on_sheet(&mut h.app, &held, at, &objects, sheet, Vec2::new(124.0, 146.0), false);
+        assert_eq!(draft(&h).tracked, [None, None], "snaps off, nothing tracked");
     }
 
     /// A full section view's menu lines its cutting line up (#33230): Make Horizontal turns a slanted
