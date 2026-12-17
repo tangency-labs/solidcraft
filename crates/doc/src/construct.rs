@@ -817,37 +817,43 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
-/// The centres of the circular edges that end a cylinder or cone face, from its B-rep (low, high
+/// The centres of the circular edges that end the cylinder or cone face `of` picks (low, high
 /// along its axis), if it is one.
-fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
+fn picked_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
     let GeoRef::Face { at, name, body } = of else { return None };
     let (b, fi, _) = face_of(st, *at, name, body).ok()?;
-    let ends: Vec<Vec3> = round_face_ends(b, fi)?.into_iter().map(|(_, c)| c).collect();
+    let ends = face_axis_ends(b, fi)?;
     match ends.as_slice() {
         [] => None,
-        [one] => Some(vec![*one]),
-        [lo, .., hi] => Some(vec![*lo, *hi]),
+        [(one, _)] => Some(vec![*one]),
+        [(lo, _), .., (hi, _)] => Some(vec![*lo, *hi]),
     }
 }
 
-/// The circular edges square to a cylinder or cone face's axis that bound it, as (index, centre),
-/// from low to high along the axis, one for each place. `None` for another kind of face.
-fn round_face_ends(b: &ModelBody, fi: usize) -> Option<Vec<(usize, Vec3)>> {
+/// Where circular edges square to a cylinder or cone face's axis bound it, from its B-rep: each
+/// place's centre and its edges, from low to high along the axis. `None` for another kind of face.
+fn face_axis_ends(b: &ModelBody, fi: usize) -> Option<Vec<(Vec3, Vec<usize>)>> {
     let (origin, axis) = match kernel::face_surface(&b.body, fi) {
         Some(FaceSurface::Cylinder { origin, axis, .. }) => (origin, axis),
         Some(FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
         _ => return None,
     };
     let tol = 1e-6 * (1.0 + b.body.size());
-    let mut ends: Vec<(f64, usize, Vec3)> = kernel::face_edge_indices(&b.body, fi)
+    let mut rims: Vec<(f64, Vec3, usize)> = kernel::face_edge_indices(&b.body, fi)
         .into_iter()
         .filter_map(|e| Some((e, kernel::edge_circle(&b.body, e)?)))
         .filter(|(_, c)| (c.center - origin).cross(axis).len() <= tol)
-        .map(|(e, c)| ((c.center - origin).dot(axis), e, c.center))
+        .map(|(e, c)| ((c.center - origin).dot(axis), c.center, e))
         .collect();
-    ends.sort_by(|p, q| p.0.total_cmp(&q.0));
-    ends.dedup_by(|p, q| (p.0 - q.0).abs() <= tol);
-    Some(ends.into_iter().map(|(_, e, c)| (e, c)).collect())
+    rims.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut ends: Vec<(f64, Vec3, Vec<usize>)> = Vec::new();
+    for (along, centre, edge) in rims {
+        match ends.last_mut() {
+            Some(end) if (along - end.0).abs() <= tol => end.2.push(edge),
+            _ => ends.push((along, centre, vec![edge])),
+        }
+    }
+    Some(ends.into_iter().map(|(_, centre, edges)| (centre, edges)).collect())
 }
 
 /// The centres of the circular edges that bound a face (holes, circular bosses, rounded corners),
@@ -909,7 +915,7 @@ fn nearest(found: Vec<Vec3>, at: Vec3) -> Option<(usize, Vec3)> {
 fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<usize>) -> Result<Vec3> {
     match (kind, of) {
         (SnapAt::Centre, GeoRef::Face { at: face_at, name, body }) => {
-            if let Some(ends) = face_axis_ends(st, of) {
+            if let Some(ends) = picked_axis_ends(st, of) {
                 return match end {
                     Some(i) => ends.get(i).copied(),
                     None => nearest(ends, at).map(|(_, p)| p),
@@ -1980,9 +1986,7 @@ fn axis_frame(ctx: &Ctx, axis: &GeoRef, plane_ref: Option<&GeoRef>, facing: Opti
         }
         (None, _) => return Err(bad("pick a plane: it sets the directions this axis is measured in")),
     };
-    let axis_line = line(ctx, axis)?;
-    let facing = sense_by_names(ctx.st, axis, axis_line.1).or(facing);
-    Ok(kernel::datum::AxisFrame { axis: axis_line, normal, facing })
+    Ok(kernel::datum::AxisFrame { axis: line(ctx, axis)?, normal, facing: sense_by_names(ctx.st, axis).or(facing) })
 }
 
 /// The points a distance along `axis` can start from; it starts at the one furthest back. A
@@ -1998,20 +2002,20 @@ fn axis_starts(ctx: &Ctx, axis: &GeoRef) -> Result<Vec<Vec3>> {
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi) = axis_face(ctx.st, *at, name, body)?;
-            let ends = round_face_ends(b, fi).unwrap_or_default();
-            ends.first().into_iter().chain(ends.last()).map(|(_, c)| *c).collect()
+            let ends = face_axis_ends(b, fi).unwrap_or_default();
+            ends.first().into_iter().chain(ends.last()).map(|(centre, _)| *centre).collect()
         }
         _ => Vec::new(),
     })
 }
 
-/// Which way the axis `d` of an edge or face points by the named faces around it, so that its
+/// A direction the axis of an edge or face points along by the named faces around it, so that its
 /// sense turns with the body and does not rest on how the kernel made the curve or surface. With
-/// the names in order: a straight edge runs along the cross product of its two faces' normals, a
-/// round edge the way its flat face looks, and a round face from its first end to the other.
-/// `None` where that singles out no sense (a seam, a sheet's edge, two faces in one plane).
-fn sense_by_names(st: &ModelState, axis: &GeoRef, d: Vec3) -> Option<Vec3> {
-    let sense = match axis {
+/// the names in order: a straight edge runs along the line its two faces' planes meet in, a round
+/// edge the way its flat face looks, and a round face from its first end to the other. `None`
+/// where that singles out no sense (a seam, a sheet's edge, two faces in one plane).
+fn sense_by_names(st: &ModelState, axis: &GeoRef) -> Option<Vec3> {
+    match axis {
         GeoRef::Edge { at, name } => {
             let (b, i, points) = edge_pick(st, *at, name).ok()?;
             if b.body.is_mesh() {
@@ -2022,34 +2026,33 @@ fn sense_by_names(st: &ModelState, axis: &GeoRef, d: Vec3) -> Option<Vec3> {
             faces.sort_unstable();
             if let Some(c) = kernel::edge_circle(&b.body, i) {
                 let flat = faces.iter().find(|(_, f)| matches!(kernel::face_surface(&b.body, *f), Some(FaceSurface::Plane { .. })))?;
-                b.body.face_normal_at(flat.1, c.start).ok()??
-            } else {
-                let [(a, f), (b_name, g)] = faces.as_slice() else { return None };
-                if a == b_name {
-                    return None;
-                }
-                let mid = (*points.first()? + *points.last()?) * 0.5;
-                let normal = |f: usize| b.body.face_normal_at(f, mid).ok().flatten();
-                normal(*f)?.cross(normal(*g)?)
+                return b.body.face_normal_at(flat.1, c.start).ok()?;
             }
+            let [(first, f), (second, g)] = faces.as_slice() else { return None };
+            let on = *points.first()?;
+            let tangent = |f: usize| Plane::from_normal(on, b.body.face_normal_at(f, on).ok()??);
+            if first == second { None } else { kernel::datum::planes_meet(&tangent(*f)?, &tangent(*g)?).ok().map(|(_, d)| d) }
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi) = axis_face(st, *at, name, body).ok()?;
-            let ends = round_face_ends(b, fi)?;
-            let [(lo, from), .., (hi, to)] = ends.as_slice() else { return None };
+            let ends = face_axis_ends(b, fi)?;
+            let [(lo, low), .., (hi, high)] = ends.as_slice() else { return None };
             let names = crate::naming::edge_names(b);
-            // Without the number a repeated name gets from where its edges lie.
-            let name = |e: usize| names.get(e).and_then(|n| n.split('~').next());
-            match name(*lo)?.cmp(name(*hi)?) {
-                std::cmp::Ordering::Less => *to - *from,
-                std::cmp::Ordering::Greater => *from - *to,
-                std::cmp::Ordering::Equal => return None,
+            // Every edge of an end, without the number a repeated name gets from where its edges lie.
+            let named = |edges: &[usize]| {
+                let mut all: Vec<&str> = edges.iter().filter_map(|e| names.get(*e)).map(|n| crate::piece_names::strip_edge_number(n)).collect();
+                all.sort_unstable();
+                all.dedup();
+                all
+            };
+            match named(low).cmp(&named(high)) {
+                std::cmp::Ordering::Less => Some(*hi - *lo),
+                std::cmp::Ordering::Greater => Some(*lo - *hi),
+                std::cmp::Ordering::Equal => None,
             }
         }
-        _ => return None,
-    };
-    let along = sense.normalized().filter(|_| sense.len() > 1e-3)?.dot(d.normalized()?);
-    (along.abs() > 0.5).then(|| if along < 0.0 { -d } else { d })
+        _ => None,
+    }
 }
 
 /// Which way `axis` points now, in the frame of component `component`, for a feature there to
@@ -2062,7 +2065,8 @@ pub fn axis_facing(doc: &Document, st: &ModelState, component: u64, axis: &GeoRe
         return Ok(None);
     }
     let state = crate::eval::construction_state(doc, st, component)?;
-    model_line(&state, axis).map(|(_, d)| Some(sense_by_names(&state, axis, d).unwrap_or(d)))
+    let (_, own) = model_line(&state, axis)?;
+    Ok(Some(sense_by_names(&state, axis).unwrap_or(own)))
 }
 
 /// What an axis measured from another one starts from, in the frame of component `component`:
@@ -2410,7 +2414,7 @@ impl GeoRef {
             GeoRef::Plane { plane } => plane.name_picks(st),
             GeoRef::Snap { of, kind: SnapAt::Centre, at, end: end @ None } => {
                 // Which end of a cylinder or cone: it stays that end when the face grows.
-                *end = face_axis_ends(st, of).and_then(|ends| nearest(ends, *at)).map(|(i, _)| i);
+                *end = picked_axis_ends(st, of).and_then(|ends| nearest(ends, *at)).map(|(i, _)| i);
                 of.name_picks(st);
             }
             GeoRef::Snap { of, .. } => of.name_picks(st),
