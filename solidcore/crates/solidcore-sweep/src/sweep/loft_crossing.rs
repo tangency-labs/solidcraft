@@ -277,7 +277,7 @@ fn straddles(of: &[[f64; 2]], around: &[[f64; 2]], near: f64) -> bool {
 ///
 /// Those of the topology queries and the normal's evaluation.
 pub fn a_planar_face_faces_its_own_body(k: &Kernel, b: &Brep, tol: f64) -> Result<bool> {
-    use crate::mass::integrator::properties::region_material;
+    use solidcore_kernel::mass::integrator::properties::region_material;
     use crate::surface::surface::SurfaceKind;
     use crate::topology::face::p2::{face_side_regions, faceuses};
 
