@@ -1,0 +1,1 @@
+offset: a chamfer reblended by Move or Offset Faces across a round's face holds its setbacks there at every station, its chord certified on the round (T-7073)
