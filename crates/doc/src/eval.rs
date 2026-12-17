@@ -12993,7 +12993,7 @@ impl Model {
         if before != after {
             return false;
         }
-        let quotes = |m: &String| m.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == old);
+        let quotes = |m: &String| m.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.'))).any(|word| word.trim_matches('.') == old);
         if self.results.iter().any(|r| [&r.error, &r.warning].into_iter().flatten().any(quotes)) {
             return false;
         }

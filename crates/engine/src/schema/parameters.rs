@@ -33,8 +33,9 @@ fn param_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = expression_or_value)]
 pub struct ParamAddParams {
-    /// The new parameter's name: a letter or `_`, then letters, digits or `_`; not a unit's,
-    /// function's or constant's name, nor another parameter's.
+    /// A free user name or an existing namespace followed by a dot and a free name.
+    /// Each segment starts with a letter or underscore. Reserved words and
+    /// qualified coordinate suffixes .x and .y are unavailable.
     #[serde(deserialize_with = "param_name")]
     #[schemars(length(min = 1))]
     pub name: String,
@@ -664,6 +665,9 @@ pub struct ParamChangedOne {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamListKeys {
+    /// Include the saved user groups and the group ID of each member.
+    #[serde(default)]
+    pub include_user_groups: bool,
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
@@ -714,6 +718,9 @@ impl JsonSchema for ParamListParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParameterRow {
     pub name: String,
+    /// The saved user group ID, when groups were requested and this parameter is assigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_group: Option<u64>,
     pub expression: String,
     /// Its unit; `""` for none, `text` for a text parameter.
     pub unit: String,
@@ -751,6 +758,7 @@ impl From<ParamRow> for ParameterRow {
     fn from(r: ParamRow) -> Self {
         ParameterRow {
             name: r.name,
+            user_group: None,
             expression: r.expression,
             unit: r.unit,
             value: r.value,
@@ -774,6 +782,9 @@ impl From<ParamRow> for ParameterRow {
 pub struct ParamListResult {
     /// The parameters listed, favourites first.
     pub parameters: Vec<ParameterRow>,
+    /// The groups in creation order, including empty groups, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_groups: Option<Vec<ParameterGroup>>,
     /// How many there are.
     pub count: usize,
     /// The names whose expressions refer to themselves, directly or through others.
@@ -781,6 +792,89 @@ pub struct ParamListResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The name for a new group.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupCreate {
+    pub name: String,
+    /// Parent group ID. Children inherit the parent's kind.
+    pub parent: Option<u64>,
+    /// Explicitly create a root namespace for qualified user names.
+    pub namespace: Option<bool>,
+    /// Optional explicit group ID for script replay; omitted for normal creation.
+    #[serde(default)]
+    pub id: Option<u64>,
+}
+
+fn parent_change<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(d).map(Some)
+}
+
+/// Rename an existing group.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupRename {
+    pub group: u64,
+    pub name: String,
+    /// Omit to keep the parent. Set to null to move to the root.
+    #[serde(default, deserialize_with = "parent_change")]
+    pub parent: Option<Option<u64>>,
+}
+
+/// Delete an existing group while keeping all its parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupDelete {
+    pub group: u64,
+}
+
+fn assign_group_schema(schema: &mut Schema) {
+    require(schema, "group");
+}
+
+/// Move a parameter into a group. An explicit null removes its assignment.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = assign_group_schema)]
+pub struct ParamGroupAssign {
+    #[serde(deserialize_with = "param_name")]
+    pub name: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub group: Option<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParameterGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub namespace: bool,
+}
+
+impl From<&solidcraft_doc::UserParameterGroup> for ParameterGroup {
+    fn from(group: &solidcraft_doc::UserParameterGroup) -> Self {
+        Self { id: group.id, name: group.name.clone(), parent: group.parent, namespace: group.namespace }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupSaved {
+    pub group: ParameterGroup,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupDeleted {
+    pub group: u64,
+    pub unassigned: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupAssigned {
+    pub name: String,
+    pub group: Option<u64>,
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,
@@ -1202,8 +1296,9 @@ pub enum ExprEvaluatedBody {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExprCompleteParams {
-    /// The text before the cursor; the word being typed is its trailing letters, digits and
-    /// underscores. Default: empty, which lists every parameter, function and constant.
+    /// Include navigable namespace prefixes with a trailing dot. Off by default.
+    pub include_groups: Option<bool>,
+    /// Text before the cursor, including a partial qualified parameter name.
     #[serde(default, deserialize_with = "complete_prefix")]
     pub prefix: Option<String>,
 }
@@ -1216,6 +1311,7 @@ fn complete_prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionKind {
+    Group,
     Parameter,
     Function,
     Unit,
@@ -1225,7 +1321,7 @@ pub enum CompletionKind {
 /// One suggestion.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Completion {
-    /// The text to insert: a parameter's name, a function's name and `(`, a constant or a unit.
+    /// A full name, a namespace prefix ending in a dot, a function and `(`, a constant or a unit.
     pub text: String,
     pub kind: CompletionKind,
     /// A parameter's expression and value, a function's signature, or a unit's kind.
