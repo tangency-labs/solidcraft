@@ -25866,6 +25866,7 @@ fn source_pattern_transforms(
             start_fraction,
             follow_frame,
             from_seed,
+            even_spacing,
             straight_spacing,
             ..
         } => {
@@ -25895,10 +25896,6 @@ fn source_pattern_transforms(
                 segs = segs.iter().rev().map(reverse_seg).collect();
             }
             let total: f64 = segs.iter().map(seg_len).sum();
-            let step = if *extent { if n > 1 { d / (n - 1) as f64 } else { 0.0 } } else { d };
-            if *straight_spacing && step < 0.0 {
-                return Err(DocError::Invalid("straight spacing runs forward along the path; use Flip to go the other way".into()));
-            }
             // Where the original sits along the path: the start point, a distance or a fraction
             // of the path's length (so it keeps its place as the path changes).
             let mut from = match (start_fraction, start) {
@@ -25938,12 +25935,32 @@ fn source_pattern_transforms(
                 }
             }
             let from = from.unwrap_or(0.0);
+            let closed = chain_closed(&segs, total);
+            let step = if n <= 1 {
+                0.0
+            } else if *even_spacing && closed {
+                total / n as f64
+            } else if *even_spacing {
+                if total - from <= 1e-9 {
+                    return Err(DocError::Invalid("no path remains after the start point; flip the direction or change the start".into()));
+                }
+                (total - from) / (n - 1) as f64
+            } else if *extent {
+                d / (n - 1) as f64
+            } else {
+                d
+            };
+            if *straight_spacing && *even_spacing {
+                return Err(DocError::Invalid("even spacing measures along the path; omit straight spacing".into()));
+            }
+            if *straight_spacing && step < 0.0 {
+                return Err(DocError::Invalid("straight spacing runs forward along the path; use Flip to go the other way".into()));
+            }
             let last = from + step * n.saturating_sub(1) as f64;
             // A closed path continues past either end onto the other, so the copies can go
             // round the whole loop. On an open path, copies measured from where the bodies or
             // the features sit carry on straight past its ends; a start point still refuses a
             // station off them.
-            let closed = chain_closed(&segs, total);
             if !last.is_finite() {
                 return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
             }

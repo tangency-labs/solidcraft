@@ -345,7 +345,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
             "count; ",
-            "spacing (between instances) | distance (first to last); ",
+            "spacing (between instances) | distance (first to last) | even_spacing: true (fill the remaining path or one closed lap); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
             "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
@@ -6025,7 +6025,10 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
+    let even_spacing = bool_(p, "even_spacing").unwrap_or(false);
     let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
+        (None, None) if even_spacing => ("0".into(), false),
+        _ if even_spacing => return Err(bad(cmd, "even_spacing replaces spacing and distance")),
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
@@ -6079,6 +6082,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         start,
         start_fraction,
         follow_frame: true,
+        even_spacing,
         from_seed: true,
         skip,
         skip_members,

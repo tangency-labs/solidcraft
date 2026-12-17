@@ -2194,6 +2194,21 @@ fn patterns_of_a_body_in_a_moved_component_follow_its_placement() {
 }
 
 #[test]
+fn even_path_pattern_measures_the_arc_before_skipping_a_copy() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [19, -1, 0], "body_name": "Tab"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "sweep": 90, "id": "a1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pattern.path", json!({"bodies":["Tab"], "path_sketch":"Arc", "path":["a1"], "count":3, "even_spacing":true, "skip":[2]}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let b = bodies.iter().find(|b| b["name"] != "Tab").unwrap();
+    assert!((b["bbox"]["min"][1].as_f64().unwrap() - 19.).abs() < 1e-6, "{b}");
+}
+
+#[test]
 fn path_pattern_orientation_follows_the_path() {
     let width_of_copy = |orient: &str| {
         let mut s = Session::default();
@@ -2602,6 +2617,20 @@ fn path_pattern_straight_spacing_spaces_the_copies_by_the_chord() {
 /// steps of 10 mm along the path end at 62.5 mm and fit; six straight 10 mm steps take
 /// 6 × 40 asin(1/4) = 60.643 mm of it and end at 63.143 mm, past its end, so the pattern is
 /// refused rather than its last copy left off the path.
+#[test]
+fn path_pattern_does_not_use_an_arc_step_as_a_straight_distance() {
+    let mut s = ball_on_half_circle(0.0);
+    let params = json!({
+        "bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3,
+        "even_spacing": true, "spacing_measured": "straight",
+    });
+    let message = match s.execute("solid.pattern.path", &params) {
+        Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default(),
+        Err(e) => e.to_string(),
+    };
+    assert!(message.contains("even spacing measures along the path"), "{message}");
+}
+
 #[test]
 fn path_pattern_straight_spacing_refuses_copies_past_an_open_path_end() {
     let params = json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 7, "spacing": 10, "start": 2.5});

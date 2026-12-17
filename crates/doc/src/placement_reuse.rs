@@ -507,6 +507,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             follow_frame: _,
             // Bodies: where they sit, which the caller requires to be local. Features: their
             // tools, which `local_replayed_features` requires to be local (#18476).
+            even_spacing: _,
             from_seed: _,
             skip: _,
             skip_members: _,
