@@ -1155,12 +1155,27 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             );
         }
+        // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
+        // one stores its world name in `hidden_bodies`, and showing the placement used to clear
+        // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // Every shown path's bodies are expanded before anything changes, as the folder keys
+        // above are: an invalid path or an expansion over the limit leaves the state as it was.
+        let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
+            let mut shown = HashSet::new();
+            for path in &paths {
+                shown.extend(s.occurrence_bodies(path, true)?);
+            }
+            shown
+        } else {
+            HashSet::new()
+        };
         for path in &paths {
             s.visibility.hidden_occurrences.retain(|p| p != path);
             if !visible {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
