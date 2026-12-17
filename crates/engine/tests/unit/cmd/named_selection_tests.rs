@@ -66,6 +66,42 @@ fn named_selections_update_rename_delete_undo_and_are_saved() {
     assert!(s.execute("named_selection.apply", &json!({"selection": "nope"})).is_err());
 }
 
+/// An item is kept as it is given, so one a design file can't hold (a number past the file's
+/// range, values nested too deep) is refused with why: kept, it left a design that could not be
+/// saved. Undoing the refusal is not needed: nothing was kept.
+#[test]
+fn an_item_a_design_file_cannot_hold_is_refused() {
+    let mut s = crate::session();
+    parts(&mut s);
+    let mut deep = json!(1);
+    for _ in 0..70 {
+        deep = json!([deep]);
+    }
+    for (item, why) in [
+        (json!({"type": "face", "body": "Board", "index": 0, "point": [2e9, 0, 0]}), "1e9"),
+        (json!({"type": "body", "name": "Board", "note": -1e300}), "1e9"),
+        (json!({"type": "body", "name": "Board", "note": deep}), "nested"),
+    ] {
+        for command in ["named_selection.save", "named_selection.update"] {
+            let p = if command == "named_selection.update" {
+                run(&mut s, "named_selection.save", json!({"name": "Kept", "items": [{"type": "body", "name": "Board"}]}));
+                json!({"selection": "Kept", "items": [item.clone()]})
+            } else {
+                json!({"name": "Far", "items": [item.clone()]})
+            };
+            let done = s.execute(command, &p);
+            let saved = solidcraft_io::write_design(&s.doc);
+            assert!(saved.is_ok(), "{command} {item}: the design still saves: {:?}", saved.err());
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains(why), "{command} {item}: {e}");
+            s.doc_mut().named_selections.clear();
+        }
+    }
+    let near = json!({"type": "face", "body": "Board", "index": 0, "point": [1e9, 0, 0]});
+    run(&mut s, "named_selection.save", json!({"name": "Near", "items": [near]}));
+    assert!(solidcraft_io::write_design(&s.doc).is_ok(), "a number at the file's limit is kept");
+}
+
 /// A default name says what the selection holds, faces and edges included, and follows an
 /// update; a typed name stays.
 #[test]
@@ -183,6 +219,44 @@ fn partial_face_and_edge_picks_follow_edits() {
         .collect();
     assert_eq!(now, names, "the same faces and edge after the fillet");
     assert!(s.execute("named_selection.save", &json!({"items": [{"type": "face", "body": "Block", "index": 999}]})).is_err(), "no such face");
+}
+
+/// A saved face that an edit moved off its saved point is selected with a point that picks it
+/// again by itself. The block 10 x 10 x 10, its length `L`: each face across it (top, bottom,
+/// front, back) saved at x = 8, then `L` made 5. Each face now ends at x = 5, where it meets the
+/// +x side; its nearest point to the saved one, (5, y, z), is on that shared edge, where a pick
+/// finds either face. The point selected lies inside the face, and picking it alone selects the
+/// same face.
+#[test]
+fn a_saved_face_moved_off_its_point_is_selected_by_a_point_that_picks_it_again() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 10, "height": 10, "body_name": "Block"}));
+    let faces = [("top", [8.0, 5.0, 10.0]), ("bottom", [8.0, 5.0, 0.0]), ("front", [8.0, 0.0, 5.0]), ("back", [8.0, 10.0, 5.0])];
+    for (what, at) in faces {
+        let items = json!([{"type": "face", "body": "Block", "point": at}]);
+        run(&mut s, "named_selection.save", json!({"name": what, "items": items}));
+    }
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "5 mm"}));
+    let face_name = |s: &Session| -> Option<(String, [f64; 3])> {
+        let st = s.world_state().ok()?;
+        s.selection.iter().find_map(|x| match x {
+            Sel::Face { body, index, point } => {
+                st.body(body).and_then(|b| solidcraft_doc::naming::face_names(b).get(*index).cloned()).map(|n| (n, [point.x, point.y, point.z]))
+            }
+            _ => None,
+        })
+    };
+    for (what, _) in faces {
+        let saved = s.doc.named_selections.iter().find(|x| x.name == what).and_then(|x| x.items[0]["name"].as_str()).unwrap().to_string();
+        let applied = run(&mut s, "named_selection.apply", json!({"selection": what}));
+        assert_eq!(applied["selected"].as_u64(), Some(1), "{what}: {applied}");
+        let (name, point) = face_name(&s).unwrap();
+        assert_eq!(name, saved, "{what}");
+        assert!(point[0] < 5.0 - 1e-3, "{what}: the point {point:?} is on the edge at x = 5");
+        run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "Block", "point": point}]}));
+        assert_eq!(face_name(&s).map(|(n, _)| n), Some(saved), "{what}: picked again at {point:?}");
+    }
 }
 
 /// A saved body that is deleted (the feature that made it removed from the timeline), its name

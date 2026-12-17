@@ -258,7 +258,10 @@ impl Document {
                 if renew(&mut target, "face appearance") {
                     face.name = Some(target.name);
                 }
-                face.certificate = target.certificate;
+                // As the rebinding it is compared with: a painted face takes the name only.
+                if face.strict_name || face.certificate.is_some() {
+                    face.certificate = target.certificate;
+                }
             }
         }
         warnings.extend(flat_lost);

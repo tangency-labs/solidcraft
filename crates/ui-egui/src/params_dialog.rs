@@ -80,6 +80,9 @@ pub struct ParamsDialog {
     pub new_comment: String,
     /// The last error from an action in the dialog.
     pub error: Option<String>,
+    /// What the last action has to say where nothing failed (an export that wrote no parameter,
+    /// #28815): shown as a hint, not as an error.
+    pub notice: Option<String>,
     /// Why adding the add row's draft was refused, kept while the draft and the design document
     /// stay.
     new_refused: Option<NewRefused>,
@@ -482,6 +485,7 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
         d.redesign.demote = None;
         d.renaming = None;
         d.error = None;
+        d.notice = None;
         for salt in &d.grids {
             ui_kit::Grid::forget(ctx, grid_state(d, salt));
         }
@@ -586,6 +590,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 redesign::toolbar(app, ui, &mut d, &all);
                 if let Some(error) = d.banner() {
                     ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
+                }
+                if let Some(notice) = &d.notice {
+                    ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
                 let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
@@ -1350,7 +1357,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
     let ran = match all.as_slice() {
         [("parameters.change", params)] => change(app, d, params.clone()),
-        _ => run_as_one(app, &all),
+        _ => app.run_as_one(&all),
     };
     match ran {
         Ok(()) => {
@@ -1415,33 +1422,6 @@ fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(),
     app.run_heavy("parameters.change", params)?;
     if app.computing_since().is_some() || !app.deferred_queue.is_empty() {
         d.applying.extend(applying);
-    }
-    Ok(())
-}
-
-/// Run `steps` as one gesture: all of them or none, and one undo step for all. A refused step
-/// takes back the ones before it; afterwards only the design before the first step stays in the
-/// undo history, so one Undo takes the whole paste or fill back.
-fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<(), String> {
-    let before = app.session.doc.clone();
-    let undo = app.session.undo.len();
-    for (index, (command, params)) in steps.iter().enumerate() {
-        if let Err(error) = app.run(command, params.clone()) {
-            if index > 0 {
-                while app.session.undo.len() > undo && !Arc::ptr_eq(&app.session.doc, &before) {
-                    if app.run("edit.undo", json!({})).is_err() {
-                        break;
-                    }
-                }
-                app.session.redo.clear();
-            }
-            return Err(error);
-        }
-    }
-    if steps.len() > 1
-        && let Some(first) = app.session.undo.iter().rposition(|s| Arc::ptr_eq(&s.doc, &before))
-    {
-        app.session.undo.truncate(first + 1);
     }
     Ok(())
 }
@@ -1566,7 +1546,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
                     steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
                 }
-                if let Err(error) = run_as_one(app, &steps) {
+                if let Err(error) = app.run_as_one(&steps) {
                     d.error = Some(error);
                     return false;
                 }
@@ -2163,6 +2143,49 @@ mod tests {
         h
     }
 
+    /// #28815: Export CSV on a design whose parameters are all dimensions writes the header
+    /// only, since export writes user parameters only, and the window says why on its hint line
+    /// (not as an error). With a user parameter the export has its row and the hint goes.
+    #[test]
+    fn exporting_a_design_with_only_dimension_parameters_shows_why_the_file_is_empty() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
+            ("sketch.dimension", json!({"entities": ["l1"], "value": 40})),
+            ("sketch.dimension", json!({"entities": ["l2"], "value": 30})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let path = h.dir.join("p.csv");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "name,unit,expression,value,comment,favorite\n");
+        let want = "No user parameters to export. This design has 3 dimension parameters (feature or sketch), which export does \
+                    not write; add user parameters in the Parameters window to export them.";
+        let d = h.app.params.as_ref().expect("the window stays open");
+        assert_eq!(d.notice.as_deref(), Some(want));
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == want)), "the hint is drawn");
+
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "2 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("gap,mm,2 mm"));
+        assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_none() && d.error.is_none()));
+    }
+
     #[test]
     fn params_redesign_header_and_footer_match_the_reference_layout() {
         let mut h = redesign_model();
@@ -2275,6 +2298,41 @@ mod tests {
             );
             assert!((origin.x - clip.left()).abs() <= 0.5, "{key}: first glyph starts at {origin:?}, text clip {clip:?}");
         }
+    }
+
+    #[test]
+    fn parameter_expression_cell_focus_outline_is_inset_like_the_name_cell() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        let mut insets = Vec::new();
+        for (col, key) in [(NAME, "name"), (EXPRESSION, "expression")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            insets.push((key, ring.top() - cell.top(), cell.bottom() - ring.bottom()));
+        }
+        assert!(insets[0].1 > 0.0, "name cell outline is inset: {insets:?}");
+        assert_eq!(insets[0].1, insets[1].1, "top inset of the expression outline differs from the name cell's: {insets:?}");
+        assert_eq!(insets[0].2, insets[1].2, "bottom inset of the expression outline differs from the name cell's: {insets:?}");
     }
 
     #[test]

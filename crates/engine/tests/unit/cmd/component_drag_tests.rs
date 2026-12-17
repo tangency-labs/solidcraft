@@ -91,10 +91,11 @@ fn ungrounded_designs_stay_ungrounded_through_new_parts_and_reopening() {
 }
 
 /// Assemble mode (#28099): `assemble.begin` enters it and changes nothing in the design; a move and
-/// a spin in it are one undo step each, with the part's position captured; `assemble.finish`
-/// leaves it and keeps the parts where they went. Create Sketch and a sheet sketch leave it too.
+/// a spin in it are one undo step each while it is open, with the part's position captured;
+/// `assemble.finish` leaves it, keeps the parts where they went, and folds the steps into one
+/// "Assemble" step that one Undo takes back. Create Sketch and a sheet sketch leave it too.
 #[test]
-fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
+fn assemble_mode_captures_each_drag_and_spin_and_finish_keeps_them_as_one_step() {
     let mut s = crate::session();
     part(&mut s, "A", [0.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
@@ -110,13 +111,15 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     let turn = json!({"origin": [25, 35, 5], "axis": [0, 0, 1], "angle": std::f64::consts::PI});
     run(&mut s, "occurrence.drag", json!({"occurrence": b, "rotate": turn, "continuous": true}));
     near(origin(&s, &[b]), [50.0, 40.0, 0.0]);
-    assert_eq!(s.undo.len(), undo + 2, "one step per drag");
+    assert_eq!(s.undo.len(), undo + 2, "one step per drag while the mode is open");
     assert!(s.pending_moves.is_empty(), "each position is captured");
-    assert_eq!(run(&mut s, "assemble.finish", json!({}))["assembling"], json!(false));
+    let finished = run(&mut s, "assemble.finish", json!({}));
+    assert_eq!((finished["assembling"].clone(), finished["steps"].clone()), (json!(false), json!(2)));
     near(origin(&s, &[b]), [50.0, 40.0, 0.0]);
-    assert_eq!(s.undo.len(), undo + 2, "Finish adds no step");
+    assert_eq!(s.undo.len(), undo + 1, "Finish folds the drag and the spin into one step");
+    assert_eq!(s.undo.last().map(|step| step.label.as_str()), Some("Assemble"));
     run(&mut s, "edit.undo", json!({}));
-    near(origin(&s, &[b]), [0.0, 30.0, 0.0]);
+    near(origin(&s, &[b]), [0.0, 0.0, 0.0]);
     run(&mut s, "assemble.begin", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     assert!(!s.assembling(), "Create Sketch leaves Assemble mode");
@@ -572,4 +575,48 @@ fn moving_parent_with_reparented_jointed_nested_child_and_capture_position_moves
     near(origin(&s, &[parent_occ]), [p0[0] + 150.0, p0[1] + 25.0, p0[2]]);
     near(origin(&s, &child_path), [c0[0] + 150.0, c0[1] + 25.0, c0[2]]);
     near(origin(&s, &grand_path), [g0[0] + 150.0, g0[1] + 25.0, g0[2]]);
+}
+
+/// #26617: in Assemble mode a drag is captured where it is made. A slot cut into both boxes from A
+/// stays in B when B is dragged away, and a run of drags records one Capture Position marker with
+/// one move of B.
+#[test]
+fn assemble_mode_drags_are_captured_and_keep_earlier_cuts_on_the_part() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("component.create", json!({"name": "A", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "name": "BoxA", "body_name": "CubeA"})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "B", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 0, 0], "name": "BoxB", "body_name": "CubeB"})),
+        ("component.activate", json!({"component": "A"})),
+        ("sketch.create", json!({"plane": {"x_dir": [1, 0, 0], "y_dir": [0, 1, 0], "origin": [0, 0, 20]}, "name": "CutSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 15]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"sketch": "CutSketch", "distance": 5, "direction": "negative", "operation": "cut", "targets": ["CubeA", "CubeB"], "name": "CutBoth"}),
+        ),
+        ("component.activate", json!({"component": "root"})),
+        ("assemble.begin", json!({})),
+        ("occurrence.drag", json!({"occurrence": "B:1", "at": [40, 10, 20], "point": [45, 10, 20], "continuous": true})),
+        ("occurrence.drag", json!({"occurrence": "B:1", "at": [45, 10, 20], "point": [50, 10, 20], "continuous": true})),
+        ("assemble.finish", json!({})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["CubeB"]}));
+    let (volume, x) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["bbox"]["min"][0].as_f64().unwrap());
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 40.0).abs() < 1e-6, "B keeps its slot and moves 10 mm: {volume} {x}");
+    let markers: Vec<_> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => Some(moves.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(markers, vec![1], "one marker with one move of B");
+    assert!(s.pending_moves.is_empty() && !s.has_uncaptured_positions());
 }

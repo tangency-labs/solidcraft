@@ -20,6 +20,7 @@
 //! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
 //! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
 //! authored split.
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -225,7 +226,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
             None if end => continue,
             None => return unknown,
         };
-        let angle = sa.normal.cross(sb.normal).len().atan2(sa.normal.dot(sb.normal));
+        let angle = sa.normal.cross(sb.normal).len().det_atan2(sa.normal.dot(sb.normal));
         if !angle.is_finite() {
             return unknown;
         }
@@ -382,7 +383,7 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
         }
         i
     }
-    let cos = ANGLE.cos();
+    let cos = ANGLE.det_cos();
     'vertices: for at in ends.values() {
         for (i, (a, fa, da)) in at.iter().enumerate() {
             for (b, fb, db) in at.iter().skip(i + 1) {
@@ -416,14 +417,15 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
     fn circle(radius: f64, count: usize) -> Loop2 {
         let step = std::f64::consts::TAU / count as f64;
-        let k = 4. / 3. * (step / 4.).tan() * radius;
-        let point = |angle: f64| Vec2::new(angle.cos(), angle.sin()) * radius;
-        let tangent = |angle: f64| Vec2::new(-angle.sin(), angle.cos()) * k;
+        let k = 4. / 3. * (step / 4.).det_tan() * radius;
+        let point = |angle: f64| Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
+        let tangent = |angle: f64| Vec2::new(-angle.det_sin(), angle.det_cos()) * k;
         Loop2 {
             segs: (0..count)
                 .map(|i| {
@@ -552,7 +554,7 @@ mod tests {
     fn creased(degrees: f64) -> (Body, Mesh, usize) {
         let mut outer = circle(10., 8);
         if let Seg2::Cubic { p0, p1, .. } = &mut outer.segs[0] {
-            p1.x += (p1.y - p0.y) * degrees.to_radians().tan();
+            p1.x += (p1.y - p0.y) * degrees.to_radians().det_tan();
         }
         let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 3.).unwrap().remove(0);
         let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
@@ -650,7 +652,7 @@ mod tests {
         let uprights = |n: usize| {
             let at = |k: usize| {
                 let a = std::f64::consts::TAU * k as f64 / n as f64;
-                Vec2::new(20. * a.cos(), 20. * a.sin())
+                Vec2::new(20. * a.det_cos(), 20. * a.det_sin())
             };
             let outer = Loop2::polygon(&(0..n).map(at).collect::<Vec<_>>());
             let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 3.).unwrap().remove(0);

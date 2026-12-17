@@ -2,6 +2,7 @@
 //! the same points, axes and planes as when each reader made its own copy, from one copy.
 
 use super::*;
+use cad_geom::det::DetMath;
 use serde_json::json;
 
 // ---- The readers as they were before #28121: each made its own copy of the session. ----
@@ -182,7 +183,7 @@ impl Rng {
 fn random_camera(app: &mut SolveApp, rng: &mut Rng) {
     app.cam.yaw = rng.range(-std::f64::consts::PI, std::f64::consts::PI);
     app.cam.pitch = rng.range(-1.5, 1.5);
-    app.cam.distance = 10f64.powf(rng.range(-1.0, 4.0));
+    app.cam.distance = 10f64.det_powf(rng.range(-1.0, 4.0));
     app.cam.fov = if rng.unit() < 0.3 { 0.0 } else { rng.range(0.2, 1.4) };
     app.cam.target = Vec3::new(rng.range(-100.0, 100.0), rng.range(-100.0, 100.0), rng.range(-100.0, 100.0));
 }

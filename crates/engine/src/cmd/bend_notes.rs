@@ -57,7 +57,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .find(|x| x.body == b)
             .map(|x| x.body.clone())
-            .ok_or_else(|| bad(CMD, format!("`{b}` is not a sheet metal body")))?,
+            .ok_or_else(|| bad(CMD, solidcraft_doc::sheet::not_sheet_metal(&b)))?,
         None => state.surface_sheets.last().map(|x| x.body.clone()).ok_or_else(|| bad(CMD, "the design has no sheet metal body"))?,
     };
     let faces = s.doc.bend_faces(&s.model, &body).map_err(|e| bad(CMD, e.to_string()))?;
