@@ -6114,7 +6114,8 @@ impl OffsetGeometryCreation {
     /// is found only to the square root of the residual (1.6 off on a curvature-continuous
     /// round's end shelled past the radius 1 of the rounds beside it, whose end edges were
     /// then not squeezed out), while the crossing with `h`'s offset is transversal. `None`
-    /// without exactly one such `h`, or without a crossing.
+    /// without exactly one such `h`, without a crossing, or where the crossing is off the
+    /// surfaces of the faces at `h`'s offset.
     ///
     /// # Errors
     ///
@@ -6188,7 +6189,18 @@ impl OffsetGeometryCreation {
         };
         let at = brep.vertex_point(vertex)?;
         let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
-        Self::crossing_with_run_on(k, brep, curve, h_offset, at, tol)
+        let Some(t) = Self::crossing_with_run_on(k, brep, curve, h_offset, at, tol)? else {
+            return Ok(None);
+        };
+        // the vertex is where the offsets of the faces at the tangent edge meet: the crossing
+        // lies on each of them, or it is no place for it (a run past an end that leaves them)
+        let point = curve_of(brep, curve)?.evaluate_point(k, t)?;
+        for f in brep.edge_faces(h_offset)? {
+            if !Self::lies_on_face_surface(k, brep, f, point, tol)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(t))
     }
 
     /// Not upstream (#34027, #34111): the parameter on `curve` of its crossing with the curve
