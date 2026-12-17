@@ -11234,6 +11234,52 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
     assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
 }
 
+/// [`solidcore_ops::edges_kept_on_outline`] counts only the blends whose keeping of edges changed
+/// what they built: a lone round ended on the body's outline. The block's front top edge at r 2
+/// fits its faces, so keeping its edges changes nothing and the count stays (while
+/// [`solidcore_ops::edges_kept`] counts the blend that asked); #17616's tab top edge at R10 is
+/// bigger than the tab's 3 mm top face and, kept, ends on the outline
+/// ([`rolling_past_a_round_overflowing_a_split_flange_s_tab_top_runs_onto_the_inside_face`]
+/// builds it rolling past), so the count moves; rolling past, it does not.
+#[test]
+fn edges_kept_on_outline_counts_the_blends_keeping_edges_changed() {
+    rig_fixes();
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    let counted = |b: &Body, at: [f64; 3], r: f64, options: BlendOptions| {
+        let e = edge_at(b, at);
+        let (asked, outline) = (
+            solidcore_ops::edges_kept(),
+            solidcore_ops::edges_kept_on_outline(),
+        );
+        blend_with(b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+            .unwrap_or_else(|e| panic!("the round r {r} builds: {e:?}"));
+        (
+            solidcore_ops::edges_kept() - asked,
+            solidcore_ops::edges_kept_on_outline() - outline,
+        )
+    };
+    assert_eq!(
+        counted(&block(), [15.0, 0.0, 10.0], 2.0, BlendOptions::default()),
+        (1, 0)
+    );
+    assert_eq!(
+        counted(
+            &issue_17616_body(),
+            [90.0, 52.5, 50.0],
+            10.0,
+            BlendOptions::default()
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        counted(&issue_17616_body(), [90.0, 52.5, 50.0], 10.0, rolling),
+        (0, 0)
+    );
+}
+
 /// A [`Turn::MitreFirst`] round refused where no session came to a Turn corner is not built again
 /// with Auto's turns: the sessions read the turns at a Turn corner only, so Auto's would be the
 /// mitre's again, refused the same way. The block's front top edge alone at r 100, where

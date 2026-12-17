@@ -7389,13 +7389,16 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
 }
 
 /// A refused fillet keeping its edges (#30466) is built again rolling past them only where
-/// keeping them changed what the kernel did. A round r 6 of every edge of a 10 mm box is one
-/// blend of twelve edges, which rolls past whatever is asked: asked to keep its edges it is one
-/// refused blend with the refusal rolling past gives, as rolling past is, not built again. The
-/// R7 round of the hollowed case's outer top edge
+/// keeping them changed what the kernel did: where a lone round ended on the body's outline
+/// (`solidcore_ops::edges_kept_on_outline`), the one place the choice is read. A round r 6 of
+/// every edge of a 10 mm box is one blend of twelve edges, which rolls past whatever is asked:
+/// asked to keep its edges it is one refused blend with the refusal rolling past gives, as
+/// rolling past is, not built again. The R7 round of the hollowed case's outer top edge
 /// ([`a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits`]) is a blend of
-/// one edge, which keeps the edges asked to: refused keeping them, then built again rolling
-/// past, one blend more than rolling past alone, and refused as rolling past refuses it.
+/// one edge asked to keep its edges, refused (its ball breaks through the inner wall) before its
+/// round ends on any outline: keeping changed nothing, so it is not built again either, one blend
+/// as rolling past is, refused as rolling past refuses it. (It was built twice before: every
+/// blend asked to keep edges was counted, whether keeping them changed anything or not.)
 #[test]
 fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() {
     let every_edge_r6 = |overflow| {
@@ -7451,7 +7454,7 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
     let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
     assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
     let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
-    assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
+    assert_eq!(kept.0, rolled.0, "one edge, refused before keeping it changed anything: not built again");
     assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
 }
 
