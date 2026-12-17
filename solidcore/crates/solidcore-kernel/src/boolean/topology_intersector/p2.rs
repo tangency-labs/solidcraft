@@ -144,7 +144,7 @@ use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{SolutionObject, SolutionType};
+use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
 use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
@@ -981,6 +981,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             edge,
             target,
             (swap_order, force_face_intersections),
+            None,
             &mut out,
         )?;
         Ok(out)
@@ -991,11 +992,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// deletions and `topology_deleted` is set, so the caller drops the deleted entities
     /// and starts a new pass instead of reading them (#17200; upstream's `SER` returns
     /// before `m_bTopologyDeleted` is set, though its out-params already hold the lists).
-    /// The flag pair is (`bSwapOrder`, `bForceFaceIntersections`).
+    /// The flag pair is (`bSwapOrder`, `bForceFaceIntersections`). Not upstream: `solved` is
+    /// the edge's `BrepCurveSolve` with `target` where the caller made it already, with the
+    /// B-reps unchanged since ([`TopologyIntersector::edge_coincident_with_brep`], the same
+    /// curve, interval, tolerance, operation and editing state): it is taken as it is,
+    /// not solved a second time.
     ///
     /// # Errors
     ///
     /// Those of [`TopologyIntersector::iir_edge_brep`].
+    #[allow(clippy::too_many_arguments)]
     fn iir_edge_brep_into(
         &mut self,
         k: &mut Kernel,
@@ -1003,6 +1009,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         edge: O,
         target: O,
         (swap_order, force_face_intersections): (bool, bool),
+        solved: Option<SolutionArray<O>>,
         out: &mut DeletedTopology<O>,
     ) -> Result<()> {
         let curve = brep
@@ -1035,30 +1042,36 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // curve)
         crv_class2.reset(k, &ResetOptions::default())?;
 
-        // temporarily disable EditingEnabled bit; Intersect Edge->Curve with Brep
-        let old_edit = brep.set_editing_enabled(target, false)?;
-        let solved = solve_with_face_caches(k, brep, |objects| {
-            let curve_ref = CurveRef {
-                curve: objects.curve(curve)?,
-                handle: curve,
-            };
-            TopologySolver::brep_curve_solve(
-                k,
-                objects,
-                Some(target),
-                curve_ref,
-                &interval,
-                TopologySolveOptions {
-                    operation: solver_op,
-                    requested: SolutionRequested::All,
-                    tolerance_3d: tolerance,
-                    best_answer_so_far_sq: BIG_DOUBLE,
-                    opt_vectors: &[],
-                },
-            )
-        });
-        brep.set_editing_enabled(target, old_edit)?;
-        let solutions = solved?;
+        // temporarily disable EditingEnabled bit; Intersect Edge->Curve with Brep (the
+        // caller's solve where it made this one already)
+        let solutions = match solved {
+            Some(solutions) if solver_op == SolverOperation::Intersect => solutions,
+            _ => {
+                let old_edit = brep.set_editing_enabled(target, false)?;
+                let solved = solve_with_face_caches(k, brep, |objects| {
+                    let curve_ref = CurveRef {
+                        curve: objects.curve(curve)?,
+                        handle: curve,
+                    };
+                    TopologySolver::brep_curve_solve(
+                        k,
+                        objects,
+                        Some(target),
+                        curve_ref,
+                        &interval,
+                        TopologySolveOptions {
+                            operation: solver_op,
+                            requested: SolutionRequested::All,
+                            tolerance_3d: tolerance,
+                            best_answer_so_far_sq: BIG_DOUBLE,
+                            opt_vectors: &[],
+                        },
+                    )
+                });
+                brep.set_editing_enabled(target, old_edit)?;
+                solved?
+            }
+        };
 
         // add curve/Brep intersections to CrvClass2
         cc_insert_topology_intersections(k, &*brep, &mut crv_class2, &solutions)?;
@@ -1224,14 +1237,21 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
             // intersect the m_pOTher Brep with the target edge
             let other = self.other.ok_or(invalid(OP_CLOSE_LOOP, "no other B-rep"))?;
-            if Self::edge_coincident_with_brep(k, brep, be, other)? {
+            if let Some(solved) = Self::edge_coincident_with_brep(k, brep, be, other)? {
                 let old_edges = brep.brep_edges(other)?;
 
                 // intersect, insert, and relate target Edge with m_pOther brep
                 // the deletions are kept also when it fails (#17200)
                 let mut deleted = DeletedTopology::none();
-                let status =
-                    self.iir_edge_brep_into(k, brep, be, other, (false, true), &mut deleted);
+                let status = self.iir_edge_brep_into(
+                    k,
+                    brep,
+                    be,
+                    other,
+                    (false, true),
+                    Some(solved),
+                    &mut deleted,
+                );
                 deleted_vertices.extend(deleted.deleted_vertices);
                 deleted_edges.extend(deleted.deleted_edges);
                 status?;
@@ -1275,14 +1295,21 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
                 // intersect target edge with m_pBrep
                 let this = self.brep.ok_or(invalid(OP_CLOSE_LOOP, "no B-rep"))?;
-                if Self::edge_coincident_with_brep(k, brep, oe, this)? {
+                if let Some(solved) = Self::edge_coincident_with_brep(k, brep, oe, this)? {
                     let old_edges = brep.brep_edges(this)?;
 
                     // intersect, insert, and relate target edge into this  m_pBrep
                     // the deletions are kept also when it fails (#17200)
                     let mut deleted = DeletedTopology::none();
-                    let status =
-                        self.iir_edge_brep_into(k, brep, oe, this, (true, true), &mut deleted);
+                    let status = self.iir_edge_brep_into(
+                        k,
+                        brep,
+                        oe,
+                        this,
+                        (true, true),
+                        Some(solved),
+                        &mut deleted,
+                    );
                     deleted_vertices.extend(deleted.deleted_vertices);
                     deleted_edges.extend(deleted.deleted_edges);
                     status?;
@@ -1375,13 +1402,15 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// `CloseIntersectionLoop`'s coincidence test: `BrepCurveSolve(pBrep, *pEdge->GetCurve(),
     /// pEdge->GetInterval(), SM_SO_INTERSECT, SM_SR_ALL, pEdge->GetTolerance(),
     /// SM_BIG_DOUBLE, NULL, ..)` with `brep`'s editing disabled, and whether a solution is a
-    /// range of values.
+    /// range of values. Not upstream: the solutions where one is
+    /// ([`TopologyIntersector::iir_edge_brep_into`] takes them, not solving again), `None`
+    /// where none is.
     fn edge_coincident_with_brep(
         k: &Kernel,
         geometry: &mut impl IntersectorBrepP2<O>,
         edge: O,
         brep: O,
-    ) -> Result<bool> {
+    ) -> Result<Option<SolutionArray<O>>> {
         let curve = geometry
             .edge_curve(edge)
             .ok_or(invalid(OP_CLOSE_LOOP, "edge handle is unknown"))?
@@ -1414,10 +1443,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         geometry.set_editing_enabled(brep, old_edit)?;
 
         // check every solution - for a coincident solution
-        Ok(solved?
+        let solutions = solved?;
+        let coincident = solutions
             .as_slice()
             .iter()
-            .any(|sol| sol.solution_type == SolutionType::RangeOfValues))
+            .any(|sol| sol.solution_type == SolutionType::RangeOfValues);
+        Ok(coincident.then_some(solutions))
     }
 
     // ---- intersect, insert, relate ----------------------------------------------------
