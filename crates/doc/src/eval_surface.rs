@@ -856,7 +856,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 &ss,
                 axis,
                 &*super::axis_state(doc, st, f.component, axis)?,
-                &|name| construction_axis_in(Some(doc), st, name, f.component),
+                &|id| construction_axis_unreversed_in(doc, st, id, f.component),
                 &|owner, curve| {
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);
