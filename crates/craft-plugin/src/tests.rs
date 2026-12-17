@@ -2805,3 +2805,14 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn language_tag_passes_bcp47_shaped_tags_and_gives_english_for_anything_else() {
+    for tag in ["en", "de", "de-DE", "pt-BR", "zh-TW", "zh-Hant-TW", "es-419", "sr-Latn"] {
+        assert_eq!(language_tag(tag), tag);
+    }
+    let long = format!("de-{}", ["abcdefgh"; 4].join("-"));
+    for tag in ["", "d", "de_DE", "de-", "-de", "de--DE", "1de", "de-DE\n", "de DE", "de-abcdefghi", "ä", long.as_str()] {
+        assert_eq!(language_tag(tag), "en", "{tag:?}");
+    }
+}

@@ -415,6 +415,13 @@ pub trait PluginHost {
     /// that do not report it need not implement it.
     fn run_usage(&mut self, _usage: RunUsage) {}
 
+    /// The language of the app's interface as a BCP 47 tag, which a guest reads with
+    /// `control.locale`. Hosts without an interface language keep the default, English. The
+    /// runtime gives the guest [`language_tag`] of this answer.
+    fn ui_language(&self) -> &str {
+        "en"
+    }
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -545,6 +552,16 @@ pub trait PluginHost {
     fn ui_show_panel(&mut self, _panel: &str, _visible: bool) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
     }
+}
+
+/// `tag` when it has the shape of a BCP 47 language tag (a 2 to 8 letter language, then
+/// subtags of 1 to 8 ASCII letters or digits, joined by `-`, at most 35 bytes in all), else
+/// "en". A guest reading `control.locale` gets a tag it can parse, whatever the host gives.
+pub fn language_tag(tag: &str) -> &str {
+    let mut subtags = tag.split('-');
+    let language = subtags.next().is_some_and(|s| (2..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()));
+    let rest = subtags.all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if tag.len() <= 35 && language && rest { tag } else { "en" }
 }
 
 /// User-owned ceilings, separate from the package's exact content-approved request.

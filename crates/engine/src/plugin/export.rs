@@ -109,6 +109,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             messages: Vec::new(),
             usage: None,
             user_data: None,
+            language: solidcraft_ui_text::language(),
         };
         // The guest's stack is on this thread's: run it on a thread with room for the stack the
         // exporter asks for and the host's own calls, as an import does.
