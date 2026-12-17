@@ -1427,8 +1427,8 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
 /// offset of the one it came from.
 ///
-/// Two offsets are sewn only where the faces they came from share an edge, along a whole edge
-/// (#33587): one whose moved edge or corner only lands on another's is not welded to it
+/// Two offsets are sewn only along whole edges, and only where the faces they came from share
+/// an edge (#33587): one whose moved edge or corner only lands on another's is not welded to it
 /// ([`Sewing`]). Where the stitch sews otherwise, the faces are stitched again in the groups its
 /// sound seams join, put side by side unsewn.
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
@@ -1468,13 +1468,19 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
 /// join either), and the groups put side by side unsewn: no group's faces share an edge with
 /// another's in `body` along which they were sewn soundly.
 fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance: f64, tolerance: f64) -> Result<Body> {
-    let mut made = groups
+    let made = groups
         .iter()
         .map(|g| {
             let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
             offset_faces_sewn(body, &faces, distance, tolerance, false)
         })
         .collect::<Result<Vec<_>>>()?;
+    side_by_side(body, made)
+}
+
+/// Offsets of faces of `body` that share no edge, put in one body unsewn, each face with its
+/// history over `body`; one offset is itself.
+fn side_by_side(body: &Body, mut made: Vec<Body>) -> Result<Body> {
     if made.len() == 1 {
         return made.pop().ok_or_else(|| failed("offset: no faces were offset"));
     }
@@ -1488,8 +1494,9 @@ fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance:
 /// (a moved free edge lying on another face, a moved corner on another's edge) is the distance's
 /// accident, which the stitch, sewing whatever lies within its tolerance, would weld.
 ///
-/// The stitch is faithful when it did no more: it cut no moved edge (the record's edge uses did
-/// not grow: a whole-edge seam makes one use on each of two edges two uses of one edge, a cut
+/// The stitch is faithful when it did no more: it cut no moved edge (no edge of the joined record
+/// is in two sewn edges, as the stitch's history says; without a history, the record's edge uses
+/// did not grow: a whole-edge seam makes one use on each of two edges two uses of one edge, a cut
 /// adds a use), gave no edge more than two uses, sewed no two faces whose sources share no edge
 /// (where its history names the faces; without one that is not told), and joined no faces into
 /// a shell at a vertex alone (each shell's faces are connected through its seams). No tolerance of
@@ -1516,7 +1523,23 @@ impl Sewing {
                 })
                 .sum()
         };
-        let mut faithful = uses(sewn) <= uses(&c.brep);
+        // A cut moved edge: one of `c`'s edges in two sewn edges, as the stitch's history says;
+        // without one, the uses counted (they don't grow without a cut).
+        let mut faithful = match h {
+            Some(h) => {
+                let mut sewn_into = vec![0usize; c.brep.edges.len()];
+                for e in &h.edges {
+                    for o in &e.origins {
+                        let EdgeOrigin::Edge { edge, .. } = o else { continue };
+                        if let Some(n) = sewn_into.get_mut(*edge) {
+                            *n += 1;
+                        }
+                    }
+                }
+                sewn_into.iter().all(|n| *n <= 1)
+            }
+            None => uses(sewn) <= uses(&c.brep),
+        };
         // Each sewn face's moved face (its position in `picked`), as the stitch's history says.
         let moved = |f: usize| -> Option<usize> {
             match h?.faces.get(f)?.origins.as_slice() {
@@ -1638,13 +1661,8 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
         smooth.sort_unstable();
         made.push(offset_faces(body, &smooth, distance, tolerance)?);
     }
-    if made.len() == 1 {
-        return Ok((made.pop().ok_or_else(|| failed("offset: no faces were offset"))?, kept_apart));
-    }
-    // Each component's faces with their histories over `body`, put side by side unsewn: the
-    // components share no edge in `body`, so their offsets share none either.
-    let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
-    Ok((sheet_of(pieces, false, &[body])?, kept_apart))
+    // The components share no edge in `body`, so their offsets share none either.
+    Ok((side_by_side(body, made)?, kept_apart))
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in

@@ -489,13 +489,48 @@ mod tests {
         let out = offset_surface(&spiral, &all, -1.0, 0.01).unwrap();
         let want = 10.0 * (39.0 + 6.0 * PI);
         assert!(rel(measure(&out).unwrap().area, want) < 1e-3, "{} vs {want}", measure(&out).unwrap().area); // (measured on meshes)
-        let (sound, _) = sewn_soundly(&out);
-        assert!(sound);
-        assert_eq!((out.face_count(), out.shell_count()), (5, 5));
+        // no edge cut where the last face's corners land: 5 faces of 4 edges, all free
+        assert_eq!(sewn_soundly(&out), (true, 20));
+        assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (5, 5, 20));
         offsets_of(&out, &all);
         // Moved out by 1 nothing lands anywhere: the smooth seams stay sewn, one shell.
         let out = offset_surface(&spiral, &all, 1.0, 0.01).unwrap();
         assert_eq!((out.face_count(), out.shell_count()), (5, 1));
         assert_eq!(sewn_soundly(&out), (true, 12));
+    }
+
+    /// Faces closed on their own seams, sharing a closed edge of one vertex, stay sewn as main
+    /// sews them: a line (10, 0)–(10, 10) and a quarter arc tangent to it (centre (15, 10),
+    /// radius 5, up to (15, 15)) turned a full turn about z: a cylinder and a quarter torus that
+    /// share the circle at z = 10. Moved by ±1 the line goes to x = 10 + s and the arc to radius
+    /// 5 − s (s = ±1, the side the normals give). By Pappus the cylinder is 2π(10 + s)·10 and the
+    /// arc, of length (π/2)ρ with its centroid at x = 15 − 2ρ/π (ρ = 5 − s), turns to
+    /// π²ρ(15 − 2ρ/π). One shell, the two end circles free.
+    #[test]
+    fn faces_closed_on_their_seams_and_sharing_a_circle_stay_sewn() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+            Seg2::Arc { center: Vec2::new(15.0, 10.0), radius: 5.0, start: PI, sweep: -FRAC_PI_2 },
+        ];
+        let spun = crate::surfaces::revolve_sheet(&plane, &[segs], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, TAU).unwrap();
+        assert_eq!((spun.face_count(), spun.shell_count()), (2, 1));
+        let area = |s: f64| {
+            let rho = 5.0 - s;
+            2.0 * PI * (10.0 + s) * 10.0 + PI * PI * rho * (15.0 - 2.0 * rho / PI)
+        };
+        let mut got = Vec::new();
+        for d in [1.0, -1.0] {
+            let out = offset_surface(&spun, &[0, 1], d, 0.01).unwrap();
+            assert_eq!((out.face_count(), out.shell_count()), (2, 1), "d {d}");
+            assert_eq!(sewn_soundly(&out), (true, 2), "d {d}");
+            got.push(measure(&out).unwrap().area);
+        }
+        // the two distances move the faces to the two sides, whichever the normals point to
+        let (a, b) = (area(1.0), area(-1.0));
+        let near = |x: f64, y: f64| rel(x, y) < 1e-3; // (measured on meshes)
+        assert!((near(got[0], a) && near(got[1], b)) || (near(got[0], b) && near(got[1], a)), "{got:?} vs {a}, {b}");
     }
 }
