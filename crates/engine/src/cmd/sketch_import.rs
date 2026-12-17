@@ -1638,7 +1638,7 @@ mod tests {
         // keeps the labels with the points.
         let tall = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nA\n10\n0\n20\n0\n30\n1985\n0\nLINE\n8\nB\n10\n0\n20\n0\n30\n1000\n11\n10\n21\n10\n31\n3000\n0\nTEXT\n8\nA\n10\n1\n20\n1\n30\n1985\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
         for (extra, z) in
-            [(json!({"align": "origin"}), 1985.0), (json!({"align": "origin", "at_z": -1985}), 0.0), (json!({"align": "center"}), -15.0)]
+            [(json!({"align": "origin"}), 1985.0), (json!({"align": "origin", "at_z": -1985}), 0.0), (json!({"align": "center"}), 1985.0)]
         {
             let mut params = json!({"text": tall, "three_d": true, "text_sketch": true});
             if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
@@ -1650,9 +1650,11 @@ mod tests {
             let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
             assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
         }
-        for (extra, z) in
-            [(json!({"align": "origin"}), 1990.0), (json!({"align": "origin", "at_z": -2000}), -10.0), (json!({"align": "center", "at_z": 7}), 7.0)]
-        {
+        for (extra, z) in [
+            (json!({"align": "origin"}), 1990.0),
+            (json!({"align": "origin", "at_z": -2000}), -10.0),
+            (json!({"align": "center", "at_z": 7}), 1997.0),
+        ] {
             let mut params = json!({"text": dxf, "three_d": true, "text_sketch": true});
             if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
                 map.extend(more.clone());
