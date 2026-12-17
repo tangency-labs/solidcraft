@@ -184,7 +184,7 @@ impl Cached {
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, self.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint && !colors.wireframe {
+            if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut still, mesh, removed);
             }
         }
@@ -401,7 +401,7 @@ impl MovePreview {
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, cache.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint && !colors.wireframe {
+            if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut scene, mesh, removed);
             }
         }
@@ -440,7 +440,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
     // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
     // vanishes: the view's silhouettes are only those of the bodies that stand.
-    let wireframe = colors.wireframe && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
+    let wireframe = colors.wireframe() && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
     for (ti, t) in mesh.triangles.iter().enumerate() {
         // Wireframe draws no faces; the extent below is still the moved body's.
         let colour = mesh.tri_face.get(ti).and_then(|f| faces.get(*f as usize)).copied().unwrap_or(body);

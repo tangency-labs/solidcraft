@@ -50,10 +50,12 @@ use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
 
 mod edit;
+mod field;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
+pub use field::field_face;
 
 /// The most sample points a rebuild fits (rows times columns).
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
