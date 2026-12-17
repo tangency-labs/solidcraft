@@ -9259,9 +9259,10 @@ mod drafts {
     /// 0.6 x 0.4 x 0.25 block leaning in 0.8 closes to a ridge 0.2 long; by the prismatoid rule
     /// (the base, four times the section half way up, the ridge),
     /// 0.25 / 6 x (0.6 x 0.4 + 4 x 0.4 x 0.2 + 0) = 7/300, with 5 faces, 9 edges and 6 vertices.
-    /// Far out, the neighbours cut each edge of the top that closes at the apex or at a ridge end
-    /// a rounding of the coordinates from its first end, and the edge was kept with no length
-    /// instead of closing.
+    /// Far out, the neighbours cut each edge of the top that closes at the apex a rounding of the
+    /// coordinates from its first end, and the edge was kept with no length instead of closing:
+    /// the apex rows at k = 0.5 and 1 fail on main. The ridge rows already pass on main and are
+    /// kept as a guard.
     #[test]
     fn a_small_blocks_top_drafted_until_it_closes_far_from_the_origin() {
         all_fixes();
