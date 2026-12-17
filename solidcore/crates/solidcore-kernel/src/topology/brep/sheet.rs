@@ -28,7 +28,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::USE_DEFAULT;
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::Point3;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -490,47 +490,9 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
     BSplineSurface::create_coons_patch(tol, true, &mut quad, &mut [])
 }
 
-/// Whether `patch` faces away from `normal` at a corner of its box (not upstream). A clamped
-/// patch's derivatives at a corner run along its net's two edges there (positive multiples of
-/// their differences, rational or not), so their cross product is the patch's normal there,
-/// decided from three net points without sampling. A dart's Coons patch folds at its reflex
-/// corner, where the bilinear Jacobian `8t - 16` of the outline (0, 0), (4, 0), (t, t), (0, 4)
-/// turns negative; the interior grid misses a fold that close to the corner (t = 1.95, found
-/// by SCX's truth catalogue). A corner whose net edges leave it along one line (a side
-/// collapsed to a point, a three-sided patch; a side tangent to the next) decides nothing here.
-fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
-    let (nu, nv, net) = patch.control_points()?;
-    if nu < 2 || nv < 2 || net.len() != nu * nv {
-        return Ok(false);
-    }
-    let at = |i: usize, j: usize| {
-        net.get(i * nv + j)
-            .map(|p| p.to_euclid())
-            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a net shorter than its counts"))
-    };
-    for (i, j) in [(0, 0), (nu - 1, 0), (0, nv - 1), (nu - 1, nv - 1)] {
-        let du = if i == 0 {
-            at(1, j)? - at(0, j)?
-        } else {
-            at(i, j)? - at(i - 1, j)?
-        };
-        let dv = if j == 0 {
-            at(i, 1)? - at(i, 0)?
-        } else {
-            at(i, j)? - at(i, j - 1)?
-        };
-        let along = du.cross(dv).dot(normal);
-        // a fold, not a corner whose two sides leave it along one line: a side collapsed to a
-        // point, or a side tangent to the next (an arc leaving square from a line, a cusp the
-        // patch has whole), whose cross product is rounding only. A sine below -1e-6 is far
-        // past rounding and still far from the dart's (-0.05 at t = 1.95).
-        let rounding = 1e-6 * du.length() * dv.length();
-        if along < -rounding {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+/// How far in from each corner of a Coons patch's box (a fraction of each side) its normal is
+/// read for a fold ([`face_spline_sheet`]).
+const CORNER_IN: f64 = 1e-4;
 
 /// Face `f` of `b`, when its surface is a plane, rebuilt as a one-face sheet on the bilinear
 /// Coons patch of its edges: a spline surface whose whole box is the face. The edges are taken
@@ -545,9 +507,9 @@ fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
 /// # Errors
 ///
 /// `Unsupported` for a planar face with holes or with fewer than three or more than four edges,
-/// an edge with no B-spline form, or a patch that folds (its normal not the face's at a corner
-/// of its box or at every point of a 5 by 5 grid inside it: a dart-shaped outline); those of
-/// the curves, the compatibility, the patch and the sheet.
+/// an edge with no B-spline form, or a patch that folds (its normal not the face's at every
+/// point of a 5 by 5 grid inside its box and next to each of its corners: a dart-shaped
+/// outline); those of the curves, the compatibility, the patch and the sheet.
 pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<Brep>> {
     let face = b.face(f)?;
     let surface = face
@@ -590,24 +552,31 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
     }
     let tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
     let patch = coons_patch_of_loop(sides, tol)?;
-    if corner_faces_away(&patch, normal)? {
-        return Err(not_rebuilt(
-            "a planar face whose Coons patch folds (its outline is not convex enough)",
-        ));
-    }
     let patch = Surface::from(patch);
-    // no fold: the patch faces the face's way inside its box
+    // no fold: the patch faces the face's way inside its box, on a 5 by 5 grid and next to
+    // each corner (not upstream: a dart's Coons patch folds only near its reflex corner, where
+    // the bilinear Jacobian of the outline (0, 0), (4, 0), (t, t), (0, 4) is 8t - 16, and the
+    // grid missed it at t = 1.95, found by SCX's truth catalogue; a corner itself, where a
+    // three-sided patch collapses, has no normal to read)
     let bx = patch.natural_uv_domain_with_nurb(k)?;
-    for i in 1..=5 {
-        for j in 1..=5 {
-            let uv = bx.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
-            let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
-            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(n.dot(normal) > 0.0) {
-                return Err(not_rebuilt(
-                    "a planar face whose Coons patch folds (its outline is not convex enough)",
-                ));
-            }
+    let steps = (1..=5).map(|i| f64::from(i) / 6.0);
+    let grid = steps
+        .clone()
+        .flat_map(|fu| steps.clone().map(move |fv| (fu, fv)));
+    let corners = [
+        (CORNER_IN, CORNER_IN),
+        (1.0 - CORNER_IN, CORNER_IN),
+        (CORNER_IN, 1.0 - CORNER_IN),
+        (1.0 - CORNER_IN, 1.0 - CORNER_IN),
+    ];
+    for (fu, fv) in grid.chain(corners) {
+        let uv = bx.evaluate(fu, fv);
+        let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(n.dot(normal) > 0.0) {
+            return Err(not_rebuilt(
+                "a planar face whose Coons patch folds (its outline is not convex enough)",
+            ));
         }
     }
     // the patch's v min side is the loop's first edge (`coons_patch_of_loop`): the sheet lists
