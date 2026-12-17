@@ -271,6 +271,15 @@ fn preset_row(host: &mut impl ToolBody, id: &str, label: &str, field: &Field, in
                 Input::Typed(text) => super::typed_number(field, text),
                 _ => None,
             };
+            // Allow for unit conversion and arithmetic, but highlight only the nearest
+            // qualifying preset. An exact match always has the smallest distance.
+            let selected = current.and_then(|current| {
+                values
+                    .iter()
+                    .copied()
+                    .filter(|&v| (current - v).abs() <= 1e-9 * v.abs().max(1.0))
+                    .min_by(|a, b| (current - a).abs().total_cmp(&(current - b).abs()))
+            });
             let mut labels: Vec<String> = values.iter().map(|&v| format_preset_number(v)).collect();
             let targets: Vec<String> = labels.iter().map(|l| format!("plugin_dialog:preset:{}:{l}", field.key)).collect();
             // A length preset is in millimetres. In other design units a bare number in a
@@ -287,7 +296,7 @@ fn preset_row(host: &mut impl ToolBody, id: &str, label: &str, field: &Field, in
                 .map(|((&v, text), target)| QuickPick {
                     label: text,
                     target,
-                    selected: current.is_some_and(|c| (c - v).abs() <= 1e-9 * v.abs().max(1.0)),
+                    selected: selected == Some(v),
                     enabled: field.enabled && within(&field.kind, &Value::from(v)),
                 })
                 .collect();
