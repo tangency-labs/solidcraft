@@ -49,6 +49,7 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -618,7 +619,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -2645,4 +2646,28 @@ fn the_streamed_reader_reads_every_field_a_drawing_saves() {
     wire.sort_unstable();
     record.sort_unstable();
     assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A design whose drawings alone changed is told from one that changed more by one field-by-field
+/// compare that leaves the named parts out (#30731), with no copy of either design.
+#[test]
+fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
+    use crate::DesignPart;
+    let mut before = crate::Document::new("Plate");
+    before.drawings = vec![Arc::new(plate())];
+    let mut after = before.clone();
+    after.drawings = vec![Arc::new(Drawing { name: "Details".into(), ..plate() })];
+    assert!(after.differs_only_in_drawings(&before));
+    assert!(after.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(after != before && !after.same_apart_from(&before, &[]), "the drawings differ");
+    assert!(!after.same_apart_from(&before, &[DesignPart::Render]), "only the parts named are left out");
+    let mut more = after.clone();
+    more.name = "Plate 2".into();
+    assert!(!more.differs_only_in_drawings(&before), "its name changed too");
+    assert!(!more.same_apart_from(&before, &[DesignPart::Drawings]));
+    let mut id = before.clone();
+    id.next_id += 1;
+    assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
+    assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(before.clone() == before, "a copy is the same design");
 }

@@ -16,8 +16,8 @@ use crate::{BoolOp, KernelError, Result};
 const MAX_PLANAR_SEGMENTS: usize = 8192;
 
 /// How far a free-form boundary may be replaced by lines and arcs where a caller needs lines and
-/// arcs only (sheet metal's flat patterns, mm). The booleans here keep free-form curves exact.
-pub const PLANAR_FIT_TOL: f64 = 1e-3;
+/// arcs only: kernel-api's value. The booleans here keep free-form curves exact.
+pub use solidcraft_kernel_api::op_values::PLANAR_FIT_TOL;
 
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it
@@ -73,6 +73,26 @@ pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
     let (ops, order) = &*form;
     crate::guard("planar faces on a plane", || {
         solidcore_ops::prism::planar_faces_on(ops, order, plane, tolerance).map_err(|e| plane_read_error("planar faces on a plane", e))
+    })
+}
+
+/// `body`'s faces seen along `plane`'s normal: its planar faces parallel to the plane as regions
+/// in the plane's coordinates, each with its level and whether it faces along the normal, and the
+/// counts of walls and other faces, read to the body's own tolerance. A mesh body, a body without
+/// edges and a face not read exactly are [`KernelError::Invalid`]. solidcore's
+/// ([`solidcore_ops::prism::parallel_faces`]).
+pub fn parallel_faces(body: &Body, plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    let form = body.ops_body_result("parallel faces", || KernelError::Invalid("parallel faces need an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("parallel faces", || match solidcore_ops::prism::parallel_faces(ops, plane) {
+        Ok(read) => Ok(solidcraft_kernel_api::ParallelFaces {
+            faces: read.faces.into_iter().map(|f| solidcraft_kernel_api::ParallelFace { regions: f.regions, level: f.level, up: f.up }).collect(),
+            walls: read.walls,
+            other: read.other,
+            tolerance: read.tolerance,
+        }),
+        Err(solidcore_ops::Error::Empty) => Err(KernelError::Invalid("parallel faces: a body without edges".into())),
+        Err(e) => Err(plane_read_error("parallel faces", e)),
     })
 }
 

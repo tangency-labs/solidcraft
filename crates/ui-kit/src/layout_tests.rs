@@ -464,6 +464,49 @@ fn layout_picture_choices_wrap_inside_the_indexed_row_and_keep_real_targets() {
 }
 
 #[test]
+fn a_narrow_tree_row_keeps_the_instance_number_of_a_long_part_name() {
+    let ctx = context();
+    let shown = |width, keep_name_end: Option<(&str, &str)>, label: &str| {
+        let out = frame_output(&ctx, vec![], |ui| {
+            ui.set_width(width);
+            let row = Row {
+                depth: 1,
+                fold: Some(false),
+                eye: Some(true),
+                radio: Some(false),
+                icon: "component",
+                name: true,
+                label,
+                keep_name_end,
+                ..Default::default()
+            };
+            tree_row(ui, ui.scope_id().with("placement"), &row);
+        });
+        // The galley keeps the whole label even when its painted row ends in an ellipsis.
+        text_shapes(&out).find_map(|t| t.galley.rows.first().map(|row| row.text())).unwrap()
+    };
+    for number in [1, 2, 12] {
+        let end = format!("1/2-13 UNC x 2:{number}");
+        let name = format!("Hex Cap Screw {end}");
+        let label = format!("{name} [1/2-13 UNC×2 in]");
+        let narrow = shown(210.0, Some((&name, &end)), &label);
+        assert!(narrow.ends_with(&format!(":{number}")), "{narrow}");
+        assert!(shown(210.0, None, &label).ends_with('…'));
+    }
+    for length in [20, 30, 35] {
+        let end = format!("M6x{length}:1");
+        let name = format!("SHCS {end}");
+        let label = format!("{name} [M6×{length}]");
+        let keep = Some((name.as_str(), end.as_str()));
+        let narrow = shown(173.0, keep, &label);
+        assert!(narrow.ends_with(&end), "{narrow}");
+        assert_eq!(shown(280.0, keep, &label), label);
+        // When just the bracketed size is clipped, keep the same text as any other row.
+        assert_eq!(shown(225.0, keep, &label), shown(225.0, None, &label));
+    }
+}
+
+#[test]
 fn row_label_tooltips_override_full_label_text_only_inside_their_scope() {
     let label = "A long parameter label that must elide";
     let tip = "What this parameter controls";

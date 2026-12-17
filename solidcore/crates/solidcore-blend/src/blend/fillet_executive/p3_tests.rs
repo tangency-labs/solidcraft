@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            across_cliff_join: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
@@ -828,6 +829,7 @@ fn state() -> FilletExecutive<Handle> {
         fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
+        rail_retry: None,
     }
 }
 
