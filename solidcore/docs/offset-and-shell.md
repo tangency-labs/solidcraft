@@ -693,7 +693,7 @@ more than its radius, that middle lies across the new axis and the normal at the
 opposes the old one though both face their axes. Where that sign is not clear (its product with the
 radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
 
-**A full turn given a coaxial cone or cylinder** (solidcraft#13721). A moved face's UV loops are
+**A full turn given a coaxial cone or cylinder.** A moved face's UV loops are
 copied onto the surface it takes, so they keep the old surface's parameters. A cylinder's sweep
 parameter is its arc length, of period `2π r`: a side of radius 1 copied onto a coaxial cylinder
 of radius 1.5 runs two thirds of the way round, and its seam's two lines lift to two rulings, so
@@ -708,7 +708,7 @@ nappe (`implicit::cone_radius_floor`). A cone of another semi-angle is no offset
 surface and stays refused. A face that does not meet itself keeps its given surface: its edges
 are made again by the mitre, which gives them UV curves from their mates.
 
-The partial-round case of solidcraft#13721 (also #13718) is covered by
+The partial-round case is covered by
 `tangent_edges_a_round_given_a_wider_coaxial_cylinder_meets_its_sides_on_the_corner_side`
 in `solidcore-offset`'s `topology/brep/local_operation.rs` tests. It gives a 10 mm cube's
 r 2 round coaxial cylinders of r 2.3 and r 2.05 through `local_operation`, with both
