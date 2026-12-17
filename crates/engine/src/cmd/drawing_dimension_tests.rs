@@ -6209,7 +6209,7 @@ fn a_flat_dimension_goes_outside_the_flat() {
     for (scale, factor, spacing) in [("1:1", 1.0, 10.0), ("1:2", 0.5, 10.0), ("1:1", 1.0, 14.0)] {
         let (mut s, view, _) = flat_plate(scale, 0);
         if spacing != 10.0 {
-            run(&mut s, SPACING, json!({"offset_mm": spacing}));
+            s.execute(SPACING, &json!({"offset_mm": spacing})).unwrap();
         }
         let o = flat_oracle(&mut s);
         let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
@@ -6645,6 +6645,27 @@ fn extension_starts_by_x(reply: &Value) -> Vec<Vec2> {
     let mut starts: Vec<Vec2> = layout_lines(reply, "extension_lines").iter().map(|line| line[0]).collect();
     starts.sort_by(|a, b| a.x.total_cmp(&b.x));
     starts
+}
+
+/// An end attached to a point two bodies share takes the one its view draws, as `add` does (#24290,
+/// #32542): the section hides the rod, so [15, 0, 0] is where the tube's bore crosses the cut, and
+/// the dimension from the tube's outside reads its wall, 15.
+#[test]
+fn attach_takes_the_corner_of_the_body_its_view_draws() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [80.0, 150.0]}))["view"].clone();
+    let line = json!({"kind": "full", "points": [[-40.0, 0.0], [40.0, 0.0]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top, "line": line}))["view"].clone();
+    run(&mut s, "drawing.view.edit", json!({"view": section, "set": {"hide_bodies": [{"path": [], "body": "Rod"}]}}));
+    let added = run(&mut s, ADD, linear(&section, [30.0, 0.0, 0.0], [-30.0, 0.0, 0.0], "horizontal"));
+    let attached = run(&mut s, ATTACH, json!({"dimension": added["dimension"], "slot": "b", "pick": {"corner": [15, 0, 0]}}));
+    assert_eq!(attached["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{attached}");
+    assert!((attached["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{attached}");
 }
 
 /// #32542: attach moves one end of a dimension that reads onto another corner, as one undo step,
