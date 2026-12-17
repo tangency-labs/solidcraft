@@ -2956,7 +2956,7 @@ fn read_surfaces(
                 panels.dedup();
                 let point = edges.get(j).map(|p| at(*p)).or_else(|| {
                     let f = panels.first().and_then(|i| order.get(*i))?;
-                    face_point(&q, *f).map(&at)
+                    face_point(&q, *f).map(at)
                 });
                 refused_joint_words(point.as_deref(), &faces_of(&panels), why)
             }
