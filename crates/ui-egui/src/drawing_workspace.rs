@@ -34,6 +34,7 @@ pub(crate) mod revision_tag;
 pub(crate) mod section;
 pub(crate) mod table_window;
 mod templates;
+pub(crate) mod text_symbols;
 mod view_bodies;
 
 use panels::Tool;
