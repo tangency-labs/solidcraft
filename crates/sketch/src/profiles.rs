@@ -1382,7 +1382,7 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     // Each loop's polyline (as `Loop2::contains` builds it) and box, once.
     let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
     let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains(probe));
+    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains_nonzero(probe));
     profiles
         .iter()
         .zip(&arounds)

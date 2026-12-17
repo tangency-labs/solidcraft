@@ -11697,6 +11697,45 @@ fn default_extrude_profiles_keep_even_depth_islands_and_separate_outlines() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The two step corners in #31336 cover the little triangles twice, not zero times.
+#[test]
+fn default_extrude_profiles_fill_self_crossing_letter_corners() {
+    // We also reverse the outline: nonzero filling must not depend on its direction.
+    for reverse in [false, true] {
+        let mut points = vec![
+            [-2.36266, -1.90039],
+            [-2.36266, 1.90039],
+            [-1.70186, 1.90039],
+            [1.8141, -1.05957],
+            [1.61357, -1.05957],
+            [1.61357, 1.90039],
+            [2.35186, 1.90039],
+            [2.35186, -1.90039],
+            [1.69105, -1.90039],
+            [-1.8249, 1.08464],
+            [-1.62438, 1.08464],
+            [-1.62438, -1.90039],
+        ];
+        if reverse {
+            points.reverse();
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":12,"width":10,"height":3,"center":[0,0,1.5],"body_name":"Block"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":2.4,"name":"Letter"}));
+        run(&mut s, "sketch.line", json!({"points":points,"closed":true}));
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Letter","distance":0.9,"operation":"new","body_name":"Tool"}));
+        // Union area of the outline: the no-crossing outline in the report, to its
+        // quoted five decimal places. The tool and pocket have depths 0.9 and 0.6.
+        let tool = solidcraft_kernel::measure(&s.model.state().body("Tool").unwrap().body).unwrap().volume;
+        assert!((tool - 7.76324).abs() < 1e-5, "reverse={reverse}: {tool}");
+        run(&mut s, "solid.combine", json!({"target":"Block","tools":["Tool"],"operation":"cut"}));
+        let actual = volume(&mut s);
+        assert!((actual - 354.82451).abs() < 1e-5, "reverse={reverse}: {actual}");
+    }
+}
+
 /// Four closed strips laid out as a # cross each other and close off a square in the middle that
 /// lies inside none of them. A cut with `profiles` left out takes the strips and keeps the middle
 /// (#19963); four separate cuts give the same block.
