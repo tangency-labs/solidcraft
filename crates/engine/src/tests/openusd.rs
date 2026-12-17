@@ -960,6 +960,11 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     assert_eq!(reply["armature"], json!(2e-5), "{reply}");
     let e = s.execute("joint.dynamics", &json!({"joint": "J_K1", "drive_damping": 1.0})).unwrap_err().to_string();
     assert!(e.contains("drive_stiffness"), "{e}");
+    // `joint.list` reports them back.
+    let listed = run(&mut s, "joint.list", json!({}));
+    let k1 = listed["joints"].as_array().unwrap().iter().find(|j| j["name"] == "J_K1").unwrap().clone();
+    assert_eq!(k1["values"][0]["dynamics"]["armature"], json!(2e-5), "{k1}");
+    assert_eq!(k1["values"][0]["dynamics"]["drive"], json!({"stiffness": 3.0, "damping": 0.05, "target": 0.1}), "{k1}");
     for (part, shape) in [("Base", "box"), ("K2", "none"), ("T1", "sphere")] {
         let body = body_of(&s, part);
         run(&mut s, "body.collision", json!({"body": body, "shape": shape}));

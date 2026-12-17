@@ -599,6 +599,8 @@ pub(crate) fn named_value_list(j: &Joint, q: &[f64]) -> Vec<NamedValue> {
                     velocity: d.velocity,
                     damping: d.damping,
                     friction: d.friction,
+                    armature: d.armature,
+                    drive: d.drive.map(|d| crate::schema::joints::JointDriveResult { stiffness: d.stiffness, damping: d.damping, target: d.target }),
                 }),
                 limits: j.limits.get(i).copied().flatten().map(|(a, b)| {
                     if angle {

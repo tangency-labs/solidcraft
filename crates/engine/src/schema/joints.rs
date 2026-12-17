@@ -1367,6 +1367,10 @@ pub struct ValueDynamics {
     pub damping: Option<f64>,
     /// Friction, in N or N m.
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint, in kg m² or kg.
+    pub armature: Option<f64>,
+    /// The position drive, `null` when there is none.
+    pub drive: Option<JointDriveResult>,
 }
 
 /// A joint's type as the replies name it.
@@ -3634,8 +3638,8 @@ pub struct JointDynamicsParams {
     pub drive_target: Option<f64>,
 }
 
-/// A position drive as `joint.dynamics` returns it.
-#[derive(Debug, Serialize, JsonSchema)]
+/// A position drive as `joint.dynamics` and `joint.list` return it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct JointDriveResult {
     /// N m/rad or N/m.
     pub stiffness: f64,
