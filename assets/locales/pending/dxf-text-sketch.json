@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.insert_text_sketch": "Text in its own sketch",
+    "ui.insert_text_sketch_tip": "Puts the drawing's text in a separate sketch named Text, on the same plane, and leaves the lines and points in theirs. With Keep Z the text comes in flat, at each label's X and Y."
+  }
+}

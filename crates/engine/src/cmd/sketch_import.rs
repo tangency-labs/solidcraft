@@ -598,15 +598,41 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let fresh = s.active_sketch.is_none();
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         let mut notes: Vec<String> = Vec::new();
+        // The text goes flat into a sketch of its own, placed like the points around it.
+        let want_text = bool_(p, "text_sketch").unwrap_or(false);
+        let mut skipped = skipped;
+        if want_text && !fresh {
+            notes.push("`text_sketch` needs a new sketch: the sketch being edited is 3D and holds no text".into());
+        } else if want_text {
+            let flat = solidcraft_io::read_dxf(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+            let f = placement(Vec2::new(pivot[0], pivot[1]), Vec2::new(k, k), angle, off);
+            let texts: Vec<Geom2> = flat
+                .iter()
+                .filter_map(|g| match g {
+                    Geom2::Text { text, at, height, angle: own } => {
+                        Some(Geom2::Text { text: text.clone(), at: f(*at), height: height * k, angle: *own })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, json!("XY"), texts, angle)? {
+                skipped.retain(|(name, _)| !name.eq_ignore_ascii_case("TEXT"));
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("text_sketch".into(), json!(sketch));
+                    map.insert("texts".into(), json!(n));
+                }
+            }
+        }
         if !skipped.is_empty() {
             let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
             let list = match parts.split_last() {
                 Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
                 _ => parts.join(""),
             };
-            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+            notes.push(format!("{list} entities are not read in 3D (lines, polylines, points, arcs and circles are)"));
         }
         if flattened + left > 0 {
             notes.push(format!(
@@ -767,7 +793,25 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
+    let want_own = !svg && bool_(p, "text_sketch").unwrap_or(false);
+    let mut text_sketch = None;
+    let n_text = if want_own && created.is_some() {
+        // The drawing's own sketch is finished first: only one sketch is edited at a time.
+        (super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?.run)(s, &json!({}))?;
+        let plane = p.get("plane").cloned().unwrap_or(json!("XY"));
+        match texts_into_own_sketch(s, cmd, plane, texts, angle)? {
+            Some((sketch, n)) => {
+                text_sketch = Some(sketch);
+                n
+            }
+            None => 0,
+        }
+    } else {
+        if want_own {
+            warnings.push("`text_sketch` needs a new sketch: the drawing went into the sketch being edited, text included".into());
+        }
+        add_texts(s, id, texts, angle)?
+    };
     if made.is_some() && n_text > 0 {
         warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
     }
@@ -778,6 +822,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             created_sketch: created,
             curves: curves.len(),
             texts: n_text,
+            text_sketch,
             fixed: fixed.then_some(n_fixed),
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
@@ -851,6 +896,21 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
         s.set_doc(doc);
     }
     Ok(n)
+}
+
+/// Put the drawing's `texts` in a new sketch named "Text" on `plane` and finish it; returns the
+/// sketch and how many texts it holds. No texts: no sketch.
+fn texts_into_own_sketch(s: &mut Session, cmd: &str, plane: Value, texts: Vec<Geom2>, angle: f64) -> Result<Option<(u64, usize)>> {
+    if !texts.iter().any(|t| matches!(t, Geom2::Text { .. })) {
+        return Ok(None);
+    }
+    let create = super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?;
+    let made = (create.run)(s, &json!({"plane": plane, "project_edges": false, "name": "Text"}))?;
+    let id = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the Text sketch was not made"))?;
+    let n = add_texts(s, id, texts, angle)?;
+    let finish = super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?;
+    (finish.run)(s, &json!({}))?;
+    Ok(Some((id, n)))
 }
 
 /// The airfoil file's text, from `text` or the file at `path`.
@@ -1544,6 +1604,32 @@ mod tests {
         let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
         near(a.z, 1985.0);
         near(b.z, 2005.0);
+    }
+
+    /// `text_sketch` puts the drawing's text in a sketch named Text of its own, flat and placed like
+    /// the rest, in a flat import and with `three_d` alike; without it the text stays where it was.
+    #[test]
+    fn text_sketch_puts_the_text_in_a_sketch_of_its_own() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nTEXT\n8\nA\n10\n105\n20\n5\n30\n1990\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for three_d in [true, false] {
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": three_d, "text_sketch": true, "align": "center"})).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap_or_else(|| panic!("a Text sketch (three_d {three_d}): {r}"));
+            assert_ne!(Some(own), r["sketch"].as_u64(), "not the drawing's sketch (three_d {three_d})");
+            assert_eq!(r["texts"], json!(1), "one text (three_d {three_d}): {r}");
+            assert!(s.active_sketch.is_none(), "both sketches are finished (three_d {three_d})");
+            let sk = super::sketch_store::read(&s.doc, own).unwrap();
+            assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
+            assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
+        }
+        // Left out: the text stays in the drawing's sketch (flat), or is not read (3D).
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert!(r.get("text_sketch").is_none(), "{r}");
+        assert_eq!(r["texts"], json!(1));
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["texts"], json!(0));
     }
 
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is
