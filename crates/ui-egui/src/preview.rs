@@ -1325,10 +1325,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
-    let pv = &mut app.preview;
     // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
-    // unretried fast refusal waits until the drag ends and inputs stand still (#29568).
-    let now = crate::now_ms();
+    // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
+    // waits run on the clock the frames are drawn on, so a scripted or tested run waits the
+    // same number of frames however fast the machine is (#34316).
+    let now = app.status_now_ms();
+    let pv = &mut app.preview;
     // The inputs are noted even when their result is the one shown: a return to them restarts
     // the wait for the next change.
     let waiting_plugin = plugin.is_some() && !pv.plugin_quiet(key, now) && pv.shown_key != Some(key);
