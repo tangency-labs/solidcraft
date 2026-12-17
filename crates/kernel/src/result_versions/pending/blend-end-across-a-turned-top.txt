@@ -1,0 +1,1 @@
+blend: the fillet run-out fill moves faces with Offset Face, which now moves an end across a turned top as a stretch in pieces, so a fill that was refused there can build (#33986)
