@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            across_cliff_join: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
