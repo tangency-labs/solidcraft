@@ -767,7 +767,6 @@ impl SurfOfRevolution {
             &sp,
             operation,
             distance_tolerance,
-            requested,
             &opts,
         )?;
 
@@ -929,10 +928,11 @@ impl SurfOfRevolution {
     /// `-rho`) at swing angle `a` is the surface point at radius `rho` on the side of angle
     /// `a + 180`, so the distance from the point at angle `a + 180` to the surface's
     /// points on its own side, swung back by 180 degrees, is the distance from the mirrored
-    /// point to the generator. `None` when the generator keeps to the point's side of the
-    /// axis (its hull's radial coordinates are all above `-distance_tolerance`; a
-    /// generator whose hull is not known is solved), when the point is on the axis, or
-    /// when the opposite angle is outside the sweep.
+    /// point to the generator; only the drops on the generator's part past the axis are
+    /// kept. `None` when the generator keeps to the point's side of the axis (its whole
+    /// hull's radial coordinates are all above `-distance_tolerance`) or its hull is not
+    /// known, when the point is on the axis, when the opposite angle is outside the sweep,
+    /// or when no drop lies past the axis.
     #[allow(clippy::too_many_arguments)] // the drop's own arguments
     fn far_side_drop(
         &self,
@@ -942,7 +942,6 @@ impl SurfOfRevolution {
         sp: &StartPlanePoint,
         operation: SolverOperation,
         distance_tolerance: f64,
-        requested: SolutionRequested,
         opts: &GlobalPointSolveOptions<'_, GenHandle>,
     ) -> Result<Option<(f64, SolutionArray<GenHandle>)>> {
         let origin = self.position.origin();
@@ -951,18 +950,16 @@ impl SurfOfRevolution {
         if sp.dist_to_z_axis <= distance_tolerance {
             return Ok(None);
         }
-        let hull = if gen_nurb_ivl.min() <= gen_nurb_ivl.max() {
-            gen.piece_hull_points(gen_nurb_ivl)
-        } else {
-            gen.piece_hull_points(&gen.natural_interval())
+        // the whole generator's hull: a generator whose hull is not known, or keeps to the
+        // point's side of the axis, has no points past it, and upstream's drop stands
+        let Some(hull) = gen.piece_hull_points(&gen.natural_interval()) else {
+            return Ok(None);
         };
-        if let Some(hull) = hull {
-            let past_axis = hull
-                .iter()
-                .any(|&(p, err)| (p - origin).dot(x_axis) + err < -distance_tolerance);
-            if !past_axis {
-                return Ok(None);
-            }
+        let past_axis = hull
+            .iter()
+            .any(|&(p, err)| (p - origin).dot(x_axis) + err < -distance_tolerance);
+        if !past_axis {
+            return Ok(None);
         }
         let Some(&angle) = sp.angles_deg.first() else {
             return Ok(None);
@@ -976,15 +973,30 @@ impl SurfOfRevolution {
         }
         let foot = origin + z_axis * (sp.point - origin).dot(z_axis);
         let mirrored = foot * 2.0 - sp.point;
-        let solutions = gen.global_point_solve(
+        // every drop, then only those on the generator's part past the axis: they are the
+        // surface's points on the point's own side. A drop on the generator's near part is
+        // a point on the far side of the surface (a saddle of the distance, not a nearest
+        // point), which upstream's own drop already covers from the point's side.
+        let all = gen.global_point_solve(
             k,
             gen_nurb_ivl,
             operation,
             mirrored,
             distance_tolerance,
-            requested,
+            SolutionRequested::All,
             opts,
         )?;
+        let mut solutions = SolutionArray::new();
+        for sol in all.as_slice() {
+            let t = sol.start.param(0)?;
+            let p = gen.evaluate_point(k, t)?;
+            if (p - origin).dot(x_axis) < -distance_tolerance {
+                solutions.add(sol);
+            }
+        }
+        if solutions.is_empty() {
+            return Ok(None);
+        }
         Ok(Some((opposite.periodic_value, solutions)))
     }
 
