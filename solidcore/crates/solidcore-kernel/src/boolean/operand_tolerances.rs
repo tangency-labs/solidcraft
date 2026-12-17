@@ -653,7 +653,9 @@ mod tests {
 
     #[test]
     fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
+        use crate::boolean::api_brep::boolean_difference;
         use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::{p1, p2::is_manifold_solid};
 
         let mut k = Kernel::default();
         let at = Point3::new(100_000.0, -200_000.0, 50_000.0);
@@ -674,6 +676,31 @@ mod tests {
             stock.tolerance()
         );
         assert_eq!(tool.tolerance(), fine_zone);
+
+        let mut cut = boolean_difference(&mut k, stock, tool).unwrap();
+        update_tolerances_after_boolean(&mut k, &mut cut).unwrap();
+        // The outer wall, bore wall, bottom, bore floor and top ring bound the stock.
+        assert_eq!(
+            (
+                p1::faces(&cut, None).unwrap().len(),
+                p1::edges(&cut, None).unwrap().len(),
+                p1::vertices(&cut, None).unwrap().len(),
+            ),
+            (5, 6, 4)
+        );
+        // Count shells of the material region. The outside has its own shell.
+        let material_shells: Vec<_> = p1::regions(&cut, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| cut.region(r).unwrap())
+            .filter(|r| r.is_void() == 0)
+            .map(|r| r.get_shells(None, |_, _| Ok(true)).unwrap().len())
+            .collect();
+        assert_eq!(material_shells, [1]);
+        assert!(is_manifold_solid(&cut).unwrap());
+        assert!(check_brep(&mut k, &mut cut, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
     }
 
     #[test]
