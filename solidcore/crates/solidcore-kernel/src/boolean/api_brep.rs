@@ -1365,7 +1365,7 @@ fn solid_result_holds(
     if !material {
         return Err(SolidError::boolean(
             OP_BOOLEAN,
-            crate::error::boolean::BooleanFailure::ResultBoundsNoMaterial,
+            BooleanFailure::ResultBoundsNoMaterial,
         ));
     }
     let mut crowded = Vec::new();
@@ -2245,10 +2245,7 @@ pub fn faces_that_meet(
                 }
                 let (de, dh) = (b.edge(e)?, b.edge(h)?);
                 let (Some(ce), Some(ch)) = (de.curve.as_ref(), dh.curve.as_ref()) else {
-                    return Err(SolidError::boolean(
-                        OP,
-                        crate::error::boolean::BooleanFailure::EdgeWithoutCurve,
-                    ));
+                    return Err(SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve));
                 };
                 // the proof settles most near pairs cheaply; the rest are intersected
                 if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
