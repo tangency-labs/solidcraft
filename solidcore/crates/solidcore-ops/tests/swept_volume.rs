@@ -1509,3 +1509,104 @@ fn a_drum_screwed_across_a_ring_sector() {
         200.454_280_452_5,
     );
 }
+
+/// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from
+/// `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| <= 2 - |h| tan 2°`, with `u = x`,
+/// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
+/// three rectangles, whose edges are degree-1 splines. Returns the bar, its corners and `n`.
+fn creased_bar() -> (Body, Vec<[f64; 3]>, [f64; 3]) {
+    let t = det::tan(degrees(2.0));
+    let (c, s) = (det::cos(degrees(20.0)), det::sin(degrees(20.0)));
+    let (v, n) = ([0.0, c, -s], [0.0, s, c]);
+    let at = |a: f64, b: f64, h: f64| [a, b * v[1] + h * n[1], b * v[2] + h * n[2]];
+    let mut corners = Vec::new();
+    let sections: Vec<Vec<Curve>> = [-4.0, 0.0, 4.0]
+        .iter()
+        .map(|&h: &f64| {
+            let k = h.abs() * t;
+            let (a0, a1, b0) = (10.0 + k, 13.0 - k, 2.0 - k);
+            let p = [at(a0, -b0, h), at(a1, -b0, h), at(a1, b0, h), at(a0, b0, h)];
+            corners.extend(p);
+            polygon(&p)
+        })
+        .collect();
+    let bar = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+    (bar, corners, n)
+}
+
+/// The area of the convex hull of `points` (Andrew's monotone chain, then the shoelace).
+fn hull_area(points: &[[f64; 2]]) -> f64 {
+    let mut p = points.to_vec();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let turn = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<[f64; 2]> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let ordered: Vec<[f64; 2]> = if pass == 0 {
+            p.clone()
+        } else {
+            p.iter().rev().copied().collect()
+        };
+        for q in ordered {
+            while hull.len() >= start + 2
+                && turn(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    let m = hull.len();
+    (0..m)
+        .map(|i| {
+            let (a, b) = (hull[i], hull[(i + 1) % m]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+/// The creased bar slid is convex, so its swept volume is one shell: the bar and the prism of
+/// its shadow, `V + d A`, `A` the area the bar's projection along the slide covers. The bar's
+/// volume is the prismatoid's on each half, `4/6 (A(0) + 4 A(2) + A(4))` with
+/// `A(h) = (3 - 2 h tan 2°)(4 - 2 h tan 2°)`. Slid 3 along `n` the shadow is the middle rectangle,
+/// 3 by 4; slid (0, 0, 3) it is the hull of the corners seen from above. The bar's edges are
+/// degree-1 splines, which the convexity test took for curves: it is certified convex now, its
+/// envelope one shell (found by SCX's truth catalogue).
+#[test]
+fn a_lofted_creased_bar_slid_is_its_envelope() {
+    let (bar, corners, n) = creased_bar();
+    let t = det::tan(degrees(2.0));
+    let section = |h: f64| (3.0 - 2.0 * h * t) * (4.0 - 2.0 * h * t);
+    let volume = 2.0 * 4.0 / 6.0 * (section(0.0) + 4.0 * section(2.0) + section(4.0));
+    let from_above: Vec<[f64; 2]> = corners.iter().map(|p| [p[0], p[1]]).collect();
+    for (by, shadow) in [
+        (n.map(|x| 3.0 * x), 12.0),
+        ([0.0, 0.0, 3.0], hull_area(&from_above)),
+    ] {
+        let d = (by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt();
+        let truth = volume + d * shadow;
+        let swept = swept_volume(&bar, &Motion::Slide { by }).unwrap();
+        let v = swept.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-8 * truth,
+            "slid {by:?}: {v} against {truth}"
+        );
+        assert_eq!(
+            swept.to_record().unwrap().0.shells.len(),
+            1,
+            "slid {by:?}: one shell"
+        );
+        assert!(
+            swept
+                .check(solidcore_ops::CheckLevel::All)
+                .unwrap()
+                .is_valid(),
+            "slid {by:?}"
+        );
+    }
+}
