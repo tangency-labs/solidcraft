@@ -1,0 +1,1 @@
+blend: a smaller wall round continues across the mitre of a rounded planar rim (solidcore#3742)
