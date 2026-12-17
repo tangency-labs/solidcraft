@@ -43,12 +43,21 @@ impl Session {
     /// or held in a rigid group). Shared definitions move in all of their placements.
     pub fn drag_group(&self, path: &[u64]) -> Result<Vec<Vec<u64>>> {
         let placement = self.occurrence_placement(path)?;
-        let doc = &self.doc;
-        let name = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
-        let dragged = placement.occurrence;
         if placement.grounded {
             return Err(refused(format!("{} is grounded", placement.name)));
         }
+        self.carried_group(path)
+    }
+
+    /// The placements that go with the placement `path` when it is moved on purpose (Move/Copy,
+    /// `occurrence.move` with `move_grounded`): as [`Session::drag_group`], but a grounded
+    /// placement is moved too and carries the chain of joints joined to it. An error says why the
+    /// chain can't go with it (held by joints to something else fixed, or held in a rigid group).
+    pub fn carried_group(&self, path: &[u64]) -> Result<Vec<Vec<u64>>> {
+        let placement = self.occurrence_placement(path)?;
+        let doc = &self.doc;
+        let name = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+        let dragged = placement.occurrence;
         if let Some(group) = self.held_by_rigid_group(dragged) {
             let group = doc.components.iter().find(|c| c.id == group).map(|c| c.name.clone()).unwrap_or_default();
             // Inside a linked subassembly there is nothing to unlock: the linked design places it.
@@ -207,7 +216,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
         path
     };
-    // A move by `point - at`, or a turn about a world line (`rotate`, the right-button drag).
+    // A move by `point - at`, or a turn about a world line (`rotate`, Assemble mode's Alt drag).
     let (world_move, t, turn) = if let Some(r) = p.get("rotate") {
         if p.get("at").is_some() || p.get("point").is_some() {
             return Err(bad(cmd, "give either `rotate` or `at` and `point`, not both"));

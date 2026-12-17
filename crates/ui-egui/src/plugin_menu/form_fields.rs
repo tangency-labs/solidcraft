@@ -41,7 +41,7 @@ fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Ro
     host.show([row.target(target).enabled(field.enabled)]);
 }
 
-pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool) {
+pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool, Option<String>) {
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
 }
@@ -53,9 +53,9 @@ pub(super) fn describe_field(
     field: &Field,
     input: &mut Input,
     images: Vec<Option<String>>,
-) -> (bool, bool) {
+) -> (bool, bool, Option<String>) {
     if !field.visible {
-        return (false, false);
+        return (false, false, None);
     }
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let id = format!("plugin_field_{}", field.key);
@@ -70,9 +70,10 @@ pub(super) fn describe_field(
         {
             *input = parsed;
         }
-        return (false, changed);
+        return (false, changed, None);
     }
     let mut browse = false;
+    let mut highlighted = None;
     let edited = match (&field.kind, input) {
         (Kind::Number { min, max, step, unit, .. }, Input::Number(value)) => {
             let before = *value;
@@ -194,6 +195,7 @@ pub(super) fn describe_field(
                 Row::accessory(
                     &format!("plugin_font_{}", field.key),
                     Accessory::FilteredChoice {
+                        highlighted: &mut highlighted,
                         label: &label,
                         value: text,
                         placeholder: tr!(app, "ui.plugin_dialog_choose"),
@@ -203,6 +205,26 @@ pub(super) fn describe_field(
                 ),
             );
             *text != before
+        }
+        // A listed string: a dropdown of the titles the hook's reply gives, sending the value of
+        // the one chosen. A value the list doesn't offer stays shown, as the first entry, until
+        // another is chosen.
+        (Kind::Text { .. }, Input::Text(text)) if !super::listed_choices(field).is_empty() => {
+            let options = super::listed_choices(field);
+            let current = options.iter().position(|(value, _)| value == text);
+            let lead = current.is_none();
+            let placeholder = if text.is_empty() { tr!(app, "ui.plugin_dialog_choose") } else { text.as_str() };
+            let labels: Vec<&str> = lead.then_some(placeholder).into_iter().chain(options.iter().map(|(_, title)| title.as_str())).collect();
+            let original = current.map_or(0, |i| i + usize::from(lead));
+            let mut index = original;
+            show(host, &target, field, Row::choice(&id, &label, &mut index, &labels));
+            match index.checked_sub(usize::from(lead)).and_then(|i| options.get(i)) {
+                Some((value, _)) if index != original => {
+                    *text = value.clone();
+                    true
+                }
+                _ => false,
+            }
         }
         (Kind::Text { directory: true, .. }, Input::Text(text)) if !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some() => {
             let before = text.clone();
@@ -232,5 +254,5 @@ pub(super) fn describe_field(
         }
         _ => false,
     };
-    (browse, edited)
+    (browse, edited, highlighted)
 }

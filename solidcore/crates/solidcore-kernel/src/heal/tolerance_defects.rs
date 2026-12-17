@@ -56,6 +56,7 @@
 //! squeeze's clusters too) and per cut.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
@@ -69,6 +70,7 @@ use crate::error::{ignored, Result, SolidError};
 use crate::geom::assert_array::ObjectKey;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::next_up;
+use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
@@ -221,17 +223,33 @@ pub struct Healed {
     pub refused_edges: Vec<(EdgeId, Refusal)>,
     /// Two-edge faces that were left, with why.
     pub refused_faces: Vec<(FaceId, Refusal)>,
+    /// Partially coincident or equal-endpoint hairpin edge pairs folded on multi-edge faces.
+    pub partial_folded_hairpins: usize,
+    /// Pinched sliver vertices merged or snapped to close partially coincident loops.
+    pub collapsed_sliver_vertices: usize,
+    /// Degenerate 2D trim curves rebuilt cleanly without growing edge tolerances.
+    pub partial_rebuilt_trims: usize,
+    /// Largest certified curve or gap bound accepted by partial-coincidence healing, mm.
+    pub largest_partial_bound: f64,
+    /// Whether oversized imported tolerances were tightened using certified gap bounds.
+    pub tightened_tolerances: bool,
 }
 
 impl Healed {
-    /// Whether any certified healing edit changed the B-rep.
+    /// Whether any certified heal edit was applied.
     #[must_use]
     pub fn any_edit(&self) -> bool {
-        !self.squeezed.is_empty()
+        self.tightened_edges > 0
+            || self.tightened_vertices > 0
+            || !self.squeezed.is_empty()
             || !self.collapsed.is_empty()
             || !self.folded_hairpins.is_empty()
             || !self.rebuilt_trims.is_empty()
             || !self.cut_pieces.is_empty()
+            || self.partial_folded_hairpins > 0
+            || self.collapsed_sliver_vertices > 0
+            || self.partial_rebuilt_trims > 0
+            || self.tightened_tolerances
     }
 }
 
@@ -289,7 +307,7 @@ pub(super) fn positive(x: f64) -> bool {
 }
 
 /// The midpoint of two points.
-fn midpoint(a: Point3, c: Point3) -> Point3 {
+pub(super) fn midpoint(a: Point3, c: Point3) -> Point3 {
     Point3::new(0.5 * (a.x + c.x), 0.5 * (a.y + c.y), 0.5 * (a.z + c.z))
 }
 
@@ -1224,7 +1242,7 @@ pub(super) fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Resu
 /// The trim of curve `c` over `ivl` on a plane given as an affine map ([`plane_map`]): its
 /// trimmed B-spline control points mapped into the plane's parameters, on its own knots and
 /// weights, so the trim's points are the curve's points projected onto the plane.
-fn planar_trim_over(
+pub(super) fn planar_trim_over(
     k: &Kernel,
     c: &Curve,
     ivl: Extent1d,
@@ -1412,7 +1430,7 @@ pub(super) fn try_remake_trims(
 }
 
 /// Errors that must propagate rather than trigger a per-edit rollback.
-fn is_fatal_error(err: &SolidError) -> bool {
+pub(super) fn is_fatal_error(err: &SolidError) -> bool {
     err.is_unported_or_cancelled() || matches!(err, SolidError::PortInvariant { .. })
 }
 
@@ -1776,6 +1794,44 @@ pub fn collapse_short_edge(
     target: Option<Point3>,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
     collapse_short_edge_with_defer(k, b, env, e, target, false)
+}
+
+/// [`collapse_short_edge`] into `survivor`, one of edge `e`'s two vertices, where it is: the
+/// other vertex goes, and only its edges are re-ended and certified; those at `survivor` keep
+/// their curves. `Ok(Err(Refusal))`, with nothing changed, when a proof is missing. The
+/// observers of `env`'s context hear of the squeeze only once it is kept: a destruction sent
+/// before a refusal would name the vertex and edge the rollback restores.
+///
+/// # Errors
+///
+/// As [`collapse_short_edge`]; `InvalidInput` for a `survivor` the edge does not end at.
+pub fn collapse_short_edge_onto(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let Some((v, w)) = ends(b, e)? else {
+        return Ok(Err(Refusal::Closed));
+    };
+    let removed = if survivor == v {
+        w
+    } else if survivor == w {
+        v
+    } else {
+        return Err(invalid("a vertex the edge does not end at"));
+    };
+    let p = vertex::point(b, survivor)?;
+    let held = env.context.as_deref_mut().map(Context::open_candidate);
+    // a squeeze that unwinds is refused too
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        collapse_short_edge_into(k, b, &mut *env, e, survivor, removed, p, false)
+    }));
+    if let (Some(held), Some(context)) = (held, env.context.as_deref_mut()) {
+        context.close_candidate(held, matches!(out, Ok(Ok(Ok(_)))));
+    }
+    out.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 pub(crate) fn collapse_short_edge_with_defer(
@@ -2468,6 +2524,8 @@ fn next_certified_cut(
             };
             let ends = EdgeEnds {
                 interval: b.edge(e)?.interval,
+                // A cut keeps the edge's faces, so whether it bounds a plane does not change.
+                bounds_plane: orig_ends.bounds_plane,
                 faces_tangent: [
                     if kept_s {
                         copy_tangent(&orig_ends.faces_tangent[0])
@@ -4044,15 +4102,23 @@ pub fn heal_short_edges_and_slivers(
         let squeezed = collapse_short_edges(k, b, env, &targets, &mut healed)?;
         healed.refused_faces.clear();
         let collapsed = collapse_coincident_two_edge_faces(k, b, env, &mut healed)?;
-        let folded = super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        let folded_coincident =
+            super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        let folded_partial =
+            super::partial_coincidence::heal_partial_coincidence_and_loops(k, b, env, &mut healed)?;
+        let folded = folded_coincident || folded_partial;
+        if folded {
+            healed.refused_faces.retain(|(f, _)| b.face(*f).is_ok());
+        }
         if !squeezed && !collapsed && !folded {
             break;
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
     let edges = b.edge_list().to_vec();
-    (healed.tightened_edges, healed.tightened_vertices) =
-        super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
+    let tightened = super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
+    (healed.tightened_edges, healed.tightened_vertices) = (tightened.edges, tightened.vertices);
+    healed.tightened_tolerances = tightened.body;
     Ok(healed)
 }
 
@@ -4309,6 +4375,90 @@ mod tests {
         assert_eq!(edge::interval(&b, n_v).unwrap(), n_v_interval_before);
         let check_after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert_eq!(check_after.failures_beyond(&check_before), vec![]);
+    }
+
+    /// solidcraft#31383: the observers hear of a squeeze that is kept, and nothing of one refused
+    /// after it ran (here the second short edge of a face, which would leave it two edges), whose
+    /// vertex and edge the rollback restores.
+    #[test]
+    fn a_squeeze_refused_after_it_ran_notifies_no_observer() {
+        use super::*;
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::edge::notification_test_support as callbacks;
+        use crate::topology::topology::NotifyRecords;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2e-4, 10.0, 10.0).unwrap();
+        for e in b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = 1e-3;
+        }
+        for v in b.vertex_list().to_vec() {
+            b.vertex_mut(v).unwrap().tolerance = 1e-3;
+        }
+        let short = |b: &Brep, e: EdgeId| {
+            let (Some(v), Some(w)) = edge::start_end_vertices(b, e).unwrap() else {
+                return None;
+            };
+            let (p, q) = (vertex::point(b, v).unwrap(), vertex::point(b, w).unwrap());
+            (p.distance(q) < 1e-3).then_some((e, v, w))
+        };
+        let key_of = |e: EntityRef| {
+            let (type_code, index) = match e {
+                EntityRef::Brep(v) => (1, v.index()),
+                EntityRef::Region(v) => (2, v.index()),
+                EntityRef::Shell(v) => (3, v.index()),
+                EntityRef::Face(v) => (4, v.index()),
+                EntityRef::Faceuse(v) => (5, v.index()),
+                EntityRef::Loop(v) => (6, v.index()),
+                EntityRef::Loopuse(v) => (7, v.index()),
+                EntityRef::Edge(v) => (8, v.index()),
+                EntityRef::Edgeuse(v) => (9, v.index()),
+                EntityRef::Vertex(v) => (10, v.index()),
+                EntityRef::Vertexuse(v) => (11, v.index()),
+            };
+            ObjectRef {
+                type_code,
+                key: ObjectKey((type_code as u64) << 32 | u64::from(index)),
+            }
+        };
+        let mut context = Context::default();
+        let events = callbacks::install(&mut context);
+        let (mut records, mut attributes) = (NotifyRecords::new(), AttributeStore::default());
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: Some(&mut context),
+            key_of: &key_of,
+        };
+        b.set_editing_enabled(true);
+
+        let (e, v, w) = b.edge_list().iter().find_map(|&e| short(&b, e)).unwrap();
+        let face = affected_faces(&b, &[e], &[]).unwrap()[0];
+        let kept = collapse_short_edge_onto(&mut k, &mut b, &mut env, e, v).unwrap();
+        assert!(kept.is_ok(), "{kept:?}");
+        let told = std::mem::take(&mut *events.lock().unwrap());
+        let gone = [EntityRef::Edge(e), EntityRef::Vertex(w)].map(key_of);
+        for entity in gone {
+            assert!(
+                told.iter().any(|t| t.caller == entity),
+                "{entity:?} is told"
+            );
+        }
+
+        let other = b.edge_list().iter().find_map(|&e| {
+            short(&b, e).filter(|_| becomes_two_edge_face(&b, e, face).unwrap_or(false))
+        });
+        let (e, v, w) = other.expect("the face's other short edge");
+        let edges = b.edge_list().to_vec();
+        for survivor in [v, w] {
+            let refused = collapse_short_edge_onto(&mut k, &mut b, &mut env, e, survivor).unwrap();
+            assert_eq!(refused.err(), Some(Refusal::CheckRegressed { cut: false }));
+            assert_eq!(b.edge_list(), edges, "the edge is back");
+            let told = events.lock().unwrap().len();
+            assert_eq!(told, 0, "a refused squeeze reached observers");
+        }
     }
 
     #[test]

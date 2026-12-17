@@ -288,6 +288,8 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("card text", &[("form_ink", t.form_ink), ("form_error", t.form_error)], &[("dialog_body", t.dialog_body)]),
         group("card hints", &[("form_dim", t.form_dim)], &[("dialog_body", t.dialog_body)]),
         group("card primary", &[("form_primary", t.form_primary)], &[("dialog_body", t.dialog_body)]),
+        // The Edit Plate window draws the member face a Mating Surface bolts to beside the plate's own lines.
+        group("end plate mating face", &[("end_plate_mating", t.end_plate_mating), ("form_ink", t.form_ink)], &[("dialog_body", t.dialog_body)]),
         group("navigation status", &[("form_primary", t.form_primary), ("warning", t.warning)], &[("dialog_body", t.dialog_body)]),
         // NAVIGATOR_AXES draws all three axes on the figure ground; its filled tips have letters.
         group(
@@ -408,6 +410,14 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("analysis.curvature[0]", solidcraft_theme::srgb(a.curvature[0])),
                 ("analysis.curvature[1]", solidcraft_theme::srgb(a.curvature[1])),
                 ("analysis.curvature[2]", solidcraft_theme::srgb(a.curvature[2])),
+            ],
+            &[],
+        ),
+        group(
+            "thickness clip",
+            &[
+                ("analysis.thickness_clip[0]", solidcraft_theme::srgb(a.thickness_clip[0])),
+                ("analysis.thickness_clip[1]", solidcraft_theme::srgb(a.thickness_clip[1])),
             ],
             &[],
         ),
@@ -681,6 +691,12 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("navigator_border", "labelled"),
     ("navigator_text", "labelled"),
     ("navigator_hover", "hover highlight"),
+    // Surface Types: each kind of face in a Component Colors hue. Labelled: the legend names every
+    // kind the model has beside its swatch, and the tooltip names the kind of the face under the
+    // pointer, so the colour never carries the kind alone. Measured as a group, 12 hues of that
+    // palette fall under the floor for every colour vision mode (as low as 1.3 to 1.7), and the
+    // owner chose these hues so the view reads like Component Colors.
+    ("kernel_kinds", "labelled: the legend and the face tooltip name each kind"),
     // Not a colour.
     ("analysis.hatch", "a flag: stripes on the failing faces"),
     // Icon colours that are a shade of a measured one, or one mark alone.
@@ -1144,11 +1160,11 @@ fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
 fn the_shader_gets_the_modes_colours_and_its_stripes() {
     for dark in [false, true] {
         let off = crate::gpu::analysis_colors(&Tokens::themed(dark, ColorVision::Off).analysis);
-        assert_eq!(off[32], 0.0, "no stripes in Off");
+        assert_eq!(off[40], 0.0, "no stripes in Off");
         for mode in MODES {
             let t = Tokens::themed(dark, mode);
             let v = crate::gpu::analysis_colors(&t.analysis);
-            assert_eq!(v[32], 1.0, "{mode:?}: stripes on the bad faces");
+            assert_eq!(v[40], 1.0, "{mode:?}: stripes on the bad faces");
             assert_eq!(v[..3], t.analysis.draft[0], "{mode:?}");
             assert_eq!(v[16..19], t.analysis.access[1], "{mode:?}");
         }

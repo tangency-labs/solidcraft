@@ -309,6 +309,21 @@ fn an_axis_target_is_an_actionable_atomic_error_for_new_convention() {
 }
 
 #[test]
+fn a_turn_of_no_size_or_past_a_full_turn_is_refused_saying_a_negative_angle_turns_the_other_way() {
+    for angle in ["0 deg", "361 deg", "-361 deg"] {
+        let mut s = crate::session();
+        profile(&mut s, false);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.revolve", &json!({"sketch":"Profile","axis":"Y","angle":angle})).unwrap_err().to_string();
+        assert!(
+            e.contains("the size of the revolve angle must be more than 0 and at most 360°; a negative angle turns the other way"),
+            "{angle}: {e}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{angle}");
+    }
+}
+
+#[test]
 fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
     for sign in [-1.0, 1.0] {
         for opposed in [false, true] {
@@ -817,4 +832,46 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
     let (control, bumped) = (volumes[0], volumes[1]);
     assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
     assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");
+}
+
+// Refs #11763: two separately drawn rectangles share the axis and the step.
+#[test]
+fn stacked_rectangles_revolve_with_one_annular_step_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Stack"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,5],[0,5]],"closed":true}));
+    run(&mut s, "sketch.line", json!({"points":[[0,5],[5,5],[5,15],[0,15]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Stack","axis":"Z","angle":"360 deg","operation":"new"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // Two cylindrical walls, two end discs and one annulus at the step.
+    assert_eq!(body.face_count(), 5);
+    assert_eq!((0..body.face_count()).filter(|&f| body.planar_face(f).is_some()).count(), 3);
+    // R10 x 5 plus R5 x 10: pi * (100*5 + 25*10) = 750*pi mm³.
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - 750.0 * PI).abs() < 0.01, "{volume}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
+}
+
+// Refs #2673: the two quarter-circle caps meet the straight side continuously.
+#[test]
+fn yz_three_point_arc_pill_revolves_to_a_capsule() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"YZ","name":"Pill"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-200],[0,200]],"ids":["axis_side"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[0,200],"through":[70.71067811865476,170.71067811865476],"end":[100,100]}));
+    run(&mut s, "sketch.line", json!({"points":[[100,100],[100,-100]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[100,-100],"through":[70.71067811865476,-170.71067811865476],"end":[0,-200]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Pill","axis":{"origin":[0,0,0],"dir":[0,0,1]},"angle":360}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // Cylinder r=100, h=200 plus a sphere r=100, in cubic millimetres.
+    let expected = PI * cad_geom::det::powi(100.0_f64, 2) * 200.0 + 4.0 * PI * cad_geom::det::powi(100.0_f64, 3) / 3.0;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - expected).abs() < 0.01, "{} vs {expected}", measured.volume);
 }

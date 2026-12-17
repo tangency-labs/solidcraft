@@ -1587,6 +1587,43 @@ fn edge_center_rectangle_typed_length_and_width_become_dimensions() {
     assert_eq!(sketch.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 2);
 }
 
+/// #29733: the 3-Point Rectangle shows Length and Angle for its first edge and the Width across
+/// it, and typed values place the edge and the rectangle as the boxes say.
+#[test]
+fn a_three_point_rectangle_shows_its_edge_length_angle_and_width_boxes() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Length", "Angle"]);
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    type_value(&mut h, "0 deg");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    // The typed length and angle place the first edge exactly as a line's would.
+    let t = h.app.tool.as_ref().unwrap();
+    assert_eq!(t.pts.len(), 2);
+    let b = t.pts[1].0;
+    assert!((b.x - 30.0).abs() < 1e-6 && b.y.abs() < 1e-6, "{b:?}");
+    // Once the edge is placed the Width box asks for the width across it.
+    h.step(&json!({"move": {"sketch": [30, 9]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    // The cursor at (30, 9) only picked the side: 30 long, 12 wide, above the edge.
+    let mut corners: Vec<_> = sk.points.iter().map(|p| (p.pos.x.round() as i64, p.pos.y.round() as i64)).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    assert_eq!(corners, [(0, 0), (0, 12), (30, 0), (30, 12)], "{corners:?}");
+    assert_eq!(sk.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 3, "length, angle and width drive it: {:?}", sk.constraints);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
+}
+
 /// #20719: the third point of a typed sweep keeps its height off the chord for a tiny sweep, where
 /// `1 - cos` would round to zero and leave the three points on one line.
 #[test]

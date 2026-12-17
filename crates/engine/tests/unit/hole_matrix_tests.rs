@@ -1346,6 +1346,48 @@ fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
     }
 }
 
+/// #17908: an entry seat and a far seat that meet in the plate would cut the bore away and leave
+/// a hole as wide as the seats: refused, naming both depths and the hole's length. Seats that leave
+/// some bore between them still build.
+#[test]
+fn seats_at_both_ends_that_meet_are_refused() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = |kind: Value, far: Value| {
+        let mut p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.4, "far": far});
+        if let (Some(p), Some(kind)) = (p.as_object_mut(), kind.as_object()) {
+            p.extend(kind.clone());
+        }
+        p
+    };
+    let cbore = |depth: f64| json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": depth});
+    // A 90° countersink 20 mm across on a 6.4 mm hole is 6.8 mm deep; one 13 mm across, 3.3 mm.
+    let csink = |d: f64| json!({"type": "countersink", "cs_diameter": d});
+    for (near, far, depths) in [
+        (cbore(6.0), json!("same"), "6 mm deep at its entry and 6 mm"),
+        // Seats that only touch leave no bore either.
+        (cbore(5.0), json!("same"), "5 mm deep at its entry and 5 mm"),
+        (csink(20.0), json!("same"), "6.8 mm deep at its entry and 6.8 mm"),
+        (cbore(7.0), csink(13.0), "7 mm deep at its entry and 3.3 mm"),
+        (json!({}), cbore(4.0), ""),
+    ] {
+        let p = hole(near.clone(), far.clone());
+        match run(&mut s, "solid.hole", p) {
+            Ok(_) if depths.is_empty() => {}
+            Ok(_) => panic!("{near} with far {far} built: its seats meet in the 10 mm plate"),
+            Err(e) => assert!(
+                !depths.is_empty() && e.contains("two seats meet") && e.contains(depths) && e.contains("10 mm long"),
+                "{near}, far {far}: {e}"
+            ),
+        }
+    }
+    // Seats that leave bore between them build: 4 + 3.3 mm of the 10.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    run(&mut s, "solid.hole", hole(cbore(4.0), csink(13.0))).unwrap();
+    assert!(solid_at(&s, Vec3::new(20.0 + 3.5, 20.0, 5.0)), "the plate beside the bore");
+}
+
 /// #17908: a far seat comes out of the bodies the hole cuts. A hole aimed at the upper of two
 /// plates seats on the upper plate's underside; the lower plate, further along its axis but not
 /// cut, gives it no far face and stays whole.
