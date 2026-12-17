@@ -2134,6 +2134,13 @@ const SETS_A_VALUE: &[&str] = &[
     "body.print_face",
     "contact.enable_sets",
     "component.rename",
+    "component.set_color",
+    "joint.drive",
+    "joint.edit",
+    "joint.limits",
+    "parameters.comment",
+    "parameters.rename",
+    "timeline.edit",
 ];
 
 impl Session {

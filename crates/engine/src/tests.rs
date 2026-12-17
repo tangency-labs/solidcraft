@@ -15061,6 +15061,25 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
     let tab = s.doc.features.last().unwrap().name.clone();
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
+    // A hinge and an extrusion, for the commands that edit a joint or a feature.
+    for (name, y) in [("BasePlate", -40), ("LidPlate", 0)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 3, "corner": [-20, y, 0], "body_name": name}));
+    }
+    for (component, body) in [("Base", "BasePlate"), ("Lid", "LidPlate")] {
+        run(&mut s, "component.create", json!({"name": component, "parent": "root", "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": [body], "component": component}));
+    }
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let side = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 3], "z": [1, 0, 0]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "flip": true, "limits": [[0, 270]], "a": side("Base"), "b": side("Lid")}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "name": "Slab"}));
     run(&mut s, "config.configure", json!({"params": ["w"]}));
     let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
         "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
@@ -15075,7 +15094,32 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("joint.drive", json!({"joint": "Hinge", "value": 90})),
+        ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
+        ("joint.edit", json!({"joint": "Hinge", "flip": false})),
+        ("timeline.edit", json!({"feature": "Slab", "set": {"extent": {"distance": "14"}}})),
+        ("parameters.comment", json!({"name": "w", "comment": "width"})),
+        ("component.set_color", json!({"component": "Base", "color": "#ff0000"})),
     ];
+    // What a first call already finds in place: it changes nothing either.
+    let held = [
+        ("joint.drive", json!({"joint": "Hinge", "value": 0})),
+        ("joint.limits", json!({"joint": "Hinge", "min": 0, "max": 270})),
+        ("joint.edit", json!({"joint": "Hinge", "flip": true})),
+        ("timeline.edit", json!({"feature": "Slab", "set": {"extent": {"distance": "10"}}})),
+        ("parameters.rename", json!({"name": "w", "new_name": "w"})),
+        ("parameters.comment", json!({"name": "w", "comment": ""})),
+        ("component.set_color", json!({"component": "Base"})),
+    ];
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in held {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step on the first call, with nothing to change: {steps:?}");
     // Once to give each its value; the second time changes nothing.
     for (command, params) in &settings {
         run(&mut s, command, params.clone());
