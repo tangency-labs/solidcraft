@@ -49,3 +49,26 @@ fn a_rib_shelled_by_its_own_width_is_solid() {
         assert!((got - want).abs() < 1e-7, "t {t}: {got} against {want}");
     }
 }
+
+/// Walls thinner than the rib leave it hollow, as on main: the shell's volumes at t = 0.5 and
+/// 0.9 stay main's (845.592514421 and 1460.523481815), the regularizer taking nothing off
+/// there.
+#[test]
+fn walls_thinner_than_the_rib_keep_main_s_volumes() {
+    for (t, main) in [(0.5, 845.592514421), (0.9, 1460.523481815)] {
+        let b = ribbed();
+        let order = b.to_record().unwrap().1;
+        let open = b
+            .face_at(&order, [0.0, 10.0, 5.0], 1e-3)
+            .unwrap()
+            .expect("the side x = 0");
+        shell(&b, &order, &[open], -t).unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t {t}: {}", report.text);
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - main).abs() < 1e-6,
+            "t {t}: {got} against main's {main}"
+        );
+    }
+}
