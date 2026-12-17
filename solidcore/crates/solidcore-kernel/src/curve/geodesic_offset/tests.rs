@@ -475,7 +475,7 @@ fn each_overrun_maps_to_its_variant_and_keeps_its_words() {
     }
     assert_eq!(leaves().to_string(), words[1].1);
     // another refusal is no overrun, whatever its words
-    let other = GeodesicError::from(SolidError::invalid_input("another", LEAVES));
+    let other = GeodesicError::Kernel(SolidError::invalid_input("another", LEAVES));
     assert!(matches!(
         &other,
         GeodesicError::Kernel(SolidError::InvalidInput {
@@ -823,7 +823,7 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     let ivl = line.natural_interval();
     let at = |t: f64| (t - ivl.min()) / (ivl.max() - ivl.min());
     let truth = |t: f64| -> Result<Point3> {
-        let p = line.evaluate_point(&k, t)?;
+        let p = line.evaluate_point(&k, t).map_err(GeodesicError::Kernel)?;
         Ok(p + Vec3::new(
             0.0,
             0.01 * det::sin(4.0 * std::f64::consts::PI * at(t)),
