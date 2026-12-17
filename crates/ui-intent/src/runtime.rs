@@ -27,9 +27,28 @@ pub struct FrameReport {
     pub repaint_after_ms: Option<u64>,
 }
 
+/// Remember removals as well as additions. A host can dispatch against an
+/// older placement or frame until the replacement has been painted.
+#[derive(Default)]
+struct Fetched {
+    ids: HashSet<NodeId>,
+    invalidated: HashSet<NodeId>,
+}
+
+type FetchedByModule = BTreeMap<ModuleId, (InstanceEpoch, Fetched)>;
+
+fn for_instance<'a>(fetched: &'a mut FetchedByModule, module: &ModuleId, epoch: InstanceEpoch) -> &'a mut Fetched {
+    let (stored_epoch, cache) = fetched.entry(module.clone()).or_insert_with(|| (epoch.clone(), Fetched::default()));
+    if *stored_epoch != epoch {
+        *stored_epoch = epoch;
+        *cache = Fetched::default();
+    }
+    cache
+}
+
 pub struct Runtime<Cx> {
     modules: BTreeMap<ModuleId, Box<dyn Module<Cx>>>,
-    fetched: RefCell<BTreeMap<ModuleId, (InstanceEpoch, HashSet<NodeId>)>>,
+    fetched: RefCell<FetchedByModule>,
     queue: IntentQueue,
     last_frame: Frame,
     /// Application-selected modules for the presenting host.
@@ -86,8 +105,10 @@ impl<Cx> Runtime<Cx> {
             }
             let root = module.describe(cx);
             match description_ids(id, &root) {
-                Ok(_) => {
-                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+                Ok(ids) => {
+                    let instance = module.instance();
+                    self.described(id, &instance, &ids);
+                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance, root });
                 }
                 Err(errors) => {
                     invalid.push((id.clone(), errors));
@@ -113,7 +134,8 @@ impl<Cx> Runtime<Cx> {
             if placement.module != *module.id() || placement.role != module.role() || placement.instance != module.instance() {
                 return None;
             }
-            description_ids(module.id(), &placement.root).ok()?;
+            let ids = description_ids(module.id(), &placement.root).ok()?;
+            self.described(module.id(), &placement.instance, &ids);
         }
         Some(placement)
     }
@@ -128,14 +150,21 @@ impl<Cx> Runtime<Cx> {
         Some(window)
     }
 
+    fn described(&self, module: &ModuleId, epoch: &InstanceEpoch, ids: &HashSet<&NodeId>) {
+        if let Some((stored_epoch, cache)) = self.fetched.borrow_mut().get_mut(module)
+            && stored_epoch == epoch
+        {
+            cache.invalidated.retain(|node| !ids.contains(node));
+        }
+    }
+
     fn remember(&self, module: &ModuleId, epoch: InstanceEpoch, ids: HashSet<&NodeId>) {
         let mut fetched = self.fetched.borrow_mut();
-        let (stored_epoch, stored_ids) = fetched.entry(module.clone()).or_insert_with(|| (epoch.clone(), HashSet::new()));
-        if *stored_epoch != epoch {
-            *stored_epoch = epoch;
-            stored_ids.clear();
+        let cache = for_instance(&mut fetched, module, epoch);
+        for id in ids {
+            cache.invalidated.remove(id);
+            cache.ids.insert(id.clone());
         }
-        stored_ids.extend(ids.into_iter().cloned());
     }
 
     pub fn frame(&mut self, cx: &mut Cx, host: &mut dyn Host) -> FrameReport {
@@ -189,8 +218,13 @@ impl<Cx> Runtime<Cx> {
                 continue;
             }
             let id = module.id();
-            let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
-            if !fetched {
+            let fetched = self.fetched.get_mut().get(id).filter(|(epoch, _)| epoch == &intent.instance);
+            if fetched.is_some_and(|(_, cache)| cache.invalidated.contains(&intent.node)) {
+                report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
+                report.unroutable.push(intent);
+                continue;
+            }
+            if !fetched.is_some_and(|(_, cache)| cache.ids.contains(&intent.node)) {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
                     if report.handled == 0 && report.repaint_after_ms.is_none() && report.invalid.iter().any(|(invalid, _)| invalid == id) {
                         None
@@ -236,11 +270,12 @@ impl<Cx> Runtime<Cx> {
                 }
                 Err(rejection @ (Rejection::Invalid | Rejection::Invalidated(_))) => {
                     if let Rejection::Invalidated(removed) = rejection
-                        && let Some((epoch, ids)) = self.fetched.get_mut().get_mut(module.id())
-                        && *epoch == module.instance()
+                        && epoch == module.instance()
                     {
+                        let cache = for_instance(self.fetched.get_mut(), module.id(), epoch);
                         for target in removed {
-                            ids.remove(&target);
+                            cache.ids.remove(&target);
+                            cache.invalidated.insert(target);
                         }
                     }
                     // A rejected candidate can revoke a preview and expose a validation error.

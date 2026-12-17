@@ -19,6 +19,7 @@ struct Context {
     override_root: Option<Node>,
     row_badges: Vec<Node>,
     details_removed: bool,
+    inline: Option<RowWindow>,
 }
 
 struct Counter {
@@ -59,7 +60,7 @@ impl Module<Context> for Counter {
             shape: CollectionShape::List,
             columns: vec![],
             total_rows: 10,
-            window: RowWindow { start: 0, rows: vec![] },
+            window: cx.inline.clone().unwrap_or(RowWindow { start: 0, rows: vec![] }),
             selection_actions: vec![],
             reorder: None,
             drag: None,
@@ -97,7 +98,11 @@ impl Module<Context> for Counter {
         if input.act == Act::Activate && input.node == id("counter/more") {
             cx.details_removed = true;
             cx.row_badges.clear();
-            return Err(Rejection::Invalidated(vec![id("counter/details"), id("counter/badge")]));
+            let mut removed = vec![id("counter/details"), id("counter/badge")];
+            if let Some(window) = cx.inline.take() {
+                removed.extend(window.rows.into_iter().map(|row| row.id));
+            }
+            return Err(Rejection::Invalidated(removed));
         }
         Ok(self.handle(cx, input))
     }
@@ -416,6 +421,46 @@ fn rejection_revokes_removed_fill_and_row_targets_but_keeps_the_rest() {
     assert_eq!(cx.seen, [row]);
     assert_eq!(cx.count, 0);
     assert_eq!(runtime.fill(&cx, &module, "details"), None);
+}
+
+#[test]
+fn invalidated_rows_cannot_return_through_old_frames_or_placements() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    runtime.frame(&mut cx, &mut host);
+    let list = host.find(&id("counter/items")).unwrap().clone();
+    let window = runtime.rows(&cx, &list, 6, 1).unwrap();
+    cx.inline = Some(window.clone());
+    runtime.rows(&cx, &list, 7, 1).unwrap();
+    let frame = runtime.describe_all(&cx);
+    let placement = &frame.modules[0];
+    let row = Intent { node: id("counter/items/6"), ..intent(Act::Focus, Phase::Commit) };
+    let other = Intent { node: id("counter/items/7"), ..intent(Act::Focus, Phase::Commit) };
+    let revoke = Intent { node: id("counter/more"), ..intent(Act::Activate, Phase::Commit) };
+    let sink = runtime.post();
+    sink.post(revoke.clone()).unwrap();
+    runtime.dispatch_presented(&mut cx, &frame, &mut host);
+    sink.post(row.clone()).unwrap();
+    let report = runtime.dispatch_presented(&mut cx, &frame, &mut host);
+    assert_eq!(report.unroutable, std::slice::from_ref(&row));
+    sink.post(row.clone()).unwrap();
+    sink.post(other.clone()).unwrap();
+    let report = runtime.dispatch_placement(&mut cx, placement, &mut host);
+    assert_eq!(report.unroutable, std::slice::from_ref(&row));
+    assert_eq!(cx.seen, [other]);
+
+    // A validated description can restore the inline row. A subsequent
+    // invalidation can also be lifted by fetching just that window again.
+    cx.inline = Some(window);
+    let fresh = runtime.describe_all(&cx);
+    sink.post(row.clone()).unwrap();
+    assert_eq!(runtime.dispatch_presented(&mut cx, &fresh, &mut host).handled, 1);
+    sink.post(revoke).unwrap();
+    runtime.dispatch_placement(&mut cx, placement, &mut host);
+    sink.post(row.clone()).unwrap();
+    assert_eq!(runtime.dispatch_placement(&mut cx, placement, &mut host).handled, 0);
+    runtime.rows(&cx, &list, 6, 1).unwrap();
+    sink.post(row).unwrap();
+    assert_eq!(runtime.dispatch_placement(&mut cx, placement, &mut host).handled, 1);
 }
 
 #[test]
@@ -766,6 +811,29 @@ mod manipulation_edits {
 
     fn actions(cx: &EditSession<Draft>) -> [Intent; 2] {
         pair().actions(cx.attempt_revision()).unwrap().map(|node| Intent { node, instance: epoch(1), act: Act::Activate, phase: Phase::Commit })
+    }
+
+    #[test]
+    fn corrected_partial_pair_reissues_the_pending_canonical_preview() {
+        let mut cx = session(1);
+        cx.handle(FIRST, exact(4.0, Phase::Commit), reduce).unwrap();
+        let prior = cx.preview().unwrap().clone();
+        let draft = cx.draft().clone();
+        let revision = cx.revision();
+        let route = || manipulation::PairEdit { current: draft.xy, ..pair() };
+        assert_eq!(cx.handle_pair(FIRST, exact(-1.0, Phase::Live), route(), reduce), Err(Rejection::Invalid));
+        assert!(cx.error().is_some());
+        assert!(cx.preview().is_none());
+        cx.handle_pair(FIRST, exact(7.0, Phase::Live), route(), reduce).unwrap();
+        assert!(cx.error().is_none());
+        assert!(!cx.can_apply());
+        assert_eq!(cx.draft(), &draft);
+        assert_eq!(cx.revision(), revision);
+        assert_eq!(cx.staged_pair().unwrap().1, [Some(7.0), Some(3.0)]);
+        let retry = cx.preview().unwrap().clone();
+        assert!(!cx.accepts_preview(&prior));
+        cx.handle_pair(FIRST, exact(8.0, Phase::Live), route(), reduce).unwrap();
+        assert!(cx.accepts_preview(&retry));
     }
 
     #[test]
