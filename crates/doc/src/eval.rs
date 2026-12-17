@@ -5203,6 +5203,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         edge_names,
         face_names,
         plain_face_names,
+        piece_face_names,
         participants,
         shell_piece_order,
         kernel_piece_order,
@@ -5239,6 +5240,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *edge_names == b.edge_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
+        && *piece_face_names == b.piece_face_names
         && *participants == b.participants
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
@@ -26948,8 +26950,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     let normal = extrude_normal(doc, state, &f.kind, f.component);
     // An Offset Faces list that picked every piece of a split face saved the face's own name
     // (`name_whole_split_faces`): that pick stands for every piece the face has now. A list saved
-    // the plain way keeps meaning the one piece at its point.
-    let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names;
+    // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
+    let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names && !f.piece_face_names;
     let mut whole: Vec<(usize, Vec<(usize, usize, Vec3)>)> = Vec::new();
     for (k, (p, n)) in g.kind.face_points_mut().into_iter().zip(&f.face_names).enumerate() {
         if n.is_empty() {
@@ -29594,7 +29596,7 @@ fn replay_planned(
             // original found more or fewer faces than it saved (`with_named_face_points`): the
             // copies offset the faces it found, as it did (#29170).
             let picked = match st.named_faces.get(&src.id) {
-                Some(found) if !src.plain_face_names && found.len() != saved.len() => found.clone(),
+                Some(found) if !src.plain_face_names && !src.piece_face_names && found.len() != saved.len() => found.clone(),
                 _ => saved,
             };
             let picks = PickFrames::new(doc, st, own, src);
