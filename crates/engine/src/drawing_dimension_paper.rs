@@ -16,6 +16,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
@@ -292,7 +293,10 @@ pub fn paper_group(
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
-    let reach = reach_segments(resolved, frame, turn, breaks);
+    let reach = match &dimension.kind {
+        DimensionKind::FlatDistance { a, b, direction, .. } => flat_reach(&on, [a, b], *direction, shape, turn),
+        _ => reach_segments(resolved, frame, turn, breaks),
+    };
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
     let sizes = text_direction.sizes();
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
@@ -366,6 +370,28 @@ fn point_on_view(point: Vec3, frame: &ViewFrame, turn: Turn, breaks: Option<&Bre
 /// A point removed by a cut has no position where an extension line could attach.
 fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec<Vec2>> {
     resolved.points.iter().map(|p| point_on_view(*p, frame, turn, breaks)).collect()
+}
+
+/// Where a flat pattern dimension's extension lines start from: for an end on a bend line, the
+/// stretch across the measuring direction through it that the flat's outline spans, so its
+/// extension line starts a gap past the outline as an edge's does, never drawn across the flat
+/// from the bend line inside it. A hole's or an edge's end starts from its point as before.
+fn flat_reach(on: &[Vec2], refs: [&FlatRef; 2], direction: LinearDirection, shape: ViewShape<'_>, turn: Turn) -> [Option<(Vec2, Vec2)>; 2] {
+    let (Some(&a), Some(&b)) = (on.first(), on.get(1)) else { return [None, None] };
+    let Some(coords) = LineCoords::forward(direction, b - a) else { return [None, None] };
+    let lines: Vec<[Vec2; 2]> = Outline::of(shape, turn)
+        .lines
+        .iter()
+        .filter_map(|seg| match seg {
+            Seg2::Line { a, b } => Some([*a, *b]),
+            _ => None,
+        })
+        .collect();
+    let reach = |r: &FlatRef, p: Vec2| match r {
+        FlatRef::Bend { .. } => cad_geom::vec_geom::span_through(&lines, p, coords.normal).map(|[s, e]| (s, e)),
+        _ => None,
+    };
+    [reach(refs[0], a), reach(refs[1], b)]
 }
 
 /// Maps optional 3D edge-on reach segments onto the view's own 2D axes; a segment clipped by a view
@@ -503,7 +529,12 @@ fn pieces(
             });
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
-        (DimensionKind::Length { direction, .. }, &[a, b]) => {
+        // A flat's bend line is reached past the flat's outline ([`flat_reach`]).
+        (DimensionKind::FlatDistance { direction, .. }, &[a, b]) => {
+            let coords = LineCoords::forward(*direction, b - a)?;
+            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+        }
+        (DimensionKind::Length { direction, .. } | DimensionKind::FlatLength { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
@@ -513,7 +544,7 @@ fn pieces(
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
             Some(vec![angular([a0, a1], [b0, b1], (a1 - a0).dot(b1 - b0) < 0.0, offset, place, text())?])
         }
-        (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
+        (DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
         (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, set),
@@ -604,7 +635,14 @@ pub(crate) fn dragged(
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
+        (
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::FlatDistance { direction, .. }
+            | DimensionKind::FlatLength { direction, .. },
+            &[a, b],
+            _,
+        ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
             linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
@@ -632,7 +670,11 @@ pub(crate) fn dragged(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. }, &[centre, start, _, _], _) => Ok(match drag {
+        (
+            DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. },
+            &[centre, start, _, _],
+            _,
+        ) => Ok(match drag {
             Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
             Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
         }),

@@ -706,6 +706,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => (&x.a, &x.b).cmp(&(&y.a, &y.b)),
     });
     let reply = SweepClearance {
+        intended: Vec::new(),
         pairs_tested: pairs.len(),
         pairs,
         steps: positions.len(),
