@@ -1115,9 +1115,9 @@ fn side_by_default(s: &Session, drawing: &Drawing, view: u64, direction: LinearD
     }
 }
 
-/// A new flat pattern dimension's offset on view `view`: its line [`DEFAULT_OFFSET_MM`] past the
-/// flat's outline on the side the measured places are nearer, so it never lies across the flat. None
-/// where the view or its flat can't be read.
+/// A new flat pattern dimension's offset on view `view`: its line the drawing's dimension spacing
+/// ([`Drawing::dimension_spacing`]) past the flat's outline on the side the measured places are
+/// nearer, so it never lies across the flat. None where the view or its flat can't be read.
 fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: LinearDirection, points: &[Vec3]) -> Option<f64> {
     let resolved = crate::drawing_view::drawn_view(s, drawing, view).ok()?;
     let (_, flat) = flat_of_view(s, drawing, view).ok()?;
@@ -1128,7 +1128,7 @@ fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: Linear
     let [low, high] = cad_geom::vec_geom::reach_from_middle(&ends, a, b, n)?;
     // The view's paper only scales and shifts its own axes.
     let factor = resolved.scale.value.factor();
-    Some(if high <= -low { high * factor + DEFAULT_OFFSET_MM } else { low * factor - DEFAULT_OFFSET_MM })
+    let offset = drawing.dimension_spacing().offset_mm;
 }
 
 /// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it

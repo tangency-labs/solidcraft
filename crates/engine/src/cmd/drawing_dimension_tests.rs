@@ -6202,15 +6202,19 @@ fn a_flat_pattern_view_dimensions_its_flat() {
 /// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
 /// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
 /// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at
-/// 1:1 and 25 + 10 at 1:2, never across the flat.
+/// 1:1 and 25 + 10 at 1:2, never across the flat. With the drawing's dimension spacing set to 14 mm
+/// (#32542) it sits 50 + 14 mm from there at 1:1.
 #[test]
 fn a_flat_dimension_goes_outside_the_flat() {
-    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+    for (scale, factor, spacing) in [("1:1", 1.0, 10.0), ("1:2", 0.5, 10.0), ("1:1", 1.0, 14.0)] {
         let (mut s, view, _) = flat_plate(scale, 0);
+        if spacing != 10.0 {
+            run(&mut s, SPACING, json!({"offset_mm": spacing}));
+        }
         let o = flat_oracle(&mut s);
         let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
         let offset = blank["record"]["offset_mm"].as_f64().unwrap_or_else(|| panic!("{blank}"));
-        assert!((offset.abs() - (50.0 * factor + 10.0)).abs() < 1e-6, "{scale}: {offset}");
+        assert!((offset.abs() - (50.0 * factor + spacing)).abs() < 1e-6, "{scale}, spacing {spacing}: {offset}");
     }
 }
 
