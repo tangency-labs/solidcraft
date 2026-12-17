@@ -9304,6 +9304,7 @@ fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
         output: None,
         elapsed_ms: None,
     });
+    h.frames(2);
     crate::test_support::skip_wall_clock(2_000.0);
     script.report(Event::Tool {
         id: "t_short_b".into(),
@@ -9360,6 +9361,7 @@ fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
         output: None,
         elapsed_ms: None,
     });
+    h.frames(2);
     crate::test_support::skip_wall_clock(10_000.0);
     script.report(Event::Tool {
         id: "t_busy".into(),
@@ -9370,6 +9372,7 @@ fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
         output: None,
         elapsed_ms: None,
     });
+    h.frames(2);
     crate::test_support::skip_wall_clock(1_000.0);
     script.report(Event::Tool {
         id: "t_queued_after".into(),
