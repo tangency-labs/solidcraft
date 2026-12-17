@@ -930,6 +930,39 @@ fn a_tapered_extrude_builds_when_a_hole_breaks_the_side() {
     assert!(measured.bbox.min.z.abs() < 1e-6 && (measured.bbox.max.z - height).abs() < 1e-6, "{:?}", measured.bbox);
 }
 
+/// Two holes that the taper drives into each other still build (#33460). A 40 × 20 plate,
+/// holes 6 × 6 whose inner sides are 4 apart, drafted 30° inward. Each wall moves
+/// d = z · tan 30°. The holes meet at d = 2 and overlap until d = 3 (the top). They stay
+/// clear of the outer wall: the side margins are 12 and 7, and a wall and a hole close
+/// that gap only at d = 6 and d = 3.5. Until they touch, the section is the inset plate
+/// less both grown squares. After that it is the inset plate less their union.
+#[test]
+fn a_tapered_extrude_builds_when_two_holes_grow_into_each_other() {
+    let angle = 30f64.to_radians();
+    let t = angle.det_tan();
+    let height = 3.0 / t;
+    let square =
+        |x0: f64, y0: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 6.0, y0 + 6.0), Vec2::new(x0 + 6.0, y0)]);
+    let region = Region2 {
+        outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]),
+        holes: vec![square(12.0, 7.0), square(22.0, 7.0)],
+    };
+    let body = extrude_tapered(&Plane::XY, &region, height, 1.0, -angle, crate::DraftCorner::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // ∫ area dz = ∫ area(d) dd / t. Separate holes, d from 0 to 2:
+    // (40−2d)(20−2d) − 2(6+2d)² = 728 − 168d − 4d².
+    // Overlapping holes, d from 2 to 3. The overlap is (2d−4) by (6+2d), so the union is
+    // 2(6+2d)² − (2d−4)(6+2d) = 96 + 44d + 4d², and the section is 704 − 164d.
+    let separate = |d: f64| 728.0 * d - 84.0 * d * d - 4.0 / 3.0 * d * d * d;
+    let overlap = |d: f64| 704.0 * d - 82.0 * d * d;
+    let want = (separate(2.0) + overlap(3.0) - overlap(2.0)) / t;
+    let measured = measure(&body).unwrap();
+    assert!(rel(measured.volume, want) < 1e-9, "{} vs {want}", measured.volume);
+    assert!((measured.bbox.min.x).abs() < 1e-6 && (measured.bbox.max.x - 40.0).abs() < 1e-6, "{:?}", measured.bbox);
+    assert!((measured.bbox.min.y).abs() < 1e-6 && (measured.bbox.max.y - 20.0).abs() < 1e-6, "{:?}", measured.bbox);
+    assert!(measured.bbox.min.z.abs() < 1e-6 && (measured.bbox.max.z - height).abs() < 1e-6, "{:?}", measured.bbox);
+}
+
 #[test]
 fn polyhedra_shell_and_draft() {
     let b = box_solid(Vec3::ZERO, Vec3::new(50.0, 40.0, 30.0)).unwrap();
