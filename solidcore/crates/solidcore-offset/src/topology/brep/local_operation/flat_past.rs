@@ -646,10 +646,12 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
         let mut on: Option<FaceId> = None;
         let mut off = false;
         let mut away: Vec<FaceId> = Vec::new();
+        let mut loose = false;
         for piece in pieces(cell)? {
-            let (mut here, mut beside) = (None, false);
+            let (mut here, mut beside, mut foot) = (None, false, false);
             for &g in &piece {
                 if mark(cell, g) == Some(FOOT) {
+                    foot = true;
                     match m.stands_on(k, b, cell, g)? {
                         Stand::On(f) => here = here.or(Some(f)),
                         Stand::Off | Stand::Not => beside = true,
@@ -665,11 +667,14 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
             }
             on = on.or(here);
             off = off || beside;
+            loose = loose || !foot;
         }
         // A piece of a cell that stands beside them, where another stands on them, is another
         // place of the same surfaces (the far side of a ball that a bar on the moved face runs
-        // through): it is no part of the move, and is taken out of the cell.
-        if on.is_some() && off {
+        // through): it is no part of the move, and is taken out of the cell. So too where
+        // another piece does not reach the plane (past where two of the surfaces cross): that
+        // piece is told by the rules below, not by one far from it.
+        if off && (on.is_some() || loose) {
             let editing = cell.editing_enabled();
             cell.set_editing_enabled(true);
             let removed = p5::remove_faces(k, cell, true, &away);

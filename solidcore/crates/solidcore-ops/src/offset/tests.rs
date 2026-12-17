@@ -19307,3 +19307,61 @@ fn a_flat_moved_just_to_where_a_face_beside_it_ends_takes_only_its_own_pieces() 
     check("out", face_at_z_moved(&b, -4.7, (0.0, 0.0), 3.199516), want);
     assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
 }
+
+/// (#33705, review) Out past where two side surfaces of the moved flat cross, the cell of the
+/// layer beyond the crossing does not reach the old plane, and the rules tell how it stands,
+/// not a far piece of the same cell that stands beside the flat. Stepped round bars along x,
+/// cut flat at z = -1.59, with a hole along them that parts the flat in two, one part moved out
+/// 0.815660544 to just past where the two bars' cylinders cross (z -2.396). And a round bar and
+/// triangular bars cut flat at -0.36, the part moved out 0.731, past where the triangle's side
+/// crosses the round bar's cylinder (z -0.616). The piece past the crossing stands, and ends at
+/// the step between the bars in a face the step's face beside the flat is not (it faces the
+/// other way): a face not beside the moved ones would be reached, and the move is refused. It
+/// was built without that piece (a sliver of volume and a face missing).
+#[test]
+fn a_flat_moved_out_past_where_its_sides_cross_into_another_face_is_refused() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let below = |h: f64| make_box([-100.0, -100.0, -200.0], [200.0, 200.0, 200.0 + h]).unwrap();
+    let joined = |parts: Vec<Body>| {
+        let mut parts = parts.into_iter();
+        let first = parts.next().unwrap();
+        parts.fold(first, |a, b| op(a, b, union))
+    };
+    let mut wrong = Vec::new();
+
+    // round bars, the head's axis off the shaft's
+    let bars = joined(vec![
+        x_cylinder(20.6, 0.0, 0.0, 5.82, 8.1),
+        x_cylinder(7.9, 0.0, 0.0, 5.82, 12.7),
+        x_cylinder(3.9, 0.48, -1.75, 5.82, 4.0),
+        x_cylinder(0.0, 0.48, -1.75, 5.82, 3.9),
+    ]);
+    let hole = x_cylinder(-1.0, 1.65, -1.36, 1.43, 30.7);
+    let b = op(op(bars, below(-1.59), cut), hole, cut);
+    let got = face_at_z_moved(&b, -1.59, (14.25, -2.67999), 0.815660544);
+    if !matches!(got, Err(Error::OffsetRefused { .. })) {
+        wrong.push(format!("round: {got:?}"));
+    }
+
+    // a round bar and triangular bars
+    let triangle = [
+        (-6.164952, -0.897927),
+        (3.860103, -4.890041),
+        (2.304848, 5.787968),
+    ];
+    let bars = joined(vec![
+        x_cylinder(0.0, 0.0, 0.0, 5.84, 10.5),
+        x_prism(&triangle, 10.5, 10.3),
+        x_prism(&triangle, 20.8, 12.5),
+    ]);
+    let b = op(bars, below(-0.36), cut);
+    let b = op(b, x_cylinder(-1.0, 0.0, -1.2, 2.46, 35.3), cut);
+    let b = op(b, x_cylinder(-1.0, 0.48, 2.28, 0.58, 35.3), cut);
+    let got = face_at_z_moved(&b, -0.36, (27.05, -3.89782), 0.731);
+    if !matches!(got, Err(Error::OffsetRefused { .. })) {
+        wrong.push(format!("triangle: {got:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
