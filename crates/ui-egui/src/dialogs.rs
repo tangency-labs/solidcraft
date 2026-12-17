@@ -5254,19 +5254,23 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
     if let (Some(slot), Some(objects)) = (next.inputs.first_mut(), objects) {
         *slot = objects;
     }
-    // The Quantity typed, and the Spacing a rectangular and a path pattern share, stay as typed
-    // when the pattern type changes (owner, 2026-12-17).
+    // The Quantity typed, and the pitch a rectangular and a path pattern share, stay as typed
+    // when the pattern type changes (owner, 2026-12-17). A path pattern's `spacing` is its pitch
+    // only at Spacing: at Distance (`distance` in its options) it is the first-to-last extent,
+    // which is not a pitch, so it neither goes nor is overwritten.
     let (typed_count, typed_spacing) = match &d.kind {
-        Kind::PatternRect { count, spacing, .. } | Kind::PathPattern { count, spacing, .. } => (Some(count.clone()), Some(spacing.clone())),
+        Kind::PatternRect { count, spacing, .. } => (Some(count.clone()), Some(spacing.clone())),
+        Kind::PathPattern { count, spacing, .. } => (Some(count.clone()), (!d.extra.contains_key("distance")).then(|| spacing.clone())),
         Kind::PatternCirc { count, .. } => (Some(count.clone()), None),
         _ => (None, None),
     };
+    let next_is_pitch = !next.extra.contains_key("distance");
     match &mut next.kind {
         Kind::PatternRect { count, spacing, .. } | Kind::PathPattern { count, spacing, .. } => {
             if let Some(typed) = typed_count {
                 *count = typed;
             }
-            if let Some(typed) = typed_spacing {
+            if let Some(typed) = typed_spacing.filter(|_| next_is_pitch) {
                 *spacing = typed;
             }
         }
