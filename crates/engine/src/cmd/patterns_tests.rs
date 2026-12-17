@@ -782,6 +782,106 @@ fn a_top_level_circular_pattern_beside_a_body_of_the_top_level_stays_at_the_top_
     assert!(pocket_at(&s, part, &m, 40.0, 0.0));
 }
 
+/// Component Part with a 120 x 120 x 10 plate and a hole made with `params` (named `Pocket`, so
+/// the helpers copy it), at (40, 0) on the top face, 6 mm deep. The volume one hole takes.
+fn part_with_hole(s: &mut Session, params: Value) -> (u64, f64) {
+    let part = run(s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(s, "solid.hole", params);
+    let taken = PART_PLATE - volume(s);
+    assert!(taken > 1.0, "the hole cuts the plate: {taken}");
+    (part, taken)
+}
+
+fn assert_hole_ring(s: &mut Session, component: u64, taken: f64, label: &str) {
+    let want = PART_PLATE - 4.0 * taken;
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{label}: volume {got}, expected {want}");
+    let m = standing(s, component);
+    assert_ring(s, component, &m, (0.0, 0.0, 40.0, 0.0), 4, label);
+}
+
+/// Simple, counterbore and tapped holes patterned at the top level follow the component through a
+/// move and a turn.
+#[test]
+fn a_top_level_circular_pattern_of_a_hole_follows_a_move_and_a_turn() {
+    let base = json!({"position": [40, 0, 10], "direction": [0, 0, -1], "depth": 6, "name": "Pocket"});
+    let kinds = [
+        ("simple", json!({"diameter": 8})),
+        ("counterbore", json!({"type": "counterbore", "diameter": 6, "cb_diameter": 12, "cb_depth": 2})),
+        ("tapped", json!({"thread": "M8", "thread_depth": 4})),
+    ];
+    for (label, extra) in kinds {
+        let mut params = base.clone();
+        if let (Some(o), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        let mut s = Session::default();
+        let (part, taken) = part_with_hole(&mut s, params);
+        at_top(&mut s);
+        let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+        assert_eq!(owner_of(&s, &made), part, "{label}: the pattern is in the component");
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, made"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, turned and moved"));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-20, 10, 0]}));
+        assert_hole_ring(&mut s, part, taken, &format!("{label}, moved again"));
+    }
+}
+
+/// A hole at the points of a sketch, in a component already moved and turned, patterned about its
+/// own centre.
+#[test]
+fn a_top_level_circular_pattern_of_a_sketch_point_hole_in_a_moved_component_keeps_its_copies() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Points"}));
+    run(&mut s, "sketch.point", json!({"point": [40, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1"], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    let taken = PART_PLATE - volume(&mut s);
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 60, "axis": [0, 0, 1]}));
+    let (origin, dir) = world_axis(&s, part);
+    let made = circular_pocket(&mut s, origin, dir, 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_hole_ring(&mut s, part, taken, "made");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-30, 5, 0]}));
+    assert_hole_ring(&mut s, part, taken, "moved again");
+}
+
+/// A hole beside a body of the top level, which takes the copies as before: the pattern stays.
+#[test]
+fn a_top_level_circular_pattern_of_a_hole_beside_a_body_of_the_top_level_stays_at_the_top_level() {
+    let mut s = Session::default();
+    part_with_hole(&mut s, json!({"position": [40, 0, 10], "direction": [0, 0, -1], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    at_top(&mut s);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 300, 0], "body_name": "Marker"}));
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "stays at the top level");
+}
+
+/// A component moved with `capture: false` is patterned about its new centre: the copies stay with
+/// it, also once the move is captured, and when a later uncaptured move is reverted.
+#[test]
+fn a_top_level_circular_pattern_in_a_component_moved_without_capture_keeps_its_copies() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "angle": 30, "axis": [0, 0, 1], "capture": false}));
+    let (origin, dir) = world_axis(&s, part);
+    let made = circular_pocket(&mut s, origin, dir, 4);
+    assert_eq!(owner_of(&s, &made), part);
+    assert_part_ring(&mut s, part, 4, "made, uncaptured");
+    run(&mut s, "component.capture_position", json!({}));
+    assert_part_ring(&mut s, part, 4, "captured");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [10, 10, 0], "capture": false}));
+    assert_part_ring(&mut s, part, 4, "moved again, uncaptured");
+    run(&mut s, "component.revert_position", json!({}));
+    assert_part_ring(&mut s, part, 4, "reverted");
+}
+
 #[test]
 fn rectangular_hole_pattern_warns_for_copies_that_miss_and_clears_after_edit() {
     let mut s = Session::default();

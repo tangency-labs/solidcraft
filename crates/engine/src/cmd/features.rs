@@ -5068,19 +5068,11 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
     }
 }
 
-/// Whether a Circular Pattern made at the top level about a typed axis (no model edge or
-/// construction axis) goes into the component of its `features`, with its axis in that
-/// component's frame, so the copies follow the component when it moves. That is when it copies cuts
-/// or joins of one component `owner` and its copies can only change what the sources change,
-/// bodies of that component, so that the result is what the pattern gives at the top level:
-/// - each source is a cut or join of a primitive, extrude or revolve (patterns, mirrors and
-///   rounds act on bodies picked elsewhere);
-/// - the pattern names no bodies, and `join` is not set;
-/// - every body a source names (participants, targets) is a body of `owner`, and when a source
-///   names none, the top level has no body of its own that the copies would take instead
-///   (`copy_targets` scopes them to the top level then);
-/// - a pattern being edited stays where it is: one saved at the top level keeps its behaviour,
-///   and one in a component is redefined with that component active.
+/// Whether a Circular Pattern made at the top level about a typed axis goes into the component
+/// of its `features`, so its copies follow that component. It does when the sources are cuts or
+/// joins (a primitive, extrude, revolve, or a hole) of one component and their copies can only
+/// change that component's bodies: the result is then the same as at the top level, for the model
+/// as it stands when the pattern is made. A pattern being edited stays where it is.
 fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, features: &[solidcraft_doc::FeatureId], owner: u64) -> bool {
     let FeatureKind::Pattern {
         pattern: solidcraft_doc::PatternKind::Circular { axis_ref: None, axis_feature: None, .. },
@@ -5106,6 +5098,7 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
     let state = s.model.state();
     let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.component == owner);
     let mut names_nothing = false;
+    let mut unnamed_hole = false;
     for id in features {
         let Some(src) = s.doc.feature(id.0) else { return false };
         let (operation, targets): (&Operation, &[BodyName]) = match &src.kind {
@@ -5116,6 +5109,13 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
             | FeatureKind::Torus { operation, .. }
             | FeatureKind::Cone { operation, .. }
             | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
+            // A hole is a cut and has no target field of its own, only participants. One with
+            // no participants takes the body its position is nearest, which may be another
+            // component's; a reference or To Object hole measures from other bodies.
+            FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => {
+                unnamed_hole |= src.participants.is_empty();
+                (&Operation::Cut, &[][..])
+            }
             _ => return false,
         };
         if src.suppressed || src.component != owner || !matches!(operation, Operation::Cut | Operation::Join) {
@@ -5127,7 +5127,8 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
         names_nothing |= targets.is_empty() && src.participants.is_empty();
     }
     // Naming nothing, the copies take the top level's own bodies if it has any, else `owner`'s.
-    !names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope)
+    (!names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope))
+        && (!unnamed_hole || state.bodies.iter().all(|b| b.envelope || b.component == owner))
 }
 
 /// Add a mirror or pattern of `features`, in the component those features belong to. Its
@@ -5154,8 +5155,9 @@ fn add_copy_of_features(
         _ => return add_feature_in(s, p, kind, !captured_plane),
     };
     let in_owner = circular_pattern_belongs_to(s, p, &kind, features, owner);
-    // Components all standing at identity leave nothing to re-express, yet the pattern must still
-    // go in its component for its axis to follow it when the component is moved later.
+    // The exception to the early return: components all standing at identity leave nothing to
+    // re-express, yet a pattern that belongs in its component (#33678) must still go there, for
+    // its axis to follow the component when it moves later.
     if !in_owner && !crate::frames::placed(s) {
         return add_feature_in(s, p, kind, !captured_plane);
     }
@@ -5177,8 +5179,8 @@ fn add_copy_of_features(
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
     let into_owner = solidcraft_doc::mat_mul(&to_owner, &from);
-    // A pattern kept in the root as it was typed keeps its text (an axis origin written as
-    // parameters) while nothing is placed.
+    // A pattern whose component stands at identity keeps its typed text (an axis origin written
+    // with parameters).
     if !captured_plane && !(in_owner && solidcraft_doc::is_identity(&into_owner)) {
         kind.transform_geometry(&into_owner);
         mirror_plane_into(s, &mut kind, &owner_frame);
