@@ -27610,3 +27610,119 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
+/// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
+/// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and
+/// x = 50), at the vertex where the front face, the torus and the end face meet. The torus
+/// runs on tangentially into the end face along its circle R8 about (y, z) = (10.9, 13), the
+/// side edge of the round's End there. The round's rail on the torus meets that circle only
+/// where the ball touching the end face there touches the front face y = 3.5 too: its centre
+/// at y = 3.5 - r, so at the circle's point with y = 3.5 - r, which exists down to the
+/// circle's front-most point y = 10.9 - 8 = 2.9: up to r = 0.6.
+///
+/// Rounds up to there build (they were refused from 0.5 on, the rib's first stations solving
+/// onto its mirror branch through the tangent end), each adding, along the cylinder's 94, the
+/// section area between the front face, the cylinder and the ball: `A(r)` below, exactly;
+/// over each end's 3 along the torus the faces' normals turn from 47.7 degrees apart to 90,
+/// so the section there is at least `A(r)` and at most a right-angled valley's
+/// `(1 - pi/4) r^2`. A round past 0.6 is refused as too large, the kernel's estimate 0.6 less
+/// the open fit margin, not as a face closing to a point where no size fits.
+#[test]
+fn a_concave_round_ending_on_a_rim_round_that_runs_into_the_end_face_builds_up_to_the_ball_that_fits(
+) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let body = || {
+        let c = make_cylinder([-13.0, 10.9, -50.0], 11.0, 100.0).unwrap();
+        // z to x: (a, b, c) to (c, b, -a)
+        c.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let rims = [
+            nearest_edge(&c, [-50.0, 10.9, 24.0]),
+            nearest_edge(&c, [50.0, 10.9, 24.0]),
+        ];
+        blend(&c, Blend::Round, &rims, &[3.0], &[], Corners::Filled).unwrap();
+        let b = make_box([-50.0, 3.5, 5.0], [100.0, 15.0, 19.0]).unwrap();
+        boolean(c, b, BooleanOp::Union).unwrap().unwrap()
+    };
+    // the section between the front face, the cylinder and the ball of radius r
+    let area = |r: f64| {
+        let (oy, oz, big) = (10.9, 13.0, 11.0);
+        let (cy, cz) = (
+            3.5 - r,
+            oz + ((big + r).powi(2) - (oy - (3.5 - r)).powi(2)).sqrt(),
+        );
+        let ez = oz + (big * big - (oy - 3.5_f64).powi(2)).sqrt();
+        let d = (cy - oy).hypot(cz - oz);
+        let (ty, tz) = (oy + big * (cy - oy) / d, oz + big * (cz - oz) / d);
+        let pts = [(cy, cz), (3.5, cz), (3.5, ez), (ty, tz)];
+        let quad = 0.5
+            * (0..4)
+                .map(|i| {
+                    let ((x1, y1), (x2, y2)) = (pts[i], pts[(i + 1) % 4]);
+                    x1 * y2 - x2 * y1
+                })
+                .sum::<f64>()
+                .abs();
+        let angle = |u: (f64, f64), v: (f64, f64)| {
+            ((u.0 * v.0 + u.1 * v.1) / (u.0.hypot(u.1) * v.0.hypot(v.1))).acos()
+        };
+        let ball = 0.5 * r * r * angle((3.5 - cy, 0.0), (ty - cy, tz - cz));
+        let phi = angle((3.5 - oy, ez - oz), (ty - oy, tz - oz));
+        quad - ball - 0.5 * big * big * (phi - phi.sin())
+    };
+    let chain = |b: &Body| {
+        let z = 13.0 + (121.0_f64 - 7.4 * 7.4).sqrt();
+        let picks = [[0.0, 3.5, z], [-49.476, 3.5, 19.26], [49.476, 3.5, 19.26]];
+        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(b, p)).collect();
+        tangent_chain(b, None, &edges, &[], HALF_DEGREE)
+            .unwrap()
+            .members
+    };
+    for r in [0.2, 0.45, 0.5, 0.55] {
+        let b = body();
+        let before = volume(&b);
+        let edges = chain(&b);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false; edges.len()], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let added = volume(&b) - before;
+        let (low, high) = (
+            100.0 * area(r),
+            94.0 * area(r) + 6.0 * (1.0 - PI / 4.0) * r * r,
+        );
+        assert!(
+            low < added && added < high,
+            "r {r}: {low} < {added} < {high}"
+        );
+    }
+    // past 0.6: refused as too large, the kernel's estimate the ball of 0.6 less the open fit
+    // margin (1000 of the edge's tolerances, 0.01), not as a face where no size fits
+    let b = body();
+    let before = volume(&b);
+    let edges = chain(&b);
+    let refused = solidcore_ops::with_estimated_sizes(|| {
+        blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled)
+    })
+    .unwrap_err();
+    let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!((size - (0.6 - 0.01)).abs() < 1e-9, "{size}");
+    assert_eq!(volume(&b).to_bits(), before.to_bits());
+    // asked as is, still refused as too large (its estimate checked by building it)
+    let refused = blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap_err();
+    assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
+}
