@@ -743,6 +743,61 @@ fn a_top_level_circular_pattern_of_a_cut_through_every_body_stays_at_the_top_lev
     assert_ring(&s, neighbour, &m, (0.0, 0.0, 40.0, 0.0), 4, "neighbour");
 }
 
+fn component_volume(s: &mut Session, component: u64) -> f64 {
+    run(s, "component.properties", json!({"component": component}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// Part A (plate 120 x 120 x 10 centred, an unnamed cut `Pocket` at (40, 0)) and Part B, a slab
+/// that overlaps A in plan under the copy at (-40, 0), patterned from the top level about A's
+/// axis. The pattern goes into A, A keeps its four cuts through a turn and a move, and B is never
+/// cut. `cut` makes the source: a hole, or an extruded cut from the pocket floor up.
+fn unnamed_cut_beside_an_overlapping_part(cut: &str) {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    if cut == "hole" {
+        run(&mut s, "solid.hole", json!({"position": [40, 0, 10], "direction": [0, 0, -1], "diameter": 8, "depth": 6, "name": "Pocket"}));
+    } else {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 4, "name": "Floor"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 4, "id": "c1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Floor", "distance": 6, "operation": "cut", "name": "Pocket"}));
+    }
+    let taken = PART_PLATE - component_volume(&mut s, a);
+    assert!(taken > 1.0, "the cut takes material: {taken}");
+    at_top(&mut s);
+    let b = run(&mut s, "component.create", json!({"name": "Slab", "grounded": false}))["component"].as_u64().unwrap_or_default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 10, "corner": [-100, -30, 0], "body_name": "SlabBody"}));
+    at_top(&mut s);
+    let slab = component_volume(&mut s, b);
+    let made = circular_pocket(&mut s, json!([0, 0, 0]), json!([0, 0, 1]), 4);
+    let (va, vb) = (component_volume(&mut s, a), component_volume(&mut s, b));
+    eprintln!("{cut}: pattern in component {} (Part is {a}); Part {va}, Slab {vb}", owner_of(&s, &made));
+    assert_eq!(owner_of(&s, &made), a, "the pattern goes into the part holding the cut");
+    assert!((va - (PART_PLATE - 4.0 * taken)).abs() < 1e-6, "{cut}: Part {va}");
+    assert!((vb - slab).abs() < 1e-6, "{cut}: Slab {vb}, was {slab}");
+    let m = standing(&s, a);
+    assert_ring(&s, a, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("{cut}, made"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [30, 90, 0], "angle": 90, "axis": [0, 0, 1]}));
+    let (va, vb) = (component_volume(&mut s, a), component_volume(&mut s, b));
+    assert!((va - (PART_PLATE - 4.0 * taken)).abs() < 1e-6, "{cut}: Part after the move {va}");
+    assert!((vb - slab).abs() < 1e-6, "{cut}: Slab after the move {vb}, was {slab}");
+    let m = standing(&s, a);
+    assert_ring(&s, a, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("{cut}, turned and moved"));
+}
+
+/// An unnamed hole patterned from the top level, one copy over another part, goes into its part.
+#[test]
+fn a_top_level_circular_pattern_of_an_unnamed_hole_over_another_part_goes_into_its_part() {
+    unnamed_cut_beside_an_overlapping_part("hole");
+}
+
+/// The same for an unnamed extruded cut.
+#[test]
+fn a_top_level_circular_pattern_of_an_unnamed_extruded_cut_over_another_part_goes_into_its_part() {
+    unnamed_cut_beside_an_overlapping_part("extrude");
+}
+
 /// Cuts of two components stay at the top level, as before: the copies of each cut its own component.
 #[test]
 fn a_top_level_circular_pattern_of_cuts_in_two_components_stays_at_the_top_level() {

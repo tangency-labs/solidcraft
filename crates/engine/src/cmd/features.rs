@@ -5098,7 +5098,6 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
     let state = s.model.state();
     let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.component == owner);
     let mut names_nothing = false;
-    let mut unnamed_hole = false;
     for id in features {
         let Some(src) = s.doc.feature(id.0) else { return false };
         let (operation, targets): (&Operation, &[BodyName]) = match &src.kind {
@@ -5109,13 +5108,9 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
             | FeatureKind::Torus { operation, .. }
             | FeatureKind::Cone { operation, .. }
             | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
-            // A hole is a cut and has no target field of its own, only participants. One with
-            // no participants takes the body its position is nearest, which may be another
-            // component's; a reference or To Object hole measures from other bodies.
-            FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => {
-                unnamed_hole |= src.participants.is_empty();
-                (&Operation::Cut, &[][..])
-            }
+            // A hole is a cut with no target field, only participants. One with a To Object or
+            // reference edge measures from other bodies, which the reach test cannot judge.
+            FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => (&Operation::Cut, &[][..]),
             _ => return false,
         };
         if src.suppressed || src.component != owner || !matches!(operation, Operation::Cut | Operation::Join) {
@@ -5127,8 +5122,7 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
         names_nothing |= targets.is_empty() && src.participants.is_empty();
     }
     // Naming nothing, the copies take the top level's own bodies if it has any, else `owner`'s.
-    (!names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope))
-        && (!unnamed_hole || state.bodies.iter().all(|b| b.envelope || b.component == owner))
+    !names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope)
 }
 
 /// Add a mirror or pattern of `features`, in the component those features belong to. Its
