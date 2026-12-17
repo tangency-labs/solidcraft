@@ -689,4 +689,32 @@ mod tests {
         assert_eq!(q.points.len(), MAX_POINTS);
         assert!(parse::<Points<[f64; 3]>>(&json!({"points": [[1, 2]]})).is_err());
     }
+
+    #[test]
+    fn conversation_param_parses_main_dedicated_and_rejects_other_strings() {
+        for (raw, want) in [
+            (json!({}), None),
+            (json!({"conversation": null}), None),
+            (json!({"conversation": "main"}), Some(ConversationParam::Main)),
+            (json!({"conversation": "dedicated"}), Some(ConversationParam::Dedicated)),
+        ] {
+            let r: AssistantRead = parse(&raw).unwrap();
+            assert_eq!(r.conversation, want);
+            let st: AssistantStop = parse(&raw).unwrap();
+            assert_eq!(st.conversation, want);
+            let rs: AssistantReset = parse(&raw).unwrap();
+            assert_eq!(rs.conversation, want);
+            let w: AssistantWait = parse(&raw).unwrap();
+            assert_eq!(w.conversation, want);
+            let mut with_prompt = raw.clone();
+            with_prompt["prompt"] = json!("hi");
+            let s: AssistantSend = parse(&with_prompt).unwrap();
+            assert_eq!(s.conversation, want);
+        }
+        assert!(parse::<AssistantRead>(&json!({"conversation": "other"})).is_err());
+        assert!(parse::<AssistantSend>(&json!({"prompt": "hi", "conversation": "MAIN"})).is_err());
+        assert!(parse::<AssistantStop>(&json!({"conversation": "bg"})).is_err());
+        assert!(parse::<AssistantReset>(&json!({"conversation": "dedicated_chat"})).is_err());
+        assert!(parse::<AssistantWait>(&json!({"conversation": 1})).is_err());
+    }
 }
