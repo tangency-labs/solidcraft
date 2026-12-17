@@ -1435,3 +1435,50 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
         assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
     }
 }
+
+/// #34473: a 20 mm plate with a 50° tip, its top edges rounded 5 mm, then the tip's vertical edge
+/// rounded 4.8 mm with its tangent chain (the vertical edge and the mitre where the two top rounds
+/// meet). The plate as the Round left it builds; the same plate moved by nothing, or mirrored, is
+/// refused ("SMLib's result is not a closed solid"). Neither changes the shape: a move by zero is
+/// the identity and a mirror image is congruent, so each takes the original's round and its volume.
+/// The mirror is not what breaks it: both bodies are read into SMLib again from their records
+/// (`Body::smlib` imports the record of a body that keeps no SMLib form), where the original
+/// keeps the form the Round made, and the round of the mitre edge fails on the imported form
+/// alone (picked with tangent_chain off, the mitre edge is the failing one).
+#[test]
+fn a_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
+    let rounded = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 105, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Outline"}));
+        run(&mut s, "sketch.line", json!({"points": [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "body_name": "Pad", "name": "Pad"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges": [[-610.56, 125, -952.4], [-535.56, 125, -982.4], [-585.6358, 125, -1012.4], [-660.6358, 125, -982.4]],
+                "radius": "5", "body": "Pad", "name": "Round"
+            }),
+        );
+        s
+    };
+    let tip = |s: &mut Session, body: &str, y: f64| {
+        let params = json!({"edges": [[-685.56, y, -952.4]], "radius": "4.8", "tangent_chain": true, "body": body, "name": "MitreFillet"});
+        s.execute("solid.fillet", &params).unwrap_or_else(|e| panic!("the tip of {body}: {e}"));
+        valid_volume(s, body)
+    };
+
+    let mut original = rounded();
+    let want = tip(&mut original, "Pad", 112.5);
+
+    let mut moved = rounded();
+    run(&mut moved, "solid.move", json!({"bodies": ["Pad"], "translate": [0, 0, 0]}));
+    let got = tip(&mut moved, "Pad", 112.5);
+    assert!((got - want).abs() <= 1e-6 * want, "moved by nothing: {got} vs {want}");
+
+    let mut mirrored = rounded();
+    run(&mut mirrored, "solid.mirror", json!({"bodies": ["Pad"], "plane": {"origin": [0, 105, 0], "normal": [0, 1, 0]}}));
+    let got = tip(&mut mirrored, "Pad (2)", 97.5);
+    assert!((got - want).abs() <= 1e-6 * want, "mirrored: {got} vs {want}");
+}
