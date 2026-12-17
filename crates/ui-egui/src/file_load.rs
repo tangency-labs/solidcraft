@@ -706,6 +706,10 @@ impl FileLoad {
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
     }
+    /// An importer's refusal waits to be acknowledged in its window.
+    pub(crate) fn has_refusal(&self) -> bool {
+        !self.refusals.is_empty()
+    }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
         self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
@@ -4627,13 +4631,13 @@ M30
         assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
     }
 
-    /// A file dropped while an earlier dropped SVG is read for its placement window, or placed,
-    /// waits for it: going in at once, it could open a design or start a sketch and so cancel the
-    /// earlier placement. Once that is placed or cancelled, the waiting drop goes in as it would
-    /// have: here a placement of its own (#34522).
+    /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in
+    /// it, is refused with a message naming that SVG: going in, it could open a design or start a
+    /// sketch and so cancel the placement. Once the SVG is placed or cancelled, a drop goes in
+    /// again, here as a placement of its own (#34522).
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn a_drop_waits_for_the_dropped_svg_being_placed() {
+    fn a_drop_is_refused_while_a_dropped_svg_is_placed() {
         use crate::dialogs::Kind;
         use crate::dialogs_insert_drawing::Destination;
         use crate::scenario::Harness;
@@ -4650,41 +4654,57 @@ M30
             assert_eq!(p.path, file);
             p.destination
         };
+        let refused = |h: &mut Harness| {
+            h.app.status = None;
+            let before = h.app.session.doc.to_json();
+            h.app.drop_path(&other);
+            let expected = tr!("ui.drop_finish_svg_placement", placing = "plate.svg");
+            assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *text == expected && *error), "{:?}", h.app.status);
+            assert!(h.app.file_load.idle(), "the refused file is not read");
+            assert_eq!(h.app.session.doc.to_json(), before);
+        };
         let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
 
-        // An empty design: the second file waits while the first is read, and gets its own window
-        // once the first is cancelled.
+        // An empty design: refused while the first file is read; once it is cancelled, the second
+        // gets its own window.
         h.app.drop_path(&path);
         assert!(h.app.insert_read.is_some(), "the first file is being read for its placement");
-        h.app.drop_path(&other);
-        assert_eq!(h.app.held_drops.len(), 1, "the second file waits");
-        assert!(h.app.file_load.idle(), "and has not started to open");
+        refused(&mut h);
         assert_eq!(placed(&mut h, &path), Destination::Open { from_home: false });
         h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.drop_path(&other);
         assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
-        assert!(h.app.held_drops.is_empty());
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert_eq!(h.app.session.doc.name, "wedge");
         assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 3);
 
-        // A design with a body and no sketch: the second file waits while the first is placed, and
-        // goes into the sketch the first one's OK made.
+        // A design with a body and no sketch: refused while the first window is open; after its OK
+        // made a sketch, the second goes into that sketch.
         h.app.run("file.new", json!({})).unwrap();
         h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
         h.settle();
         h.app.drop_path(&path);
-        h.app.drop_path(&other);
         assert_eq!(placed(&mut h, &path), Destination::Insert);
-        assert_eq!(h.app.held_drops.len(), 1, "the second file still waits while the first is placed");
+        refused(&mut h);
         assert_eq!(h.app.session.active_sketch, None);
         h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
         let id = h.app.session.active_sketch;
         assert!(id.is_some());
+        h.app.drop_path(&other);
         assert_eq!(placed(&mut h, &other), Destination::Insert);
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert_eq!((h.app.session.active_sketch, curves(&h)), (id, 7));
+
+        // A placement started from the menu after that is not a dropped one: no drop is refused
+        // for it.
+        h.step(&json!({"choose_file": other})).unwrap();
+        h.app.start("sketch.insert_svg");
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        assert_eq!((h.app.dropped_placement.clone(), h.app.dropped_svg_under_way()), (None, None));
     }
 
     #[test]

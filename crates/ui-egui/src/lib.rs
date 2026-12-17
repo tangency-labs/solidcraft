@@ -1064,12 +1064,9 @@ pub struct SolveApp {
     /// dropped SVG starts Insert SVG or File Open as if it had been picked there (#34522). It is
     /// set only for that one [`Self::start`] and cleared straight after it.
     pub(crate) dropped_pick: Option<String>,
-    /// The SVG a drop is placing (read for its placement window, then placed), while it is.
-    pub(crate) dropped_placement: Option<String>,
-    /// Files dropped while [`Self::dropped_placement`] is under way, one list per drop, in order:
-    /// each waits for it, as going in at once could change the design or sketch the placement is
-    /// for and cancel it.
-    pub(crate) held_drops: std::collections::VecDeque<Vec<String>>,
+    /// The SVG a drop is placing and its read's operations serial, while it is read for its
+    /// placement window or placed in it (see [`Self::dropped_svg_under_way`]).
+    pub(crate) dropped_placement: Option<(String, u64)>,
     /// That drawing being measured again for a new Resolution, also on a worker.
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
@@ -1631,7 +1628,6 @@ impl SolveApp {
             insert_read: None,
             dropped_pick: None,
             dropped_placement: None,
-            held_drops: Default::default(),
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
@@ -5476,14 +5472,16 @@ impl SolveApp {
     /// The files of one drop, in order, each as [`Self::drop_path`] takes it. Only an SVG dropped
     /// on its own asks for its placement: two placements started at once would replace each
     /// other's read, so in a drop of several files an SVG goes in as it is drawn. While a dropped
-    /// SVG is being placed, the drop waits for it ([`Self::held_drops`]).
+    /// SVG is being placed, another drop is refused with a message: going in, it could open a
+    /// design or start a sketch and so cancel that placement.
     pub fn drop_paths(&mut self, paths: &[String]) {
         let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
         if paths.is_empty() {
             return;
         }
-        if self.dropped_svg_under_way() {
-            self.held_drops.push_back(paths);
+        if let Some(placing) = self.dropped_svg_under_way() {
+            let placing = std::path::Path::new(&placing).file_name().map_or(placing.clone(), |n| n.to_string_lossy().into_owned());
+            self.set_status(tr!("ui.drop_finish_svg_placement", placing = &placing), true);
             return;
         }
         let alone = paths.len() == 1;
@@ -5492,25 +5490,13 @@ impl SolveApp {
         }
     }
 
-    /// Whether the SVG a drop is placing is still being read for its window, or placed in it.
-    fn dropped_svg_under_way(&self) -> bool {
-        let Some(path) = &self.dropped_placement else { return false };
-        self.insert_read.is_some() || matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::InsertDrawing(p)) if &p.path == path)
-    }
-
-    /// Once the dropped SVG is placed, cancelled or replaced, the drops that waited for it go in,
-    /// in order, until one of them starts a placement of its own.
-    fn release_held_drops(&mut self) {
-        if self.dropped_svg_under_way() {
-            return;
-        }
-        self.dropped_placement = None;
-        while let Some(paths) = self.held_drops.pop_front() {
-            self.drop_paths(&paths);
-            if self.dropped_svg_under_way() {
-                break;
-            }
-        }
+    /// The SVG a drop is placing, while it is still being read for its placement window or is
+    /// placed in it; `None` once it is placed or cancelled, or its read was replaced or dropped.
+    fn dropped_svg_under_way(&self) -> Option<String> {
+        let (path, serial) = self.dropped_placement.as_ref()?;
+        let reading = self.insert_read.as_ref().is_some_and(|read| read.serial == *serial);
+        let placing = matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::InsertDrawing(p)) if &p.path == path);
+        (reading || placing).then(|| path.clone())
     }
 
     fn drop_one(&mut self, path: &str, alone: bool) {
@@ -5535,7 +5521,7 @@ impl SolveApp {
             // Taken by the command's Open dialog: the placement window is on its way. A command
             // that stopped before asking for its file leaves it, and the file goes in as before.
             if self.dropped_pick.take().is_none() {
-                self.dropped_placement = Some(path.to_string());
+                self.dropped_placement = self.insert_read.as_ref().map(|read| (path.to_string(), read.serial));
                 return;
             }
         }
@@ -5553,9 +5539,9 @@ impl SolveApp {
     /// options" off, in the browser, and whenever something else is under way that the command
     /// would refuse to start over, ask about first, or race with: a file loading or waiting, a
     /// picker, save, save-changes or disk question, another drawing being read or placed, a
-    /// dialog, a file's import questions (shown or waiting), a plugin importer's form, a Capture
-    /// Position question (pending, or one the command would ask), the Drawing workspace or Form
-    /// mode.
+    /// dialog, a file's import questions (shown or waiting), a plugin importer's form or refusal,
+    /// a plugin install review, a Capture Position question (pending, or one the command would
+    /// ask), the Drawing workspace or Form mode.
     fn drop_starts_svg_command(&self, path: &str, joins: bool) -> Option<&'static str> {
         let id = if joins { "sketch.insert_svg" } else { "doc.open" };
         let quiet = !self.file_load_holds()
@@ -5567,6 +5553,8 @@ impl SolveApp {
             && self.import_options.is_none()
             && self.import_options_waiting.is_empty()
             && self.plugin_menu.dialogs.is_empty()
+            && !self.file_load.has_refusal()
+            && self.plugin_install.ask.is_none()
             && !self.docs.save_prompt_busy()
             && self.tree.capture_prompt.is_none()
             && !browser::needs_capture(self, id)
@@ -6187,8 +6175,9 @@ impl SolveApp {
                     ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_string_lossy().to_string()).collect();
                 self.drop_paths(&dropped);
             }
-            // A read cancelled from the operations panel ends with no input.
-            self.release_held_drops();
+        }
+        if self.dropped_placement.is_some() && self.dropped_svg_under_way().is_none() {
+            self.dropped_placement = None;
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
