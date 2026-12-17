@@ -54,6 +54,7 @@ bend_note.list                    bend notes: no geometry, tested in crates/engi
 bend_note.place                   bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
+body.mass                         which bodies add mass: no geometry built, tested in crates/engine/src/cmd/component_properties_tests.rs (a_body_left_out_of_the_mass_weighs_nothing)
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
