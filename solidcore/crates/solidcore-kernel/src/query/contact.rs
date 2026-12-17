@@ -302,8 +302,15 @@ impl Prepared {
     }
 
     fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
+        let poll = || {
+            if keep_patches {
+                k.check_cancelled("query::contact::penetration")?;
+            }
+            Ok(())
+        };
         let mut faces = Vec::new();
         for &f in b.face_list() {
+            poll()?;
             let face = b.face(f)?;
             let surface = face
                 .surface
@@ -311,7 +318,8 @@ impl Prepared {
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
                 .clone();
             let patches = BezierPatches::of(k, &surface)?;
-            let (pieces, slack) = patches.pieces_about(Some(&face.uv_domain), origin)?;
+            let (pieces, slack) =
+                patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
             let trims = trim_boxes(k, b, f)?;
             faces.push(FacePieces {
                 face: f,
@@ -2223,6 +2231,8 @@ fn prepare_planar_trims(k: &Kernel, body: &mut Brep, face: FaceId) -> Result<boo
     if face_uv_curves_present(body, face)? {
         return Ok(true);
     }
+    // Generated trim curves are cached on the face. The radial proof needs
+    // all curves, so no certificate is issued if any trim fails to prepare.
     match create_uv_trim_curves(k, body, face) {
         Ok(()) => Ok(true),
         Err(e) if e.is_cancelled() => Err(e),
