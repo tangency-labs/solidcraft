@@ -1290,6 +1290,33 @@ fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted(
     );
 }
 
+#[test]
+fn a_surface_pair_left_by_the_budget_is_listed_not_checked() {
+    let mut s = Session::default();
+    cube(&mut s, "Box", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "surface.patch", json!({"edges": [[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]], "body": "Box", "body_name": "Lid"}));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.body("Box").unwrap().body.face_count(), 6);
+    assert_eq!(st.body("Lid").unwrap().body.face_count(), 1);
+
+    // The positive limit rounds to a zero Duration, so the pair cannot start contact work.
+    let i = run(&mut s, "inspect.interference", json!({"budget_s": 1e-12}));
+    assert_eq!(i["pairs_candidate"], 1, "{i}");
+    assert_eq!(i["pairs_not_checked"], 1, "{i}");
+    assert_eq!(i["budget_exceeded"], true, "{i}");
+    let unchecked = i["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{i}");
+    assert_eq!((&unchecked[0]["a"], &unchecked[0]["b"]), (&json!("Box"), &json!("Lid")), "{i}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|r| r.contains("time budget")), "{i}");
+    assert_eq!(kept(&s), 0, "the timed-out contact cannot be reused");
+
+    // A later call can finish the contact test and report its open-body result.
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["pairs_not_checked"], 0, "{i}");
+    assert_eq!(i["budget_exceeded"], false, "{i}");
+    assert_eq!(i["unchecked"][0]["reason"], OPEN_BODY_NOT_CHECKED, "{i}");
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]
@@ -1915,15 +1942,25 @@ fn the_work_of_a_repeated_call_falls_by_a_large_factor() {
     assert_eq!(warm, (0, 0));
 }
 
-/// Pairs the time budget left are never kept: the next call checks them. The contact test that
-/// cleared a pair is complete, and kept.
+/// A spent budget leaves all cold pairs unchecked. A completed contact answer can still be reused
+/// when a later call has no time to check the other pairs.
 #[test]
 fn pairs_the_budget_left_are_checked_next_time() {
     let mut s = three_cubes_and_two_cylinders();
-    let (cut, spent) = cost(&mut s, &json!({"budget_s": 1e-12}));
+    let budget = json!({"budget_s": 1e-12});
+    let cut = now(&mut s, &budget);
+    assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(3), &json!(true)), "{cut}");
+    assert_eq!(cut["pairs_intersected"], 0, "{cut}");
+    assert_eq!(kept(&s), 0, "no contact finished");
+
+    // The cylinders' boxes overlap, but the center distance sqrt(9² + 9²) exceeds their combined radii of 10 mm.
+    let clear = now(&mut s, &json!({"bodies": ["C1", "C2"]}));
+    assert_eq!(clear["pairs_cleared"], 1, "{clear}");
+    assert_eq!(kept(&s), 1, "only the cleared pair");
+    let (cut, spent) = cost(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
-    assert_eq!(spent, (3, 2));
-    assert_eq!(answer(&cut), answer(&old(&mut s, &json!({"budget_s": 1e-12}))));
+    assert_eq!(cut["pairs_cleared"], 1, "{cut}");
+    assert_eq!(spent, (2, 0));
     assert_eq!(kept(&s), 1, "only the cleared pair");
     // The two pairs the budget left are tested and intersected, the cleared one is not.
     let (cold, warm) = same_twice(&mut s, &json!({}));
@@ -2146,6 +2183,87 @@ fn contact_meshes_bench() {
     );
 }
 
+/// #32248: a pair saved as an intended contact counts in every session. `inspect.interference`
+/// gives its overlap the intent `intended: declared (reason)` and `inspect.clearance` lists it
+/// under `intended` instead of `overlaps`; the design keeps it through a save and an open, one
+/// undo step takes it away, and a side the design no longer has matches nothing.
+#[test]
+fn a_saved_intended_contact_counts_in_every_session_and_in_clearance() {
+    let mut s = Session::default();
+    for (name, base, radius, height) in [("Board", [0, 0, 0], 20, 2), ("Wire", [0, 0, 1], 1, 10)] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": radius, "height": height, "body_name": format!("{name}Body")}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "unintended", "{i}");
+
+    let saved = run(&mut s, "assembly.intended_contact.add", json!({"a": "Wire", "b": "BoardBody", "reason": " soldered to its pad "}));
+    assert_eq!(saved["count"], 1, "{saved}");
+    assert_eq!(saved["replaced"], false, "{saved}");
+    assert_eq!(saved["contact"]["reason"], "soldered to its pad", "{saved}");
+    assert_eq!(saved["contact"]["a"]["name"], "Wire:1", "{saved}");
+    assert_eq!(saved["contact"]["b"]["body"], "BoardBody", "{saved}");
+    let again = run(&mut s, "assembly.intended_contact.add", json!({"a": "BoardBody", "b": "Wire", "reason": "soldered to its pad"}));
+    assert_eq!((again["count"].as_u64(), again["replaced"].as_bool()), (Some(1), Some(true)), "the same pair in the other order: {again}");
+
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "intended: declared (soldered to its pad)", "{i}");
+    let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+    assert_eq!(c["overlaps"], json!([]), "{c}");
+    assert_eq!(c["intended"][0]["reason"], "soldered to its pad", "{c}");
+    assert!(f(&c["intended"][0]["volume_mm3"]) > 0.0, "{c}");
+
+    // Saved with the design: another session opening it reads the pair.
+    let dir = std::env::temp_dir().join(format!("solidcraft-intended-contacts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("board.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let c = run(&mut opened, "inspect.clearance", json!({}));
+    assert_eq!((c["overlaps"].as_array().map(Vec::len), c["intended"].as_array().map(Vec::len)), (Some(0), Some(1)), "{c}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Removed, the overlap is a clash again; undo saves the pair again.
+    let removed = run(&mut s, "assembly.intended_contact.remove", json!({"a": "BoardBody", "b": "Wire"}));
+    assert_eq!(removed["count"], 0, "{removed}");
+    assert_eq!(run(&mut s, "inspect.interference", json!({}))["interferences"][0]["intent"], "unintended");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "assembly.intended_contact.list", json!({}))["contacts"][0]["a"]["found"], true);
+
+    // The wire deleted: the saved pair stays, says its side is gone, and matches nothing.
+    run(&mut s, "component.delete", json!({"component": "Wire"}));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!(listed["contacts"][0]["a"]["found"], false, "{listed}");
+}
+
+/// Bad calls change nothing: a missing or blank reason, one too long, the same part twice, a
+/// part the design does not have, and removing a pair not saved.
+#[test]
+fn intended_contact_calls_refuse_what_they_cannot_save() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+    let before = s.doc.clone();
+    for (cmd, params, says) in [
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B"}), "reason"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "  "}), "reason"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "x".repeat(501)}), "500"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "A", "reason": "same"}), "same part"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "Nope", "reason": "why"}), "Nope"),
+        ("assembly.intended_contact.add", json!({"a": "A", "reason": "why"}), "`b`"),
+        ("assembly.intended_contact.remove", json!({"a": "A", "b": "B"}), "not saved"),
+    ] {
+        let e = s.execute(cmd, &params).expect_err(&params.to_string()).to_string();
+        assert!(e.contains(says), "{cmd} {params}: {e}");
+        assert_eq!(s.doc, before, "{params}");
+    }
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "joined later"}));
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(c["intended"][0]["a"], "A", "two loose bodies by name: {c}");
+}
+
 /// #32155: two linked tori touching along two circles (where B's seam meets the contact circle)
 /// share no volume: `inspect.interference` must report no overlaps and nothing unchecked, and
 /// `inspect.clearance` must report the pair as touching (`distance_mm == 0`) with no overlaps
@@ -2175,4 +2293,108 @@ fn issue_32155_linked_tori_interference_and_clearance_are_zero_and_checked() {
     let pair = [near[0]["a"].as_str().unwrap_or(""), near[0]["b"].as_str().unwrap_or("")];
     assert!(pair.contains(&"A") && pair.contains(&"B"), "expected pair (A, B): {clear}");
     assert!(near[0]["distance_mm"].as_f64().is_some_and(|d| d.abs() <= 1e-6), "expected touching distance 0: {clear}");
+}
+
+/// #32248 review: a saved body side follows its body through a rename, so a body that later takes
+/// the old name is not paired in its place.
+#[test]
+fn a_saved_contact_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "D"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "joined"}));
+    run(&mut s, "body.rename", json!({"body": "A", "name": "C"}));
+    run(&mut s, "body.rename", json!({"body": "D", "name": "A"}));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!(listed["contacts"][0]["a"]["body"], "C", "{listed}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    let intended: Vec<(String, String)> =
+        c["intended"].as_array().unwrap().iter().map(|p| (p["a"].as_str().unwrap().to_string(), p["b"].as_str().unwrap().to_string())).collect();
+    assert!(intended.iter().any(|(a, b)| [a.as_str(), b.as_str()] == ["B", "C"] || [a.as_str(), b.as_str()] == ["C", "B"]), "{c}");
+    assert!(!intended.iter().any(|(a, b)| (a == "A" && b == "B") || (a == "B" && b == "A")), "the renamed D is not paired: {c}");
+}
+
+/// #32248 review: a saved pair whose part is gone can still be removed by what was saved, and
+/// clearance says which intended pairs are saved (with their sides) and which were declared for
+/// the session only.
+#[test]
+fn intended_pairs_say_where_they_were_declared_and_a_broken_one_can_be_removed() {
+    let mut s = Session::default();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0]), ("Cap", [0, 5, 0])] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let wire = s.doc.occurrences.iter().find(|o| o.name == "Wire:1").unwrap().id;
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"}));
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["CapBody", "BoardBody", "clipped on"]]}));
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    let by = |b: &str| c["intended"].as_array().unwrap().iter().find(|p| p["a"] == b || p["b"] == b).cloned().unwrap_or(Value::Null);
+    assert_eq!(by("WireBody")["saved"], json!({"a": {"occurrence": wire}, "b": {"body": "BoardBody"}}), "{c}");
+    assert!(by("CapBody")["saved"].is_null(), "declared for the session only: {c}");
+
+    run(&mut s, "component.delete", json!({"component": "Wire"}));
+    let e = s.execute("assembly.intended_contact.remove", &json!({"a": "Nope", "b": "BoardBody"})).unwrap_err().to_string();
+    assert!(e.contains("not saved"), "{e}");
+    let removed = run(&mut s, "assembly.intended_contact.remove", json!({"a": wire, "b": "BoardBody"}));
+    assert_eq!(removed["count"], 0, "a broken contact is removed by its saved id: {removed}");
+}
+
+/// A base with a pin pressed into it (an overlap meant to be there), and a block that slides
+/// clear of both on a joint, driven by the study "Move".
+fn pressed_pin() -> Session {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Base", [0, 0, 0], [40, 40, 10]), ("Pin", [5, 5, 5], [2, 2, 10]), ("Slide", [30, 30, 20], [5, 5, 5])] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": format!("{name}Body")}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    for o in ["Base:1", "Pin:1"] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    }
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"occurrence": "Base:1", "point": [30, 30, 20], "z": [1, 0, 0]}, "b": {"occurrence": "Slide:1", "point": [30, 30, 20], "z": [1, 0, 0]}, "name": "Rail", "flip": true}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Move", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 0], [4, 5]]}]}));
+    s
+}
+
+/// #32248 review: `motion.interference` does not report a pair saved as intended: it lists it
+/// under `intended`, and a study whose only overlap is that pair is clear.
+#[test]
+fn motion_interference_lists_a_saved_intended_pair_apart() {
+    let mut s = pressed_pin();
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert_eq!(r["clear"], false, "{r}");
+    assert!(r["collisions"].as_array().unwrap().iter().any(|c| [&c["a"], &c["b"]].contains(&&json!("Pin:1"))), "{r}");
+
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert_eq!(r["clear"], true, "{r}");
+    assert_eq!(r["collisions"], json!([]), "{r}");
+    let intended = r["intended"].as_array().unwrap();
+    assert_eq!(intended.len(), 1, "{r}");
+    assert_eq!(intended[0]["reason"], "pressed in", "{r}");
+}
+
+/// #32248 review: `inspect.sweep_clearance` does not test a pair saved as intended: it lists it
+/// under `intended` instead of reporting its overlap.
+#[test]
+fn sweep_clearance_lists_a_saved_intended_pair_apart() {
+    let mut s = pressed_pin();
+    let sweep = json!({"occurrence": "Pin:1", "direction": [0, 0, -1], "from": 0, "to": 2, "step": 1, "against": ["Base:1"]});
+    let r = run(&mut s, "inspect.sweep_clearance", sweep.clone());
+    assert_eq!(r["pairs"][0]["min_clearance"], 0.0, "the pin overlaps the base all the way: {r}");
+
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}));
+    let r = run(&mut s, "inspect.sweep_clearance", sweep);
+    assert_eq!(r["pairs"], json!([]), "{r}");
+    assert_eq!(r["intended"], json!([{"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}]), "{r}");
 }
