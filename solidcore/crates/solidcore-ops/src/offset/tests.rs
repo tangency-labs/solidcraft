@@ -18016,3 +18016,49 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         "volume {volume}"
     );
 }
+
+/// Regression for #34026: deep inward sharp offset (`offset_solid(-t, false)`) of a block
+/// `[-30, 30] x [-20, 20] x [0, 25]` intersected with a ball of radius `35.75` centred at
+/// `(0, 0, 12.5)`. At `t >= 4`, the inset box's corner distance
+/// `sqrt((30 - t)^2 + (20 - t)^2 + (12.5 - t)^2)` is strictly less than the offset ball's
+/// radius `35.75 - t` (e.g. `31.6899 < 31.75` at `t = 4`), so every spherical corner face
+/// disappears cleanly and the exact inward offset is the plain box
+/// `(60 - 2t) * (40 - 2t) * (25 - 2t)`: `28288` at `t = 4`, `17472` at `t = 6`, `576` at `t = 12`.
+/// At `t = 3`, the corners remain trimmed by the offset sphere (`34882.1241`).
+#[test]
+fn issue_34026_deep_inward_offset_of_ball_trimmed_block() {
+    all_fixes();
+    let make_trimmed = || {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], 35.75).unwrap();
+        crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Deep insets where the inset box fits strictly inside the offset sphere:
+    for t in [4.0, 6.0, 12.0] {
+        let b = make_trimmed();
+        offset_solid(&b, -t, false).unwrap_or_else(|e| panic!("t={t} should build: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t} invalid: {report:?}");
+        assert_eq!(b.solid_count().unwrap(), 1, "t={t} solid count");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "t={t} plain box topology");
+        let want = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (25.0 - 2.0 * t);
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            ((got - want) / want).abs() < 1e-6,
+            "t={t}: got {got}, want {want}"
+        );
+    }
+
+    // Positive control: at t = 3 the corners remain trimmed by the offset sphere (R = 32.75 < 33.29).
+    let b3 = make_trimmed();
+    offset_solid(&b3, -3.0, false).expect("t=3 should build");
+    assert!(b3.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b3.solid_count().unwrap(), 1);
+    let v3 = b3.volume(1e-9).unwrap();
+    // Exact upper/lower geometric bounds: strictly less than the full inset box (54 * 34 * 19 = 34884)
+    // and strictly greater than the inscribed box of the offset ball.
+    assert!(v3 < 54.0 * 34.0 * 19.0 && v3 > 34880.0, "t=3 volume {v3}");
+}
