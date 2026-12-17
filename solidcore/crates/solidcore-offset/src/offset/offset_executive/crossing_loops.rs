@@ -72,6 +72,14 @@
 //! dropped, and the walls across it, which end on its edges, are carried on past it by a
 //! strip on each wall's surface; the merge cuts them where they meet and the rest goes
 //! with the excess faces.
+//!
+//! Not in the fork (solidcraft#34146): an inset face of more than one loop is cut where one
+//! of its loops crosses itself, as a face of one loop is. A notch and a hole grown into each
+//! other leave the notch's offset crossing itself; those crossings were ignored while a hole
+//! loop remained, and the face kept one pocket of the cavity. Clear same-loop crossings are
+//! closed by leaving on the other pass ([`classify_self_crossing_face`]). A contact that is
+//! not a clear crossing is left out, and the contacts between loops are still refused as
+//! before.
 
 use std::collections::BTreeMap;
 
@@ -309,6 +317,11 @@ struct CrossingInputs<'a> {
     /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
     /// not refused.
     only_clear_crossings: bool,
+    /// (not upstream, solidcraft#34146) an inset face of more than one loop, one of which
+    /// crosses itself: also the clear crossings of each loop with itself. A run along, a
+    /// touch or a meeting at a vertex is left out, not refused, so a crossing between loops
+    /// is still resolved.
+    self_crossings: bool,
 }
 
 /// (not upstream, solidcraft#18301) Whether contact `c` (at `p`) of two loops that pass
@@ -510,6 +523,9 @@ fn cut_at_crossings_refusing_touch(
             }
         }
     }
+    if inp.self_crossings {
+        push_clear_self_contacts(kernel, b, f, inp, &mut contacts)?;
+    }
     if contacts.is_empty() {
         return Ok(0);
     }
@@ -650,6 +666,109 @@ fn polished_or_found(polished: Result<Option<(f64, f64)>>, found: [f64; 2]) -> R
     }
 }
 
+/// (not upstream, solidcraft#34146) Appends the clear crossings of each loop with itself
+/// to `contacts`: a single meeting, away from a vertex the two edge uses share and from
+/// either edge's ends, where the loops pass through each other. Anything else is left out.
+///
+/// # Errors
+///
+/// Those of the curve and surface evaluations and of the topology lookups.
+fn push_clear_self_contacts(
+    kernel: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    inp: &CrossingInputs<'_>,
+    contacts: &mut Vec<LoopContact>,
+) -> Result<()> {
+    let (edgeuses, uvs, loop_of, tol_3d) = (inp.edgeuses, inp.uvs, inp.loop_of, inp.tol_3d);
+    let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?;
+    for aa in 0..edgeuses.len() {
+        let loop_index = *at(loop_of, aa)?;
+        let loop_end = *at(inp.first_of_loop, loop_index + 1)?;
+        for bb in (aa + 1)..loop_end {
+            let (uv_a, uv_b) = (at(uvs, aa)?, at(uvs, bb)?);
+            let solutions = uv_a.global_curve_intersect(
+                kernel,
+                &uv_a.natural_interval(),
+                uv_b,
+                &uv_b.natural_interval(),
+                inp.uv_tol,
+                &CurveIntersectOptions::<NoObject>::default(),
+            )?;
+            let shared = shared_vertex_points(b, *at(edgeuses, aa)?, *at(edgeuses, bb)?)?;
+            for solution in solutions.as_slice() {
+                if !shared.is_empty() {
+                    let curve = edge_curve(b, edge_of(b, *at(edgeuses, aa)?)?)?;
+                    let mut reach = vec![curve.evaluate_point(kernel, solution.start.param(0)?)?];
+                    if solution.solution_type != SolutionType::SingleValue {
+                        let (t0, t1) = (solution.start.param(0)?, solution.end.param(0)?);
+                        reach.push(curve.evaluate_point(kernel, 0.5 * (t0 + t1))?);
+                        reach.push(curve.evaluate_point(kernel, t1)?);
+                    }
+                    if shared
+                        .iter()
+                        .any(|v| reach.iter().all(|p| p.distance(*v) <= tol_3d))
+                    {
+                        continue;
+                    }
+                }
+                if solution.solution_type != SolutionType::SingleValue {
+                    continue;
+                }
+                let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
+                let (e_a, e_b) = (
+                    edge_of(b, *at(edgeuses, aa)?)?,
+                    edge_of(b, *at(edgeuses, bb)?)?,
+                );
+                let p_a = edge_curve(b, e_a)?.evaluate_point(kernel, t_a)?;
+                let p_b = edge_curve(b, e_b)?.evaluate_point(kernel, t_b)?;
+                if p_a.distance(vertex_point(b, edge::start_vertex(b, e_a)?)?) <= tol_3d
+                    || p_a.distance(vertex_point(b, edge::end_vertex(b, e_a)?)?) <= tol_3d
+                    || p_b.distance(vertex_point(b, edge::start_vertex(b, e_b)?)?) <= tol_3d
+                    || p_b.distance(vertex_point(b, edge::end_vertex(b, e_b)?)?) <= tol_3d
+                {
+                    continue;
+                }
+                let uv3 = at(uvs, aa)?.evaluate_point(kernel, t_a)?;
+                let normal = surface.evaluate_normal(
+                    kernel,
+                    Point2::new(uv3.x, uv3.y),
+                    Side::Left,
+                    Side::Left,
+                )?;
+                let dirs_a = loop_directions_at(
+                    kernel,
+                    b,
+                    at(inp.loop_edgeuses, loop_index)?,
+                    *at(edgeuses, aa)?,
+                    t_a,
+                    p_a,
+                    tol_3d,
+                )?;
+                let dirs_b = loop_directions_at(
+                    kernel,
+                    b,
+                    at(inp.loop_edgeuses, *at(loop_of, bb)?)?,
+                    *at(edgeuses, bb)?,
+                    t_b,
+                    p_b,
+                    tol_3d,
+                )?;
+                if loop_touches_at(&dirs_a, &dirs_b, normal)? {
+                    continue;
+                }
+                contacts.push(LoopContact {
+                    a: aa,
+                    b: bb,
+                    t_a,
+                    t_b,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// (not upstream, solidcraft#16983) The points of the vertices edge uses `a` and `b`
 /// share (consecutive edge uses of a loop meet at one, a loop of two at both).
 fn shared_vertex_points(b: &Brep, a: EdgeuseId, bb: EdgeuseId) -> Result<Vec<Point3>> {
@@ -726,6 +845,146 @@ fn classify_one_loop(kernel: &Kernel, stretches: &mut [LoopStretch], uvs: &[Curv
         }
     }
     Ok(())
+}
+
+/// The stretch after `index` in its own loop. Stretches are grouped by loop, in the loop's
+/// order, so the next one of the same loop is the successor and the first of the group
+/// follows the last.
+fn loop_follower(stretches: &[LoopStretch], index: usize) -> Result<usize> {
+    let loop_index = at(stretches, index)?.loop_index;
+    let next = index + 1;
+    if next < stretches.len() && at(stretches, next)?.loop_index == loop_index {
+        return Ok(next);
+    }
+    let mut first = index;
+    while first > 0 && at(stretches, first - 1)?.loop_index == loop_index {
+        first -= 1;
+    }
+    Ok(first)
+}
+
+/// (not upstream, solidcraft#34146) Sorts the stretches of an inset face whose loops cross
+/// themselves the way [`classify_one_loop`] sorts one loop: at a crossing a stretch goes on
+/// to the other pass, and past a vertex of its own loop to the next stretch of that loop.
+/// A cycle that uses the outer loop is kept where its certified signed area is positive and
+/// wound the other way where it is negative. A cycle of hole stretches only is kept either
+/// way: wound like a hole it stays a hole, and wound like an outer loop the island rule
+/// splits it off.
+///
+/// # Errors
+///
+/// [`LoopCrossing::StretchUnclassified`] where a crossing has no single other pass, a cycle
+/// does not close, or a loop's area has no certified sign; those of the trims.
+fn classify_self_crossing_face(
+    kernel: &Kernel,
+    stretches: &mut [LoopStretch],
+    uvs: &[Curve],
+) -> Result<()> {
+    let n = stretches.len();
+    let mut next = Vec::new();
+    for i in 0..n {
+        let follower = loop_follower(stretches, i)?;
+        if at(stretches, i)?.end < 0 {
+            next.push(follower);
+            continue;
+        }
+        let end = at(stretches, i)?.end;
+        let mut other = None;
+        for tt in 0..n {
+            if tt == follower {
+                continue;
+            }
+            if at(stretches, tt)?.start == end {
+                if other.is_some() {
+                    return Err(unresolved(LoopCrossing::StretchUnclassified));
+                }
+                other = Some(tt);
+            }
+        }
+        next.push(other.ok_or_else(|| unresolved(LoopCrossing::StretchUnclassified))?);
+    }
+    let mut done = vec![false; n];
+    for seed in 0..n {
+        if *at(&done, seed)? {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut ss = seed;
+        while !*at(&done, ss)? {
+            *at_mut(&mut done, ss)? = true;
+            chain.push(ss);
+            ss = *at(&next, ss)?;
+        }
+        if ss != seed {
+            return Err(unresolved(LoopCrossing::StretchUnclassified));
+        }
+        let mut has_outer = false;
+        for &tt in &chain {
+            if at(stretches, tt)?.loop_index == 0 {
+                has_outer = true;
+                break;
+            }
+        }
+        let orient = chain_orientation(kernel, stretches, uvs, &chain)?;
+        let (keep, floor) = if has_outer {
+            match orient {
+                OrientType::Same => (true, false),
+                OrientType::Opposite => (false, true),
+                OrientType::Unknown => {
+                    return Err(unresolved(LoopCrossing::StretchUnclassified));
+                }
+            }
+        } else {
+            match orient {
+                OrientType::Same | OrientType::Opposite => (true, false),
+                OrientType::Unknown => {
+                    return Err(unresolved(LoopCrossing::StretchUnclassified));
+                }
+            }
+        };
+        for &tt in &chain {
+            let follows = Some(*at(&next, tt)?);
+            let stretch = at_mut(stretches, tt)?;
+            stretch.keep = keep;
+            stretch.floor = floor;
+            stretch.follows = follows;
+        }
+    }
+    Ok(())
+}
+
+/// Whether any loop in `loop_edgeuses` crosses itself ([`loop_crosses_itself`]).
+fn any_loop_crosses_itself(
+    kernel: &Kernel,
+    b: &Brep,
+    loop_edgeuses: &[Vec<EdgeuseId>],
+    tol: f64,
+    sine: f64,
+) -> Result<bool> {
+    for list in loop_edgeuses {
+        if loop_crosses_itself(kernel, b, std::slice::from_ref(list), tol, sine)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `cuts` records a crossing of two edge uses of one loop.
+fn cuts_include_same_loop(cuts: &[Vec<(f64, i64)>], loop_of: &[usize]) -> Result<bool> {
+    let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
+    for (gg, edge_cuts) in cuts.iter().enumerate() {
+        let loop_index = *at(loop_of, gg)?;
+        for &(_, crossing) in edge_cuts {
+            if let Some(&previous) = seen.get(&crossing) {
+                if previous == loop_index {
+                    return Ok(true);
+                }
+            } else {
+                seen.insert(crossing, loop_index);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The orientation in UV ([`uv_loop_orientation`]) of the loop that `chain`'s stretches close
@@ -1392,6 +1651,19 @@ impl OffsetExecutive {
         first_of_loop.push(edgeuses.len());
         tol_3d *= 10.0;
 
+        // (not upstream, solidcraft#34146) an inset of more than one loop whose own loop
+        // crosses itself is cut there too. A local operation keeps its own crossing rules.
+        let repair_self = !one_loop
+            && self.inset()
+            && self.operation() != OffsetOperation::LocalOperation
+            && any_loop_crosses_itself(
+                kernel,
+                b,
+                &loop_edgeuses,
+                self.approximation_tol_3d(),
+                crate::math::det::sin(ANG_TOL_DEG.to_radians()),
+            )?;
+
         // The crossings of edge uses of different loops, in UV space (as SmFace test
         // #38 finds them).
         // per edge use: (parameter, crossing)
@@ -1414,6 +1686,7 @@ impl OffsetExecutive {
                 // each other at a crossing (`cut_passing_walls`)
                 shallow_crossings: !one_loop && self.operation() == OffsetOperation::LocalOperation,
                 only_clear_crossings: one_loop && !inverted_edge,
+                self_crossings: repair_self,
                 uv_tol,
             },
             &mut cuts,
@@ -1441,6 +1714,7 @@ impl OffsetExecutive {
                             tol_3d,
                             shallow_crossings: false,
                             only_clear_crossings: false,
+                            self_crossings: false,
                             uv_tol: orig_uv_tol,
                         },
                         &mut orig_cuts,
@@ -1594,9 +1868,13 @@ impl OffsetExecutive {
         // Which stretches bound the face: of the outer loop, those outside every inner
         // loop; of an inner loop, those inside the outer loop and outside the other
         // inner ones. (not upstream) Of a face of one loop, those of the loops it closes
-        // into that wind round the right way (`classify_one_loop`).
+        // into that wind round the right way (`classify_one_loop`). A face of more than
+        // one loop that also crosses itself closes the same way: containment cannot place
+        // a stretch of a loop that crosses itself.
         if one_loop {
             classify_one_loop(kernel, &mut stretches, &uvs)?;
+        } else if cuts_include_same_loop(&cuts, &loop_of)? {
+            classify_self_crossing_face(kernel, &mut stretches, &uvs)?;
         } else {
             for ss in 0..stretches.len() {
                 let stretch = at(&stretches, ss)?;

@@ -18016,3 +18016,69 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         "volume {volume}"
     );
 }
+
+/// The cylinder of #34146: radius 24, height 20, a through slot `[0, 16] × [2, 13]`, a through
+/// hole radius 5 at `(-11, 7)` and a through hole radius 6 at `(18, 6)` that breaks the side.
+fn two_pockets_and_a_side_breakout() -> Body {
+    let part = make_cylinder([0.0, 0.0, 0.0], 24.0, 20.0).unwrap();
+    let slot = make_box([0.0, 2.0, -1.0], [16.0, 11.0, 22.0]).unwrap();
+    let part = crate::boolean::boolean(part, slot, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([-11.0, 7.0, -1.0], 5.0, 22.0).unwrap();
+    let part = crate::boolean::boolean(part, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let breakout = make_cylinder([18.0, 6.0, -1.0], 6.0, 22.0).unwrap();
+    crate::boolean::boolean(part, breakout, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Record indices of the faces of `b` that lie in the plane `z = 20`.
+fn faces_on_plane_z(b: &Body, order: &Order, z: f64) -> Vec<usize> {
+    let k = Kernel::default();
+    let brep = b.lock();
+    order
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| {
+            let bx = face_bounding_box(&k, &brep, f, true).unwrap();
+            ((bx.min().z - z).abs() < 1e-6 && (bx.max().z - z).abs() < 1e-6).then_some(i)
+        })
+        .collect()
+}
+
+/// #34146: the part above, shelled with the top open. The cavity's section is the disk of
+/// radius `24 - t`, less the slot grown by `t` with sharp corners and the two holes grown by
+/// `t`, and the cavity is `20 - t` deep. At 1 mm that removes 23676.7736 mm³ (both pockets,
+/// the bridge between the slot and the inner hole still open). At 4 mm the bridge is gone and
+/// the section comes apart into two pockets; together they remove 9879.1967 mm³. The shell
+/// reported success after removing only the lower pocket (8963.34 mm³) and leaving the upper
+/// one solid. The bound is 0.05 mm³, wider than the 0.01 mm³ the section integral agrees with
+/// the hand figure, and far inside the missing pocket.
+#[test]
+fn a_round_part_with_two_pockets_and_a_side_breakout_is_hollowed_whole() {
+    all_fixes();
+    for (wall, removed) in [(1.0, 23_676.773_568_f64), (4.0, 9_879.196_744)] {
+        let body = two_pockets_and_a_side_breakout();
+        let before = volume(&body);
+        assert!((before - 29_548.201_45).abs() < 0.05, "before {before}");
+        let order = order(&body);
+        let open = faces_on_plane_z(&body, &order, 20.0);
+        assert!(!open.is_empty(), "no top face");
+        shell(&body, &order, &open, -wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let after = volume(&body);
+        let got = before - after;
+        eprintln!("wall {wall}: before {before} after {after} removed {got}");
+        assert!(
+            (got - removed).abs() < 0.05,
+            "wall {wall}: removed {got}, expected {removed}, volume {after}"
+        );
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {report:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert!(body.is_manifold_solid().unwrap());
+    }
+}
