@@ -384,3 +384,111 @@ fn a_box_read_heals_and_its_rays_find_the_infinite_region() {
     heal_brep(&mut k, &mut b, HealerOpType::All, None, None, None, false).unwrap();
     assert_eq!(regions(&b), box_regions());
 }
+
+/// The 20 mm cube at the origin less the 10 mm cube at (5, 5, 5): a material region whose
+/// inner shell bounds a sealed cavity. As a record (ASCII, with its NURBs), its cavity's
+/// shell turned inside out when `inside_out`: each face of the cavity has its two sides
+/// swapped (its record face uses' orientations), so the side facing the cavity is the
+/// material's.
+fn cavity_record(k: &mut Kernel, inside_out: bool) -> Vec<u8> {
+    use solidcore::topology::brep_data::BrepData;
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let cube = primitives::create_box(k, o, 20.0, 20.0, 20.0).unwrap();
+    let cavity = primitives::create_box(k, Point3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+    let mut b = boolean_difference(k, cube, cavity).unwrap();
+    b.refresh_cached_topology();
+    let store = AttributeStore::new();
+    let records = NotifyRecords::new();
+    let own = |e: EntityRef| b.owner_identity(e);
+    let env = FromBrepEnv {
+        attributes: &store,
+        key_of: &own,
+        records: &records,
+        curve_key: &|_: EdgeId| ObjectKey(0),
+        uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+        surface_key: &|_: FaceId| ObjectKey(0),
+    };
+    let mut data = BrepData::from_brep(k, &b, &env, &mut Vec::new()).unwrap();
+    if inside_out {
+        // the cavity: the void region that is not the infinite one
+        let mut cavity_faces = Vec::new();
+        for (i, r) in data.regions.iter().enumerate() {
+            if r.is_void == 0 || i as u64 == data.start_region {
+                continue;
+            }
+            for s in &data.shells[r.start_shell as usize..(r.start_shell + r.num_shells) as usize] {
+                let fus = s.faceuse_start as usize..(s.faceuse_start + s.num_faceuses) as usize;
+                cavity_faces.extend(data.faceuses[fus].iter().map(|fu| fu.face));
+            }
+        }
+        assert_eq!(cavity_faces.len(), 6);
+        for fu in &mut data.faceuses {
+            if cavity_faces.contains(&fu.face) {
+                fu.orientation = 1 - fu.orientation;
+            }
+        }
+    }
+    data.write_to_file_with_nurbs(k, FileType::Ascii).unwrap()
+}
+
+/// Each face of `b` (in walk order) with the orientation of its face use on the material
+/// side.
+fn material_sides(b: &Brep) -> Vec<solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType> {
+    bl::faces(b, None)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let up = b.face(f).unwrap().faceuse.unwrap();
+            let mate = b.faceuse(up).unwrap().mate.unwrap();
+            let material = [up, mate]
+                .into_iter()
+                .find(|&fu| {
+                    let s = b.faceuse(fu).unwrap().shell.unwrap();
+                    let r = b.shell(s).unwrap().region.unwrap();
+                    b.region(r).unwrap().is_void() == 0
+                })
+                .unwrap();
+            b.faceuse(material).unwrap().orientation
+        })
+        .collect()
+}
+
+/// #33612: a record whose cavity's shell is turned inside out reads with the cavity a
+/// cavity, as the same record with the shell the right way round reads: every face's
+/// material side faces as there, and the volume is the cube's less the cavity's,
+/// `20^3 - 10^3 = 7000` (taken as given, the cavity counted as material:
+/// `20^3 + 10^3 = 9000`), to the properties' accuracy 1e-6. The area is the twelve
+/// faces', `6 (20^2 + 10^2) = 3000`.
+#[test]
+fn a_records_inside_out_cavity_reads_as_a_cavity() {
+    let mut k = Kernel::default();
+    let read_record = |k: &mut Kernel, inside_out: bool| {
+        let bytes = cavity_record(k, inside_out);
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let mut attributes = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut attributes,
+            key_of: &caller_named,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        read_from_file(k, &mut b, bytes, FileType::Ascii, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    };
+    let mut right = read_record(&mut k, false);
+    let mut turned = read_record(&mut k, true);
+    for b in [&mut right, &mut turned] {
+        assert_eq!(counts(b), [12, 24, 16]);
+        assert_eq!(b.regions().iter().count(), 3);
+        let shells: usize = b.regions().iter().map(|(_, r)| r.shells.len()).sum();
+        assert_eq!(shells, 4);
+        let (_, _, props) = measure(&k, b);
+        let (volume, area) = props.unwrap();
+        assert!((volume - 7000.0).abs() <= 1e-6 * 7000.0, "volume {volume}");
+        assert!((area - 3000.0).abs() <= 1e-6 * 3000.0, "area {area}");
+    }
+    assert_eq!(material_sides(&turned), material_sides(&right));
+}
