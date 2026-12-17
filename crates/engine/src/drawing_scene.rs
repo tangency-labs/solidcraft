@@ -310,9 +310,6 @@ pub struct BalloonState {
     pub drawn: bool,
     /// Where its arrow tip sits on paper (sheet millimetres), when its view is drawn and it has a tip.
     pub tip_mm: Option<Vec2>,
-    /// Its circle on paper (sheet millimetres), its centre and its radius, when its view is drawn: what
-    /// the sheet page previews a dragged tip's leader from.
-    pub circle_mm: Option<(Vec2, f64)>,
     /// Why not, or why its number or leader is left out.
     pub why: Option<String>,
 }
@@ -3046,8 +3043,7 @@ impl Assembly {
                 ObjectKind::Balloon => {
                     let row = one.row.clone().unwrap_or(RowRead::NoList(Vec::new()));
                     let tip_mm = placed_centre.zip(one.tip_mm).map(|(centre, tip)| centre + tip);
-                    let circle_mm = placed_centre.zip(one.layout.circle).map(|(at, (centre, radius))| (at + centre, radius));
-                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, tip_mm, circle_mm, why })
+                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, tip_mm, why })
                 }
                 _ => self.dimensions.push(DimensionState { dimension: one.dimension, view: one.view, status, drawn, why }),
             }

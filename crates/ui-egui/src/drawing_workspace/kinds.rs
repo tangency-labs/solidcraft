@@ -111,8 +111,6 @@ pub(crate) enum Grips {
     CuttingLine,
     /// A detail view's region on its parent: its radius or its corners and sides, and a move (#25423).
     DetailRegion,
-    /// A balloon's arrow tip, moved apart from its circle.
-    BalloonTip,
     /// A placed symbol: a turn about its insertion point and a scale there (#32740).
     PlacedSymbol,
 }
@@ -127,9 +125,9 @@ pub(crate) fn grips(drawing: &Drawing, object: u64) -> Option<Grips> {
             ViewKind::Detail { .. } => Some(Grips::DetailRegion),
             _ => None,
         },
-        RecordKind::Balloon => Some(Grips::BalloonTip),
         RecordKind::PlacedSymbol => Some(Grips::PlacedSymbol),
-        RecordKind::Dimension
+        RecordKind::Balloon
+        | RecordKind::Dimension
         | RecordKind::Note
         | RecordKind::CentreMark
         | RecordKind::CentreLine

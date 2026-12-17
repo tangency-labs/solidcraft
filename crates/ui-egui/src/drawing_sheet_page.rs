@@ -30,7 +30,6 @@
 
 use cad_geom::det::DetMath;
 
-mod balloon_tip;
 mod cut_line;
 mod detail_region;
 mod grips;
@@ -1022,7 +1021,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     // A double-click on an arrow of a section's cutting line flips the section (#32740); elsewhere on
     // the line it opens the section's options, as a double-click on the section does.
-    let sheet_grips = grips::Sheet { drawing: &drawing, objects: &view.objects, cuts: &view.cuts, balloons: &view.balloons, stale: &view.stale };
+    let sheet_grips = grips::Sheet { drawing: &drawing, objects: &view.objects, cuts: &view.cuts, stale: &view.stale };
     let flipped = owns_tools
         && response.double_clicked()
         && !placing
@@ -1073,6 +1072,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
+    }
+    if owns_tools {
+        view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
