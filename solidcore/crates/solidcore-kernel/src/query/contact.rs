@@ -37,7 +37,7 @@ use crate::math::det;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
@@ -61,7 +61,7 @@ use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform_with_notifications;
 use crate::topology::face::p2::faceuses;
-use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, FaceId, ShellId};
+use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
@@ -940,22 +940,24 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     if let Some(scale) = box_union_scale(body_box(k, &a)?, body_box(k, &b)?) {
         for cyl in candidate_separating_cylinders(k, &a, &b, scale)? {
             let overlap = cad_geom::interval::round_up(2.0 * cyl.eps);
-            if body_inside_cylinder(k, &a, &pa, &cyl, None)? {
+            if body_inside_cylinder(k, &mut a, &pa, &cyl, None)? {
                 if overlap <= tol && body_outside_cylinder(k, &mut b, &pb, &cyl)? {
                     return Ok((0.0, overlap));
                 }
                 cylinders_a.push(cyl);
             }
-            if body_inside_cylinder(k, &b, &pb, &cyl, None)? {
+            if body_inside_cylinder(k, &mut b, &pb, &cyl, None)? {
                 if overlap <= tol && body_outside_cylinder(k, &mut a, &pa, &cyl)? {
                     return Ok((0.0, overlap));
                 }
                 cylinders_b.push(cyl);
             }
-            if let Some(upper) = cylindrical_overlap_bound(k, &a, &pa, &mut b, &pb, &cyl, tol)? {
+            if let Some(upper) = cylindrical_overlap_bound(k, &mut a, &pa, &mut b, &pb, &cyl, tol)?
+            {
                 return Ok((0.0, upper));
             }
-            if let Some(upper) = cylindrical_overlap_bound(k, &b, &pb, &mut a, &pa, &cyl, tol)? {
+            if let Some(upper) = cylindrical_overlap_bound(k, &mut b, &pb, &mut a, &pa, &cyl, tol)?
+            {
                 return Ok((0.0, upper));
             }
         }
@@ -2084,7 +2086,7 @@ fn candidate_separating_cylinders(
 /// Their union need not be bounded, but its complement is connected and unbounded.
 fn body_inside_cylinder(
     k: &Kernel,
-    brep: &Brep,
+    brep: &mut Brep,
     prepared: &Prepared,
     cyl: &CylSpec,
     half_space: Option<(Point3, Vec3, f64)>,
@@ -2128,6 +2130,9 @@ fn body_inside_cylinder(
                 }
             }
             SurfaceKind::Plane(_) => {
+                if !prepare_planar_trims(k, brep, fp.face)? {
+                    return Ok(false);
+                }
                 let Some(fu) = brep.face(fp.face)?.faceuse else {
                     return Ok(false);
                 };
@@ -2143,37 +2148,12 @@ fn body_inside_cylinder(
                             return Ok(false);
                         };
                         edge_count += 1;
-                        match curve.kind() {
-                            CurveKind::Line(_) => {
-                                let (Some(sv), Some(ev)) = (
-                                    edge::start_vertex(brep, e_id)?,
-                                    edge::end_vertex(brep, e_id)?,
-                                ) else {
-                                    return Ok(false);
-                                };
-                                for vid in [sv, ev] {
-                                    let pt = brep.vertex(vid)?.point;
-                                    let d = cyl.radial_dist(pt);
-                                    if !(d.is_finite() && d <= limit) {
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                            CurveKind::Ellipse(ell) => {
-                                let pos = ell.position();
-                                let c = pos.origin();
-                                let rx = ell.x_radius().abs();
-                                let ry = ell.y_radius().abs();
-                                let a2 = cyl.radial_vec(pos.x_axis() * rx);
-                                let b2 = cyl.radial_vec(pos.y_axis() * ry);
-                                let (_, max_r_ell) = ellipse_2d_radius_bounds(a2, b2);
-                                let d_c = cyl.radial_dist(c);
-                                let r_bound = d_c + max_r_ell + gamma(8) * (rx + ry + d_c);
-                                if !(r_bound.is_finite() && r_bound <= limit) {
-                                    return Ok(false);
-                                }
-                            }
-                            _ => return Ok(false),
+                        let Some((_, upper)) = edge_radial_bounds(k, curve, ed.interval, cyl)?
+                        else {
+                            return Ok(false);
+                        };
+                        if !trim_within_radial_margin(k, brep, eu, limit, upper)? {
+                            return Ok(false);
                         }
                     }
                 }
@@ -2193,7 +2173,7 @@ fn body_inside_cylinder(
 /// either body within the overlap of the shoulder and the bored solid's slab.
 fn cylindrical_overlap_bound(
     k: &Kernel,
-    shaft: &Brep,
+    shaft: &mut Brep,
     ps: &Prepared,
     bore: &mut Brep,
     pb: &Prepared,
@@ -2241,13 +2221,100 @@ fn cylindrical_overlap_bound(
 /// Minimum distance from the 2D origin `(0, 0)` to line segment `a..b`.
 fn origin_to_segment_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
-    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
-    let t = if len2 > 0.0 {
-        (-(a[0] * ab[0] + a[1] * ab[1]) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let length = det::hypot(ab[0], ab[1]);
+    if length == 0.0 {
+        return det::hypot(a[0], a[1]);
+    }
+    let [u, v] = ab.map(|x| x / length);
+    let t = (-(a[0] * u + a[1] * v)).min(length).max(0.0);
+    det::hypot(a[0] + t * u, a[1] + t * v)
+}
+
+fn prepare_planar_trims(k: &Kernel, body: &mut Brep, face: FaceId) -> Result<bool> {
+    use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
+
+    if face_uv_curves_present(body, face)? {
+        return Ok(true);
+    }
+    match create_uv_trim_curves(k, body, face) {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Bound the radius on the edge curve. The lifted trim needs its own allowance.
+fn edge_radial_bounds(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    cyl: &CylSpec,
+) -> Result<Option<(f64, f64)>> {
+    let (lower, upper) = match curve.kind() {
+        CurveKind::Line(line) => {
+            let Some([(a, a_error), (b, b_error)]) = line.segment_over(&interval) else {
+                return Ok(None);
+            };
+            let pad = 2.0 * a_error.max(b_error)
+                + gamma(32) * (a.length() + b.length() + cyl.origin.length());
+            (
+                origin_to_segment_2d(cyl.radial_uv(a), cyl.radial_uv(b)) - pad,
+                cyl.radial_dist(a).max(cyl.radial_dist(b)) + pad,
+            )
+        }
+        CurveKind::Ellipse(ellipse) => {
+            let pos = ellipse.position();
+            let rx = ellipse.x_radius().abs();
+            let ry = ellipse.y_radius().abs();
+            let a = cyl.radial_vec(pos.x_axis() * rx);
+            let b = cyl.radial_vec(pos.y_axis() * ry);
+            let (lo, hi) = ellipse_2d_radius_bounds(a, b);
+            let distance = cyl.radial_dist(pos.origin());
+            let pad = gamma(32) * (rx + ry + pos.origin().length() + cyl.origin.length());
+            (
+                (lo - distance).max(distance - hi) - pad,
+                distance + hi + pad,
+            )
+        }
+        _ => {
+            let Some(extent) = curve.certified_bounding_box(k, &interval)? else {
+                return Ok(None);
+            };
+            if !extent.is_defined() {
+                return Ok(None);
+            }
+            return Ok(aabb_radial_bounds(extent.min(), extent.max(), cyl.eps, cyl));
+        }
     };
-    det::hypot(a[0] + t * ab[0], a[1] + t * ab[1])
+    Ok((lower.is_finite() && upper.is_finite()).then_some((lower.max(0.0), upper)))
+}
+
+/// Radial distance is 1-Lipschitz. An edge bound transfers to the face only
+/// when the proved gap to its lifted UV trim fits in the remaining margin.
+fn trim_within_radial_margin(
+    k: &Kernel,
+    body: &Brep,
+    edgeuse: EdgeuseId,
+    upper: f64,
+    lower: f64,
+) -> Result<bool> {
+    let margin = cad_geom::interval::round_down(upper - lower);
+    if !(margin.is_finite() && margin > 0.0) {
+        return Ok(false);
+    }
+    let Some(trim) = eu1::uv_trim_curve(body, edgeuse)?.0 else {
+        return Ok(false);
+    };
+    Ok(crate::topology::edgeuse::p3::trim_deviation_bound(
+        k,
+        body,
+        edgeuse,
+        trim,
+        0.0,
+        [margin; 2],
+        None,
+    )?
+    .is_some_and(|gap| gap <= margin))
 }
 
 /// Whether every face of `brep` is certified to lie outside the open cylinder
@@ -2345,6 +2412,9 @@ fn body_outside_cylinder(
                     Err(e) if e.is_cancelled() => return Err(e),
                     _ => return Ok(false),
                 }
+                if !prepare_planar_trims(k, brep, fp.face)? {
+                    return Ok(false);
+                }
                 let Some(fu) = brep.face(fp.face)?.faceuse else {
                     return Ok(false);
                 };
@@ -2360,54 +2430,12 @@ fn body_outside_cylinder(
                             return Ok(false);
                         };
                         edge_count += 1;
-                        match curve.kind() {
-                            CurveKind::Line(_) => {
-                                let (Some(sv), Some(ev)) = (
-                                    edge::start_vertex(brep, e_id)?,
-                                    edge::end_vertex(brep, e_id)?,
-                                ) else {
-                                    return Ok(false);
-                                };
-                                let a2 = cyl.radial_uv(brep.vertex(sv)?.point);
-                                let b2 = cyl.radial_uv(brep.vertex(ev)?.point);
-                                let d = origin_to_segment_2d(a2, b2);
-                                if !(d.is_finite() && d >= limit) {
-                                    return Ok(false);
-                                }
-                            }
-                            CurveKind::Ellipse(ell) => {
-                                let pos = ell.position();
-                                let c = pos.origin();
-                                let rx = ell.x_radius().abs();
-                                let ry = ell.y_radius().abs();
-                                let a2 = cyl.radial_vec(pos.x_axis() * rx);
-                                let b2 = cyl.radial_vec(pos.y_axis() * ry);
-                                let (min_r_ell, max_r_ell) = ellipse_2d_radius_bounds(a2, b2);
-                                let d_c = cyl.radial_dist(c);
-                                let r_min_edge = (min_r_ell - d_c).max(d_c - max_r_ell)
-                                    - gamma(8) * (rx + ry + d_c);
-                                if !(r_min_edge.is_finite() && r_min_edge >= limit) {
-                                    return Ok(false);
-                                }
-                            }
-                            _ => {
-                                let Some(ext) = curve.certified_bounding_box(k, &ed.interval)?
-                                else {
-                                    return Ok(false);
-                                };
-                                if !ext.is_defined() || !ed.tolerance.is_finite() {
-                                    return Ok(false);
-                                }
-                                let pad = ed.tolerance.max(0.0) + cyl.eps;
-                                let Some((r_min_edge, _)) =
-                                    aabb_radial_bounds(ext.min(), ext.max(), pad, cyl)
-                                else {
-                                    return Ok(false);
-                                };
-                                if r_min_edge < limit {
-                                    return Ok(false);
-                                }
-                            }
+                        let Some((lower, _)) = edge_radial_bounds(k, curve, ed.interval, cyl)?
+                        else {
+                            return Ok(false);
+                        };
+                        if !trim_within_radial_margin(k, brep, eu, lower, limit)? {
+                            return Ok(false);
                         }
                     }
                 }
@@ -2489,7 +2517,7 @@ mod tests {
     #[test]
     fn cylindrical_enclosure_polls_inside_the_face_hulls() {
         let mut k = Kernel::default();
-        let body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let prepared = Prepared::new(&k, &body, Point3::ZERO).unwrap();
         assert_eq!(prepared.faces.len(), 6);
         let cylinder = CylSpec {
@@ -2503,7 +2531,7 @@ mod tests {
         // Its large cylinder encloses every face's piece. Counting only faces
         // leaves this budget unspent. Counting the pieces reaches cancellation.
         k.set_cancel_token(crate::kernel::CancelToken::after_polls(7));
-        let error = body_inside_cylinder(&k, &body, &prepared, &cylinder, None).unwrap_err();
+        let error = body_inside_cylinder(&k, &mut body, &prepared, &cylinder, None).unwrap_err();
         assert!(error.is_cancelled(), "{error}");
     }
 
