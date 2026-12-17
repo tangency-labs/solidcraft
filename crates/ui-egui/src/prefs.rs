@@ -2029,7 +2029,9 @@ pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
+    pub(crate) policy_chosen: std::collections::BTreeSet<&'static str>,
+    pub(crate) policy_untouched: std::collections::BTreeMap<&'static str, crate::policy::Setting>,
     panel_layout: Option<serde_json::Value>,
     panel_layout_state: crate::panel_runtime::PanelLayoutSnapshot,
     panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot,
@@ -2061,6 +2063,8 @@ impl Snapshot {
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
         Snapshot {
             prefs: app.preferences.clone(),
+            policy_chosen: app.policy.chosen.clone(),
+            policy_untouched: app.policy.untouched.clone(),
             panel_layout,
             panel_layout_state: crate::panel_runtime::panel_layout_snapshot(app),
             panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot::capture(app),
@@ -2105,6 +2109,8 @@ impl Snapshot {
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
+        app.policy.chosen = self.policy_chosen;
+        app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2154,6 +2160,8 @@ impl Snapshot {
     fn matches(&self, app: &SolveApp) -> bool {
         let Snapshot {
             prefs,
+            policy_chosen,
+            policy_untouched,
             panel_layout: _,
             panel_layout_state,
             panel_visibility: _,
@@ -2190,6 +2198,8 @@ impl Snapshot {
             held == app.preferences
         };
         same_prefs
+            && *policy_chosen == app.policy.chosen
+            && *policy_untouched == app.policy.untouched
             && crate::panel_runtime::panel_layout_matches(app, panel_layout_state)
             && panel_layout_deferred.as_ref().is_none_or(|deferred| *deferred == app.panel_layout_preferences)
             && *dark == app.ui.dark
@@ -5607,7 +5617,14 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         up_axis_changed(app);
     }
     follow_view_fov(app);
-    preferences_reply(&app.preferences)
+    let result = preferences_reply(&app.preferences)?;
+    for lock in crate::policy::LOCKS {
+        if p.get(lock.pref).is_some() && !app.policy.locks(lock.pref) {
+            app.policy.chosen.insert(lock.pref);
+            app.policy.untouched.remove(lock.pref);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
