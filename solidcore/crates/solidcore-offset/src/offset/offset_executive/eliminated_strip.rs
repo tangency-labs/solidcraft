@@ -102,7 +102,7 @@ use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
 use crate::surface::implicit::{lies_on, off_surface_bound, AnalyticSupport, Implicit};
 use crate::topology::brep::local_operation::{band_axis, Meridian};
 use crate::topology::edge;
-use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
@@ -711,41 +711,92 @@ pub(super) fn rails(
     Ok(None)
 }
 
-/// Computes `(lambda_a, lambda_b)` in the unique decomposition
+/// Encloses a stored coordinate by `f64::EPSILON * |x|` so decisions at large absolute
+/// coordinates (where 1 ULP can exceed model tolerance) fail acceptance when straddling.
+fn ivl_stored(x: f64) -> Interval {
+    if !x.is_finite() {
+        return Interval::WHOLE;
+    }
+    coordinate_box(x, f64::EPSILON * x.abs())
+}
+
+fn ivl_vec_stored(p: Point3) -> [Interval; 3] {
+    [ivl_stored(p.x), ivl_stored(p.y), ivl_stored(p.z)]
+}
+
+fn ivl_sub3(a: [Interval; 3], b: [Interval; 3]) -> [Interval; 3] {
+    [a[0].sub(b[0]), a[1].sub(b[1]), a[2].sub(b[2])]
+}
+
+fn ivl_dot3(a: [Interval; 3], b: [Interval; 3]) -> Interval {
+    a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
+}
+
+fn ivl_cross3(a: [Interval; 3], b: [Interval; 3]) -> [Interval; 3] {
+    [
+        a[1].mul(b[2]).sub(a[2].mul(b[1])),
+        a[2].mul(b[0]).sub(a[0].mul(b[2])),
+        a[0].mul(b[1]).sub(a[1].mul(b[0])),
+    ]
+}
+
+fn ivl_norm_sq3(a: [Interval; 3]) -> Interval {
+    a[0].square().add(a[1].square()).add(a[2].square())
+}
+
+/// Outward-rounded interval enclosure of the rail weights `(lambda_a, lambda_b)` in the
+/// 3-plane corner basis `(n_a, n_b, n_c)` solving
 /// `delta = lambda_a * n_a + lambda_b * n_b + lambda_c * n_c`.
-/// Positive `lambda_a` and `lambda_b` certify that moving from a 3-plane corner along
-/// either cap edge (`N_a ∩ N_c` into `H_b` or `N_b ∩ N_c` into `H_a`) strictly decreases
-/// `|x - C|`.
-fn corner_rail_weights(
-    delta: Vec3,
-    n_a: Vec3,
-    n_b: Vec3,
-    n_c: Vec3,
+/// Returns `None` if the enclosed determinant approaches zero or any bound is non-finite.
+fn corner_rail_weights_box(
+    delta: [Interval; 3],
+    n_a: [Interval; 3],
+    n_b: [Interval; 3],
+    n_c: [Interval; 3],
     min_det: f64,
-) -> Option<[f64; 2]> {
-    let det = n_a.dot(n_b.cross(n_c));
-    if !det.is_finite() || det.abs() <= min_det {
+) -> Option<[Interval; 2]> {
+    let c_bc = ivl_cross3(n_b, n_c);
+    let det = ivl_dot3(n_a, c_bc);
+    if !det.is_finite() || (det.lo <= min_det && det.hi >= -min_det) {
         return None;
     }
-    let la = delta.dot(n_b.cross(n_c)) / det;
-    let lb = delta.dot(n_c.cross(n_a)) / det;
+    let la = ivl_dot3(delta, c_bc).div(det);
+    let lb = ivl_dot3(delta, ivl_cross3(n_c, n_a)).div(det);
     (la.is_finite() && lb.is_finite()).then_some([la, lb])
 }
 
-/// Exact intersection of three planes inset inward by `d`: `n_i . x = n_i . o_i - d`.
-/// Returns `None` if the normals are nearly coplanar or the coordinates are not finite.
-fn intersect_three_planes(p1: Plane, p2: Plane, p3: Plane, d: f64, min_det: f64) -> Option<Point3> {
-    let c23 = p2.normal.cross(p3.normal);
-    let det = p1.normal.dot(c23);
-    if !det.is_finite() || det.abs() <= min_det {
+/// Outward-rounded interval enclosure of `V(d) - center`, where `V(d)` is the intersection
+/// of three planes inset inward by `d`: `n_i . (V - o_i) = -d`.
+/// Returns `None` if the enclosed determinant approaches zero or any bound is non-finite.
+fn intersect_three_planes_centered_box(
+    p1: Plane,
+    p2: Plane,
+    p3: Plane,
+    center: [Interval; 3],
+    d: f64,
+    min_det: f64,
+) -> Option<[Interval; 3]> {
+    let n1 = ivl_vec_stored(p1.normal);
+    let n2 = ivl_vec_stored(p2.normal);
+    let n3 = ivl_vec_stored(p3.normal);
+    let c23 = ivl_cross3(n2, n3);
+    let det = ivl_dot3(n1, c23);
+    if !det.is_finite() || (det.lo <= min_det && det.hi >= -min_det) {
         return None;
     }
-    let rhs1 = p1.normal.dot(p1.origin) - d;
-    let rhs2 = p2.normal.dot(p2.origin) - d;
-    let rhs3 = p3.normal.dot(p3.origin) - d;
-    let pt =
-        (c23 * rhs1 + p3.normal.cross(p1.normal) * rhs2 + p1.normal.cross(p2.normal) * rhs3) / det;
-    (pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()).then_some(pt)
+    let d_ivl = Interval::point(d);
+    let rhs1 = ivl_dot3(n1, ivl_sub3(ivl_vec_stored(p1.origin), center)).sub(d_ivl);
+    let rhs2 = ivl_dot3(n2, ivl_sub3(ivl_vec_stored(p2.origin), center)).sub(d_ivl);
+    let rhs3 = ivl_dot3(n3, ivl_sub3(ivl_vec_stored(p3.origin), center)).sub(d_ivl);
+    let c31 = ivl_cross3(n3, n1);
+    let c12 = ivl_cross3(n1, n2);
+    let num = [
+        c23[0].mul(rhs1).add(c31[0].mul(rhs2)).add(c12[0].mul(rhs3)),
+        c23[1].mul(rhs1).add(c31[1].mul(rhs2)).add(c12[1].mul(rhs3)),
+        c23[2].mul(rhs1).add(c31[2].mul(rhs2)).add(c12[2].mul(rhs3)),
+    ];
+    let delta = [num[0].div(det), num[1].div(det), num[2].div(det)];
+    (delta[0].is_finite() && delta[1].is_finite() && delta[2].is_finite()).then_some(delta)
 }
 
 struct NeighbourRun {
@@ -755,15 +806,16 @@ struct NeighbourRun {
 }
 
 /// Eliminates a convex spherical strip bounded by four cyclic runs of planar neighbours
-/// (`[N_a, N_c, N_b, N_d]`, allowing seam-split multi-edge runs along a rail) when the
-/// inset ridge segment `[V_c(d), V_d(d)]` of `N_a'(d) ∩ N_b'(d)` between `N_c'(d)` and
-/// `N_d'(d)` lies strictly inside the offset sphere `|x - C| <= R - d` (#34026).
-///
-/// By convexity of the closed ball `B(C, R - d)`, containment of both endpoints `V_c(d)`
-/// and `V_d(d)` certifies containment of the entire ridge segment; positive 2D wedge
-/// coordinates `(alpha, beta)` of `L(d) - C` in the span of `(n_a, n_b)` certify that
-/// the sphere cannot re-enter the wedge beside the ridge.
-#[allow(clippy::too_many_arguments)]
+/// (`[N_a, N_c, N_b, N_d]`, allowing seam-split multi-edge runs along a rail) when:
+/// 1. The oriented boundary trims identify this specific spherical face as the ridge-facing
+///    component lying on the material side of all four planes (ruling out both the
+///    complementary exterior of the loop and any large surviving component on the opposite
+///    side of the sphere bounded by the same four planes), and
+/// 2. Rounding-safe interval enclosures certify that at `d = 0` the un-trimmed ridge stood
+///    outside `B(C, R + tol)` while at `d` the inset ridge segment `[V_c(d), V_d(d)]` lies
+///    inside `B(C, R - d + tol)` with strictly positive rail weights `(lambda_a, lambda_b)`
+///    at both ridge corners (#34026).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spherical_strip_rails(
     k: &Kernel,
     b: &mut Brep,
@@ -877,7 +929,38 @@ fn spherical_strip_rails(
 
     let parallel = det::sin(tan_tol_deg.to_radians());
     let min_det = parallel * 1e-3;
-    let r_inset = radius - d;
+    let center_ivl = ivl_vec_stored(center);
+    let r_out_sq = Interval::point(radius).add(Interval::point(tol)).square();
+    let r_sq = Interval::point(radius).square();
+    let r_in = Interval::point(radius)
+        .sub(Interval::point(d))
+        .add(Interval::point(tol));
+    if !(r_out_sq.is_finite() && r_sq.is_finite() && r_in.is_finite() && r_in.lo > 0.0) {
+        return Ok(None);
+    }
+    let r_in_sq = r_in.square();
+    let neg_d_minus_tol = Interval::point(-d).sub(Interval::point(tol));
+
+    // Oriented trims must point strictly into the material half-space of every bounding plane,
+    // ruling out any complementary region on the outside of the loop.
+    let binormal_opts = eu3::BinormalOptions::default();
+    for run in &four {
+        for &(e, u) in &run.edges {
+            let ivl = edge::interval(b, e)?;
+            let mid = 0.5 * (ivl.min() + ivl.max());
+            if !mid.is_finite() {
+                return Ok(None);
+            }
+            let eval = eu3::evaluate_binormal(k, b, u, mid, false, &binormal_opts)?;
+            if !eval.binormal.x.is_finite()
+                || !eval.binormal.y.is_finite()
+                || !eval.binormal.z.is_finite()
+                || run.plane.normal.dot(eval.binormal) >= -parallel
+            {
+                return Ok(None);
+            }
+        }
+    }
 
     for (ra, rb, rc, rd) in [(r0, r2, r1, r3), (r1, r3, r0, r2)] {
         if rc.edges.len() != 1 || rd.edges.len() != 1 {
@@ -890,57 +973,176 @@ fn spherical_strip_rails(
         if p_a.normal.cross(p_b.normal).length() <= parallel {
             continue;
         }
-        let (Some(v_c_0), Some(v_d_0), Some(v_c_d), Some(v_d_d)) = (
-            intersect_three_planes(p_a, p_b, p_c, 0.0, min_det),
-            intersect_three_planes(p_a, p_b, p_d, 0.0, min_det),
-            intersect_three_planes(p_a, p_b, p_c, d, min_det),
-            intersect_three_planes(p_a, p_b, p_d, d, min_det),
+        let (Some(delta_c_0), Some(delta_d_0), Some(delta_c_d), Some(delta_d_d)) = (
+            intersect_three_planes_centered_box(p_a, p_b, p_c, center_ivl, 0.0, min_det),
+            intersect_three_planes_centered_box(p_a, p_b, p_d, center_ivl, 0.0, min_det),
+            intersect_three_planes_centered_box(p_a, p_b, p_c, center_ivl, d, min_det),
+            intersect_three_planes_centered_box(p_a, p_b, p_d, center_ivl, d, min_det),
         ) else {
             continue;
         };
-        // At d = 0, both corners of the un-trimmed ridge stood strictly outside the sphere.
-        if v_c_0.distance(center) <= radius + tol || v_d_0.distance(center) <= radius + tol {
-            continue;
-        }
-        // End caps must not have crossed each other along the inset ridge.
-        if p_d.normal.dot(v_c_d - p_d.origin) > -d - tol
-            || p_c.normal.dot(v_d_d - p_c.origin) > -d - tol
+        // At d = 0, both corners of the un-trimmed ridge stood strictly outside B(C, R + tol).
+        let d0_sq_c = ivl_norm_sq3(delta_c_0);
+        let d0_sq_d = ivl_norm_sq3(delta_d_0);
+        if !(d0_sq_c.is_finite()
+            && d0_sq_d.is_finite()
+            && d0_sq_c.lo > r_out_sq.hi
+            && d0_sq_d.lo > r_out_sq.hi)
         {
             continue;
         }
-        // Conic optimality at both ridge ends: in each 3-plane corner basis `(n_a, n_b, n_cap)`,
-        // positive rail weights `(lambda_a, lambda_b)` certify that moving from `V_c(d)` or
-        // `V_d(d)` along either cap edge into the material wedge strictly decreases `|x - C|`,
-        // even when `p_c` or `p_d` is tilted relative to the ridge.
+        // End caps must not have crossed each other along the inset ridge.
+        let n_a_ivl = ivl_vec_stored(p_a.normal);
+        let n_b_ivl = ivl_vec_stored(p_b.normal);
+        let n_c_ivl = ivl_vec_stored(p_c.normal);
+        let n_d_ivl = ivl_vec_stored(p_d.normal);
+        let cap_d_at_vc = ivl_dot3(
+            n_d_ivl,
+            ivl_sub3(delta_c_d, ivl_sub3(ivl_vec_stored(p_d.origin), center_ivl)),
+        );
+        let cap_c_at_vd = ivl_dot3(
+            n_c_ivl,
+            ivl_sub3(delta_d_d, ivl_sub3(ivl_vec_stored(p_c.origin), center_ivl)),
+        );
+        if !(cap_d_at_vc.is_finite()
+            && cap_c_at_vd.is_finite()
+            && cap_d_at_vc.hi <= neg_d_minus_tol.lo
+            && cap_c_at_vd.hi <= neg_d_minus_tol.lo)
+        {
+            continue;
+        }
+        // Conic optimality at both ridge ends: strictly positive enclosed rail weights
+        // `(lambda_a, lambda_b)` in each 3-plane corner basis `(n_a, n_b, n_cap)`.
         let (Some([la_c, lb_c]), Some([la_d, lb_d])) = (
-            corner_rail_weights(v_c_d - center, p_a.normal, p_b.normal, p_c.normal, min_det),
-            corner_rail_weights(v_d_d - center, p_a.normal, p_b.normal, p_d.normal, min_det),
+            corner_rail_weights_box(delta_c_d, n_a_ivl, n_b_ivl, n_c_ivl, min_det),
+            corner_rail_weights_box(delta_d_d, n_a_ivl, n_b_ivl, n_d_ivl, min_det),
         ) else {
             continue;
         };
-        if !(la_c > 0.0 && lb_c > 0.0 && la_d > 0.0 && lb_d > 0.0) {
+        if !(la_c.lo > 0.0 && lb_c.lo > 0.0 && la_d.lo > 0.0 && lb_d.lo > 0.0) {
             continue;
         }
-        // Exact ball containment certificate: both ridge endpoints lie inside B(C, R - d),
-        // so by convexity of the ball the entire inset ridge segment lies inside B(C, R - d).
-        if v_c_d.distance(center) > r_inset + tol || v_d_d.distance(center) > r_inset + tol {
+        // Rounding-safe ball containment certificate: both ridge endpoints' enclosed upper
+        // bounds lie within `B(C, R - d + tol)`. If rounding straddles the threshold, retain.
+        let dd_sq_c = ivl_norm_sq3(delta_c_d);
+        let dd_sq_d = ivl_norm_sq3(delta_d_d);
+        if !(dd_sq_c.is_finite()
+            && dd_sq_d.is_finite()
+            && dd_sq_c.hi <= r_in_sq.lo
+            && dd_sq_d.hi <= r_in_sq.lo)
+        {
             continue;
         }
-        // Verify rails are convex (each rail's vertices lie on the other rail's material side)
-        // and non-tangent.
+
+        // Component certificate: prove this specific spherical face is the ridge-facing
+        // component crushed between `H_a(d)` and `H_b(d)`, and NOT a large complementary
+        // component on the far side of the sphere bounded by the same four planes.
+        //
+        // 1. Both cap arcs must lie strictly inside the open `< pi` polar cap facing
+        //    `V_cap(0)` (`(P - C) . (V_cap(0) - C) > R^2` at both ends and the arc midpoint)
+        //    and their midpoints must lie strictly inside `H_a^- ∩ H_b^-`.
+        let mut caps_facing_ridge = true;
+        for (cap_run, delta_cap_0) in [(rc, delta_c_0), (rd, delta_d_0)] {
+            let Some(&(e_cap, _)) = cap_run.edges.first() else {
+                caps_facing_ridge = false;
+                break;
+            };
+            let Some(curve) = edge::curve(b, e_cap)?.cloned() else {
+                caps_facing_ridge = false;
+                break;
+            };
+            let ivl = edge::interval(b, e_cap)?;
+            let mid = 0.5 * (ivl.min() + ivl.max());
+            if !mid.is_finite() {
+                caps_facing_ridge = false;
+                break;
+            }
+            let mid_pt = curve.evaluate_point(k, mid)?;
+            if p_a.normal.dot(mid_pt - p_a.origin) >= -tol
+                || p_b.normal.dot(mid_pt - p_b.origin) >= -tol
+            {
+                caps_facing_ridge = false;
+                break;
+            }
+            let mut pts = vec![mid_pt];
+            for v in [edge::start_vertex(b, e_cap)?, edge::end_vertex(b, e_cap)?]
+                .into_iter()
+                .flatten()
+            {
+                pts.push(b.vertex(v)?.point);
+            }
+            if pts.len() < 3 {
+                caps_facing_ridge = false;
+                break;
+            }
+            for pt in pts {
+                let polar = ivl_dot3(ivl_sub3(ivl_vec_stored(pt), center_ivl), delta_cap_0);
+                if !(polar.is_finite() && polar.lo > r_sq.hi) {
+                    caps_facing_ridge = false;
+                    break;
+                }
+            }
+            if !caps_facing_ridge {
+                break;
+            }
+        }
+        if !caps_facing_ridge {
+            continue;
+        }
+
+        // 2. Both rail runs must lie on the ridge-facing semicircle of their circle
+        //    (`(P - C) . w_rail < 0` where `w_rail` lies in the rail plane, perpendicular
+        //    to the ridge, pointing into the other rail's material side), be non-tangent,
+        //    and keep every vertex strictly on the other rail's material side.
+        let ab = ivl_dot3(n_a_ivl, n_b_ivl);
+        let w_a_ivl = [
+            ab.mul(n_a_ivl[0]).sub(n_b_ivl[0]),
+            ab.mul(n_a_ivl[1]).sub(n_b_ivl[1]),
+            ab.mul(n_a_ivl[2]).sub(n_b_ivl[2]),
+        ];
+        let w_b_ivl = [
+            ab.mul(n_b_ivl[0]).sub(n_a_ivl[0]),
+            ab.mul(n_b_ivl[1]).sub(n_a_ivl[1]),
+            ab.mul(n_b_ivl[2]).sub(n_a_ivl[2]),
+        ];
         let mut rails_ok = true;
-        for (rail_run, other_plane) in [(&ra.edges, p_b), (&rb.edges, p_a)] {
+        for (rail_run, other_plane, w_ivl) in [(&ra.edges, p_b, w_a_ivl), (&rb.edges, p_a, w_b_ivl)]
+        {
             for &(e, u) in rail_run {
                 if eu2::is_tangent_sector(k, b, u, tan_tol_deg, false, true)? {
                     rails_ok = false;
                     break;
                 }
+                let Some(curve) = edge::curve(b, e)?.cloned() else {
+                    rails_ok = false;
+                    break;
+                };
+                let ivl = edge::interval(b, e)?;
+                let mid = 0.5 * (ivl.min() + ivl.max());
+                if !mid.is_finite() {
+                    rails_ok = false;
+                    break;
+                }
+                let mid_pt = curve.evaluate_point(k, mid)?;
+                let mut pts = vec![mid_pt];
                 for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
                     .into_iter()
                     .flatten()
                 {
                     let pt = b.vertex(v)?.point;
                     if other_plane.normal.dot(pt - other_plane.origin) >= -tol {
+                        rails_ok = false;
+                        break;
+                    }
+                    pts.push(pt);
+                }
+                if !rails_ok || pts.len() < 3 {
+                    rails_ok = false;
+                    break;
+                }
+                for pt in pts {
+                    let side = ivl_dot3(ivl_sub3(ivl_vec_stored(pt), center_ivl), w_ivl);
+                    if !(side.is_finite() && side.hi < 0.0) {
                         rails_ok = false;
                         break;
                     }
@@ -2049,5 +2251,132 @@ mod tests {
         };
         let out3 = offset_brep_simple(&mut k, &mut b3, opts3).expect("t=3 builds");
         assert_eq!(bp1::num_faces(&out3), 14, "t=3 keeps 8 corner patches");
+    }
+
+    #[test]
+    fn spherical_large_component_is_not_eliminated_when_small_strip_is() {
+        use super::{brep_bounding_box, face2, rails};
+        use crate::boolean::api_brep::boolean_intersection;
+        use crate::kernel::Kernel;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::surface::surface::SurfaceKind;
+
+        // Clip ball((0, 0, 12.5), 35.75) by ONLY x <= 30, y <= 20, 0 <= z <= 25 (the far
+        // box walls at -50 lie outside the ball). This yields TWO spherical faces bounded
+        // by the exact same four planes {x=30, y=20, z=0, z=25}:
+        //  1. the small corner strip at (+x, +y), which vanishes at d = 4.0;
+        //  2. the large back component containing (-35.75, 0, 12.5), which MUST stay.
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-50.0, -50.0, 0.0), 80.0, 70.0, 25.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 12.5), 35.75).unwrap();
+        let mut b = boolean_intersection(&mut k, block, ball).unwrap();
+
+        let mut small_eliminated = 0_usize;
+        let mut large_kept = 0_usize;
+        for f in b.face_list().to_vec() {
+            let Some(s) = face2::surface(&b, f).unwrap() else {
+                continue;
+            };
+            if !matches!(s.kind(), SurfaceKind::Sphere(_)) {
+                continue;
+            }
+            let bb = crate::query::face::p1::calculate_bounding_box(&k, &b, f, true).unwrap();
+            let got = rails(&k, &mut b, f, 4.0, 0.5, &[], true).unwrap();
+            if bb.min().x < 0.0 {
+                assert!(
+                    got.is_none(),
+                    "large spherical component (bbox={bb:?}) must NOT be eliminated, got {got:?}"
+                );
+                large_kept += 1;
+            } else {
+                assert!(
+                    got.is_some(),
+                    "small eclipsed corner strip (bbox={bb:?}) must be eliminated"
+                );
+                small_eliminated += 1;
+            }
+        }
+        assert_eq!(small_eliminated, 1, "expected 1 small corner strip");
+        assert_eq!(
+            large_kept, 1,
+            "expected 1 large surviving spherical component"
+        );
+
+        // Also run the full inward offset at t = 4.0: the small corner strip vanishes into a
+        // sharp ridge while the large spherical face survives (reaching x = -31.75).
+        let opts = crate::offset::offset_executive::p2::OffsetOptions {
+            distance: -4.0,
+            extend_convex_edges: true,
+            merge_results: true,
+        };
+        let mut out = crate::offset::offset_executive::p2::offset_brep_simple(&mut k, &mut b, opts)
+            .expect("offset of single-corner clipped ball should build");
+        let report = crate::topology::brep::validation::check_brep(
+            &mut k,
+            &mut out,
+            crate::topology::brep::validation::CheckLevel::Level2,
+        )
+        .unwrap();
+        assert!(
+            report.failures().next().is_none(),
+            "check failed: {:?}",
+            report.failures().collect::<Vec<_>>()
+        );
+        let out_bb = brep_bounding_box(&k, &out, true).unwrap();
+        assert!(
+            (out_bb.min().x - (-31.75)).abs() < 1e-4,
+            "large spherical component must survive to x = -31.75, got {out_bb:?}"
+        );
+        assert!(
+            (out_bb.max().x - 26.0).abs() < 1e-4 && (out_bb.max().y - 16.0).abs() < 1e-4,
+            "inset box walls should meet at x=26, y=16, got {out_bb:?}"
+        );
+    }
+
+    #[test]
+    fn spherical_strip_retains_when_large_coordinates_straddle_tolerance() {
+        use super::{intersect_three_planes_centered_box, ivl_norm_sq3, ivl_vec_stored, Interval};
+        // At origin (0, 0, 0) vs (5e8, 5e8, 5e8), place a 3-plane ridge whose inset corner
+        // lies exactly on the boundary `R - d + 0.5 * tol` (within tolerance by 5e-8).
+        // At origin, the interval upper bound is strictly <= R - d + tol; at 5e8, 1 ULP
+        // exceeds tol so the enclosure straddles and must NOT certify containment.
+        let tol = 1e-7_f64;
+        let radius = 35.75_f64;
+        let d = 4.0_f64;
+        let target_r = radius - d + 0.5 * tol;
+        let c = target_r / 3.0_f64.sqrt();
+        let r_in_sq = Interval::point(radius)
+            .sub(Interval::point(d))
+            .add(Interval::point(tol))
+            .square();
+
+        let check_at = |shift: f64| -> bool {
+            let ctr = Point3::new(shift, shift, shift);
+            let pa = Plane {
+                origin: Point3::new(shift + c + d, shift, shift),
+                normal: Vec3::X,
+            };
+            let pb = Plane {
+                origin: Point3::new(shift, shift + c + d, shift),
+                normal: Vec3::Y,
+            };
+            let pc = Plane {
+                origin: Point3::new(shift, shift, shift + c + d),
+                normal: Vec3::Z,
+            };
+            let delta =
+                intersect_three_planes_centered_box(pa, pb, pc, ivl_vec_stored(ctr), d, 1e-6)
+                    .unwrap();
+            ivl_norm_sq3(delta).hi <= r_in_sq.lo
+        };
+
+        assert!(
+            check_at(0.0),
+            "at origin, ridge at R - d + 0.5*tol must be certified inside R - d + tol"
+        );
+        assert!(
+            !check_at(5e8),
+            "at 5e8, 1 ULP exceeds tol so the straddling enclosure must refuse certification"
+        );
     }
 }
