@@ -1910,7 +1910,7 @@ pub(super) fn cut_with_flanks(
         Vec::new()
     } else {
         let tips = tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?;
-        if cone_tip { with_openings(&mb.body, &t, cyl.radius, tips) } else { tips }
+        if cone_tip { with_openings(&mb.body, &t, (cyl.start, cyl.end), cyl.radius, tips) } else { tips }
     };
     let mut kept = None;
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
@@ -1990,7 +1990,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper, on.shift)?;
-    let tips = if cone_tip { with_openings(&mb.body, t, on.cyl.radius, tips) } else { tips };
+    let tips = if cone_tip { with_openings(&mb.body, t, (on.cyl.start, on.cyl.end), on.cyl.radius, tips) } else { tips };
     let mut kept = None;
     let input = if cone_tip {
         chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips, &mut kept)?
@@ -2038,15 +2038,20 @@ fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, 
 /// made by another feature), where it has one ([`kernel::end_opening`], on the body as it was
 /// before the thread, `radius` its face's): a thread of the current design measures its chamfer
 /// from that cone's outer rim ([`TipEnd::entry`]).
-fn with_openings(body: &Body, t: &ThreadInfo, radius: f64, tips: Vec<TipEnd>) -> Vec<TipEnd> {
+fn with_openings(body: &Body, t: &ThreadInfo, span: (f64, f64), radius: f64, tips: Vec<TipEnd>) -> Vec<TipEnd> {
     let k = *t.axis;
     tips.into_iter()
-        .map(|end| TipEnd { opening: kernel::end_opening(body, t.axis_point + k * end.at, end.out_dir, radius, t.internal), ..end })
+        .map(|end| {
+            // asked at the face's own end (where its countersink's lower rim is), which the
+            // thread's end (an eased or shifted one, or the face's far side) need not be
+            let at_start = end.at == t.start;
+            let (face_end, lift) = if at_start { (span.0, end.at - span.0) } else { (span.1, span.1 - end.at) };
+            let opening = kernel::end_opening(body, t.axis_point + k * face_end, end.out_dir, radius, t.internal);
+            TipEnd { opening, lift, ..end }
+        })
         .collect()
 }
 
-/// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread of an older
-/// design, saved without `cone_tip`.
 fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Traced> {
     for cone in tip_cones(t, groove, radius, tips)? {
         let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
@@ -2161,6 +2166,7 @@ fn tip_ends(
             crest_slope: if length > 0.0 { (major(1 - side) - here) / (2.0 * length) } else { 0.0 },
             slope: a.det_tan(),
             opening: None,
+            lift: 0.0,
         });
     }
     if !any_free {
@@ -2191,6 +2197,8 @@ struct TipEnd {
     slope: f64,
     /// The cone the end already runs out into, where the model has one ([`with_openings`]).
     opening: Option<kernel::EndOpening>,
+    /// How far out along the axis the threaded face's own end lies from `at`, where `opening` was asked.
+    lift: f64,
 }
 
 /// What a chamfered end comes to ([`TipEnd::entry`]).
@@ -2216,17 +2224,20 @@ impl TipEnd {
     /// length and a taper's crest are taken at that plane.
     fn entry(&self, t: &ThreadInfo, radius: f64, modelled: bool) -> Entry {
         let Some(open) = self.opening else { return self.shared(t, radius, modelled).map_or(Entry::Nothing, Entry::Chamfer) };
-        let along = if modelled { self.crest_slope * open.rise } else { 0.0 };
+        // the outer rim's plane out from the end the chamfer is measured from
+        let out = open.rise + self.lift;
+        let along = if modelled { self.crest_slope * out } else { 0.0 };
         let moved = TipEnd {
             at: self.at,
             out_dir: self.out_dir,
-            room: self.room + open.rise,
+            room: (self.room + out).max(0.0),
             foot: self.foot - along,
             major: self.major - 2.0 * along,
             minor: self.minor - along,
             crest_slope: self.crest_slope,
             slope: self.slope,
             opening: None,
+            lift: 0.0,
         };
         let Some(mut chamfer) = moved.shared(t, radius, modelled) else { return Entry::Nothing };
         let (side, wide) = if t.internal { (1.0, chamfer.radius + chamfer.distance) } else { (-1.0, chamfer.radius - chamfer.distance) };
@@ -2244,7 +2255,7 @@ impl TipEnd {
         // the section's margin past the foot is a share of the chamfer's distance
         match open.flat_to {
             Some(reach) if !t.internal || wide + 0.25 * chamfer.distance <= reach => {
-                chamfer.centre = chamfer.centre + self.out_dir * open.rise;
+                chamfer.centre = chamfer.centre + self.out_dir * out;
                 Entry::Chamfer(chamfer)
             }
             _ => Entry::Kept,
@@ -2755,12 +2766,17 @@ mod tests {
         cone_tip: bool,
         angle: Option<f64>,
         depth: f64,
+        from: Option<Vec3>,
     }
 
     impl Cut {
         /// A cosmetic M6 thread, 1 mm deep chamfers at both ends of the current design.
         fn cosmetic() -> Cut {
-            Cut { designation: "M6", tip: ThreadTip::Both, modelled: false, cone_tip: true, angle: None, depth: 1.0 }
+            Cut { designation: "M6", tip: ThreadTip::Both, modelled: false, cone_tip: true, angle: None, depth: 1.0, from: None }
+        }
+
+        fn from(self, at: Vec3) -> Cut {
+            Cut { from: Some(at), ..self }
         }
 
         fn designation(self, designation: &'static str) -> Cut {
@@ -2794,6 +2810,7 @@ mod tests {
                 tapped: self.modelled && hole,
                 modeled: self.modelled,
                 chamfered: self.tip != ThreadTip::None,
+                from: self.from,
                 ..ask()
             };
             let on = thread_on(&st, 1, at, &ask).unwrap();
@@ -2875,6 +2892,35 @@ mod tests {
                 assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
                 let (got, base) = (void_radius(&with, depth, angle), void_radius(&without, depth, angle));
                 assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+        }
+    }
+
+    /// A thread whose end is not the face's own end (a taper thread started from the countersunk
+    /// face's top edge, z = 20, while the bore's face ends at the cone's lower rim, z = 18) asks
+    /// for the cone at the face's end: the thread's end plane there is not where the rim is, and
+    /// a chamfered end adds no second cone inside the countersink, cosmetic and modelled.
+    #[test]
+    fn a_thread_started_outside_the_faces_own_end_still_finds_its_countersink() {
+        let block = kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let pts = [Vec2::new(0.0, -1.0), Vec2::new(9.0, -1.0), Vec2::new(9.0, 18.0), Vec2::new(12.0, 21.0), Vec2::new(0.0, 21.0)];
+        let start = || {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &turned(&pts), BoolOp::Cut).unwrap().unwrap(), 1));
+            st
+        };
+        let (at, from) = (Vec3::new(9.0, 0.0, 10.0), Vec3::new(9.0, 0.0, 20.0));
+        for modelled in [false, true] {
+            let cut = |c: Cut| {
+                let c = c.designation("1/2-14 NPT").depth(1.5).from(from);
+                (if modelled { c.modelled() } else { c }).on(start(), at, true).0
+            };
+            let (with, without) = (cut(Cut::cosmetic()), cut(Cut::cosmetic().without_tips()));
+            for depth in [0.5, 1.5, 1.9] {
+                for angle in ANGLES {
+                    let (got, base) = (void_radius(&with, 20.0 - depth, angle), void_radius(&without, 20.0 - depth, angle));
+                    assert!((got - base).abs() < 2e-3, "modelled {modelled}, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+                }
             }
         }
     }
