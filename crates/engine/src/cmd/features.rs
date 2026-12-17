@@ -501,6 +501,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
             "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
+            "reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); ",
             "name?",
         )),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle)).begins_edit()
@@ -515,6 +516,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
             "pivot?: point ref (only with direction_only; vertex, sketch point, construction point); ",
             "through_axis?: bool (with a base, default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
+            "reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); ",
             "name?",
         )),
     CommandSpec::new("solid.split_face", "Split Face", crate::checked!("solid.split_face", split_face)).begins_edit()
@@ -1330,6 +1332,27 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
     add_feature_in(s, p, kind, false)
 }
 
+/// Reverse normal of a construction plane, Reverse direction of a construction axis (#30164):
+/// `reverse: true` makes the plane face, or the axis point, the other way, so what is built on it
+/// follows. The plane is saved as itself seen from its other side, the axis with `reverse`. Other
+/// features' own `reverse` (a dome's) is theirs.
+fn reverse_construction(p: &Value, kind: &mut FeatureKind) -> Result<()> {
+    if !matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. }) {
+        return Ok(());
+    }
+    let reverse = match p.get("reverse") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(reverse)) => *reverse,
+        Some(_) => return Err(EngineError::Other("`reverse` must be true or false".into())),
+    };
+    match kind {
+        FeatureKind::ConstructionPlane { plane } if reverse => *plane = plane.clone().reversed(),
+        FeatureKind::ConstructionAxis { reverse: reversed, .. } => *reversed = reverse,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The body names a command is given, as `body.rename` keeps a name: without the spaces around it
 /// (a blank one is no name, so the body takes its default one), at most 128 characters and no
 /// control character (a line break, a tab). A name with spaces around it showed in the browser as
@@ -1376,10 +1399,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if keep_removed && !solidcraft_doc::keeps_removed_material(&kind) {
         return Err(EngineError::Other("`keep_removed` needs a cut: a feature with operation cut that makes its own tool".into()));
     }
+    let mut kind = kind;
+    reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
     let before = s.model.state();
     // Commands speak world coordinates; the feature is authored in the active component.
-    let mut kind = kind;
     if world {
         super::component::to_active_frame(s, &mut kind);
     }
@@ -6840,8 +6864,11 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         // in the component's frame keeps that original orientation.
         let base = if super::component::moves_into_active_frame(s) {
             solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
-        } else if let Some(FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. } }) =
-            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        } else if let Some(solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. }) =
+            s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
+                FeatureKind::ConstructionPlane { plane } => Some(plane.unreversed().0),
+                _ => None,
+            })
         {
             (**base).clone()
         } else {
