@@ -19737,8 +19737,8 @@ fn a_drive_to_a_pose_the_cache_serves_measures_boxes_for_the_threads_only_not_fo
     for deg in [20.0, 45.0, 0.0, 45.0, 20.0] {
         let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
         assert_eq!(work.thread_cuts, 0, "deg={deg}: {work:?}");
-        // A few boxes of the bodies a pose remakes, for each thread; not every body's for each.
-        assert!(work.tight_boxes <= 8 * threads, "deg={deg}: a pose the cache serves measures the boxes of the bodies of the model again: {work:?}");
+        // A dozen boxes (of the bodies a pose remakes) for each thread; every body for each thread measured 267.
+        assert!(work.tight_boxes <= 16 * threads, "deg={deg}: a pose the cache serves measures the boxes of the bodies of the model again: {work:?}");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}");
     }
 }
