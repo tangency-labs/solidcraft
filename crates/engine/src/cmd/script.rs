@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::config::Column;
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
@@ -37,8 +38,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments); components and assemblies \
-         are not supported yet",
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments). \
+         Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
+         occurrence path; bodies moved between components; a model parameter outside a sketch dimension; a timeline reordered \
+         relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
+         a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
+         the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
+         coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
+         features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
+         design does not have",
     ),
 ];
 
@@ -394,6 +402,22 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// A stored rule length that is a bare number is millimetres, but `sheet.manage_rules` and
+/// `plastic.manage_rules` read a bare length in the design's unit. Writing the `mm` in keeps a
+/// rule's size through a replay in an inch design, as the rule dialogs do (`length_input::stored`).
+/// Unitless fields, angles and expressions stay as stored.
+fn millimetre_lengths(p: &mut Value, fields: impl IntoIterator<Item = (&'static str, Kind)>) {
+    let Some(o) = p.as_object_mut() else { return };
+    for (name, kind) in fields {
+        if kind == Kind::Length
+            && let Some(Value::String(text)) = o.get_mut(name)
+            && expr::is_bare_number(text)
+        {
+            *text = format!("{} mm", text.trim());
+        }
+    }
+}
+
 fn step(command: &str, params: Value) -> Value {
     serde_json::to_value(ScriptStep { command: command.to_string(), params }).unwrap_or_default()
 }
@@ -458,6 +482,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     }
     for rule in &doc.sheet.rules {
         let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
         if doc.sheet.active.as_deref() == Some(rule.name.as_str())
             && let Some(o) = p.as_object_mut()
         {
@@ -469,7 +494,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         out.push(step("sheet.manage_rules", json!({"name": active, "active": true})));
     }
     for rule in &doc.plastic.rules {
-        out.push(step("plastic.manage_rules", serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?));
+        let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
+        out.push(step("plastic.manage_rules", p));
     }
     if let Some(active) = &doc.plastic.active {
         out.push(step("plastic.manage_rules", json!({"name": active, "active": true})));

@@ -456,11 +456,521 @@ fn check_feet_models_on_a_definition() {
     );
 }
 
+/// tangency-labs/solidcraft#20432: a chamfer's definition is the chord between its two rails
+/// (order 0). `wr698`'s pipe root chamfered 2 (a linear section) gives one, on the pipe and the
+/// plate. The ball's-arc constructor still refuses it, so the certificate and the queries keep
+/// their results; the chord-or-arc constructor encloses it: over a box about a point of the face,
+/// its position and first partials hold the definition's own (`evaluate_definition`, at the
+/// box's corners and middle, mapped to the face's `(u, v)`). Before, no constructor took an order
+/// 0 definition, so the offset's gap check had no enclosure of a chamfer at all.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| d.order() == 0 && (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the chamfer, a chord on the pipe and the plate")
+        .clone();
+    assert!(
+        !definition_enclosable(&def),
+        "the arc's check takes only the arc"
+    );
+    assert!(
+        gn_def_face_of(&k, &def).is_err(),
+        "the arc's constructor refuses the chord"
+    );
+    assert!(definition_enclosable_chord_or_arc(&def));
+    let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = def.kind() else {
+        panic!("the chamfer is a procedural blend");
+    };
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let mut held = 0;
+    for (fu, fv) in [(0.37, 0.41), (0.62, 0.15), (0.5, 0.9)] {
+        let (um, vm) = (u0 + fu * (u1 - u0), v0 + fv * (v1 - v0));
+        let (hu, hv) = (1.0e-3 * (u1 - u0), 1.0e-3 * (v1 - v0));
+        let ku = span(&net.u, net.p, net.nu, um);
+        let kv = span(&net.v, net.q, net.nv, vm);
+        let mut d = gn_chord_or_arc_face_of(&k, &def).unwrap();
+        let over = definition_partials_naive(
+            &k,
+            &mut d,
+            &net,
+            ku,
+            kv,
+            um - hu,
+            um + hu,
+            vm - hv,
+            vm + hv,
+            1,
+        )
+        .unwrap();
+        for (pu, pv) in [
+            (um - hu, vm - hv),
+            (um + hu, vm + hv),
+            (um, vm),
+            (um - hu, vm + hv),
+        ] {
+            // the definition's (s, t) of the face's (u, v), and its partials there
+            let (x, y) = if d.swapped { (pv, pu) } else { (pu, pv) };
+            let (st_s, st_t) = (d.a[0] + d.b[0] * x, d.a[1] + d.b[1] * y);
+            let e = pb.evaluate_definition(&k, st_s, st_t, 1, 1).unwrap();
+            let point = e[0][0];
+            let (ds, dt) = (e[1][0] * d.b[0], e[0][1] * d.b[1]);
+            let (su, sv) = if d.swapped { (dt, ds) } else { (ds, dt) };
+            for (name, got, want) in [
+                ("S", over.at(0, 0), point),
+                ("S_u", over.at(1, 0), su),
+                ("S_v", over.at(0, 1), sv),
+            ] {
+                for (c, (g, w)) in [(got.x, want.x), (got.y, want.y), (got.z, want.z)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let slack = 1.0e-9 * (1.0 + w.abs());
+                    assert!(
+                        g.lo - slack <= w && w <= g.hi + slack,
+                        "{name} comp {c} at ({pu}, {pv}): the definition's {w} is outside the box's {g:?}"
+                    );
+                }
+            }
+            held += 1;
+        }
+    }
+    assert_eq!(held, 12);
+}
+
+/// tangency-labs/solidcraft#20432: the gap check of a shell's loops bounds a curve against the
+/// offset of a chamfer, which evaluates by its definition. Before, `NetSurface::of_exact` refused
+/// such an offset (the blend's net is only within a bound of the definition's positions, which
+/// says nothing of its normals), so a bridge lying on it had no bound and the shell was refused
+/// ("a gap in its offset's loops cannot be bridged"). The curve here interpolates 33 points of
+/// the offset by 0.5 of `wr698`'s chamfer along a line of its middle `v`: its bound within
+/// `1e-3` is proved from the definition. The same points on the offset by `0.5 + 2e-3`, a
+/// parallel sheet `2e-3` away, are not within `1e-3`, so the bound tells the two apart.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_curve_on_a_chamfers_offset_is_bounded_from_its_definition() {
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{Point2, Point3};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    use crate::nurbs::knots::Side;
+    use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+    use crate::surface::offset_surface::OffsetSurface;
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| d.order() == 0 && (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the chamfer, a chord on the pipe and the plate")
+        .clone();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: true,
+    };
+    let tol = 1.0e-3;
+    let bound_on = |d: f64| {
+        let offset: Surface = OffsetSurface::new(&k, d, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        let ts: Vec<f64> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+        let points: Vec<Point3> = ts
+            .iter()
+            .map(|t| {
+                let u = u0 + (0.40 + 0.05 * t) * (u1 - u0);
+                let v = 0.5 * (v0 + v1);
+                let p = offset.evaluate(&k, Point2::new(u, v), 0, 0, flags).unwrap()[0][0];
+                Point3::new(p.x, p.y, p.z)
+            })
+            .collect();
+        let curve = BSplineCurve::interpolate_points(
+            &points,
+            Some(&ts),
+            3,
+            None,
+            None,
+            false,
+            ParamMethod::ChordLength,
+        )
+        .unwrap();
+        let on: Surface = OffsetSurface::new(&k, 0.5, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        curve_surface_gap_bound_within(&k, &on, &domain, &curve, [0.0, 1.0], 0.0, [tol, tol], true)
+            .unwrap()
+    };
+    let on = bound_on(0.5);
+    assert!(
+        on.is_some_and(|g| g <= tol),
+        "a curve on the chamfer's offset is bounded within {tol}: {on:?}"
+    );
+    let apart = bound_on(0.5 + 2.0 * tol);
+    assert!(
+        !apart.is_some_and(|g| g <= tol),
+        "a curve 2 tol off the offset is not within {tol}: {apart:?}"
+    );
+}
+
+/// tangency-labs/solidcraft#31252: the same bound for a curve that runs to the end of the
+/// chamfer's net in `u`. A probe box around a point on the net's end straddles the leader's
+/// end (here by 2e-12; on the 1 mm shell of #20432's coil by 7.1e-15), and it was refused as
+/// past its knots, so the offset had no bound there. The curve interpolates 33 points of the
+/// offset by 0.5 over the last 1 % of `u` along the middle `v` (clear of the leader's knots,
+/// across which a box below `C^2` is refused by design): it is bounded within `1e-3`, and the
+/// parallel sheet `2e-3` away is not.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_curve_on_a_chamfers_offset_to_the_end_of_its_net_is_bounded_from_its_definition() {
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{Point2, Point3};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+    use crate::nurbs::knots::Side;
+    use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+    use crate::surface::offset_surface::OffsetSurface;
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| d.order() == 0 && (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the chamfer, a chord on the pipe and the plate")
+        .clone();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: true,
+    };
+    let tol = 1.0e-3;
+    let bound_on = |d: f64| {
+        let offset: Surface = OffsetSurface::new(&k, d, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        let ts: Vec<f64> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+        let points: Vec<Point3> = ts
+            .iter()
+            .map(|t| {
+                let u = if *t < 1.0 {
+                    u0 + (0.99 + 0.01 * t) * (u1 - u0)
+                } else {
+                    u1
+                };
+                let v = 0.5 * (v0 + v1);
+                let p = offset.evaluate(&k, Point2::new(u, v), 0, 0, flags).unwrap()[0][0];
+                Point3::new(p.x, p.y, p.z)
+            })
+            .collect();
+        let curve = BSplineCurve::interpolate_points(
+            &points,
+            Some(&ts),
+            3,
+            None,
+            None,
+            false,
+            ParamMethod::ChordLength,
+        )
+        .unwrap();
+        let on: Surface = OffsetSurface::new(&k, 0.5, def.clone(), true, 0)
+            .unwrap()
+            .into();
+        curve_surface_gap_bound_within(&k, &on, &domain, &curve, [0.0, 1.0], 0.0, [tol, tol], true)
+            .unwrap()
+    };
+    let on = bound_on(0.5);
+    assert!(
+        on.is_some_and(|g| g <= tol),
+        "a curve on the chamfer's offset is bounded within {tol}: {on:?}"
+    );
+    let apart = bound_on(0.5 + 2.0 * tol);
+    assert!(
+        !apart.is_some_and(|g| g <= tol),
+        "a curve 2 tol off the offset is not within {tol}: {apart:?}"
+    );
+}
+
+/// tangency-labs/solidcraft#31252 review: a chamfer held to one setback in the local wedge at
+/// every station has offsets that follow the faces' normals, so the chord's enclosure, built on
+/// the definition's fixed offsets, does not hold it. `wr698`'s chamfer is enclosed as a chord;
+/// the same chamfer held to its setback at every station is refused by the gate and by the
+/// constructor, so the offset's gap check keeps its old path for it.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_chamfer_held_to_its_setback_at_every_station_is_not_enclosed_as_a_chord() {
+    let (k, b) = wr698_chamfered();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| crate::topology::face::p2::surface(&b, f).unwrap())
+        .find(|s| s.procedural_blend().is_some_and(|d| d.order() == 0))
+        .expect("the chamfer")
+        .clone();
+    assert!(
+        definition_enclosable_chord_or_arc(&def),
+        "its fixed offsets are enclosed"
+    );
+    let mut held = def.clone();
+    let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = held.kind_mut() else {
+        panic!("the chamfer is a procedural blend");
+    };
+    let sizes = pb.def.chamfer.expect("a chamfer keeps its sizes");
+    pb.def.chamfer = Some(sizes.at_every_station().unwrap());
+    assert!(
+        !definition_enclosable_chord_or_arc(&held),
+        "a setback held at every station is not a chord of fixed offsets"
+    );
+    assert!(gn_chord_or_arc_face_of(&k, &held).is_err());
+}
+
+/// The rows of a round's arc enclose its definition. Over boxes of `wr698`'s `circle_root`
+/// (at the start, near the start, at the middle, near the end and at the end of a first, a
+/// middle and a last piece of its net along s, each over three parts of the arc, and as wide
+/// as an eighth of the piece or a point), the partials [`rows_partials`] gives to total order 2 hold, at a grid of the
+/// box's points, the partials the definition itself evaluates there (its own station solve,
+/// `ProceduralBlend::evaluate_definition`, which reads no row), within the solve's stop.
+#[test]
+fn a_rounds_rows_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_circle_root();
+    rows_hold_the_definition(&k, &def);
+}
+
+/// #13644: the jets of a G² round's section enclose its definition, as the arc's rows do in
+/// [`a_rounds_rows_hold_its_definition_over_a_box`]: `wr698`'s root rounded r 2 with a section
+/// of contact order 2 and thumbweight 0.5 ([`section_enclosable`], not
+/// [`definition_enclosable`]), over the same boxes, against its own station solve.
+#[test]
+fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(2, 0.5);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
+/// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
+/// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
+#[test]
+fn a_g3_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(3, 0.7);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
+/// [`a_rounds_rows_hold_its_definition_over_a_box`] on the round reparameterized onto
+/// `[0, 3] x [0, 0.7]`, as an offset of a round leaves it: its map from the net's `(u, v)` to
+/// the definition's `(s, t)` then takes the net's knots to no float exactly, so a box at a
+/// piece's end is taken as the enclosure's cells are, up to the cut beside the leader's knot
+/// (`leader_cuts`), and the map must still take the net onto the leader's knots
+/// (`on_the_leader`), or the enclosure reads the round on its net.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_reparameterized_rounds_rows_hold_its_definition_over_a_box() {
+    use crate::geom::extent2d::Extent2d;
+    let (k, mut def) = wr698_circle_root();
+    def.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 3.0, 0.7))
+        .unwrap();
+    rows_hold_the_definition(&k, &def);
+}
+
+/// A round whose map takes the start of its net before its leader's start is not read by its
+/// rows (`on_the_leader`): no leaf holds a box there and the direct enclosure refuses it, so
+/// the enclosure reads that round on its net. `wr698`'s `circle_root` as built is read by its
+/// rows; its map moved back by a million times its slope, before its leader's start, is not.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_round_whose_map_runs_past_its_leader_is_not_read_by_its_rows() {
+    use crate::blend::fillet_section::definition_box::rows::on_the_leader;
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let mut d = gn_def_face_of(&k, &def).unwrap();
+    assert!(on_the_leader(&d, &net));
+    d.a[0] -= 1e6 * d.b[0].abs();
+    assert!(!on_the_leader(&d, &net));
+}
+
+/// The rows tests on the round `def`: boxes at the start, near the start, at the middle,
+/// near the end and at the end of a first, a middle and a last piece of its net along s.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
+    use crate::blend::fillet_section::definition_box::rows::{
+        leader_cuts, on_the_leader, rows_partials, RowFace,
+    };
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::surface::SurfaceKind;
+    const LK: usize = 2;
+    let net = Nurbs::of(&as_b_spline(k, def).unwrap().unwrap()).unwrap();
+    let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
+        panic!("the round is not a procedural blend");
+    };
+    let d = gn_section_face_of(k, def).unwrap();
+    let (a, b, swapped) = (d.a, d.b, d.swapped);
+    // the enclosure reads the round by its rows
+    assert!(
+        on_the_leader(&d, &net),
+        "the map takes the net onto the leader's knots"
+    );
+    let (_, cuts) = leader_cuts(&d);
+    let mut face = RowFace::new(d);
+    // the net's knots along s and across, as (u, v) or (v, u)
+    let (along, across, p_s, n_s, p_t, n_t) = if swapped {
+        (&net.v, &net.u, net.q, net.nv, net.p, net.nu)
+    } else {
+        (&net.u, &net.v, net.p, net.nu, net.q, net.nv)
+    };
+    let (t0, t1) = (knot(across, p_t as isize), knot(across, n_t as isize));
+    // the net's pieces along s that are not empty: the first, a middle and the last
+    let pieces: Vec<usize> = (p_s..n_s)
+        .filter(|&ks| knot(along, ks as isize + 1) > knot(along, ks as isize))
+        .collect();
+    let pick = [0, pieces.len() / 2, pieces.len().saturating_sub(1)]
+        .map(|i| *pieces.get(i).expect("a piece along s"));
+    let mut boxes = 0;
+    for ks in pick {
+        let (s0, s1) = (knot(along, ks as isize), knot(along, ks as isize + 1));
+        for (from, wide) in [
+            (0.0, 0.125),
+            (0.0625, 0.125),
+            (0.4375, 0.125),
+            (0.8125, 0.125),
+            (0.875, 0.125),
+            (0.5, 0.0),
+        ] {
+            for third in 0..3 {
+                let third = f64::from(third);
+                // the piece's ends as its knots, exactly
+                let at = |x: f64| {
+                    if x >= 1.0 {
+                        s1
+                    } else {
+                        s0 + x * (s1 - s0)
+                    }
+                };
+                let (pa, pb) = (at(from), at(from + wide));
+                // as the enclosure's cells take the box: an end a few roundings from a cut at
+                // a leader's knot (where the map does not take the knot exactly, two cuts about
+                // it) pulled onto the cut on the box's side, so the box lies on one piece of
+                // the leader
+                let near = |x: f64, c: f64| (x - c).abs() <= 1e-12 * (1.0 + x.abs());
+                let (pa, pb) = if wide > 0.0 {
+                    let pb = cuts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c > pa && c <= pb && near(pb, c))
+                        .reduce(f64::min)
+                        .unwrap_or(pb);
+                    let pa = cuts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c >= pa && c < pb && near(pa, c))
+                        .reduce(f64::max)
+                        .unwrap_or(pa);
+                    (pa, pb)
+                } else {
+                    (pa, pb)
+                };
+                let (qa, qb) = if wide == 0.0 {
+                    let q = t0 + (third + 0.5) / 3.0 * (t1 - t0);
+                    (q, q)
+                } else {
+                    (
+                        t0 + (third + 0.25) / 3.0 * (t1 - t0),
+                        t0 + (third + 0.75) / 3.0 * (t1 - t0),
+                    )
+                };
+                let kt = span(across, p_t, n_t, 0.5 * (qa + qb));
+                let ((ku, kv), u, v) = if swapped {
+                    ((kt, ks), Ivl::new(qa, qb), Ivl::new(pa, pb))
+                } else {
+                    ((ks, kt), Ivl::new(pa, pb), Ivl::new(qa, qb))
+                };
+                let over = rows_partials(k, &mut face, &net, (ku, kv), u, v, LK, true)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("piece {ks}, box {from} + {wide}, arc part {third}: the rows do not enclose the box {u:?} x {v:?}")
+                    });
+                boxes += 1;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let p = pa + f64::from(i) / 2.0 * (pb - pa);
+                        let q = qa + f64::from(j) / 2.0 * (qb - qa);
+                        // at the box's end (a station, where the definition is only as
+                        // smooth as its faces, at the piece's end knot) the side before it:
+                        // the box's
+                        let before = wide > 0.0 && i == 2;
+                        let exact = blend
+                            .evaluate_definition_sided(
+                                k,
+                                a[0] + b[0] * p,
+                                a[1] + b[1] * q,
+                                LK,
+                                LK,
+                                before,
+                            )
+                            .unwrap();
+                        for (ds, row) in exact.iter().enumerate().take(LK + 1) {
+                            for (dt, e) in row.iter().enumerate().take(LK + 1 - ds) {
+                                // d^(ds + dt) / dp^ds dq^dt, from the definition's in (s, t)
+                                let scale = det::powi(b[0], ds as i32) * det::powi(b[1], dt as i32);
+                                let got = if swapped {
+                                    over.at(dt, ds)
+                                } else {
+                                    over.at(ds, dt)
+                                };
+                                let pairs = [(e.x, got.x), (e.y, got.y), (e.z, got.z)];
+                                for (x, r) in pairs {
+                                    let x = x * scale;
+                                    let slack = 1e-8 * (1.0 + x.abs());
+                                    assert!(
+                                        r.lo - slack <= x && x <= r.hi + slack,
+                                        "piece {ks}, box {from} + {wide}, arc part {third}, d^({ds}, {dt}) at ({p}, {q}): {x} not in {r:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(boxes, 54, "every box read");
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_circle_root() -> (Kernel, Surface) {
-    let (k, b) = wr698_rounded();
+    wr698_root_with(1, 1.0)
+}
+
+/// [`wr698_circle_root`] with a section of contact order `continuity` and thumbweight
+/// `thumbweight` ([`wr698_rounded_with`]).
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_root_with(continuity: u32, thumbweight: f64) -> (Kernel, Surface) {
+    let (k, b) = wr698_rounded_with(continuity, thumbweight);
     let def = b
         .faces()
         .ids()
@@ -478,8 +988,15 @@ fn is_wr698_round(s: &Surface) -> bool {
 }
 
 /// `wr698`'s body, its pipe's root rounded r 2 ([`wr698_circle_root`]).
+pub(super) fn wr698_rounded() -> (Kernel, crate::Brep) {
+    wr698_rounded_with(1, 1.0)
+}
+
+/// `wr698`'s body, its pipe's root rounded r 2 with a section of contact order `continuity`
+/// and thumbweight `thumbweight` (`fillet_edges`'s): the ball's circle for order 1, a blend
+/// curve's section (`xsect_type` 2) above.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-fn wr698_rounded() -> (Kernel, crate::Brep) {
+pub(super) fn wr698_rounded_with(continuity: u32, thumbweight: f64) -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
@@ -510,6 +1027,44 @@ fn wr698_rounded() -> (Kernel, crate::Brep) {
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("the root edge")
         .0;
-    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
+    let xsect = if continuity >= 2 { 2 } else { 1 };
+    fillet_edges(&mut k, &mut b, &[root], 2.0, xsect, continuity, thumbweight).unwrap();
+    (k, b)
+}
+
+/// `wr698`'s pipe root chamfered 2 instead of rounded: a chord on the pipe and the plate.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_chamfered() -> (Kernel, crate::Brep) {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::boolean::api_brep::boolean_union;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
+    use crate::query::api_queries::{edge_closest_point, get_edges};
+    let mut k = Kernel::default();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+    let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
+    let phi = 4.0_f64.to_radians();
+    let place = Axis2Placement::new(
+        Point3::new(0.0, 20.0, 16.0),
+        Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
+    let mut b = boolean_union(&mut k, plate, pipe).unwrap();
+    let q = Point3::new(30.0, 29.2, 10.0);
+    let root = get_edges(&b)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| {
+            edge_closest_point(&k, &b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 1.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the root edge")
+        .0;
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 0, 1, 1.0).unwrap();
     (k, b)
 }

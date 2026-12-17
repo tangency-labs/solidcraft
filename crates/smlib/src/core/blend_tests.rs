@@ -908,6 +908,18 @@ fn a_blend_on_a_cap_that_seals_a_hole_keeps_the_void() {
     }
 }
 
+/// The second corner lies halfway along the vertical edge, 10 mm from either vertex.
+/// It misses both with a small pick radius and ties them with a larger one.
+#[test]
+fn setback_corner_pick_reports_the_failed_point() {
+    let b = Shape::Box([0.0; 3], [60.0, 40.0, 20.0]).core();
+    let edges = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
+    let corners = [[60.0, 40.0, 20.0], [60.0, 40.0, 10.0]];
+    let pick = |tol| blend_holes(&b, Blend::Round, &edges, &[5.0; 3], tol, &corners, &[8.0; 2], Corners::Open).err();
+    assert_eq!(pick(0.1), Some(Error::NoMatch { point: 1 }));
+    assert_eq!(pick(11.0), Some(Error::Ambiguous { point: 1 }));
+}
+
 /// The corner of r5 rounds at (60, 40, 20) on a 60 x 40 x 20 box, set back 8 and left open: the
 /// box's six faces and the three rounds (9 faces, 27 edges, 19 vertices), a sheet, and one hole
 /// of nine edges, chained end to start, each beside a face of the sheet. The marked corner is the
@@ -1333,4 +1345,30 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     assert_eq!(counts(&chamfered).unwrap()[0], counts(&body).unwrap()[0] + 1);
     let removed = volume(&body, 1e-7).unwrap() - volume(&chamfered, 1e-7).unwrap();
     assert!(removed > 5.0 && removed < 9.0, "removed {removed}");
+}
+
+/// #3982: an open geometric bound must survive even when the blend's
+/// corners cannot be built below that bound. Do not advertise that bound as a
+/// successfully built radius, or discard it on the way to the caller.
+#[test]
+fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
+    let refused = super::blend::refused(
+        "fillet",
+        solidcore_ops::Error::TooLarge {
+            size: 0.0,
+            kind: crate::FitKind::Radius,
+            at: Some([16.034, 0.271, 3.0]),
+            face: Some([15.887935, 0.625, 1.5]),
+            why: Some(crate::RoomReason::BallDoesNotFit),
+            builds: false,
+            below: Some(0.5),
+        },
+        None,
+    );
+    let text = refused.to_string();
+    assert!(text.contains("edge at (16.034, 0.271, 3.000)"), "{text}");
+    assert!(text.contains("face containing (15.888, 0.625, 1.500)"), "{text}");
+    assert!(text.contains("geometry limits the radius to 0.5"), "{text}");
+    assert!(text.contains("a smaller size may still fail at corners"), "{text}");
+    assert!(!text.contains("it builds at"), "{text}");
 }

@@ -612,7 +612,7 @@ fn uv_drop_key(
     let mut d = Digest::new();
     d.tag(0x0D_0C_0A_7E);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(context_xsect_tol_3d(k, None, SmallTopoType::NormalSize));
     d.f64(approx_tol_3d(k, SmallTopoType::NormalSize));
@@ -650,7 +650,7 @@ fn fit_gap_edge_digest_of(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Opt
     let mut d = Digest::new();
     d.tag(0xF17_6A9);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(xsect_tol);
     interval.content(&mut d)?;
@@ -2869,31 +2869,7 @@ pub(crate) fn sampled_trim_gap(
     let mut most = 0.0_f64;
     for t in trim_gap_parameters(k, curve, trim, &ivl)? {
         k.check_cancelled(OP)?;
-        let seen = (|| -> Result<f64> {
-            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
-            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            let mut s = t;
-            let mut least = f64::INFINITY;
-            for _ in 0..TRIM_GAP_STEPS {
-                let d = curve.evaluate(k, s, 2, false, false)?;
-                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
-                    break;
-                };
-                let r = c - p;
-                least = least.min(r.length());
-                let slope = c1.dot(c1) + r.dot(c2);
-                if !(slope.is_finite() && slope > 0.0) {
-                    break;
-                }
-                let next = ivl.clamp_value(s - r.dot(c1) / slope);
-                if !next.is_finite() || next == s {
-                    break;
-                }
-                s = next;
-            }
-            Ok(least)
-        })();
-        match seen {
+        match sampled_gap_at(k, &surface, curve, trim, &ivl, t) {
             Ok(d) if d.is_finite() => most = most.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             // (a distance not finite, or an evaluation that failed: not sampled)
@@ -2906,18 +2882,121 @@ pub(crate) fn sampled_trim_gap(
     // point of it. An image that stops short of an end, as one whose surface does not reach
     // it, is seen there)
     for t in [ivl.min(), ivl.max()] {
-        let end = (|| -> Result<f64> {
-            let w = trim.evaluate_point(k, t)?;
-            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            Ok((curve.evaluate_point(k, t)? - p).length())
-        })();
-        match end {
+        match same_parameter_gap_at(k, &surface, curve, trim, t) {
             Ok(d) if d.is_finite() => most = most.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Ok(_) | Err(_) => return Ok(None),
         }
     }
     Ok(Some(most))
+}
+
+/// Not upstream: the distance [`sampled_trim_gap`] sees at the parameter `t` of `ivl`: from the
+/// trim's point on `surface` to the curve's points that Newton steps from `t` reach.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn sampled_gap_at(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+    t: f64,
+) -> Result<f64> {
+    let w = trim.evaluate_point(k, trim.natural_interval().clamp_value(t))?;
+    let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+    let mut s = t;
+    let mut least = f64::INFINITY;
+    for _ in 0..TRIM_GAP_STEPS {
+        let d = curve.evaluate(k, s, 2, false, false)?;
+        let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
+            break;
+        };
+        let r = c - p;
+        least = least.min(r.length());
+        let slope = c1.dot(c1) + r.dot(c2);
+        if !(slope.is_finite() && slope > 0.0) {
+            break;
+        }
+        let next = ivl.clamp_value(s - r.dot(c1) / slope);
+        if !next.is_finite() || next == s {
+            break;
+        }
+        s = next;
+    }
+    Ok(least)
+}
+
+/// Not upstream: the distance between the trim's point on `surface` and the curve's point at the
+/// same parameter `t`.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn same_parameter_gap_at(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    t: f64,
+) -> Result<f64> {
+    let w = trim.evaluate_point(k, t)?;
+    let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+    Ok((curve.evaluate_point(k, t)? - p).length())
+}
+
+/// Not upstream: whether `trim`, a UV trim of `eu`, is seen farther than `tol` from its edge: at
+/// the edge's two ends ([`same_parameter_gap_at`]) or at the ends of [`TRIM_GAP_SAMPLES`] equal
+/// pieces of its interval ([`sampled_gap_at`]), stopping at the first. A sample, no proof: it
+/// only says which of two proofs to try first (`keep_trim_covered` in `topology::face::p2`), so
+/// the per-span samples of [`sampled_trim_gap`] are left out: on a dense net they are most of
+/// its cost, paid on every covered trim. False where the trim is not sampled. The kernel's
+/// cancel token is polled before each sample, as [`sampled_trim_gap`] polls it.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (any other error only leaves a point unseen).
+pub(crate) fn trim_seen_past(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    // (what a step gives, an error other than unported or cancelled being nothing seen)
+    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(err) if err.is_unported_or_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+        return Ok(false);
+    };
+    let Some(rec) = seen(b.edge(e))? else {
+        return Ok(false);
+    };
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    let ivl = &rec.interval;
+    let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
+    for t in [ivl.min(), ivl.max()] {
+        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+            return Ok(true);
+        }
+    }
+    for i in 0..=TRIM_GAP_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
+        k.check_cancelled(OP)?;
+        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The parameters of `ivl` [`sampled_trim_gap`] samples at, in order: the ends of
@@ -4709,6 +4788,40 @@ pub fn trim_deviation_bound(
     trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
 }
 
+/// Not upstream: whether [`trim_deviation_bound`] with `[tol; 2]` and no budget is at most
+/// `tol`, the one thing a caller asks of it, without bisecting a trim shown past `tol`
+/// ([`crate::query::curve_surface_gap::trim_image_gap_within`]).
+///
+/// # Errors
+///
+/// Those of [`trim_deviation_bound`].
+pub(crate) fn trim_deviation_within(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some((e, surface)) = trim_pair_surface(b, eu)? else {
+        return Ok(false);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    k.work_counters.add_trim_deviation_bound();
+    crate::query::curve_surface_gap::trim_image_gap_within(
+        k,
+        &surface,
+        curve,
+        trim,
+        [edge_rec.interval.min(), edge_rec.interval.max()],
+        TRIM_BOUND_FLOOR * fit,
+        tol,
+    )
+}
+
 fn trim_deviation_bound_exact(
     k: &Kernel,
     b: &Brep,
@@ -5043,8 +5156,14 @@ pub(crate) fn evaluate_binormal_in(
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutCurve))?;
     let eu_orientation = orientation(b, eu)?;
 
-    // evaluate the unoriented curve position and tangent values
-    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, true, true)?);
+    // Evaluate on the span inside the edge's own parameter interval so a sub-interval
+    // edge meeting a C0 knot of a composite curve reads its own side of the kink:
+    // `Curve::evaluate`'s `from_left` flag selects `knots::Side::Left` (`[u, u+)`, the
+    // span starting at `u`) when `true` and `knots::Side::Right` (`(u-, u]`, the span
+    // ending at `u`) when `false`, so the upper endpoint `edge_ivl.max()` needs `false`.
+    let from_left = !(edge_ivl.length() > 0.0
+        && (parameter - edge_ivl.max()).abs() <= EFF_ZERO * (1.0 + edge_ivl.max().abs()));
+    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, from_left, true)?);
 
     // while tangent length is zero - step along curve looking for a nonDegenerate
     // tangent direction
@@ -7770,6 +7889,73 @@ mod tests {
         assert!(
             normal_tol > orig_tol,
             "expected ordinary finish(ii=2) to raise tolerance from {orig_tol}, got {normal_tol}"
+        );
+    }
+
+    #[test]
+    fn evaluate_binormal_reads_inside_edge_interval_at_c0_knot() {
+        use crate::nurbs::knots::Side;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+
+        // Find a planar face on z = 0 and one of its loop edgeuses.
+        let (eu, e) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let e = b.edgeuse(eu).ok()?.edge?;
+                let f = super::super::p1::face(&b, eu).ok()??;
+                let s = b.face(f).ok()?.surface.as_ref()?;
+                let p = s.evaluate_point(&k, Point2::new(0.0, 0.0)).ok()?;
+                let n = s
+                    .evaluate_normal(&k, Point2::new(0.0, 0.0), Side::Left, Side::Left)
+                    .ok()?;
+                (p.z.abs() < 1e-9 && n.z.abs() > 0.99).then_some((eu, e))
+            })
+            .unwrap();
+
+        // Build one composite curve with a 90-degree C0 kink at `t = 1.0`:
+        // `[0, 1]` runs along `+X` (`(0,0,0) -> (1,0,0)`),
+        // `[1, 2]` runs along `+Y` (`(1,0,0) -> (1,1,0)`).
+        let seg1 =
+            BSplineCurve::create_line_segment(3, Point3::ZERO, Point3::new(1.0, 0.0, 0.0)).unwrap();
+        let seg2 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let mut pieces = vec![seg1, seg2];
+        let joined = BSplineCurve::create_by_joining(&mut pieces, None).unwrap();
+        let nat = joined.natural_interval();
+        let kink = 0.5 * (nat.min() + nat.max());
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(joined));
+        b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+
+        // Sub-edge ending at `kink` (`[min, kink]`): must read the `+X` span
+        // (`from_left = false` -> `knots::Side::Right`, span `(u-, kink]`), so its
+        // binormal on the z = 0 plane lies along `+-Y`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(nat.min(), kink);
+        let upper =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            upper.binormal.y.abs() > 0.99 && upper.binormal.x.abs() < 1e-6,
+            "upper endpoint at C0 knot must use left span (+X -> binormal +-Y), got {:?}",
+            upper.binormal
+        );
+
+        // Sub-edge starting at `kink` (`[kink, max]`): must read the `+Y` span
+        // (`from_left = true` -> `knots::Side::Left`, span `[kink, u+)`), so its
+        // binormal on the z = 0 plane lies along `+-X`.
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(kink, nat.max());
+        let lower =
+            evaluate_binormal(&k, &mut b, eu, kink, true, &BinormalOptions::default()).unwrap();
+        assert!(
+            lower.binormal.x.abs() > 0.99 && lower.binormal.y.abs() < 1e-6,
+            "lower endpoint at C0 knot must use right span (+Y -> binormal +-X), got {:?}",
+            lower.binormal
         );
     }
 }

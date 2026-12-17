@@ -178,7 +178,9 @@ impl Document {
             // directly linked STEP file, which the Import feature keeps as its text — the
             // source file itself, which the fingerprint already pins.
             let (records_sha256, payload_is_file) = self.feature(source.feature).map_or((None, false), |feature| match &feature.kind {
-                crate::FeatureKind::Import { records: Some(records), .. } => (records.digest().ok().map(|digest| digest.sha256.clone()), false),
+                crate::FeatureKind::Import { records: Some(records), .. } => {
+                    (solidcraft_kernel::records_digest(records).ok().map(|digest| digest.sha256.clone()), false)
+                }
                 crate::FeatureKind::Import { records: None, step, .. } if !step.is_empty() && source.step_names.is_some() => (None, true),
                 _ => (None, false),
             });

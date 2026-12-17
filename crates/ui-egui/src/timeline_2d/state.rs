@@ -1,6 +1,7 @@
 //! Interactive state, scrolling, multi-selection, and drag models for the 2D Timeline.
 
 use egui::Pos2;
+use solidcraft_engine::doc::ids::ObjectId;
 use std::collections::BTreeSet;
 
 /// Dragging state for interactive timeline gestures.
@@ -15,7 +16,7 @@ pub enum DragTarget {
     /// Dragging a feature action chip horizontally for ripple push reordering.
     Feature { id: u64, start_col: usize, track_idx: usize, current_pos: Pos2 },
     /// Dragging a virtual group chip.
-    Group { id: u64, start_slot: usize },
+    Group { id: ObjectId, start_slot: usize },
     /// Dragging an assembly joint action chip.
     Joint { id: u64, start_col: usize, current_pos: Pos2 },
 }
@@ -30,7 +31,7 @@ pub struct Timeline2DState {
     /// Elastic vertical overscroll displacement for rubberband spring physics.
     pub overscroll_y: f32,
     /// IDs of timeline groups that are currently collapsed/folded.
-    pub folded_groups: BTreeSet<u64>,
+    pub folded_groups: BTreeSet<ObjectId>,
     /// Set of selected feature IDs.
     pub selected_features: BTreeSet<u64>,
     /// Anchor feature ID for Shift+Click range selections.
@@ -40,7 +41,7 @@ pub struct Timeline2DState {
     /// Last hovered feature ID.
     pub hovered_feature: Option<u64>,
     /// Last hovered group ID.
-    pub hovered_group: Option<u64>,
+    pub hovered_group: Option<ObjectId>,
     /// Horizontal scroll offset in pixels for assembly / post-modeling section.
     pub assembly_scroll_x: f32,
     /// Width ratio for the modeling section when split view is active (0.0 to 1.0, default 0.65).
@@ -136,12 +137,12 @@ impl Timeline2DState {
     }
 
     /// Checks if a group is folded (closed).
-    pub fn is_group_folded(&self, group_id: u64) -> bool {
+    pub fn is_group_folded(&self, group_id: ObjectId) -> bool {
         self.folded_groups.contains(&group_id)
     }
 
     /// Toggles the folded state of a group.
-    pub fn toggle_group_fold(&mut self, group_id: u64) {
+    pub fn toggle_group_fold(&mut self, group_id: ObjectId) {
         if self.folded_groups.contains(&group_id) {
             self.folded_groups.remove(&group_id);
         } else {
@@ -150,7 +151,7 @@ impl Timeline2DState {
     }
 
     /// Sets the folded state of a group.
-    pub fn set_group_folded(&mut self, group_id: u64, folded: bool) {
+    pub fn set_group_folded(&mut self, group_id: ObjectId, folded: bool) {
         if folded {
             self.folded_groups.insert(group_id);
         } else {
