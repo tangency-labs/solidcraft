@@ -1830,7 +1830,20 @@ fn an_extension_line_starts_past_a_visible_edge_in_line_and_not_a_hidden_or_thin
     let starts = |lines: Option<Group>| {
         let shape = ViewShape { boundary: None, lines: lines.as_ref(), neighbours: &[] };
         extension_starts(
-            &paper_group(&d, &r, &view_at("1:1"), 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap(),
+            &paper_group(
+                &d,
+                &r,
+                &view_at("1:1"),
+                0.0,
+                None,
+                LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
+                TextDirection::Aligned,
+                &fonts,
+                shape,
+                TEXT_MM,
+            )
+            .unwrap(),
         )
     };
     let base = |y: f64| Seg2::Line { a: Vec2::new(0.0, y), b: Vec2::new(10.0, y) };
@@ -1866,7 +1879,20 @@ fn an_in_line_edge_on_a_view_turned_30_degrees_is_found() {
     let lines = one_stroke(Seg2::Line { a: turned(0.0, 0.0), b: turned(10.0, 0.0) }, LineKind::Visible.width_mm(LineGroup::DEFAULT), None);
     let shape = ViewShape { boundary: None, lines: Some(&lines), neighbours: &[] };
     let fonts = PaperFonts::new("", "en", true);
-    let on = paper_group(&d, &r, &view_at("1:1"), 30.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap();
+    let on = paper_group(
+        &d,
+        &r,
+        &view_at("1:1"),
+        30.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &fonts,
+        shape,
+        TEXT_MM,
+    )
+    .unwrap();
     let starts = extension_starts(&on);
     for want in [turned(11.0, 0.0), turned(1.0, 30.0)] {
         assert!(starts.iter().any(|p| p.dist(want) < 1e-9), "{want:?} in {starts:?}");
