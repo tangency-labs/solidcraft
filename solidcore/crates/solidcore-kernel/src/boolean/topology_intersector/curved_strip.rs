@@ -2262,16 +2262,40 @@ mod tests {
     /// - G2 6: the curve runs from A's corner X at one end of the round (z = −24), which an
     ///   earlier boolean of the same build left 4.9e-3 off the contact line, on a 0.116 long
     ///   edge between X and the contact line, to A's edge N at the other end (z = 0),
-    ///   1.3e-3 from the contact edge's end V there. E is two edges (that short edge and the contact edge), each with the
-    ///   cylinder's coincident piece across it: the strip beside both is certified and the
-    ///   curve (one interval) dropped. With 1 added to the strip's enclosure, none.
+    ///   1.3e-3 from the contact edge's end V there. The intersection is tangential (third
+    ///   order), so where its marched curve lands is set by the rounding of A's second
+    ///   derivatives. Since those are taken by the quotient rule (`srf_nurb`,
+    ///   `rational_derivs_by_quotient`) the curve splits on A at a vertex (parameter 0.1196,
+    ///   was 0.0883 on an edge) and its second interval classifies on A as Vertex/Edge/
+    ///   Vertex, along the contact edge, not Edge/Face/Edge: neither interval is a strip
+    ///   crossing, there is nothing to drop and none is. (Before, E was the two edges, each
+    ///   with the cylinder's coincident piece across it, and the strip beside both was
+    ///   certified and the interval dropped.) The union is one valid solid either way
+    ///   (`g2_band_join_union_is_one_valid_solid`).
+    /// - G2 6 with A's higher derivatives taken by the general path, as before the quotient
+    ///   rule (`srf_nurb::with_rational_by_recurrence`, test-only): the curve's intersection
+    ///   list is the one above (Before), and the strip beside the chain of two edges is
+    ///   certified and its interval dropped, so the chain branch keeps a real fixture. With
+    ///   1 added, none.
     /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
     ///   and the curve's two intervals in A are dropped. With 1 added, none.
     #[test]
     fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
         use crate::boolean::api_brep::boolean_union;
         use crate::kernel::{StripProbeRun, UpstreamFixes};
-        let joins: [(&[u8], &[u8], usize); 2] = [
+        let joins: [(&[u8], &[u8], usize, bool); 3] = [
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6.smb"
+                )),
+                0,
+                false,
+            ),
             (
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -2282,6 +2306,7 @@ mod tests {
                     "/tests/data/g2_band_join_kept_6.smb"
                 )),
                 1,
+                true,
             ),
             (
                 include_bytes!(concat!(
@@ -2293,9 +2318,10 @@ mod tests {
                     "/tests/data/g2_band_join_kept_7_5.smb"
                 )),
                 2,
+                false,
             ),
         ];
-        for (body, kept, want) in joins {
+        for (body, kept, want, by_recurrence) in joins {
             let mut k = Kernel {
                 fixes: UpstreamFixes::all(),
                 ..Kernel::default()
@@ -2308,9 +2334,16 @@ mod tests {
                 event_on_n: false,
             };
             k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
-            boolean_union(&mut k, body, kept).unwrap();
+            if by_recurrence {
+                crate::nurbs::srf_nurb::with_rational_by_recurrence(|| {
+                    boolean_union(&mut k, body, kept)
+                })
+                .unwrap();
+            } else {
+                boolean_union(&mut k, body, kept).unwrap();
+            }
             let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
-            assert_eq!(dropped, [want, 0]);
+            assert_eq!(dropped, [want, 0], "by recurrence: {by_recurrence}");
         }
     }
 }

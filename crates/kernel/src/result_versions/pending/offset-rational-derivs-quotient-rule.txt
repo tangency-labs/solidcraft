@@ -1,0 +1,1 @@
+offset: a rational surface's derivatives of order 2 and above are evaluated by the quotient rule on its homogeneous derivatives (NURBS Book A4.4), not from each rational basis function's derivatives: the same values to rounding

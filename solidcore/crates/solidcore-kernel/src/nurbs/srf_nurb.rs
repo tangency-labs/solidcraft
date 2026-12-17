@@ -986,7 +986,262 @@ impl Surface {
             let [d0, d1] = sd;
             return Ok(vec![d0.to_vec(), d1.to_vec()]);
         }
+        // every other order within the routines' limits, with no heap table: a polynomial
+        // net by the general path's products in its order (the same bits), a rational one by
+        // the quotient rule on its homogeneous derivatives (the same to rounding;
+        // `fused_derivs_match_derivs_general`)
+        if udr <= MAX_DERIVATIVE && vdr <= MAX_DERIVATIVE && pu <= MAX_DEGREE && qu <= MAX_DEGREE {
+            return if pu < TINY_NP && qu < TINY_NP {
+                self.derivs_fused::<TINY_NP>(u, v, ufl, vfl, upper, udr, vdr)
+            } else if pu < SMALL_NP && qu < SMALL_NP {
+                self.derivs_fused::<SMALL_NP>(u, v, ufl, vfl, upper, udr, vdr)
+            } else {
+                self.derivs_fused::<NP>(u, v, ufl, vfl, upper, udr, vdr)
+            };
+        }
         self.derivs_general(u, v, ufl, vfl, upper, udr, vdr)
+    }
+
+    /// How far from parallel (the sine of their angle) a rational surface's two partials must
+    /// be, and how near each other in length (the shorter at least this part of the longer),
+    /// for [`Surface::rational_derivs_by_quotient`] to take the quotient rule there.
+    const DEGENERATE_SINE: f64 = 1e-3;
+
+    /// A rational surface's derivatives `SD[k][l]` (NURBS Book A4.4): the homogeneous
+    /// point's derivatives `A[k][l]` (x w, y w, z w) and the weight's `w[k][l]`, each summed
+    /// once over the span's control points from the univariate tables, then the quotient rule
+    /// `SD[k][l] = (A[k][l] - sum C(k,i) C(l,j) w[i][j] SD[k-i][l-j], (i,j) != (0,0)) / w[0][0]`,
+    /// lower orders first, on the point and first derivatives the first-order evaluation
+    /// gives (so any order agrees with it there, bit for bit). The same derivatives as the
+    /// rational basis functions' own
+    /// derivatives summed against the Euclidean points ([`Surface::derivs_general`]), in far
+    /// fewer products: rounding apart (`fused_derivs_match_derivs_general`).
+    /// Every entry outside the orders computed (the upper half's) stays zero, as there.
+    ///
+    /// Errors with [`NurbsFailure::NotConverged`] where the weight is not invertible, as the
+    /// basis functions' derivatives do.
+    #[allow(clippy::range_plus_one)] // exclusive ranges, as the general path's
+    #[allow(clippy::too_many_arguments)] // the spans, both tables, the orders and the output
+    fn rational_derivs_by_quotient<const N: usize>(
+        &self,
+        [u, v]: [f64; 2],
+        [ufl, vfl]: [Side; 2],
+        ku: isize,
+        kv: isize,
+        du: &Derivatives<N>,
+        dv: &Derivatives<N>,
+        upper_half: bool,
+        udr: usize,
+        vdr: usize,
+        no_z: bool,
+        mut sd: Vec<Vec<Vec3>>,
+    ) -> Result<Vec<Vec<Vec3>>> {
+        const OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
+        const D: usize = MAX_DERIVATIVE + 1;
+        let (pu, qu) = self.degrees();
+        let (p, q) = (sx(pu, OP)?, sx(qu, OP)?);
+        if pu >= N || qu >= N || udr > MAX_DERIVATIVE || vdr > MAX_DERIVATIVE {
+            return Err(oob(OP));
+        }
+        let at = |a: &Derivatives<N>, i: usize, j: usize| -> Result<f64> {
+            a.get(i)
+                .and_then(|r| r.get(j))
+                .copied()
+                .ok_or_else(|| oob(OP))
+        };
+        // A[k][l] and w[k][l]: each control point's homogeneous coordinates times
+        // Du[k][i] Dv[l][j]
+        let (s1, s2) = (ku - p, kv - q);
+        let mut a = [[[0.0_f64; 4]; D]; D];
+        for i in 0..pu + 1 {
+            for j in 0..qu + 1 {
+                let c = self.cpt(ux(s1 + sx(i, OP)?, OP)?, ux(s2 + sx(j, OP)?, OP)?)?;
+                let h = [c.x, c.y, if no_z { 0.0 } else { c.z }, c.w];
+                for k in 0..udr + 1 {
+                    let lmax = if upper_half { udr - k } else { vdr };
+                    let duki = at(du, k, i)?;
+                    for l in 0..lmax + 1 {
+                        let b = duki * at(dv, l, j)?;
+                        let akl = a
+                            .get_mut(k)
+                            .and_then(|r| r.get_mut(l))
+                            .ok_or_else(|| oob(OP))?;
+                        for (s, x) in akl.iter_mut().zip(h) {
+                            *s += b * x;
+                        }
+                    }
+                }
+            }
+        }
+        let get = |k: usize, l: usize| -> Result<[f64; 4]> {
+            a.get(k)
+                .and_then(|r| r.get(l))
+                .copied()
+                .ok_or_else(|| oob(OP))
+        };
+        let w00 = get(0, 0)?[3];
+        if float_op_is_bad(1.0, w00, FloatOp::Division) {
+            return Err(SolidError::nurbs(OP, NurbsFailure::NotConverged));
+        }
+        let inv = 1.0 / w00;
+        // The point and its first derivatives as the first-order evaluation gives them
+        // ([`Surface::first_derivs_into`]), so a call for any order agrees with it there bit
+        // for bit (`ssi_derivative_order_bitwise_equality`); the higher orders are built on
+        // them.
+        let mut first = [[Vec3::ZERO; 2]; 2];
+        self.first_derivs_into(u, v, ufl, vfl, true, &mut first)?;
+        // Near a degenerate point (a pole, a collapsed edge: the partials nearly parallel or
+        // one nearly zero) the quotient rule's differences of near-equal products lose what
+        // the basis functions' own derivatives keep: there the general path answers.
+        let [[_, s_v], [s_u, _]] = first;
+        let (lu, lv) = (s_u.length(), s_v.length());
+        if !(s_u.cross(s_v).length() > Self::DEGENERATE_SINE * lu * lv
+            && lu.min(lv) > Self::DEGENERATE_SINE * lu.max(lv))
+            || by_recurrence_on_this_thread()
+        {
+            return self.derivs_general(u, v, ufl, vfl, upper_half, udr, vdr);
+        }
+        let given = |k: usize, l: usize| -> Option<Vec3> {
+            (k + l <= 1)
+                .then(|| first.get(k).and_then(|r| r.get(l)).copied())
+                .flatten()
+        };
+        let tri = |n: usize, r: usize| -> Result<f64> { pascal_entry(n, r).ok_or_else(|| oob(OP)) };
+        let at_sd = |sd: &Vec<Vec<Vec3>>, k: usize, l: usize| -> Result<Vec3> {
+            sd.get(k)
+                .and_then(|r| r.get(l))
+                .copied()
+                .ok_or_else(|| oob(OP))
+        };
+        // lower orders first: every SD[k-i][l-j] read is of a lower k or a lower l
+        for k in 0..udr + 1 {
+            let lmax = if upper_half { udr - k } else { vdr };
+            for l in 0..lmax + 1 {
+                if let Some(d) = given(k, l) {
+                    *sd.get_mut(k)
+                        .and_then(|r| r.get_mut(l))
+                        .ok_or_else(|| oob(OP))? = d;
+                    continue;
+                }
+                let [x, y, z, _] = get(k, l)?;
+                let mut v = Vec3::new(x, y, z);
+                for j in 1..l + 1 {
+                    v -= at_sd(&sd, k, l - j)? * (tri(l, j)? * get(0, j)?[3]);
+                }
+                for i in 1..k + 1 {
+                    v -= at_sd(&sd, k - i, l)? * (tri(k, i)? * get(i, 0)?[3]);
+                    let mut v2 = Vec3::ZERO;
+                    for j in 1..l + 1 {
+                        v2 += at_sd(&sd, k - i, l - j)? * (tri(l, j)? * get(i, j)?[3]);
+                    }
+                    v -= v2 * tri(k, i)?;
+                }
+                *sd.get_mut(k)
+                    .and_then(|r| r.get_mut(l))
+                    .ok_or_else(|| oob(OP))? = v * inv;
+            }
+        }
+        Ok(sd)
+    }
+
+    /// [`Surface::derivs_general`] for degrees below `N` and orders within
+    /// `MAX_DERIVATIVE`, with no heap table. A polynomial net: each basis function's
+    /// derivative `Du[k][i] * Dv[l][j]` is added into `SD[k][l]` as it is made, instead of
+    /// being stored in a [`BasisDerivs`] first and summed by `derivative_matrix` after: the
+    /// same products, added in the same order (the span's control points row by row, `i`
+    /// then `j`), so the same bits. A rational net: [`Surface::rational_derivs_by_quotient`].
+    #[allow(clippy::range_plus_one)] // exclusive ranges, as the general path's
+    #[allow(clippy::too_many_arguments)] // the evaluation arguments
+    fn derivs_fused<const N: usize>(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        upper: bool,
+        udr: usize,
+        vdr: usize,
+    ) -> Result<Vec<Vec<Vec3>>> {
+        const OP: &str = "nurbs::srf_nurb::Surface::derivs";
+        const BD_OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
+        let (pu, qu) = self.degrees();
+        if pu >= N || qu >= N || udr > MAX_DERIVATIVE || vdr > MAX_DERIVATIVE {
+            return Err(oob(OP));
+        }
+        let (_, _, s1u, s2u) = self.array_sizes();
+        let (udri, vdri) = (sx(udr, BD_OP)?, sx(vdr, BD_OP)?);
+        let mut du: Derivatives<N> = [[0.0; N]; MAX_DERIVATIVE + 1];
+        let mut dv: Derivatives<N> = [[0.0; N]; MAX_DERIVATIVE + 1];
+        let ku = univariate_derivs::<N>(self.u_knots(), s1u, pu, u, ufl, udri, &mut du, BD_OP)?;
+        let kv = univariate_derivs::<N>(self.v_knots(), s2u, qu, v, vfl, vdri, &mut dv, BD_OP)?;
+        let upper_half = upper && udr == vdr;
+
+        let (p, q) = (sx(pu, OP)?, sx(qu, OP)?);
+        let (l2, l3) = (ku - p, kv - q);
+        let p00 = self.cpt(0, 0)?;
+        let no_w = p00.w == NOW;
+        let no_z = p00.z == NOZ;
+        let sd = vec![vec![Vec3::ZERO; vdr + 1]; udr + 1];
+        if self.is_rational() {
+            return self.rational_derivs_by_quotient::<N>(
+                [u, v],
+                [ufl, vfl],
+                ku,
+                kv,
+                &du,
+                &dv,
+                upper_half,
+                udr,
+                vdr,
+                no_z,
+                sd,
+            );
+        }
+        let mut sd = sd;
+        let mut pwl = [[Vec3::ZERO; N]; N];
+        for (i, row) in pwl.iter_mut().enumerate().take(pu + 1) {
+            for (j, slot) in row.iter_mut().enumerate().take(qu + 1) {
+                let pw = self.cpt(ux(sx(i, OP)? + l2, OP)?, ux(sx(j, OP)? + l3, OP)?)?;
+                *slot = to_euclid_spec(no_z, no_w, pw);
+            }
+        }
+        let mut add = |k: usize, l: usize, n: usize, m: usize, alpha: f64| -> Result<()> {
+            let pt = pwl
+                .get(n)
+                .and_then(|r| r.get(m))
+                .copied()
+                .ok_or_else(|| oob(OP))?;
+            let s = sd
+                .get_mut(k)
+                .and_then(|r| r.get_mut(l))
+                .ok_or_else(|| oob(OP))?;
+            s.x += alpha * pt.x; // upstream: alpha * P.x + sd.x
+            s.y += alpha * pt.y; // upstream: alpha * P.y + sd.y
+            if !no_z {
+                s.z += alpha * pt.z; // upstream: alpha * P.z + sd.z
+            }
+            Ok(())
+        };
+        {
+            let at = |a: &Derivatives<N>, i: usize, j: usize| -> Result<f64> {
+                a.get(i)
+                    .and_then(|r| r.get(j))
+                    .copied()
+                    .ok_or_else(|| oob(BD_OP))
+            };
+            for k in 0..udr + 1 {
+                let lmax = if upper_half { udr - k } else { vdr };
+                for l in 0..lmax + 1 {
+                    for i in 0..pu + 1 {
+                        for j in 0..qu + 1 {
+                            let x = at(&du, k, i)? * at(&dv, l, j)?;
+                            add(k, l, i, j, x)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(sd)
     }
 
     /// [`Surface::derivs`] through the heap [`BasisDerivs`] table, for every order.
@@ -2587,6 +2842,39 @@ pub fn cone_elliptic_ends(c: &EllipticCone) -> Result<Surface> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test-only: on this thread a rational surface's derivatives of order 2 and above are
+    /// all taken by the general path ([`Surface::derivs_general`]), as before the quotient
+    /// rule. A test that pins a decision on an intersection made with those derivatives
+    /// (`curved_strip`'s chain-of-edges drop) sets it with [`with_rational_by_recurrence`].
+    static RATIONAL_BY_RECURRENCE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether this thread takes a rational surface's higher derivatives by the general path
+/// (test-only; always `false` outside the crate's unit tests).
+#[cfg(test)]
+fn by_recurrence_on_this_thread() -> bool {
+    RATIONAL_BY_RECURRENCE.with(core::cell::Cell::get)
+}
+
+/// See the test build's version: always `false`.
+#[cfg(not(test))]
+#[inline(always)]
+fn by_recurrence_on_this_thread() -> bool {
+    false
+}
+
+/// Test-only: runs `f` with this thread's rational surfaces' higher derivatives taken by the
+/// general path ([`RATIONAL_BY_RECURRENCE`]), and restores the setting after.
+#[cfg(test)]
+pub(crate) fn with_rational_by_recurrence<T>(f: impl FnOnce() -> T) -> T {
+    let was = RATIONAL_BY_RECURRENCE.with(|c| c.replace(true));
+    let out = f();
+    RATIONAL_BY_RECURRENCE.with(|c| c.set(was));
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2682,6 +2970,130 @@ mod tests {
             })
             .collect();
         Surface::new(net, p, q, knots(p, n), knots(q, m)).unwrap()
+    }
+
+    /// The fused path ([`Surface::derivs_fused`], which [`Surface::derivs`] takes for every
+    /// order but (1, 1)) gives the general path's bits ([`Surface::derivs_general`]) on a
+    /// polynomial net, and on a rational one, by the quotient rule
+    /// ([`Surface::rational_derivs_by_quotient`]), the same derivatives to rounding: each
+    /// entry within 1e-11 of 1 + the largest derivative of the table (the quotient rule
+    /// subtracts products of the lower orders; the worst seen is printed):
+    /// polynomial and rational nets of degrees 1 to 5 in each direction, uniform interior
+    /// knots and an interior knot repeated up to the degree (a C0 line at 0.5), at points
+    /// inside, on knots, at the ends and past them, from both sides, every order up to
+    /// `MAX_DERIVATIVE` in each direction, full and upper half.
+    #[test]
+    fn fused_derivs_match_derivs_general() {
+        let repeated = |p: usize, q: usize, mult: usize, rational: bool| -> Surface {
+            let knots = |deg: usize| -> Vec<f64> {
+                let mut k = vec![0.0; deg + 1];
+                k.extend(std::iter::repeat_n(0.5, mult.min(deg)));
+                k.extend(vec![1.0; deg + 1]);
+                k
+            };
+            let (uk, vk) = (knots(p), knots(q));
+            let (n, m) = (uk.len() - p - 2, vk.len() - q - 2);
+            let net = (0..=n)
+                .map(|i| {
+                    (0..=m)
+                        .map(|j| {
+                            let (x, y) = (i as f64, j as f64);
+                            let z = det::sin(x * 0.9 + y * 0.4);
+                            let w = if rational {
+                                1.0 + 0.2 * ((2 * i + j) % 3) as f64
+                            } else {
+                                NOW
+                            };
+                            let f = if rational { w } else { 1.0 };
+                            CPoint::new(x * f, y * f, z * f, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            Surface::new(net, p, q, uk, vk).unwrap()
+        };
+        let mut surfaces = Vec::new();
+        for p in 1..=5 {
+            for q in 1..=5 {
+                for rational in [false, true] {
+                    surfaces.push(spline(p, q, p + 3, q + 2, rational));
+                    surfaces.push(repeated(p, q, p, rational));
+                    surfaces.push(repeated(p, q, 1, rational));
+                }
+            }
+        }
+        surfaces.push(bilinear());
+        let params = [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.3];
+        let sides = [Side::Left, Side::Right];
+        let bits = |d: &Vec<Vec<Vec3>>| -> Vec<[u64; 3]> {
+            d.iter()
+                .flatten()
+                .map(|a| [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()])
+                .collect()
+        };
+        let (mut compared, mut worst) = (0, 0.0_f64);
+        for s in &surfaces {
+            for &u in &params {
+                for &v in &params {
+                    for &ufl in &sides {
+                        for &vfl in &sides {
+                            for (udr, vdr) in [
+                                (2, 2),
+                                (0, 2),
+                                (2, 0),
+                                (2, 1),
+                                (1, 2),
+                                (0, 0),
+                                (3, 3),
+                                (4, 4),
+                                (1, 0),
+                            ] {
+                                for upper in [false, true] {
+                                    let general = s.derivs_general(u, v, ufl, vfl, upper, udr, vdr);
+                                    let fused = s.derivs(u, v, ufl, vfl, upper, udr, vdr);
+                                    match (general, fused) {
+                                        (Ok(g), Ok(f)) if s.is_rational() => {
+                                            // (the quotient rule: rounding apart, of the
+                                            // largest derivative it is built from)
+                                            let most = g
+                                                .iter()
+                                                .flatten()
+                                                .fold(0.0_f64, |m, a| m.max(a.length()));
+                                            let scale = 1.0 + most;
+                                            for (gr, fr) in g.iter().zip(&f) {
+                                                for (a, b) in gr.iter().zip(fr) {
+                                                    let err = (*a - *b).length();
+                                                    worst = worst.max(err / scale);
+                                                    assert!(
+                                                        err <= 1e-11 * scale,
+                                                        "{udr} {vdr} {upper} at ({u}, {v}): {a:?} vs {b:?}"
+                                                    );
+                                                }
+                                            }
+                                            compared += 1;
+                                        }
+                                        (Ok(g), Ok(f)) => {
+                                            assert_eq!(
+                                                bits(&g),
+                                                bits(&f),
+                                                "{udr} {vdr} {upper} at ({u}, {v})"
+                                            );
+                                            compared += 1;
+                                        }
+                                        (Err(g), Err(f)) => assert_eq!(g, f),
+                                        (g, f) => panic!(
+                                            "{udr} {vdr} {upper} at ({u}, {v}): {g:?} vs {f:?}"
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
+        eprintln!("worst rational difference {worst:e} of 1 + the largest derivative");
     }
 
     /// Scratch width four holds cubic basis functions; it does not request
