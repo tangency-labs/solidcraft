@@ -57,7 +57,10 @@ its bodies' materials, and a physics scene. Gears between two revolute joints an
 PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
 `couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
 becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
-Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. A chain of
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. Between two
+joints of one kind it is written both as PhysX's mimic and as Newton's (`NewtonMimicAPI`), with MuJoCo's
+equality parameters (`MjcEqualityJointAPI`'s `solref` 0.005 s, critically damped, and a nearly hard
+`solimp`), so a coupling carrying load holds in Newton's MuJoCo solver. A chain of
 links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
 through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
 slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or

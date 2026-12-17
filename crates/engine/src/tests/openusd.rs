@@ -715,7 +715,9 @@ fn prim_block<'t>(text: &'t str, kind: &str, name: &str) -> &'t str {
 /// so PhysX's `gearing` is −ratio. Its signs are the MJCF export's (`polycoef`'s linear term is
 /// the ratio). A chain is composed down to its first driver: T2 follows K1 through T1, turning
 /// against it. Each follower without limits gets its leader's range through the coupling, widened
-/// by `follower_margin`. Same-sense gears are kept, with no warning.
+/// by `follower_margin`. Same-sense gears are kept, with no warning. Each mimic is also Newton's
+/// (`NewtonMimicAPI`: coef1 is the ratio, the leader its relationship), with MuJoCo's stiff
+/// equality parameters.
 #[test]
 fn physics_writes_motion_links_as_mimics_with_follower_limits() {
     let dir = temp_dir("mimic");
@@ -736,6 +738,14 @@ fn physics_writes_motion_links_as_mimics_with_follower_limits() {
         let reference = joint.lines().find(|l| l.contains("rel physxMimicJoint:rotZ:referenceJoint")).unwrap_or_else(|| panic!("{joint}"));
         assert!(reference.contains(&format!("/{leader}>")), "{reference}");
         assert!(joint.contains("uniform token physxMimicJoint:rotZ:referenceJointAxis = \"rotZ\""), "{joint}");
+        assert!(joint.contains("\"NewtonMimicAPI\"") && joint.contains("\"MjcEqualityJointAPI\""), "{follower}: {joint}");
+        let coef1 = value_after(joint, 0, "float newton:mimicCoef1 = ");
+        assert!((coef1[0] - ratio).abs() < 1e-6, "{follower}: {joint}");
+        assert!(value_after(joint, 0, "float newton:mimicCoef0 = ")[0].abs() < 1e-9, "{follower}: {joint}");
+        let newton_leader = joint.lines().find(|l| l.contains("rel newton:mimicJoint")).unwrap_or_else(|| panic!("{joint}"));
+        assert!(newton_leader.contains(&format!("/{leader}>")), "{newton_leader}");
+        assert!(joint.contains("uniform double[] mjc:solref = [0.005, 1]"), "{follower}: {joint}");
+        assert!(joint.contains("uniform double[] mjc:solimp = [0.9999, 0.9999, 0.001, 0.5, 2]"), "{follower}: {joint}");
         // The leader's −30..60 through the ratio, 2° wider each way.
         let (lo, hi) = if ratio > 0.0 { (-32.0, 62.0) } else { (-62.0, 32.0) };
         let (lower, upper) = (value_after(joint, 0, "float physics:lowerLimit = "), value_after(joint, 0, "float physics:upperLimit = "));
