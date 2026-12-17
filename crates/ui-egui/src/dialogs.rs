@@ -2160,6 +2160,12 @@ impl Dialog {
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
+                if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
+                    if !inp.items.is_empty() && !matches!(sel, Sel::Plane { .. }) {
+                        continue;
+                    }
+                    inp.multi = matches!(sel, Sel::Plane { .. });
+                }
                 retain_profile_list_sketch(&d.kind, inp, sel);
                 if matches!(d.kind, Kind::Fillet { .. }) {
                     for x in crate::viewport::grouped_selection(s, sel) {
@@ -3403,6 +3409,7 @@ impl Dialog {
                 *at = None;
             }
         }
+        split_trim::prepare_tool_pick(self, &sel);
         // A list keeps the saved reference of each row still picked (`saved_rows`); Trim's tool
         // list drops its kept fixed plane once another tool is picked.
         if let Some(key) = stored_input_reference_key(self, self.active)
@@ -3536,7 +3543,7 @@ impl Dialog {
             return;
         }
         // A marquee over a frame takes only its corners into Corner Overrides.
-        let sels = match &self.kind {
+        let mut sels = match &self.kind {
             Kind::Frame(m) if self.active == 2 => {
                 sels.into_iter().filter(|x| crate::dialogs_frame::refused_corner(s, m, &self.inputs, x).is_none()).collect()
             }
@@ -3548,6 +3555,17 @@ impl Dialog {
         // pointer moved a few pixels is read as a tiny box, and it must not clear what was picked.
         if sels.is_empty() {
             return;
+        }
+        if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
+            sels.retain(|sel| {
+                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(s, &self.inputs, name).is_some())
+            });
+            let Some(tool) = sels.first() else { return };
+            split_trim::prepare_tool_pick(self, tool);
+            if matches!(tool, Sel::Plane { .. }) {
+                sels.retain(|pick| matches!(pick, Sel::Plane { .. }));
+            }
         }
         if let Some(key) = stored_input_reference_key(self, self.active)
             && pick_replaces_stored_reference(self, self.active)
@@ -11260,6 +11278,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("solid.bounding_solid", p)
         }
         Kind::Split { trim: true, .. } => ("solid.split_body", split_trim::params(s, d, preview)?),
+        Kind::Split { trim: false, .. } if split_trim::uses_partition(s, d) => ("solid.split_body", split_trim::setup(s, d)?),
         Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
             need(1, "the splitting plane")?;
@@ -11973,7 +11992,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
-                || matches!(d.kind, Kind::Split { trim: true, .. }) && matches!(k.as_str(), "tool_sketch" | "tool_curves")
+                || m.contains_key("trim_planes") && matches!(k.as_str(), "tool_sketch" | "tool_curves")
             {
                 continue;
             }
@@ -15181,6 +15200,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     more.items = tool_bodies.iter().map(|b| Sel::Body { name: b.to_string() }).collect();
                     d.inputs.push(more);
                 }
+            }
+            if let Some(input) = d.inputs.get_mut(1) {
+                input.multi = input.items.first().is_none_or(|item| matches!(item, Sel::Plane { .. }));
             }
             d
         }

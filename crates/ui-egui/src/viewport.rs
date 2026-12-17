@@ -8720,9 +8720,10 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>, feedback: Op
     // Only the bodies whose box the ray meets are tried, through the view's own raycast
     // (`pick_index::raycast`) with no index: preview meshes are small and change with every
     // result, so they stay out of the model's pick indexes and start no index thread.
+    let pick_trim_piece = app.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, crate::dialogs::Kind::Split { trim: true, .. }));
     let under = ray.and_then(|(o, d)| {
         app.preview
-            .row_bodies_boxed()
+            .row_bodies_boxed(pick_trim_piece)
             .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
             .filter_map(|(name, mesh, _)| Some((crate::pick_index::raycast(None, mesh, o, d)?.0, name)))
             .min_by(|a, b| a.0.total_cmp(&b.0))

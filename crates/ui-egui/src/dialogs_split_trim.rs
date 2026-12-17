@@ -5,7 +5,7 @@ use crate::SolveApp;
 use crate::selection::{AXES, BODIES, CURVES, FACES, PLANES, SelInput};
 use crate::tool_form::Field;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{PlaneRef, PlaneTrim, PlaneTrimPiece};
+use solidcraft_engine::doc::{FeatureKind, PlaneRef, PlaneTrim, PlaneTrimPiece};
 use solidcraft_engine::{Sel, Session};
 
 pub(super) const SPLITTING_TOOL: &str = "Splitting tool";
@@ -21,10 +21,35 @@ pub(super) struct Draft {
 
 /// Outside trim mode a whole surface body is a tool too, picked in the browser or with the body filter.
 pub(super) fn plane_input(trim: bool) -> SelInput {
-    if trim { SelInput::new(PLANES_LABEL, PLANES, true) } else { SelInput::new(SPLITTING_TOOL, PLANES | FACES | BODIES | AXES | CURVES, false) }
+    if trim { SelInput::new(PLANES_LABEL, PLANES, true) } else { SelInput::new(SPLITTING_TOOL, PLANES | FACES | BODIES | AXES | CURVES, true) }
 }
 
-fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
+/// A plane pick joins the plane list. Any other tool replaces the entire list.
+pub(super) fn prepare_tool_pick(d: &mut Dialog, sel: &Sel) {
+    if d.active != 1 || !matches!(d.kind, Kind::Split { trim: false, .. }) {
+        return;
+    }
+    if let Some(input) = d.inputs.get_mut(1) {
+        input.multi = matches!(sel, Sel::Plane { .. });
+        if input.multi {
+            input.items.retain(|item| matches!(item, Sel::Plane { .. }));
+        }
+    }
+    d.extra.remove("split_tool_mode");
+}
+
+/// Keep a saved plane partition when editing its plane list, including if just one plane remains.
+pub(super) fn uses_partition(s: &Session, d: &Dialog) -> bool {
+    let tools = sels(d, 1);
+    !tools.is_empty()
+        && tools.iter().all(|tool| matches!(tool, Sel::Plane { .. }))
+        && (tools.len() > 1
+            || d.editing
+                .and_then(|(id, _)| s.doc.feature(id))
+                .is_some_and(|feature| matches!(&feature.kind, FeatureKind::Split { plane_trim: Some(_), .. })))
+}
+
+pub(super) fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
     let Some(Sel::Body { name: body }) = sels(d, 0).first() else { return Err(tr!("ui.split_body.trim.body_required").to_string()) };
     let planes: Vec<_> = sels(d, 1)
         .iter()
@@ -34,7 +59,7 @@ fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
         })
         .collect::<Option<_>>()
         .ok_or_else(|| tr!("ui.split_body.trim.planes_required").to_string())?;
-    if planes.is_empty() || d.inputs.get(1).is_none_or(|input| input.label != PLANES_LABEL) {
+    if planes.is_empty() || matches!(d.kind, Kind::Split { trim: true, .. }) && d.inputs.get(1).is_none_or(|input| input.label != PLANES_LABEL) {
         return Err(tr!("ui.split_body.trim.planes_required").to_string());
     }
     Ok(json!({ "body": body, "trim_planes": planes }))
@@ -69,7 +94,7 @@ pub(super) fn mode(host: &mut impl ToolBody, d: &mut Dialog) {
     if let Some(input) = d.inputs.get_mut(1) {
         let next = plane_input(*trim);
         d.mode_drafts.replace_pick(input, next.label, next.accept);
-        input.multi = next.multi;
+        input.multi = *trim || input.items.first().is_none_or(|item| matches!(item, Sel::Plane { .. }));
     }
     if !*trim {
         d.split_trim.source = None;
@@ -148,8 +173,9 @@ pub(crate) fn pick_piece(app: &mut SolveApp, name: &str) -> bool {
 }
 
 pub(super) fn restore(s: &Session, d: &mut Dialog, trim: &PlaneTrim) {
-    d.kind = Kind::Split { sheet: 0, trim: true };
-    let mut input = plane_input(true);
+    let keep_one = trim.keep_piece.is_some();
+    d.kind = Kind::Split { sheet: 0, trim: keep_one };
+    let mut input = plane_input(keep_one);
     for (index, plane) in trim.planes.iter().enumerate() {
         let pick = match plane {
             PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key(), feature: None }),
