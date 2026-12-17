@@ -129,6 +129,22 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
     // the component they were authored in: those that moved are rewritten, nothing else changes.
+    // A copied body picked at the placement the move keeps it at is picked at the target's now:
+    // gives the (body, old placement) pairs it changed.
+    let carry_picked_placements = |bodies: &[solidcraft_doc::BodyName], placements: &mut [Vec<u64>]| {
+        let mut carried = Vec::new();
+        for (body, path) in bodies.iter().zip(placements.iter_mut()) {
+            let kept_at = origins
+                .get(body.as_ref())
+                .filter(|origin| moving.contains(*origin))
+                .and_then(|origin| s.doc.feature(*origin))
+                .map(|old| s.doc.first_path(old.component));
+            if kept_at.as_ref() == Some(path) {
+                carried.push((body.as_ref().to_string(), std::mem::replace(path, dest_path.clone())));
+            }
+        }
+        carried
+    };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
@@ -184,18 +200,23 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             // shows it. A moved body is shown by the target component's placement now (the move
             // keeps it in place in the world), so the copies stay the same (#33878). Only the
             // placement the move keeps the body at is carried over: any other path is left as it
-            // was, and evaluation refuses the move if it no longer shows the body.
-            FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => {
-                for (body, path) in bodies.iter().zip(placements.iter_mut()) {
-                    let kept_at = origins
-                        .get(body.as_ref())
-                        .filter(|origin| moving.contains(*origin))
-                        .and_then(|origin| s.doc.feature(*origin))
-                        .map(|old| s.doc.first_path(old.component));
-                    if kept_at.as_ref() == Some(path) {
+            // was, and evaluation refuses the move if it no longer shows the body. A pattern's
+            // excluded copies name their body by the same placement, so they follow it.
+            FeatureKind::Pattern { bodies, placements, pattern, .. } => {
+                let carried = carry_picked_placements(bodies, placements);
+                let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
+                        && carried.iter().any(|(b, p)| b == body.as_ref() && p == path)
+                    {
                         *path = dest_path.clone();
                     }
                 }
+            }
+            FeatureKind::Mirror { bodies, placements, .. } => {
+                carry_picked_placements(bodies, placements);
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();

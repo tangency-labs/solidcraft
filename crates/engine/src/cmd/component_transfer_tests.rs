@@ -741,6 +741,32 @@ fn move_features_carries_a_body_patterns_placement_of_a_moved_body() {
     }
 }
 
+/// A copy left out of a body pattern names its body by the placement it was picked at. Moving the
+/// box that makes `Bar` into `Dest` carries that placement over, so the excluded copy stays out:
+/// the same bodies, where they were, also after reopening (#33878).
+#[test]
+fn move_features_keeps_a_body_patterns_excluded_copy_of_a_moved_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+    run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+    let params = json!({"bodies": ["Bar"], "count1": 3, "spacing1": 30, "dir1": [1, 0, 0], "skip_members": [[2, 0, 0]]});
+    run(&mut s, "solid.pattern.rectangular", params);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}))["component"].as_u64().unwrap();
+    let before = world_bodies(&s);
+    let xs: Vec<i64> = before.values().map(|(_, _, b)| b[0]).collect();
+    assert_eq!(xs.len(), 2, "Bar and its third copy: {before:?}");
+    assert!(!xs.contains(&30_000), "the second copy is left out: {before:?}");
+    run(&mut s, "component.move_features", json!({"features": ["Box1"], "component": dest}));
+    let strip = |m: std::collections::BTreeMap<String, (u64, i64, [i64; 6])>| m.into_values().map(|(_, v, b)| (v, b)).collect::<Vec<_>>();
+    let after = world_bodies(&s);
+    assert_eq!(strip(after.clone()), strip(before.clone()), "the excluded copy stays out: {after:?}");
+    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert_eq!(world_bodies(&reopened), after, "reopened");
+}
+
 /// `Source` has one occurrence of its own, but sits in `Parent`, which is placed twice: the world
 /// shows `Source` twice, so there is no single frame to keep its geometry in. A root pattern or
 /// mirror that picked `Bar` through the second `Parent` would otherwise be repointed at the first
