@@ -3209,8 +3209,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.preferences.library_sort = sort;
             }
         }
-        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
-            || id.starts_with("ui.workspace.plugin:") =>
+        id if matches!(
+            id,
+            "ui.workspace" | "ui.workspace.design" | "ui.workspace.manufacturing" | "ui.workspace.render" | "ui.workspace.drawing"
+        ) || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
             if let Err(error) = result {
@@ -6232,6 +6234,21 @@ mod workspace_menu_tests {
         h.step(&json!({"click":{"handle":"workspace:menu:render"}})).unwrap();
         assert!(!crate::render_workspace::active(&h.app));
         assert!(h.app.viewport.context_menu.is_some());
+    }
+
+    /// The Manufacturing row enters its workspace; before, the click fell through to the command
+    /// runner and reported `ui.workspace.manufacturing: unknown command`.
+    #[test]
+    fn the_workspace_menu_enters_manufacturing_without_an_unknown_command() {
+        let mut h = Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.call("ui.resize", json!({"width":1200,"height":1000}));
+        h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
+        h.step(&json!({"click":{"handle":"workspace:menu:manufacturing"}})).unwrap();
+        assert!(crate::workspace::manufacturing_active(&h.app));
+        assert!(h.app.manufacture.open, "the panel opens with the workspace");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(!said.iter().any(|t| t.contains("unknown command")), "{said:?}");
     }
 
     fn layouts_harness() -> Harness {
