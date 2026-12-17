@@ -7373,6 +7373,912 @@ fn a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal() {
     assert!(rel(b.volume(1e-12).unwrap(), 3000.0) < 1e-12);
 }
 
+/// A sloped rib on a block (#23148): the block [-20, 0] x [-10, 10] x [-5, 0] and the rib
+/// x <= z, 0 <= z <= 6, x >= -15, |y| <= 1 (its slope z = x rises from the block's front
+/// x = 0). Four edges meet at V = (0, 1, 0): B1 (the rib's side y = 1 and its slope, convex),
+/// B2 (the side and the block's top, concave), the seam of the slope and the block's front
+/// (sharp and concave, 225 degrees) and the front's edge with the top (sharp and convex): the
+/// notch, the third Roll-over.
+fn sloped_rib(sx: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+    let at = |x: f64, z: f64| [sx * x, -1.0, z];
+    let corners = [at(0.0, 0.0), at(6.0, 6.0), at(-15.0, 6.0), at(-15.0, 0.0)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let rib = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(block, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The sloped rib's B1 and B2 rounded at r = 0.3 in one call build as the notch's Roll-over
+/// (before #23148 the corner of four edges was refused). The volume is derived apart from the
+/// kernel. With A = (1 - pi/4) r^2 and x0 = r - sqrt(2) r (where B2's ball, rolling on the
+/// side and the top, first touches B1's cylinder):
+/// - the joined body: 20 * 20 * 5 + (6 * 6 / 2 + 15 * 6) * 2 = 2216;
+/// - B1's strip, A over the slope's length 6 sqrt(2) (cut by the top z = 0 and the rib's top
+///   z = 6 alike: each line along the axis keeps that length), is taken away;
+/// - B2's fillet, A from x = -15 to x0, is added;
+/// - the corner: a ball of radius r rolling on the top and on B1's cylinder, its centre on
+///   the quarter ellipse c(t) = (x0 + 2 sqrt(2) r sin t, 1 - r + 2 r cos t, r), t in
+///   [0, pi/2], from B2's ball path to the slope. For y >= 1 the corner adds the canal's
+///   material between the top and the cylinder, z >= x: integrated over t (Gauss-Legendre,
+///   10 points on 20 panels) and over the normal plane's sector between the two contacts
+///   (10 points on 20 panels), with the canal's Jacobian |c'| (1 - kappa rho cos) rho:
+///   `FILL_HI` = 0.003113903742. For y < 1 it adds the pocket under the canal, between the
+///   top, B1's cylinder and the side: each line along B1's axis through the strip's section
+///   is filled from the top z = 0 to where it first meets the swept ball; integrated in
+///   polar coordinates about the axis over the strip's section (10 points on 4 x 4 panels):
+///   `FILL_LO` = 0.008045231 (8 points on 3 x 3 panels: 1.0e-7 less).
+///
+/// The kernel's corner face lies on that canal (7e-8 from it, sampled), and a box cut at
+/// y >= 1 measures `FILL_HI` apart from the pocket: (0.5 + x0) A + `FILL_HI` there.
+#[test]
+fn a_sloped_rib_rounds_its_notch_as_a_roll_over() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let r = 0.3;
+    let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
+    let area = (1.0 - PI / 4.0) * r * r;
+    let x0 = r - 2.0_f64.sqrt() * r;
+    let want = 2216.0 - 6.0 * 2.0_f64.sqrt() * area + (15.0 + x0) * area + fill_hi + fill_lo;
+    // the rib's mirror images in x and in y and its half turn about z (the body is its own
+    // mirror in y: the picks at y = -1 are the y mirror's) build alike, to the same volume:
+    // which faces the first pass gives new ids depends on the orientation (#23148)
+    let mut first = None;
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b = sloped_rib(sx);
+        assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want).abs() < 1e-6, "{sx} {sy}: {v} {want}");
+        let v0 = *first.get_or_insert(v);
+        assert!((v - v0).abs() < 1e-9, "{sx} {sy}: {v} {v0}");
+        let lo = if sx > 0.0 { -0.5 } else { -1.0 };
+        let y = if sy > 0.0 { 1.0 } else { -2.0 };
+        let top = make_box([lo, y, 0.0], [1.5, 1.0, 1.0]).unwrap();
+        let corner = boolean(b, top, BooleanOp::Intersect).unwrap().unwrap();
+        let want = (0.5 + x0) * area + fill_hi;
+        let v = corner.volume(1e-12).unwrap();
+        assert!((v - want).abs() < 2e-7, "{sx} {sy}: {v} {want}");
+    }
+}
+
+/// The sloped rib's Roll-over on a body that already carries a round built with "Certify
+/// geometry" off (#23148's review): the Roll-over is taken only where its blend faces'
+/// definitions certify their nets again, but a face built unproved is marked and never refused
+/// for want of a proof (docs/definitions-and-certificates.md §4.7), so the earlier round's face,
+/// far from the notch and not touched by it, does not turn the Roll-over back into the corner's
+/// refusal. The earlier round's record states a bound its net is not within (a sampled bound
+/// proves nothing, §7 inv. 6): read so, its face stays marked, and the notch rounds as on the
+/// bare rib, taking away the same volume.
+#[test]
+fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
+    rig_fixes();
+    let r = 0.3;
+    let bare = sloped_rib(1.0);
+    let b1 = nearest_edge(&bare, [3.0, 1.0, 3.0]);
+    let b2 = nearest_edge(&bare, [-5.0, 1.0, 0.0]);
+    blend(&bare, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+    let rolled = 2216.0 - bare.volume(1e-12).unwrap();
+    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 with the setting off
+    let b = sloped_rib(1.0);
+    let far = nearest_edge(&b, [-20.0, 0.0, -5.0]);
+    let start = vertex_at(&b, [-20.0, -10.0, -5.0]);
+    solidcore_ops::session::certifying(false, || {
+        fillet_variable(&b, far, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0])
+    })
+    .unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let mut unchecked = Vec::new();
+    for (i, f) in record.faces.iter_mut().enumerate() {
+        if let solidcore_record::brep::Surface::Blend { definition } = &mut f.surface {
+            if let solidcore_record::brep::blend::BlendDefinition::Procedural(d) =
+                definition.as_mut()
+            {
+                d.bound *= 1e-9;
+                unchecked.push(i);
+            }
+        }
+    }
+    assert!(
+        !unchecked.is_empty(),
+        "the variable round's record holds no blend face"
+    );
+    let (b, _) = Body::from_record_unchecked(&record, true, &unchecked).unwrap();
+    assert_eq!(b.unchecked_faces().unwrap().len(), unchecked.len());
+    // (picked on the body itself: a copy through the kernel's file proves the marked face)
+    let nearest = |p: [f64; 3]| {
+        solidcore_ops::session::with_body("nearest edge", &b, |k, brep| {
+            let q = Vec3::new(p[0], p[1], p[2]);
+            let mut best = None;
+            for (i, &e) in brep.edge_list().iter().enumerate() {
+                let d = edge_closest_point(k, brep, e, q)?.closest.distance;
+                if best.is_none_or(|(_, m)| d < m) {
+                    best = Some((i, d));
+                }
+            }
+            Ok(best.map(|(i, _)| i))
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let before = b.volume(1e-12).unwrap();
+    let (b1, b2) = (nearest([3.0, 1.0, 3.0]), nearest([-5.0, 1.0, 0.0]));
+    blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        b.unchecked_faces().unwrap().len(),
+        unchecked.len(),
+        "the earlier round's face keeps its mark"
+    );
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        (before - v - rolled).abs() < 1e-9,
+        "{before} - {v} = {} {rolled}",
+        before - v
+    );
+}
+
+/// A wall on a plate's notch (#23148): the plate (0, 0), (15, 0), (15, 4), (27.5, 14),
+/// (0, 14), 4 thick, and the wall [0, 15] x [0, 4] x [0, 21.5]. At V = (15, 4, 4) the wall's
+/// vertical edge above the plate (convex) and the plate's notch edge below it (concave, the
+/// air between x = 15 and the slant opening alpha = acos(-10 / |(12.5, 10)|)) are collinear;
+/// the plate's slant and the wall's side y = 4 meet them there: a notch. Rounded at r = 0.5 in
+/// one call, the two rounds meet end to end on the plate's top, so the volume is closed form:
+/// 272.5 * 4 + 15 * 4 * 17.5 = 2140, less the wall's strip (1 - pi/4) r^2 over 17.5, plus the
+/// notch's fillet r^2 (cot(alpha / 2) - (pi - alpha) / 2) over 4.
+#[test]
+fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let r = 0.5;
+    let alpha = det::acos(-10.0 / 12.5_f64.hypot(10.0));
+    let fill = r * r * (1.0 / det::tan(alpha / 2.0) - (PI - alpha) / 2.0);
+    let want = 2140.0 - 17.5 * (1.0 - PI / 4.0) * r * r + 4.0 * fill;
+    // its mirror images in x and in y and its half turn about z build alike (#23148)
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let corners = [
+            [0.0, 0.0],
+            [15.0, 0.0],
+            [15.0, 4.0],
+            [27.5, 14.0],
+            [0.0, 14.0],
+        ];
+        let profile: Vec<Curve> = (0..5)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 5]);
+                Curve::Line {
+                    start: [sx * a[0], sy * a[1], 0.0],
+                    end: [sx * b[0], sy * b[1], 0.0],
+                }
+            })
+            .collect();
+        let plate = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let wall = make_box([7.5 * sx - 7.5, 2.0 * sy - 2.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
+        let up = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 12.75]);
+        let down = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 2.0]);
+        blend(&b, Blend::Round, &[up, down], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{sx} {sy}: {v} {want}");
+    }
+}
+
+/// The sloped rib (#23148, width 2) just under full width (`r = 1.999`) rounds in all four
+/// orientations to its derived volume (the corner integral scales as `r^3` from `r = 0.3`),
+/// while at full width (`r = 2.0`, and `r = 2.0001` just past it) B1 consumes the sloped face
+/// F1 and leaves its end arc on z = 0 ending sharply on the far rib wall instead of on a
+/// tangent seam with F1: before the fix the reflected orientations (`sx * sy < 0`) built a
+/// wrong 13-face solid (`2222.325 mm^3`) with x = 0 extending up through the overhang while
+/// the unreflected orientations refused. Every orientation must refuse and keep the 2216 mm^3
+/// body untouched.
+#[test]
+fn a_sloped_rib_at_full_width_refuses_in_every_orientation() {
+    rig_fixes();
+    let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
+    let corner_coeff = (fill_hi + fill_lo) / 0.3_f64.powi(3);
+    let r_ok = 1.999;
+    let area = (1.0 - PI / 4.0) * r_ok * r_ok;
+    let x0 = (1.0 - 2.0_f64.sqrt()) * r_ok;
+    let want_ok =
+        2216.0 - 6.0 * 2.0_f64.sqrt() * area + (15.0 + x0) * area + corner_coeff * r_ok.powi(3);
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b = sloped_rib(sx);
+        assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        blend(&b, Blend::Round, &[b1, b2], &[r_ok], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want_ok).abs() < 2e-4, "{sx} {sy}: {v} {want_ok}");
+
+        for r_full in [2.0, 2.0001] {
+            let b = sloped_rib(sx);
+            let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+            let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+            let got = blend(&b, Blend::Round, &[b1, b2], &[r_full], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "r={r_full} ({sx}, {sy}): expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        }
+    }
+}
+
+/// A vertical rib (width 2) over a 15-degree forward-sloped block front: the seam is sharp and
+/// concave (195 degrees), so it enters the notch Roll-over. At full rib width (`r = 2.0`), B1
+/// consumes the rib's front face and leaves no tangent seam at the far end of its end arc on
+/// z = 0; every orientation must refuse and keep the exact volume `2180 + 250 tan(15 deg)`.
+#[test]
+fn a_vertical_rib_on_a_sloped_front_refuses_at_full_width() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let dx = 5.0 * det::tan(15.0_f64.to_radians());
+    let want = 20.0 * (20.0 * 5.0 + 0.5 * 5.0 * dx) + 2.0 * 15.0 * 6.0;
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b_corners = [
+            [-20.0 * sx, -10.0, -5.0],
+            [dx * sx, -10.0, -5.0],
+            [0.0, -10.0, 0.0],
+            [-20.0 * sx, -10.0, 0.0],
+        ];
+        let b_prof: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: b_corners[i],
+                end: b_corners[(i + 1) % 4],
+            })
+            .collect();
+        let block = extrude(
+            &b_prof,
+            [0.0, 1.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let rib = make_box(
+            [if sx > 0.0 { -15.0 } else { 0.0 }, -1.0, 0.0],
+            [15.0, 2.0, 6.0],
+        )
+        .unwrap();
+        let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), want) < 1e-12);
+        let b1 = nearest_edge(&b, [0.0, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        let got = blend(&b, Blend::Round, &[b1, b2], &[2.0], &[], Corners::Filled);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+            "({sx}, {sy}): expected refusal, got {got:?}"
+        );
+        assert!(rel(b.volume(1e-12).unwrap(), want) < 1e-12);
+    }
+}
+
+/// A rib whose front slope is a convex circular arc `(0, 0) -> (4, 2) -> (6, 6)` (centre
+/// `(-1, 7)`, radius `5 sqrt(2)`, central angle `asin(24/25)`), rising at `atan(1/7) = 8.13`
+/// degrees from `z = 0`. At `V = (0, 1, 0)` B1 and B2 meet at a sharp 8.13-degree corner (not
+/// G1 within `ang_tol_deg`), yet because 8.13 degrees falls under the solver's 10-degree chain
+/// tangency, the first pass trims B1 on the block's front plane `x = 0` and leaves no end arc
+/// on `z = 0`. Before the fix, the second pass rounded B2 alone against that extended `x = 0`
+/// wall (`13` faces, zero roll-over face, `2233.692 mm^3` at `r = 1.0`). Every orientation
+/// must refuse and keep the closed-form volume
+/// `2000 + 2 * (15 * 6 + 6 * 6 / 2 + 25 * (asin(24/25) - 24/25))`.
+/// The same fault also occurred on a flat 9-degree planar slope (`run = 6 / tan(9 deg)`),
+/// whose closed-form volume `2000 + 2 * (15 * 6 + 3 * run)` must also be kept untouched.
+#[test]
+fn a_shallow_arc_or_planar_rib_without_an_end_arc_refuses_in_every_orientation() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let radius = 50.0_f64.sqrt();
+    let sweep = det::asin(24.0 / 25.0);
+    let want_arc = 2000.0 + 2.0 * (15.0 * 6.0 + 18.0 + 25.0 * (sweep - 24.0 / 25.0));
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        for r in [1.0, 2.0] {
+            let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+            let profile = [
+                Curve::Arc {
+                    center: [-sx, -1.0, 7.0],
+                    axis: [0.0, -sx, 0.0],
+                    reference: [sx / radius, 0.0, -7.0 / radius],
+                    radius,
+                    start: 0.0,
+                    end: sweep,
+                },
+                Curve::Line {
+                    start: [6.0 * sx, -1.0, 6.0],
+                    end: [-15.0 * sx, -1.0, 6.0],
+                },
+                Curve::Line {
+                    start: [-15.0 * sx, -1.0, 6.0],
+                    end: [-15.0 * sx, -1.0, 0.0],
+                },
+                Curve::Line {
+                    start: [-15.0 * sx, -1.0, 0.0],
+                    end: [0.0, -1.0, 0.0],
+                },
+            ];
+            let rib = extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                2.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+            assert!(rel(b.volume(1e-12).unwrap(), want_arc) < 1e-12);
+            let b1 = nearest_edge(&b, [4.0 * sx, sy, 2.0]);
+            let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+            let got = blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "arc r={r} ({sx}, {sy}): expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_arc) < 1e-12);
+        }
+    }
+
+    // Flat 9-degree planar slope (under 10-degree chain tangency, not G1): same fault.
+    let run = 6.0 / det::tan(9.0_f64.to_radians());
+    let want_planar = 2000.0 + 2.0 * (15.0 * 6.0 + 3.0 * run);
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [run * sx, -1.0, 6.0],
+            [-15.0 * sx, -1.0, 6.0],
+            [-15.0 * sx, -1.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), want_planar) < 1e-12);
+        let b1 = nearest_edge(&b, [0.5 * run * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        let got = blend(&b, Blend::Round, &[b1, b2], &[1.0], &[], Corners::Filled);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+            "planar 9deg ({sx}, {sy}): expected refusal, got {got:?}"
+        );
+        assert!(rel(b.volume(1e-12).unwrap(), want_planar) < 1e-12);
+    }
+}
+
+/// A 45-degree tilted cylinder (radius `R = 8`, axis `[1, 0, 1] / sqrt(2)`, base 100 mm down its
+/// axis at `(-100 / sqrt(2), 0, -100 / sqrt(2))`), trimmed to `z in [0, 20]`, convex-rounded at
+/// `r = 0.5` along its top elliptical rim, then offset by `+1 mm` on its top cap. Because the
+/// stored cylinder origin sits far down the axis while the round sits near the origin, the
+/// quadratic `b = -A p`, `c = p . A p - R^2` in `spine_on_offsets` cancels unless its residual
+/// tolerance accounts for the larger terms (`#31194`).
+///
+/// Exact hand-derived volume (Gauss divergence theorem `V_rem = int z n_z dS` in shifted height
+/// `z' = z - 20`, where the plane `z' = 0` contributes 0):
+/// - Bare oblique cylinder slice of height `H`: `V_bare(H) = H * pi * R^2 * sqrt(2)`.
+/// - Oblique cylinder strip from `z'_cyl(t) = -r (1 + cos t / sqrt(2))` to `0` (`dS = sqrt(2) R dz' dt`,
+///   `n_z = -cos t / sqrt(2)`): `I_cyl = (pi / sqrt(2)) * R * r^2`.
+/// - Canal surface `S(t, theta) = C(t) + r (cos theta e_z + sin theta e_2(t))`, `theta in [0, phi(t)]`
+///   with `cos phi(t) = -cos t / sqrt(2)` and `|S_t| = (R - r) sqrt(q) + r sqrt(2) sin theta / q`
+///   (`q = 1 + sin^2 t`), closed form in `theta` and integrated over `t in [0, 2 pi]` by the
+///   periodic trapezoidal rule: `I_canal = 1.260077831966063 mm^3`.
+/// - Rounded (`H = 20`): `5686.890160842617 - 5.702960770124 = 5681.187200072584 mm^3`.
+/// - Top cap offset `+1 mm` (`H = 21`): `+pi * 64 * sqrt(2) = 5965.531708114720 mm^3`.
+#[test]
+fn a_tilted_cylinder_with_a_far_base_rounds_and_offsets_its_top_rim() {
+    use solidcore_ops::{boolean::boolean, make_cylinder, offset_faces, pick, Body, BooleanOp};
+    rig_fixes();
+    let (radius, r, lead_len, height, dz) = (8.0, 0.5, 100.0, 20.0, 1.0);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let cyl = make_cylinder([0.0; 3], radius, 140.0).unwrap();
+    cyl.transform(&[
+        [s, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, s, 0.0],
+        [-lead_len * s, 0.0, -lead_len * s, 1.0],
+    ])
+    .unwrap();
+    let trim = make_box([-20.0, -20.0, 0.0], [60.0, 40.0, height]).unwrap();
+    let b = boolean(cyl, trim, BooleanOp::Intersect).unwrap().unwrap();
+    let slice_per_mm = PI * radius * radius * 2.0_f64.sqrt();
+    assert!(rel(b.volume(1e-12).unwrap(), height * slice_per_mm) < 1e-12);
+
+    // Divergence-theorem removed volume of the exact convex rolling-ball fillet on the 45-deg rim.
+    let i_cyl = (PI / 2.0_f64.sqrt()) * radius * r * r;
+    let steps = 256usize;
+    let mut i_canal = 0.0;
+    for k in 0..steps {
+        let t = 2.0 * PI * (k as f64) / (steps as f64);
+        let c = -det::cos(t) * s;
+        let phi = det::acos(c);
+        let sin_phi = det::sin(phi);
+        let a_theta = sin_phi - 0.5 * phi - 0.5 * sin_phi * c;
+        let b_theta = 0.5 * sin_phi * sin_phi - (1.0 - c * c * c) / 3.0;
+        let sin_t = det::sin(t);
+        let q = 1.0 + sin_t * sin_t;
+        i_canal += (radius - r) * q.sqrt() * a_theta + r * 2.0_f64.sqrt() / q * b_theta;
+    }
+    i_canal *= r * r * (2.0 * PI / (steps as f64));
+    let want_rounded = height * slice_per_mm - (i_cyl + i_canal);
+    let want_offset = (height + dz) * slice_per_mm - (i_cyl + i_canal);
+
+    let rim = nearest_edge(&b, [20.0, radius, height]);
+    blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v_rounded = b.volume(1e-12).unwrap();
+    assert!(
+        rel(v_rounded, want_rounded) < 1e-11,
+        "rounded: {v_rounded} vs {want_rounded}"
+    );
+
+    let order = b.own_order();
+    let top = pick::faces(&b, &[[20.0, 0.0, height]], 1e-3)
+        .unwrap()
+        .unwrap()[0];
+    offset_faces(&b, &order, &[top], dz).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v_offset = b.volume(1e-12).unwrap();
+    assert!(
+        rel(v_offset, want_offset) < 1e-11,
+        "offset: {v_offset} vs {want_offset}"
+    );
+    let (record, _) = b.to_record().unwrap();
+    let (reloaded, _) = Body::from_record(&record, false).unwrap();
+    assert!(reloaded.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(reloaded.volume(1e-12).unwrap(), want_offset) < 1e-11);
+}
+
+fn three_edge_pick_orders([a, b, c]: [usize; 3]) -> [[usize; 3]; 6] {
+    [
+        [a, b, c],
+        [b, a, c],
+        [a, c, b],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+    ]
+}
+
+/// A single concave edge `B2` (`x in [-20, 0], y = 1, z = 0`) with a valid 45-degree notch at
+/// one end and an 8.13-degree convex arc at the other (`bypass1`, `R = 5 sqrt(2)`,
+/// `sweep = asin(24/25)`) at `r = 1.0`, exact volume `2312 + 50 (asin(24/25) - 24/25)`.
+///
+/// Before fixing `session.rs` to classify every filleted vertex (not stopping after the first
+/// four-edge mixed corner) and refusing any roll-over that splits an unclassified mixed corner,
+/// putting the valid 45-degree end first let the invalid second end slip past
+/// `notch_chain_rolls_over` and build a silent wrong solid. Every mirror orientation and pick
+/// order must refuse with the four-edge reason and leave the exact volume untouched.
+#[test]
+fn a_two_notch_edge_with_one_shallow_arc_refuses_in_every_orientation_and_order() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    // 1. 45-deg right slope + 8.13-deg convex arc left slope (bypass1 and mirrors).
+    let radius = 50.0_f64.sqrt();
+    let sweep = det::asin(24.0 / 25.0);
+    let want_arc = 2312.0 + 50.0 * (sweep - 24.0 / 25.0);
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let profile = [
+            Curve::Line {
+                start: [0.0, -1.0, 0.0],
+                end: [6.0 * sx, -1.0, 6.0],
+            },
+            Curve::Line {
+                start: [6.0 * sx, -1.0, 6.0],
+                end: [-26.0 * sx, -1.0, 6.0],
+            },
+            Curve::Arc {
+                center: [-19.0 * sx, -1.0, 7.0],
+                axis: [0.0, -sx, 0.0],
+                reference: [-7.0 * sx / radius, 0.0, -1.0 / radius],
+                radius,
+                start: 0.0,
+                end: sweep,
+            },
+            Curve::Line {
+                start: [-20.0 * sx, -1.0, 0.0],
+                end: [0.0, -1.0, 0.0],
+            },
+        ];
+        let rib = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let base = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), want_arc) < 1e-12);
+        let good = nearest_edge(&base, [3.0 * sx, sy, 3.0]);
+        let bad = nearest_edge(&base, [-24.0 * sx, sy, 2.0]);
+        let b2 = nearest_edge(&base, [-10.0 * sx, sy, 0.0]);
+        for picks in three_edge_pick_orders([good, bad, b2]) {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &picks, &[1.0], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "bypass1 ({sx}, {sy}) {picks:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_arc) < 1e-12);
+        }
+    }
+}
+
+/// The same two-notch edge with a flat 9.5-degree slope at the far end (`bypass2`), at
+/// `r = 0.5`. Its exact volume is `2276 + 6 * run`, where `run = 6 / tan(9.5 deg)`.
+#[test]
+fn a_two_notch_edge_with_one_shallow_planar_end_refuses_in_every_orientation_and_order() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let run = 6.0 / det::tan(9.5_f64.to_radians());
+    let want_flat = 2276.0 + 6.0 * run;
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [6.0 * sx, -1.0, 6.0],
+            [-(20.0 + run) * sx, -1.0, 6.0],
+            [-20.0 * sx, -1.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let base = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), want_flat) < 1e-12);
+        let good = nearest_edge(&base, [3.0 * sx, sy, 3.0]);
+        let bad = nearest_edge(&base, [-(20.0 + 0.5 * run) * sx, sy, 3.0]);
+        let b2 = nearest_edge(&base, [-10.0 * sx, sy, 0.0]);
+        for picks in three_edge_pick_orders([good, bad, b2]) {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &picks, &[0.5], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "bypass2 ({sx}, {sy}) {picks:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_flat) < 1e-12);
+        }
+    }
+}
+
+/// A valid notch and an inward 45-degree back slope (convex 135-degree seam), a four-edge
+/// mixed corner that `classify_roll_over` declines. Its exact volume is `2240`.
+/// The valid end cannot authorize splitting the blend past the unclassified end.
+#[test]
+fn a_two_notch_edge_with_one_unclassified_end_refuses_in_every_orientation_and_order() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let want_inward = 2240.0;
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let corners = [
+            [0.0, -1.0, 0.0],
+            [6.0 * sx, -1.0, 6.0],
+            [-14.0 * sx, -1.0, 6.0],
+            [-20.0 * sx, -1.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let base = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), want_inward) < 1e-12);
+        let good = nearest_edge(&base, [3.0 * sx, sy, 3.0]);
+        let unclass = nearest_edge(&base, [-17.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&base, [-10.0 * sx, sy, 0.0]);
+        for picks in three_edge_pick_orders([good, unclass, b2]) {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &picks, &[1.0], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "unclassified far end ({sx}, {sy}) {picks:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_inward) < 1e-12);
+        }
+    }
+}
+
+/// A two-notch rib (`bypass3` and mirrors) whose right 45-degree end is thickened to width 5
+/// (`y in [-4, 1]`, so `F1` survives at `r = 2.0`) while its left 45-degree end stays at width 2
+/// (`y in [-1, 1]`, so `r = 2.0` consumes `F1` whole), exact volume `2000 + 312 + 234 = 2546`.
+/// At `r = 2.0`, every orientation and pick order must refuse with the four-edge reason and keep
+/// `2546.0` (before the fix, putting the wide end first bypassed the narrow end's tangent-seam
+/// check and sliced `x = -20` through the overhang). At `r = 1.0`, both ends have surviving `F1`
+/// and build cleanly to the volume from the strip formula and independent corner integral above.
+#[test]
+fn a_two_notch_edge_with_one_full_width_end_refuses_in_every_orientation_and_order() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
+    let corner_coeff = (fill_hi + fill_lo) / 0.3_f64.powi(3);
+    let r_ok = 1.0;
+    let area = (1.0 - PI / 4.0) * r_ok * r_ok;
+    let x0 = (1.0 - 2.0_f64.sqrt()) * r_ok;
+    let want_ok = 2546.0 - 2.0 * 6.0 * 2.0_f64.sqrt() * area
+        + (20.0 + 2.0 * x0) * area
+        + 2.0 * corner_coeff * r_ok.powi(3);
+
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+        let rib_pts = [
+            [0.0, -1.0, 0.0],
+            [6.0 * sx, -1.0, 6.0],
+            [-26.0 * sx, -1.0, 6.0],
+            [-20.0 * sx, -1.0, 0.0],
+        ];
+        let rib_profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: rib_pts[i],
+                end: rib_pts[(i + 1) % 4],
+            })
+            .collect();
+        let rib = extrude(
+            &rib_profile,
+            [0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        // Thicken the `x in [-10, 6]` half by 3 mm away from the picked `y = sy` side so
+        // the wide end has width 5 and the narrow end keeps width 2.
+        let y_start = if sy > 0.0 { -4.0 } else { 1.0 };
+        let thick_pts = [
+            [0.0, y_start, 0.0],
+            [6.0 * sx, y_start, 6.0],
+            [-10.0 * sx, y_start, 6.0],
+            [-10.0 * sx, y_start, 0.0],
+        ];
+        let thick_profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: thick_pts[i],
+                end: thick_pts[(i + 1) % 4],
+            })
+            .collect();
+        let thicken = extrude(
+            &thick_profile,
+            [0.0, 1.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b12 = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        let base = boolean(b12, thicken, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), 2546.0) < 1e-12);
+
+        let wide = nearest_edge(&base, [3.0 * sx, sy, 3.0]);
+        let narrow = nearest_edge(&base, [-23.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&base, [-10.0 * sx, sy, 0.0]);
+        for picks in three_edge_pick_orders([wide, narrow, b2]) {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &picks, &[2.0], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "bypass3 r=2 ({sx}, {sy}) {picks:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), 2546.0) < 1e-12);
+        }
+
+        let b_ok = base.copy().unwrap();
+        blend(
+            &b_ok,
+            Blend::Round,
+            &[wide, narrow, b2],
+            &[r_ok],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(b_ok.check(CheckLevel::All).unwrap().is_valid());
+        let v = b_ok.volume(1e-12).unwrap();
+        assert!(
+            (v - want_ok).abs() < 2e-4,
+            "bypass3 r=1 ({sx}, {sy}): {v} {want_ok}"
+        );
+    }
+}
+
+/// No surviving B2 means no second-pass chain, even for a classified notch.
+#[test]
+fn a_notch_with_no_concave_remnants_has_no_rollover_chain() {
+    use solidcore::blend::blend_corner::rollover::{
+        notch_chain_rolls_over, RollOver, RollOverKind,
+    };
+    rig_fixes();
+    let body = sloped_rib(1.0);
+    let convex_index = nearest_edge(&body, [3.0, 1.0, 3.0]);
+    let concave_index = nearest_edge(&body, [-5.0, 1.0, 0.0]);
+    let (k, original) = kernel_copy(&body);
+    let convex = original.edge_list()[convex_index];
+    let concave = original.edge_list()[concave_index];
+    let convex_ends = edge::vertices(&original, convex, None).unwrap();
+    let vertex = edge::vertices(&original, concave, None)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .find(|v| convex_ends.contains(&Some(*v)))
+        .unwrap();
+    let corner = RollOver {
+        vertex,
+        convex,
+        concave,
+        kind: RollOverKind::Notch,
+    };
+    let (_, mut after) = kernel_copy(&body);
+    assert!(!notch_chain_rolls_over(&k, &original, &corner, &mut after, &[], &[], &[]).unwrap());
+}
+
+/// Three notches with the bad notch in the middle: both three separate ribs with a bad middle
+/// rib and a middle bad notch sharing `B2` with a valid notch alongside a third valid rib.
+/// The two orders and their x mirrors refuse, keeping the independently derived volume intact.
+#[test]
+fn three_notches_in_one_call_refuse_when_the_middle_is_bad() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let r = 0.5;
+
+    let make_rib = |sx: f64, y0: f64, width: f64, pts: [[f64; 2]; 4]| -> Body {
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [sx * pts[i][0], y0, pts[i][1]],
+                end: [sx * pts[(i + 1) % 4][0], y0, pts[(i + 1) % 4][1]],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            width,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let good_pts = [[0.0, 0.0], [6.0, 6.0], [-15.0, 6.0], [-15.0, 0.0]];
+
+    // Three notches with the bad one in the middle:
+    //    (a) middle rib has a 9.5-deg shallow slope on one end and a 45-deg good slope on the
+    //        other (sharing `B2`), flanked by a third valid 45-deg rib on the same block.
+    let run = 6.0 / det::tan(9.5_f64.to_radians());
+    let two_notch_pts = [[0.0, 0.0], [6.0, 6.0], [-(20.0 + run), 6.0], [-20.0, 0.0]];
+    let want_mid_shallow = 5000.0 + 216.0 + (276.0 + 6.0 * run);
+    for sx in [1.0, -1.0] {
+        let block = make_box([-10.0 * sx - 10.0, -25.0, -5.0], [20.0, 50.0, 5.0]).unwrap();
+        let b = boolean(block, make_rib(sx, -16.0, 2.0, good_pts), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let base = boolean(b, make_rib(sx, 4.0, 2.0, two_notch_pts), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), want_mid_shallow) < 1e-12);
+        let g1_b1 = nearest_edge(&base, [3.0 * sx, -14.0, 3.0]);
+        let g1_b2 = nearest_edge(&base, [-5.0 * sx, -14.0, 0.0]);
+        let bad_b1 = nearest_edge(&base, [-(20.0 + 0.5 * run) * sx, 6.0, 3.0]);
+        let g3_b1 = nearest_edge(&base, [3.0 * sx, 6.0, 3.0]);
+        let shared_b2 = nearest_edge(&base, [-10.0 * sx, 6.0, 0.0]);
+        for order in [
+            [g1_b1, g1_b2, bad_b1, g3_b1, shared_b2],
+            [g3_b1, bad_b1, shared_b2, g1_b1, g1_b2],
+        ] {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &order, &[r], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "3-notch middle shallow ({sx}) {order:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_mid_shallow) < 1e-12);
+        }
+    }
+
+    //    (b) Three separate ribs at r = 2.0: outer two wide (width 5, valid), middle narrow
+    //        (width 2, full-width bad). Exact volume: 5000 + 2 * (108 * 5) + 216 = 6296.
+    let want_mid_full = 6296.0;
+    for sx in [1.0, -1.0] {
+        let block = make_box([-10.0 * sx - 10.0, -25.0, -5.0], [20.0, 50.0, 5.0]).unwrap();
+        let b = boolean(block, make_rib(sx, -19.0, 5.0, good_pts), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let b = boolean(b, make_rib(sx, -1.0, 2.0, good_pts), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let base = boolean(b, make_rib(sx, 11.0, 5.0, good_pts), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(base.volume(1e-12).unwrap(), want_mid_full) < 1e-12);
+        let g1 = [
+            nearest_edge(&base, [3.0 * sx, -14.0, 3.0]),
+            nearest_edge(&base, [-5.0 * sx, -14.0, 0.0]),
+        ];
+        let bad = [
+            nearest_edge(&base, [3.0 * sx, 1.0, 3.0]),
+            nearest_edge(&base, [-5.0 * sx, 1.0, 0.0]),
+        ];
+        let g3 = [
+            nearest_edge(&base, [3.0 * sx, 16.0, 3.0]),
+            nearest_edge(&base, [-5.0 * sx, 16.0, 0.0]),
+        ];
+        for order in [
+            [g1[0], g1[1], bad[0], bad[1], g3[0], g3[1]],
+            [g3[0], g3[1], bad[0], bad[1], g1[0], g1[1]],
+        ] {
+            let b = base.copy().unwrap();
+            let got = blend(&b, Blend::Round, &order, &[2.0], &[], Corners::Filled);
+            assert!(
+                matches!(&got, Err(Error::Unsupported(msg)) if msg.contains("vertex of four edges")),
+                "3-notch middle full-width ({sx}) {order:?}: expected refusal, got {got:?}"
+            );
+            assert!(rel(b.volume(1e-12).unwrap(), want_mid_full) < 1e-12);
+        }
+    }
+}
+
 /// The four-edge twin's seam runs from its corner V = 0 to B = (0, 10, 0), where the imprint
 /// split the wall's back edge x = 0, y = 10 in two. With E1, E2 and both halves of that back
 /// edge picked, two picks meet at each end of the seam: at B only the seam meets them (a split
