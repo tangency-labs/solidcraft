@@ -1055,7 +1055,7 @@ fn cylindrical_depth(face: &FacePieces, cylinders: &[CylSpec]) -> f64 {
     let SurfaceKind::Cone(cone) = face.surface.kind() else {
         return f64::INFINITY;
     };
-    if !cone.is_cylinder() {
+    if cone.semi_angle_deg() != 0.0 {
         return f64::INFINITY;
     }
     let can = cone.canonical();
@@ -2020,7 +2020,7 @@ fn candidate_separating_cylinders(
             else {
                 continue;
             };
-            if !cone.is_cylinder() {
+            if cone.semi_angle_deg() != 0.0 {
                 continue;
             }
             let can = cone.canonical();
@@ -2105,7 +2105,7 @@ fn body_inside_cylinder(
             }
         }
         match fp.surface.kind() {
-            SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            SurfaceKind::Cone(cone) if cone.semi_angle_deg() == 0.0 => {
                 let can = cone.canonical();
                 let orig = can.origin.origin();
                 let Ok(axis) = can.origin.z_axis().unitize() else {
@@ -2268,7 +2268,7 @@ fn body_outside_cylinder(
             continue;
         }
         match fp.surface.kind() {
-            SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            SurfaceKind::Cone(cone) if cone.semi_angle_deg() == 0.0 => {
                 let can = cone.canonical();
                 let orig = can.origin.origin();
                 let Ok(axis) = can.origin.z_axis().unitize() else {
