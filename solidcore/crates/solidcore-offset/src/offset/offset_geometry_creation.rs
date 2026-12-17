@@ -10031,6 +10031,13 @@ impl OffsetGeometryCreation {
                     }
                     let root = 0.5 * (lo + hi);
                     let gap = distance(ext.evaluate_point(root)?, p);
+                    // a crossing farther from the old end than the stretch searched past it
+                    // is no fit of this end: the end stays as it was
+                    if gap > reach {
+                        t_prev = t;
+                        s_prev = s_now;
+                        continue;
+                    }
                     if best.is_none_or(|(_, g)| gap < g) {
                         best = Some((root, gap));
                     }
