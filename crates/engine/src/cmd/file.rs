@@ -75,6 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OpenReply>)
         .params(concat!(
             "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
+            "svg_placement?: {at?, scale?, angle?, align?, dpi?, simplify?} for SolidCraft's SVG reader (see sketch.insert_svg); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); ",
@@ -2447,6 +2448,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A file SolidCraft does not read itself opens with the installed importer that claims its
     // extension; `format` picks an importer even for a file SolidCraft reads.
     let format = str_(p, "format");
+    let drawing = super::drawing_import_command(path);
+    let svg_placement = p.get("svg_placement").filter(|v| !v.is_null());
+    if svg_placement.is_some() && (drawing != Some("sketch.insert_svg") || format.is_some()) {
+        return Err(bad("doc.open", "`svg_placement` applies to SolidCraft's SVG reader only"));
+    }
     if format.is_some() || !reads_natively(path) {
         if let Some(importer) = crate::plugin::importer_for(s, path, format)? {
             let options = p.get("options").filter(|o| !o.is_null()).cloned().unwrap_or_else(|| json!({}));
@@ -2469,11 +2475,20 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if solidcraft_io::is_drawing_path(path) {
         return open_drawing_file(s, p, path);
     }
-    if let Some(command) = super::drawing_import_command(path) {
+    if let Some(command) = drawing {
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
         let mut fresh = Session::new(Document::new(&stem));
         fresh.set_validation(s.validation());
-        let made: DrawingInserted = reply_from(fresh.execute(command, &json!({"path": path}))?, command)?;
+        let mut params = json!({"path": path});
+        if let Some(placement) = svg_placement {
+            let placement = placement.as_object().ok_or_else(|| bad("doc.open", "`svg_placement` must be an object"))?;
+            for key in ["at", "scale", "angle", "align", "dpi", "simplify"] {
+                if let Some(value) = placement.get(key).filter(|v| !v.is_null()) {
+                    params[key] = value.clone();
+                }
+            }
+        }
+        let made: DrawingInserted = reply_from(fresh.execute(command, &params)?, command)?;
         fresh.undo.clear();
         s.replace_design(fresh);
         return reply(OpenResult::Drawing(OpenedDrawing {
@@ -4952,12 +4967,10 @@ fn export_to_stamped(
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
-        (bytes, warnings) = solidcraft_io::step_assembly_with_options(
-            &s.doc,
-            &s.doc.painted(&s.model.state()),
-            &name,
-            solidcraft_io::StepAssemblyOptions { instance_suffix },
-        )?;
+        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            solidcraft_io::step_assembly_with_options(&s.doc, &painted, &name, solidcraft_io::StepAssemblyOptions { instance_suffix })
+        })?;
         if s.moved_uncaptured() {
             warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
         }
@@ -4966,16 +4979,12 @@ fn export_to_stamped(
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
         let bytes;
-        (bytes, warnings) = solidcraft_io::export_with_parts_noted(
-            &s.doc.painted(&*s.world_state()?),
-            bodies,
-            parts,
-            format,
-            &name,
-            &s.doc.metadata,
-            quality,
-            export_thumbnail(s, format, bodies).as_deref(),
-        )?;
+        let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
+        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let thumbnail = export_thumbnail(s, format, bodies);
+        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
+        })?;
         bytes
     };
     let (bytes, stamped) = if stamp && format == Format::Step { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
@@ -5027,6 +5036,7 @@ fn make_export_folder(path: &str) -> Result<()> {
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
@@ -5061,6 +5071,7 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
     if !s.doc.certify_geometry {
         return Ok(Vec::new());
     }
+    let _span = solidcraft_profile::span("export", "prove");
     let state = s.model.state();
     let mut notes = Vec::new();
     for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
