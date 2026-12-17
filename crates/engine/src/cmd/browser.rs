@@ -2133,17 +2133,14 @@ pub(crate) fn saved_view_form(c: &Value) -> std::result::Result<solidcraft_doc::
 /// The camera `view.apply` turns to for a `camera` it is given, as the handler reads it (and
 /// `ApplyCamera`, its contract type), or the message the handler refuses it with.
 pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera, String> {
-    if c.get("eye").is_some() {
+    if has_eye(c) {
         return eye_camera_form(c);
     }
-    if c.get("position").is_some() {
+    if c.get("position").is_some() && !has_orbit_angles(c) {
         return Err("camera `position` is not read: give the point the camera looks from as `eye`, with `target`".into());
     }
     if c.get("up").is_some() {
-        return Err(
-            "camera `up` is not supported with `yaw` and `pitch`: the up axis comes from the design settings (with `eye` and `target`, `up` is a world direction)"
-                .into(),
-        );
+        return Err("camera `up` is not supported: the up axis comes from the design settings".into());
     }
     solidcraft_viewport::stated_frame(c)?;
     let roll = match c.get("roll") {
@@ -2164,14 +2161,19 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
 
 /// Whether a camera is placed by the point it looks from ([`eye_camera_form`]).
 fn has_eye(c: &Value) -> bool {
-    c.get("eye").is_some()
+    c.get("eye").is_some() && !has_orbit_angles(c)
+}
+
+/// A complete angle form keeps its original interpretation even with extra camera metadata.
+fn has_orbit_angles(c: &Value) -> bool {
+    ["target", "yaw", "pitch", "distance"].iter().all(|key| c.get(*key).is_some())
 }
 
 /// A camera given by the point it looks from: `eye` and `target` in world mm, the screen's up
 /// leaning to `up` (a world direction; default: the world's +Z, as `roll` 0) or turned by `roll`,
 /// and `fov`. Its angles come out about the world's Z-up axes (`frame: null`); `view.apply`
-/// turns them into the design's frame, keeping the view, as it does any camera that names its
-/// frame. Agents think of a camera this way, and the angles the other form wants are easy to get
+/// expresses them in the design's frame or viewport up axis, keeping the view. Agents think
+/// of a camera this way, and the angles the other form wants are easy to get
 /// wrong (degrees for radians, the sign of the yaw).
 fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera, String> {
     use cad_geom::view_orientation::{EyeRefusal, eye_angles};
@@ -2395,7 +2397,13 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
         // given by its `eye`, whose angles are about the world's axes.
         (None, Some(c)) => {
             let cam = applied_camera_form(c).map_err(|e| bad(cmd, e))?;
-            if has_frame(c) || has_eye(c) { cam.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam } }
+            if has_eye(c) {
+                cam.in_frame(s.doc.view_frame).in_up_axis(s.view_up_axis)
+            } else if has_frame(c) {
+                cam.in_frame(s.doc.view_frame)
+            } else {
+                solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam }
+            }
         }
         (Some(name), None) => match crate::view::home_view(s).filter(|_| name.eq_ignore_ascii_case("home")) {
             // The design's own Home view, when it keeps one (#19972).
@@ -6034,12 +6042,22 @@ mod tests {
             (json!({"eye": [0, -1, 0]}), "`target` is required"),
             (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "positive distance"),
             (json!({"position": [0, -1, 0], "target": [0, 0, 0]}), "as `eye`"),
-            (json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 9, "up": [0, 0, 1]}), "with `eye` and `target`"),
+            (json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 9, "up": [0, 0, 1]}), "`up` is not supported"),
         ] {
             let err = s.execute("view.apply", &json!({"camera": camera})).unwrap_err().to_string();
             assert!(err.contains(says), "{camera}: {err}");
             assert_eq!(serde_json::to_value(s.camera).unwrap(), before, "{camera}: a refused camera leaves the view alone");
         }
+    }
+
+    #[test]
+    fn applying_orbit_angles_ignores_eye_and_position_metadata() {
+        let mut s = Session::default();
+        let mut camera = json!({"target":[0,0,0],"yaw":0.2,"pitch":0.3,"distance":100});
+        let plain = run(&mut s, "view.apply", json!({"camera":camera}));
+        camera["eye"] = json!("metadata");
+        camera["position"] = json!([0, 0, 20]);
+        assert_eq!(run(&mut s, "view.apply", json!({"camera":camera})), plain);
     }
 
     #[test]

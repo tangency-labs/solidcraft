@@ -3620,6 +3620,8 @@ fn screenshot_takes_a_camera_by_its_eye_as_view_apply_does() {
     let by_eye = shot(&mut s, json!({"eye": [20, -140, 5], "target": [20, 10, 5], "up": [0, 0, 1]}));
     assert!(by_eye.starts_with("iVBORw0KGgo"), "not a PNG");
     assert_eq!(by_eye, by_angles);
+    let with_metadata = shot(&mut s, json!({"target":[20,10,5],"yaw":0,"pitch":0,"distance":150,"eye":"metadata","position":[0,0,100]}));
+    assert_eq!(with_metadata, by_angles);
 }
 
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and

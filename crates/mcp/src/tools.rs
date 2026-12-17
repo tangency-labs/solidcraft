@@ -1683,7 +1683,10 @@ fn screenshot_camera_schema() -> Value {
         "description": "Look from this camera instead of `view`: {eye, target, up?} in world mm, \
             or {target, yaw, pitch, distance} in radians, not degrees (yaw 0 looks along +Y, π/2 along +X; pitch π/2 is Top); \
             fov? radians, 0 orthographic",
-        "properties": {"eye": point, "target": point, "up": point, "yaw": number, "pitch": number, "distance": number, "fov": number, "roll": number},
+        "properties": {"eye": {"description": "The point the camera looks from in world mm."}, "target": point, "up": point,
+            "yaw": number, "pitch": number, "distance": number, "fov": number, "roll": number},
+        "if": {"required": ["target", "yaw", "pitch", "distance"]},
+        "else": {"properties": {"eye": point}},
     })
 }
 

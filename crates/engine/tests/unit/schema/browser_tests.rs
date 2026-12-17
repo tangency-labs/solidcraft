@@ -608,10 +608,9 @@ fn the_check_reads_each_key_as_the_handler_does() {
     assert_eq!(issues("view.apply", json!({"view": "top", "camera": null})), ["give `view` or `camera`, not both"]);
     assert_eq!(
         issues("view.apply", json!({"camera": cam(json!({"up": "z"}))})),
-        [
-            "camera `up` is not supported with `yaw` and `pitch`: the up axis comes from the design settings (with `eye` and `target`, `up` is a world direction)"
-        ]
+        ["camera `up` is not supported: the up axis comes from the design settings"]
     );
+    assert_eq!(issues("view.apply", json!({"camera": cam(json!({"eye": "metadata", "position": [1, 2, 3]}))})), none);
     // Or by the point it looks from.
     assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0]}})), none);
     assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "up": [0, 0, 1], "fov": 0.5}})), none);
