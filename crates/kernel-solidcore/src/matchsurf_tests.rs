@@ -287,6 +287,24 @@ fn drop_error(before: &Body, made: &Body, n: usize) -> f64 {
     worst
 }
 
+/// The two ends of an SMLib curve, as it runs.
+fn curve_ends(c: &Curve) -> (Vec3, Vec3) {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    match c {
+        Curve::Line { start, end } => (v(*start), v(*end)),
+        Curve::Nurbs { points, .. } => {
+            let (a, z) = (points[0], points[points.len() - 1]);
+            (Vec3::new(a[0], a[1], a[2]), Vec3::new(z[0], z[1], z[2]))
+        }
+        Curve::Arc { center, axis, reference, radius, start, end } => {
+            let (c, k, x) = (v(*center), v(*axis), v(*reference));
+            let y = k.cross(x);
+            let at = |t: f64| c + (x * t.det_cos() + y * t.det_sin()) * *radius;
+            (at(*start), at(*end))
+        }
+    }
+}
+
 /// The area of `body`.
 fn the_area(body: &Body) -> f64 {
     crate::measure(body).unwrap().area
@@ -300,8 +318,10 @@ fn the_area(body: &Body) -> f64 {
 /// - area 25·20 − π·3² − 4² (each cut line within the drop's tolerance `tol` of the true one, so
 ///   within (2π·3 + 4·4)·tol of it);
 /// - edges 4 + 1 + 4 in three loops;
-/// - the edges 2·(25 + 20) + 4·4 + 2π·3 long (the circle sampled at 4096 chords falls short by
-///   2π·3·(π/4096)²/6, under 1e-5 mm).
+/// - the edges 2·(25 + 20) + 4·4 + 2π·3 long: the sides are the rebuilt plane's own lines; a cut
+///   line within `tol` of the circle (radius 3 ± tol) is within 2π·tol of its length, and the
+///   square's four within 2·tol each; the circle sampled at 4096 chords falls short by
+///   2π·3·(π/4096)²/6, under 1e-5 mm. So within (2π + 8)·tol + 1e-5.
 #[test]
 fn a_match_keeps_the_faces_holes_where_they_were() {
     let target = plate(rect(25.0, 0.0, 35.0, 20.0), vec![]);
@@ -324,7 +344,20 @@ fn a_match_keeps_the_faces_holes_where_they_were() {
     let total: f64 = loop_points(&made, 4096).iter().flatten().map(|e| length(e)).sum();
     let want_len = 90.0 + 16.0 + 6.0 * pi;
     println!("holes kept: edges {total} mm long (want {want_len})");
-    assert!((total - want_len).abs() < 1e-4, "edge length {total} vs {want_len}");
+    assert!((total - want_len).abs() <= (2.0 * pi + 8.0) * tol + 1e-5, "edge length {total} vs {want_len}");
+    // Each loop the cut is given runs head to tail, the square's and the circle's edges turned
+    // round where the loop runs against them.
+    for edges in holed.record().faces[0].loops.iter().filter_map(|l| match l {
+        b::Loop::Edges { edges } => Some(edges),
+        _ => None,
+    }) {
+        let curves = loop_curves(holed.record(), edges).unwrap();
+        let ends: Vec<(Vec3, Vec3)> = curves.iter().map(curve_ends).collect();
+        for (k, (_, end)) in ends.iter().enumerate() {
+            let next = ends[(k + 1) % ends.len()].0;
+            assert!(end.dist(next) < 1e-9, "curve {k} ends {:e} mm from the next one's start", end.dist(next));
+        }
+    }
     // Each hole is where it was: on the plane the drop moves nothing.
     let off = drop_error(&holed, &made, 512);
     assert!(off < 1e-4, "the holes moved {off:e} mm");
@@ -363,6 +396,24 @@ fn a_match_keeps_a_hole_of_a_curved_face() {
     let (cut_before, cut_after) = (the_area(&sheet) - the_area(&holed), the_area(&plain) - the_area(&made));
     println!("curved hole: {cut_before} mm² before, {cut_after} mm² after");
     assert!(cut_after > 0.8 * cut_before && cut_after < 1.25 * cut_before, "{cut_after} vs {cut_before}");
+    // And it is the face the match makes without the hole, cut along the hole's own edges dropped
+    // the same way: the hole changes nothing but the cut.
+    let r = holed.record();
+    let loops: Vec<&Vec<b::OrientedEdge>> = r.faces[0]
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            b::Loop::Edges { edges } => Some(edges),
+            _ => None,
+        })
+        .collect();
+    // The hole is the shorter loop (loop_points lists the loops in the same order).
+    let lengths: Vec<f64> = loop_points(&holed, 8).iter().map(|l| l.iter().map(|e| length(e)).sum()).collect();
+    let k = if lengths[0] < lengths[1] { 0 } else { 1 };
+    let hole = loop_curves(r, loops[k]).unwrap();
+    let cut = crate::surface_trim::trim_dropped_curves("test", &plain, &[hole], &[far], hole_refusal).unwrap();
+    let (got, want) = (the_area(&made), the_area(&cut));
+    assert!((got - want).abs() <= 1e-6 * want, "{got} vs match then cut {want}");
 }
 
 /// A hole the rebuilt face cannot hold is refused with the reason, never dropped: a 20 × 20 plate

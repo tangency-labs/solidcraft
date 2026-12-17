@@ -217,8 +217,10 @@ mod tests {
     /// circle itself (the sheet is the plane z = 0 it was cut on), and the hole does not change
     /// the rebuilt surface, so the result is what matching the sheet without the hole and then
     /// trimming it along the same circle dropped square onto its face gives (`direction:
-    /// face_normal`). Both cut lines are within the drop's tolerance (a millionth of the ~32 mm
-    /// size) of the same curve, 2π·3 long: the areas agree within 2·6π·3.2e-5 < 1.5e-3 mm². The
+    /// face_normal`). The hole's edge is within the first trim's tolerance t of the circle, and
+    /// each of the two cut lines within the drop's tolerance t of what it is dropped from, t a
+    /// millionth of the ~32 mm size (3.2e-5 mm): the two cut lines, 2π·3 long, are within 3t of
+    /// each other, so the areas agree within 6π·3·3.2e-5 < 2e-3 mm². The
     /// face keeps 5 kernel edges (four sides and the hole) and the reply has no warning.
     #[test]
     fn surface_match_keeps_a_hole_where_it_was() {
@@ -237,7 +239,7 @@ mod tests {
         println!("#34058: matched with the hole {area} mm², matched then cut {want} mm², without the hole {plain} mm²");
         assert_eq!(plain_edges, 4);
         assert_eq!(edges, 5, "the four sides and the hole");
-        assert!((area - want).abs() < 1.5e-3, "area {area} vs {want}");
+        assert!((area - want).abs() < 2e-3, "area {area} vs {want}");
         // The hole keeps its size: the rebuilt surface sags under half a millimetre over the
         // 25 mm span (the issue's bbox), a slope well under 0.1 where the hole is, so the cut-out
         // area is the flat Ø6 disc's to under 1% (1/cos of the slope, under 1.005).

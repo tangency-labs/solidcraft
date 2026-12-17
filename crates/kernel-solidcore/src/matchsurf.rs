@@ -25,7 +25,6 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
-use solidcraft_geom::bspline::HPoint;
 use solidcraft_geom::prelude::*;
 use solidcraft_smlib::sweeps::Curve;
 
@@ -143,7 +142,7 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
     let sheet = crate::surfaces::surface_body(&kept.brep)?;
     // The face's holes are part of the design, not of the boundary a match rebuilds: each is
     // carried onto the rebuilt surface, cut where it was (#34058).
-    let sheet = keep_holes(record, face, &far_edges, sheet, original.at(far, 0.5)?)?;
+    let sheet = keep_holes(record, face, &far_edges, sheet, mid_far)?;
     let history = History {
         operands: 2,
         faces: vec![crate::record::from_face(0, face, Change::Modified)],
@@ -184,126 +183,62 @@ fn keep_holes(record: &b::Brep, face: usize, far_edges: &Chain, sheet: Body, out
     let edge_loops = |f: &b::Face| f.loops.iter().filter(|l| matches!(l, b::Loop::Edges { .. })).count();
     match r.faces.as_slice() {
         [one] if edge_loops(one) == holes.len() + 1 => Ok(cut),
-        _ => Err(holes_do_not_fit(None)),
+        _ => Err(holes_do_not_fit()),
     }
 }
 
-/// The refusal of a hole a match cannot keep, with solidcore's own reason when it gave one.
-fn holes_do_not_fit(why: Option<String>) -> KernelError {
-    let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
-    KernelError::Invalid(format!(
-        "a hole of the face does not fit on the matched surface{why}: dropped onto it, it crosses the surface's boundary or another hole. \
+/// The refusal of a hole a match cannot keep: one that does not come out a hole of the rebuilt
+/// face (it crosses the rebuilt boundary, lands off the surface or runs into another hole).
+fn holes_do_not_fit() -> KernelError {
+    KernelError::Invalid(
+        "a hole of the face does not fit on the matched surface: dropped onto it, it crosses the surface's boundary or another hole. \
          Remove it with Untrim before the match, or cut it again after it"
-    ))
+            .into(),
+    )
 }
 
-/// A refusal of the cut that carries the holes, in the match's words.
+/// A refusal of the cut that carries the holes, in the match's words: a hole that does not cut
+/// the rebuilt surface into a region of its own, and solidcore's own reason for one it cannot
+/// drop (a curve that lands on no face, or one across a closed face's seam).
 fn hole_refusal(e: solidcraft_smlib::Error) -> KernelError {
     match e {
-        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => holes_do_not_fit(Some(why.to_string())),
-        solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => holes_do_not_fit(None),
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => holes_do_not_fit(),
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => KernelError::Invalid(format!(
+            "a hole of the face can't be cut again on the matched surface: {why}. Remove it with Untrim before the match, or cut it again after it"
+        )),
         e => crate::smlib_error("SMLib match: keeping the face's holes", e),
     }
 }
 
-/// An edge loop of `record` as curves running head to tail round it, each edge exactly over its
-/// interval ([`edge_curve`]), turned round where the loop runs against it.
+/// An edge loop of `record` as SMLib curves running head to tail round it, each edge exactly
+/// over its interval: the record curve as path pieces ([`crate::point_path::curve_path`]: a line,
+/// a polyline's pieces, a circle's arc, an ellipse's and a spline's rational Bézier spans), each
+/// as SMLib's curve ([`crate::smlib_sweeps::path_curve`]), the way every path and section reaches
+/// SMLib; turned round where the loop runs against the edge. A traced intersection curve is read
+/// along its leader, the curve its record holds within the edge's own tolerance of it, on the
+/// same parameter.
 fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge]) -> Result<Vec<Curve>> {
-    edges
-        .iter()
-        .map(|u| {
-            let e = record.edges.get(u.edge as usize).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-            let pieces = edge_curve(e.parameters(), e.interval)?;
-            Ok(if u.forward { pieces } else { pieces.into_iter().rev().map(reversed).collect() })
-        })
-        .collect::<Result<Vec<Vec<Curve>>>>()
-        .map(|c| c.into_iter().flatten().collect())
-}
-
-/// The record curve `c` over `[t0, t1]` as SMLib's curves, exactly, running from `t0` to `t1`: a
-/// line as a line; a polyline as its pieces' lines; a circle or ellipse as the rational quadratic
-/// arc of the unit circle (solidcore's `arc_nurbs`) taken through the conic's frame and radii,
-/// which an affine map keeps exact; a spline as its piece over the interval; and an intersection
-/// curve as its leader, which its record holds within the curve's own tolerance.
-fn edge_curve(c: &b::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<Curve>> {
-    let bad = |what: &str| KernelError::Invalid(format!("match: a hole's edge {what}"));
-    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
-        return Err(bad("has no interval"));
+    let mut out = Vec::new();
+    for u in edges {
+        let e = record.edges.get(u.edge as usize).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
+        let c = match e.parameters() {
+            b::Curve::SurfaceIntersection { leader, .. } => leader.as_ref(),
+            c => c,
+        };
+        let pieces = crate::point_path::curve_path(c, e.interval)?.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
+        if u.forward {
+            out.extend(pieces);
+        } else {
+            out.extend(pieces.into_iter().rev().map(reversed));
+        }
+        if out.len() > crate::splitface::MAX_SEGMENTS {
+            return Err(KernelError::Invalid(format!(
+                "not supported yet: the face's holes have more than {} edge pieces for a match to cut again",
+                crate::splitface::MAX_SEGMENTS
+            )));
+        }
     }
-    let lerp = |a: [f64; 3], z: [f64; 3], t: f64| -> [f64; 3] { std::array::from_fn(|i| a[i] + t * (z[i] - a[i])) };
-    Ok(match c {
-        b::Curve::Line { start, end } => vec![Curve::Line { start: lerp(*start, *end, t0), end: lerp(*start, *end, t1) }],
-        b::Curve::Polyline { points } => {
-            let mut out = Vec::new();
-            for (i, w) in points.windows(2).enumerate() {
-                let (Some(a), Some(z)) = (w.first(), w.get(1)) else { continue };
-                let (lo, hi) = (t0.max(i as f64), t1.min(i as f64 + 1.0));
-                if lo < hi {
-                    out.push(Curve::Line { start: lerp(*a, *z, lo - i as f64), end: lerp(*a, *z, hi - i as f64) });
-                }
-            }
-            if out.is_empty() {
-                return Err(bad("is a polyline with no piece in its interval"));
-            }
-            out
-        }
-        b::Curve::Circle { frame, radius } => vec![conic(frame, [*radius, *radius], t0, t1)?],
-        b::Curve::Ellipse { frame, radii } => vec![conic(frame, *radii, t0, t1)?],
-        b::Curve::Spline { knots, points } => {
-            let ctrl: Vec<HPoint> = points.iter().map(|p| HPoint { x: p[0], y: p[1], z: p[2], w: 1.0 }).collect();
-            vec![spline_piece(knots, &ctrl, t0, t1)?]
-        }
-        b::Curve::RationalSpline { knots, homogeneous } => {
-            let ctrl: Vec<HPoint> = homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
-            vec![spline_piece(knots, &ctrl, t0, t1)?]
-        }
-        b::Curve::SurfaceIntersection { leader, .. } => edge_curve(leader, [t0, t1])?,
-    })
-}
-
-/// The conic `frame.origin + radii[0] cos t x + radii[1] sin t y` over `[t0, t1]` as a rational
-/// quadratic NURBS: the unit circle's arc from `t0` turning by `t1 - t0` about z, each
-/// homogeneous control point `(X w, Y w, 0, w)` taken to `(O w + r0 X w x + r1 Y w y, w)`.
-fn conic(frame: &b::Frame, radii: [f64; 2], t0: f64, t1: f64) -> Result<Curve> {
-    let sweep = t1 - t0;
-    if !(sweep > 0.0 && sweep <= std::f64::consts::TAU * (1.0 + 1e-12)) || !radii.iter().all(|r| r.is_finite() && *r > 0.0) {
-        return Err(KernelError::Invalid("match: a hole's edge is a conic with no turn or no radius".into()));
-    }
-    let (knots, ctrl) =
-        solidcore_ops::sweep::railed::arc_nurbs([t0.det_cos(), t0.det_sin(), 0.0], [0.0; 3], [0.0, 0.0, 1.0], sweep.min(std::f64::consts::TAU))
-            .map_err(|e| KernelError::Failed(format!("match: a hole's conic: {e}")))?;
-    let (o, x, y) = (frame.origin, frame.x_axis, frame.y_axis);
-    let points = ctrl
-        .iter()
-        .map(|h| {
-            let w = h[3];
-            let p: [f64; 3] = std::array::from_fn(|i| o[i] + radii[0] * x[i] * (h[0] / w) + radii[1] * y[i] * (h[1] / w));
-            [p[0], p[1], p[2], w]
-        })
-        .collect();
-    Ok(Curve::Nurbs { degree: 2, points, knots })
-}
-
-/// The piece over `[t0, t1]` of the B-spline on `knots` with homogeneous control points `ctrl`
-/// (Boehm insertion, [`solidcraft_geom::bspline::segment`]), with its points and weights.
-fn spline_piece(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Curve> {
-    let degree = knots
-        .len()
-        .checked_sub(ctrl.len() + 1)
-        .filter(|d| *d >= 1)
-        .ok_or_else(|| KernelError::Invalid("match: a hole's edge is a spline whose knots do not fit its points".into()))?;
-    let (knots, ctrl) =
-        solidcraft_geom::bspline::segment(degree, knots, ctrl, t0, t1).map_err(|e| KernelError::Invalid(format!("match: a hole's edge: {e}")))?;
-    let points = ctrl
-        .iter()
-        .map(|h| {
-            if !(h.w > 0.0) {
-                return Err(KernelError::Invalid("match: a hole's edge is a spline with a weight that is not positive".into()));
-            }
-            Ok([h.x / h.w, h.y / h.w, h.z / h.w, h.w])
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Curve::Nurbs { degree, points, knots })
+    Ok(out)
 }
 
 /// `c` run the other way: a line's ends swapped, a NURBS's points in reverse on its knots
