@@ -1070,9 +1070,6 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
-/// The amount each arrow press or wheel notch adds to a plain number in its unit (Preferences › Design).
-pub const VALUE_STEP_INCREMENT: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
-
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
@@ -4875,9 +4872,6 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
     }
-    if !accepted::value_step_increment(&p) {
-        p.value_step_increment = Prefs::default().value_step_increment;
-    }
     if !accepted::arcball_sensitivity(&p) {
         p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
@@ -5241,9 +5235,6 @@ fn prepare_preferences(
     // Before `migrate`, which puts a saved speed out of range back to the default.
     if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
         return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
-    }
-    if !accepted::value_step_increment(&new) {
-        return Err("`value_step_increment` must be 0.001…1000".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
@@ -8486,9 +8477,7 @@ mod tests {
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
-            ("step_values_on_hover", json!(true), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
-            ("value_step_increment", json!(2.5), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
             ("stand_up_unknown", json!("ask"), PAGE_DESIGN),

@@ -6337,8 +6337,6 @@ impl SolveApp {
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
         value_step::set_enabled(ui.ctx(), self.preferences.step_values);
-        value_step::set_hover_enabled(ui.ctx(), self.preferences.step_values_on_hover);
-        value_step::set_increment(ui.ctx(), self.preferences.value_step_increment);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {

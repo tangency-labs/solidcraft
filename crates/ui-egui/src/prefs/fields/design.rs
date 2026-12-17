@@ -147,10 +147,6 @@ macro_rules! design_preferences {
             /// Up/Down and the wheel over a focused value field step its plain number (`value_step`,
             /// #2320). Off by default: the keys move the text cursor and the wheel scrolls, as before.
             step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
-            /// Scrolling the mouse wheel over a plain-number value field steps it without clicking to
-            /// focus it first (`value_step`). Off by default: the wheel scrolls the panel unless the
-            /// field is being edited.
-            step_values_on_hover: bool = false, PAGE_DESIGN => check_id("prefs.step_values_on_hover");
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
@@ -164,9 +160,6 @@ macro_rules! design_preferences {
             /// view (`canvas::boxes_shown`). Off: it is typed in the command window only, which takes the
             /// keyboard after a pick instead, and nothing covers the model (#9479).
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
-            /// How much one arrow press or wheel notch adds to a plain number in its written unit
-            /// (`value_step`). Defaults to 1; Shift multiplies by 10 and Alt by 0.1.
-            value_step_increment: f64 = 1.0, PAGE_DESIGN, accept(VALUE_STEP_INCREMENT);
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
         }

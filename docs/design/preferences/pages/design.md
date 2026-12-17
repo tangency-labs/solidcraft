@@ -19,8 +19,6 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Angle decimals | Stepper (aria "Angle decimals") with the live sample "45.0 deg" | `Prefs.angle_decimals` | `1` | none | none | |
 | Parameter list rows | Stepper (aria "Rows") | `Prefs.parameter_list_rows` (5 to 200, `PARAMETER_LIST_ROWS`) | `50` | "The most parameters Down arrow lists in an empty expression box." | none | |
 | Step values with arrows and wheel | Checkbox | `Prefs.step_values` | `false` | "Up/Down and the wheel over a value field change its number." | none | |
-| Step values with the wheel on hover | Checkbox | `Prefs.step_values_on_hover` | `false` | "Scroll the mouse wheel over a plain-number value field to step it without clicking first. Expressions are left as typed." | none | |
-| Value step increment | Number field | `Prefs.value_step_increment` (0.001 to 1000, `VALUE_STEP_INCREMENT`) | `1.0` | "How much each arrow press or wheel notch adds to a plain number in its unit (Shift: 10x, Alt: 0.1x)." | none | Enabled when either stepping toggle is on. |
 | Show values beside their handles | Checkbox | `Prefs.value_boxes_in_view` | `true` | "Extrude's Distance, Fillet's Radius... as a box in the view." | none | |
 
 ## Orientation

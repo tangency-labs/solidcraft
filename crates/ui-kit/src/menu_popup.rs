@@ -376,7 +376,7 @@ fn draw_level(
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
-                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), 1.0);
+                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), speed);
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
                         let mut response = crate::add_plain_number(ui, drag, |text| {

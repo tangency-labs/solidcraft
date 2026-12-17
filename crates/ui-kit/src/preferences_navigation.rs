@@ -89,7 +89,7 @@ pub fn settings_axis_gain(ui: &mut Ui, gain: &mut f32) -> egui::Response {
         return super::settings_search::hidden_response(ui);
     }
     let mut gain_f64 = f64::from(*gain);
-    let step_changed = super::step_f64(ui, &mut gain_f64, Some(0.0..=3.0), 1.0);
+    let step_changed = super::step_f64(ui, &mut gain_f64, Some(0.0..=3.0), 0.05);
     if step_changed {
         *gain = gain_f64 as f32;
     }

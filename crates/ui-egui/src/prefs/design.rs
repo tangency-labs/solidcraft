@@ -12,7 +12,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.mass_unit",
         "ui.mass_decimals",
         "prefs.parameter_list_rows",
-        "prefs.value_step_increment",
         "prefs.origin_plane_names",
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
@@ -114,7 +113,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     "step_values",
                     "Step values with the arrow keys and the wheel",
                 ),
-                (setting::step_values_on_hover, "prefs.step_values_on_hover_tip", "step_values_on_hover", "Step values with the wheel on hover"),
                 (
                     setting::value_boxes_in_view,
                     "prefs.value_boxes_in_view_tip",
@@ -131,18 +129,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 });
             }
-            let stepping = app.preferences.step_values || app.preferences.step_values_on_hover;
-            ui_kit::settings_form(ui, label_width, |ui| {
-                ui.add_enabled_ui(stepping, |ui| {
-                    ui_kit::settings_row_help(ui, tr!(app, "prefs.value_step_increment"), tr!(app, "prefs.value_step_increment_tip"), |ui| {
-                        let response = ui_kit::settings_control_width(ui, t.form_label_width, |ui| {
-                            ui_kit::number_field(ui, &mut app.preferences.value_step_increment, VALUE_STEP_INCREMENT, 0.1, "")
-                        });
-                        crate::scenario::publish_target("prefs:value_step_increment", response.rect);
-                        crate::scenario::publish_target(&format!("dialog:{}", tr!(app, "prefs.value_step_increment")), response.rect);
-                    });
-                });
-            });
         });
         // When SMLib's full check runs while features are computed (`diagnostics.validation`).
         ui_kit::settings_section(ui, "validation", tr!(app, "prefs.validation"), |ui| {
