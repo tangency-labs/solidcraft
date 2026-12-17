@@ -19,13 +19,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties};
 
 use super::{
     ImportSource, LinkedRead, Opening, SourceProperties, component_key, feature_body_context, inherit_material, link_inherited_linked_copies,
-    link_refused, linked_stem, list_links, material_fingerprint, old_source_body_names, read_link, reply, resolve, same_material_properties,
-    source_bodies,
+    link_refused, linked_stem, material_fingerprint, old_source_body_names, read_link, reply, resolve, same_material_properties, source_bodies,
 };
 use crate::params::bad;
 use crate::schema::component_link::{BodyDrift, LinkCheck, LinkCheckStatus, LinksCheckResult, MissingMaterial, RealignChange, RealignRefusal};
@@ -541,17 +540,18 @@ pub(super) fn identity_places(
     for &(i, j, via) in &pairing.pairs {
         let (Some(before), Some(after)) = (old_held.get(i), new_held.get(j)) else { continue };
         let local = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
-        // If an earlier update already lost this slot's assembly identity, matching the previous
-        // source payload's geometry to the new source does not prove which assembly body sits here
-        // unless the new source body matches the assembly body's own name.
+        // Always record the proven old -> new body slot mapping so `realign_linked_bodies_with_records`
+        // preserves `local` and its materials/appearances on `after`'s solid; only mark the slot
+        // unsettled if an earlier update already left `i`'s assembly identity unverified and `local`
+        // does not match `after.name`.
+        if let Some(place) = places.get_mut(j) {
+            *place = Some(i);
+        }
         if prior_unsettled.contains(&i) && local != after.name {
             state.unsettled.insert((comp, j));
             carried_unsettled.push(local);
             carried_unsettled.push(after.name.clone());
             continue;
-        }
-        if let Some(place) = places.get_mut(j) {
-            *place = Some(i);
         }
         if i != j || before.name != after.name {
             state.events.push(Event::Followed {
@@ -572,15 +572,18 @@ pub(super) fn identity_places(
             reason: "an earlier update could not tell which body of the design these were, and nothing since tells which is which".into(),
         });
     }
-    for (i, _, named) in &pairing.ambiguous {
+    for (i, count, named) in &pairing.ambiguous {
         let mut bodies: Vec<String> = old_held.get(*i).map(|b| b.name.clone()).into_iter().collect();
-        bodies.extend(named.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()));
+        let fitting: Vec<String> = named.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()).collect();
+        bodies.extend(fitting.iter().cloned());
+        let summary = some_of(fitting, *count);
         state.events.push(Event::Refused {
             component: comp,
             name: cname.to_string(),
             bodies,
-            reason: "its volume and centre of mass fit several bodies of the design, so it is not told which is which; they keep the places the update gave them"
-                .into(),
+            reason: format!(
+                "its volume and centre of mass fit several bodies of the design ({summary}), so it is not told which is which; they keep the places the update gave them"
+            ),
         });
     }
     if !pairing.unmatched_held.is_empty() && !(pairing.unmatched_file.is_empty() && pairing.ambiguous.is_empty()) {
@@ -599,7 +602,11 @@ pub(super) fn identity_places(
                 .into(),
         });
     }
-    for j in pairing.unmatched_file.iter().copied().chain(pairing.ambiguous_file.iter().copied()) {
+    // Pure additions (`ambiguous` and `unmatched_held` both empty) introduce new bodies rather than
+    // ambiguous replacements, so only unmatched file slots alongside ambiguity/orphans stay unsettled.
+    let has_ambiguity_or_orphan = !pairing.ambiguous.is_empty() || !pairing.unmatched_held.is_empty();
+    let unmatched = has_ambiguity_or_orphan.then_some(pairing.unmatched_file.iter().copied()).into_iter().flatten();
+    for j in unmatched.chain(pairing.ambiguous_file.iter().copied()) {
         state.unsettled.insert((comp, j));
     }
     Some(places)
@@ -694,7 +701,14 @@ fn rename_bodies(
         reason: format!("{from} keeps its name instead of {to}: {why}"),
         bodies: vec![from, to],
     };
-    // Measured only when some body is to take another name.
+    // Measured only when some body with a non-unique source name is to take another name.
+    let mut source_counts: HashMap<&str, usize> = HashMap::new();
+    for source in &sources {
+        let to = source.trim();
+        if !to.is_empty() {
+            *source_counts.entry(to).or_default() += 1;
+        }
+    }
     let mut alike: Option<HashSet<usize>> = None;
     let mut settled_slots: Vec<usize> = Vec::new();
     let mut blocked: Vec<(String, String, String)> = Vec::new();
@@ -710,22 +724,23 @@ fn rename_bodies(
         if unsettled.contains(&slot) {
             continue;
         }
-        // Only its place tells such a body from its lookalike, and an update that could not tell
-        // them apart left it at the place it had: the place is no evidence of which it is, on that
-        // update or a later one that finds the file unchanged.
-        if alike.get_or_insert_with(|| lookalikes(&payload_shapes(step, records.as_deref()).unwrap_or_default())).contains(&slot) {
-            refused.push(refusal(
-                from,
-                to.to_string(),
-                "the design holds a body of the same volume and centre of mass, and nothing tells which of them it is",
-            ));
-            continue;
-        }
         if link.unsettled.contains(&slot) {
             refused.push(refusal(
                 from,
                 to.to_string(),
                 "an earlier update could not tell which body of the design this is, and nothing since tells which it is",
+            ));
+            continue;
+        }
+        // Only refuse lookalikes here when the source shares the target name across multiple slots;
+        // unique unchanged source names locally renamed in the assembly keep their slot binding.
+        if source_counts.get(to).copied().unwrap_or(0) > 1
+            && alike.get_or_insert_with(|| lookalikes(&payload_shapes(step, records.as_deref()).unwrap_or_default())).contains(&slot)
+        {
+            refused.push(refusal(
+                from,
+                to.to_string(),
+                "the design holds a body of the same volume and centre of mass, and nothing tells which of them it is",
             ));
             continue;
         }

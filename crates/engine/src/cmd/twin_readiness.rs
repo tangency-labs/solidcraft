@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Twin Readiness", 
          stale, diverged, hidden_child_joints, unchecked}, issues}], issues: [{priority, category: mass|motion|links, kind, severity: \
          error|warning|hint, what, where: {level, level_name, component?, occurrence?, joint?, body?, file?}}] (sorted by category, then \
          severity, then the shallower level), counts {errors, warnings, hints}, caps: [{kind, limit, found, detail}] (limits reached: \
-         occurrences 5000, linked files read 16, joints 10000, levels 500, issues 500, motion link hints 50; the first three leave parts unjudged \
+         occurrences 5000, linked files read 16, joints 10000, levels 500, issues 500, motion link hints 50 (up to 10000 joint pairs checked); the first three leave parts unjudged \
          and add a warning), notes. Mass: a body is doubtful with the \
          Default material or when it adds 0 kg (open or not measured), unless its component has a physical override (not a linked \
          subassembly's own, whose parts are weighed on their own). Motion: an occurrence \
@@ -487,20 +487,27 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
     let firm_root: Vec<usize> = (0..ids.len()).map(|k| firm.find(k)).collect();
     // Groups rooted at an occurrence already reported as held by nothing are not reported twice.
     let mut reported: HashSet<usize> = HashSet::new();
+    let mut relation_names_by_group: HashMap<usize, Vec<String>> = HashMap::new();
+    for j in live.iter().copied().filter(|j| !holds(j)) {
+        let ga = index.get(&j.a.occurrence).and_then(|&k| firm_root.get(k)).copied();
+        let gb = index.get(&j.b.occurrence).and_then(|&k| firm_root.get(k)).copied();
+        if let Some(g) = ga.filter(|&g| g != 0) {
+            relation_names_by_group.entry(g).or_default().push(j.name.clone());
+        }
+        if let Some(g) = gb.filter(|&g| g != 0 && Some(g) != ga) {
+            relation_names_by_group.entry(g).or_default().push(j.name.clone());
+        }
+    }
     for o in scoped.iter().copied().filter(|o| !o.grounded) {
         let Some(&i) = index.get(&o.id) else { continue };
         let held = touching.get(&o.id);
         if dsu.find(i) == 0 {
             let group = firm_root.get(i).copied().unwrap_or(0);
-            if group != 0 {
+            // Unjointed nested occurrences share their parent's constraint group without an own warning.
+            if group != 0 && !(o.parent != 0 && held.is_none()) {
                 // The relations that tie its group to the rest: its own, or those of a part it is
                 // rigidly joined to.
-                let names: Vec<String> = live
-                    .iter()
-                    .filter(|j| !holds(j))
-                    .filter(|j| [j.a.occurrence, j.b.occurrence].iter().any(|id| index.get(id).and_then(|&k| firm_root.get(k)) == Some(&group)))
-                    .map(|j| j.name.clone())
-                    .collect();
+                let names = relation_names_by_group.get(&group).map(Vec::as_slice).unwrap_or(&[]);
                 let mut f = ctx.found(
                     Category::Motion,
                     IssueKind::UnderconstrainedOccurrence,
@@ -509,7 +516,7 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                     format!(
                         "`{}` is held only by relation joints or assembly constraints ({}), which leave it free to move in some directions",
                         o.name,
-                        some_names(&names)
+                        some_names(names)
                     ),
                 );
                 f.location.occurrence = Some(o.id);
@@ -667,10 +674,14 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
     let mut pairs_capped = false;
     'pairs: for (base, (turns, slides)) in &by_base {
         for turn in turns {
+            let turned = turn.b.occurrence;
+            let level = ctx.level_of(turned);
+            if !ctx.covered(level) {
+                continue;
+            }
             for slide in slides {
-                let (turned, slid) = (turn.b.occurrence, slide.b.occurrence);
-                let level = ctx.level_of(turned);
-                if turned == slid || !ctx.covered(level) {
+                let slid = slide.b.occurrence;
+                if turned == slid {
                     continue;
                 }
                 if pairs_checked >= MAX_MOTION_LINK_PAIRS {
@@ -709,9 +720,9 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
     }
     if hint_total > limits.hints || pairs_capped {
         let detail = if pairs_capped {
-            format!("stopped after checking {MAX_MOTION_LINK_PAIRS} joint pairs")
+            format!("stopped after checking {MAX_MOTION_LINK_PAIRS} joint pairs (at least {} hints)", hint_total)
         } else {
-            format!("{} more hints were not made", hint_total.saturating_sub(limits.hints))
+            format!("at least {} more hints were not made", hint_total.saturating_sub(limits.hints))
         };
         caps.push(CapReached { kind: CapKind::MotionLinkHints, limit: limits.hints, found: hint_total, detail });
     }

@@ -592,3 +592,47 @@ fn a_copy_of_a_default_material_file_given_another_material_has_diverged() {
     assert_eq!(issue(&r, "diverged_link")["where"]["component"], comp, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn underconstrained_parent_does_not_flag_unjointed_nested_occurrences() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0], "Steel");
+    ground(&mut s, "Base");
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Child", "parent": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "ChildBody"}));
+    run(&mut s, "material.assign", json!({"bodies": ["ChildBody"], "material": "Steel"}));
+    pin(&mut s, "parallel", "Align", "Base", "Sub", [10.0, 5.0, 5.0], [0.0, 0.0, 1.0]);
+
+    let r = readiness(&mut s);
+    let flagged: Vec<&str> = r["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] == "underconstrained_occurrence")
+        .filter_map(|i| i["what"].as_str())
+        .collect();
+    assert_eq!(flagged.len(), 1, "only top-level Sub should be flagged, not nested Child: {r}");
+    assert!(flagged[0].contains("Sub"), "{r}");
+    assert_eq!(r["levels"][0]["motion"]["unconstrained_occurrences"], 1, "{r}");
+}
+
+#[test]
+fn scoped_floating_subassembly_still_reports_unjointed_nested_child_as_floating() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0], "Steel");
+    ground(&mut s, "Base");
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Child", "parent": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "ChildBody"}));
+    run(&mut s, "material.assign", json!({"bodies": ["ChildBody"], "material": "Steel"}));
+
+    let r = run(&mut s, "inspect.twin_readiness", json!({"component": "Sub"}));
+    assert_eq!(r["ready"], false, "{r}");
+    assert_eq!(kinds(&r, "motion"), ["floating_group"], "{r}");
+    assert_eq!(r["levels"][0]["motion"]["unconstrained_occurrences"], 1, "{r}");
+}

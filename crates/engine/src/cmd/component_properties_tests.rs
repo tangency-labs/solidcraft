@@ -1573,11 +1573,12 @@ fn fit_material_deducts_sheet_perforations_to_match_component_mass() {
     let mut s = Session::default();
     let comp = run(&mut s, "component.create", json!({"name": "Perforated"}))["component"].as_u64().unwrap();
     perforated_panel(&mut s);
-    let override_res = run(&mut s, "component.physical_override", json!({"component": comp, "mass": 2.0, "fit_material": "Perforated target"}));
-    let density = override_res["fitted_density_g_cm3"].as_f64().unwrap();
+    let override_res = run(&mut s, "component.physical_override", json!({"component": comp, "mass": 0.001, "fit_material": "Perforated target"}));
+    let density = override_res["equivalent_density_g_cm3"].as_f64().unwrap();
     assert!(density > 0.0, "{override_res}");
+    close(&override_res["closed_volume_mm3"], perforated_panel_expected().0);
     let props = run(&mut s, "component.properties", json!({"component": comp}));
-    close(&props["total"]["mass_g"], 2000.0);
+    close(&props["total"]["mass_g"], 1.0);
 }
 
 #[test]
@@ -1593,9 +1594,10 @@ fn physical_override_rejects_control_characters_even_when_trimmed_blank() {
 fn measure_together_applies_mixed_replace_and_add_overrides_across_placements() {
     let mut s = Session::default();
     let (sub, _, _) = box_in(&mut s, "Sub");
+    run(&mut s, "component.activate", json!({"component": "root"}));
     let (part, _, body) = box_in(&mut s, "Leaf");
     let leaf_mass = s.doc.density(&body);
-    run(&mut s, "occurrence.create", json!({"component": part}));
+    run(&mut s, "occurrence.copy", json!({"component": part, "parent": "root"}));
     run(&mut s, "component.physical_override", json!({"component": sub, "mass": 4.0, "mode": "replace"}));
     run(&mut s, "component.physical_override", json!({"component": part, "mass": 1.5, "mode": "add"}));
     let total = run(&mut s, "component.properties", json!({"component": "root", "apply_overrides": true}))["total"].clone();

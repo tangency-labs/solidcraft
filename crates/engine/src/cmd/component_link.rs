@@ -64,6 +64,7 @@ mod relink_tests;
 #[path = "component_link_check_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod check_tests;
+#[cfg(test)]
 #[path = "component_link_reads_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod reads_tests;
@@ -1319,6 +1320,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             .filter(|other| other.id != link.feature)
             .flat_map(|other| other.body_names.iter().filter(|n| !n.is_empty()).cloned())
             .collect();
+        let mut next_unsettled: Option<std::collections::BTreeSet<usize>> = None;
         let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &feature.body_names) } else { None };
         let new_source_names = feature.body_names.clone();
         let names_before = doc.feature(link.feature).map(|f| f.body_names.clone()).unwrap_or_default();
@@ -1335,6 +1337,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 }
                 (_, kind) => {
                     if f.body_names.is_empty() {
+                        next_unsettled = Some(std::collections::BTreeSet::new());
                         f.body_names = feature.body_names;
                         if let Some(next_inherited) = unpinned_inherited.take() {
                             realigned = Some((next_inherited, Vec::new()));
@@ -1356,6 +1359,17 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             &faces,
                             None,
                         );
+                        if !link.unsettled.is_empty() {
+                            next_unsettled = Some(
+                                out.old_slots
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(j, slot)| {
+                                        slot.filter(|i| link.unsettled.contains(i) && out.body_names.get(j) != new_source_names.get(j)).map(|_| j)
+                                    })
+                                    .collect(),
+                            );
+                        }
                         f.body_names = out.body_names;
                         if !f.link_threads.is_empty() {
                             let remapped: Vec<Vec<solidcraft_doc::ThreadInfo>> =
@@ -1369,6 +1383,11 @@ pub(super) fn read_left_out_bodies_with_repairs(
                     update_source_names = true;
                 }
             }
+        }
+        if let Some(next_unsettled) = next_unsettled
+            && let Some(kept) = doc.links.get_mut(&comp)
+        {
+            kept.unsettled = next_unsettled;
         }
         let removed = if let Some((next_inherited, removed)) = realigned {
             if !step_file && let Some(kept) = doc.links.get_mut(&comp) {
@@ -4895,6 +4914,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
+        unsettled: Default::default(),
     };
     s.doc_mut().links.insert(comp, link);
     s.refresh();
@@ -5499,18 +5519,18 @@ fn apply_evaluated_link(
                     &eval.faces,
                     identity_places.as_deref(),
                 );
-                if let Some(places) = &identity_places {
-                    next_unsettled = Some(places.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(j, _)| j).collect());
+                if identity_places.is_some() {
+                    let unsettled: std::collections::BTreeSet<usize> =
+                        ctx.realign.as_deref().map(|r| r.unsettled.iter().filter(|(c, _)| *c == comp).map(|(_, j)| *j).collect()).unwrap_or_default();
+                    next_unsettled = Some(unsettled);
                 } else if !link.unsettled.is_empty() {
                     next_unsettled = Some(
                         out.old_slots
                             .iter()
                             .enumerate()
-                            .filter(|(j, p)| match p {
-                                None => out.body_names.get(*j) != new_source_names.get(*j),
-                                Some(i) => link.unsettled.contains(i) && out.body_names.get(*j) != new_source_names.get(*j),
+                            .filter_map(|(j, p)| {
+                                (*p).filter(|i| link.unsettled.contains(i) && out.body_names.get(j) != new_source_names.get(j)).map(|_| j)
                             })
-                            .map(|(j, _)| j)
                             .collect(),
                     );
                 }
@@ -8233,6 +8253,8 @@ fn take_design(
     let mut inherited = link.inherited.clone();
     let mut removed = Vec::new();
     let mut unmatched_slots: Option<Vec<bool>> = None;
+    let mut next_unsettled: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let same_source = same_link_source(s, link, file);
     let (old_names, other_bodies) = feature_body_context(s, link.feature);
     let names_before = old_names.clone();
     let mut unpinned_inherited = if old_names.is_empty() { realign_unpinned_inherited(&s.doc, &inherited, &sf.body_names) } else { None };
@@ -8283,13 +8305,28 @@ fn take_design(
                     f.body_names = old_names;
                 }
             } else {
+                if same_source && !link.unsettled.is_empty() {
+                    next_unsettled = out
+                        .old_slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, slot)| {
+                            slot.filter(|i| link.unsettled.contains(i) && out.body_names.get(j) != source_names.get(j)).map(|_| j)
+                        })
+                        .collect();
+                }
                 unmatched_slots = Some(out.old_slots.iter().map(Option::is_none).collect());
                 f.body_names = out.body_names;
                 inherited = out.inherited;
                 removed = out.removed;
             }
-        } else if f.body_names.is_empty() {
-            f.body_names = old_names;
+        } else {
+            if same_source {
+                next_unsettled.clone_from(&link.unsettled);
+            }
+            if f.body_names.is_empty() {
+                f.body_names = old_names;
+            }
         }
         f.kind = sf.kind;
         f.link_faces = faces;
@@ -8306,6 +8343,7 @@ fn take_design(
             parameters: parameters_map(configuration),
             inherited,
             source_names: source_names.clone(),
+            unsettled: next_unsettled,
             ..link.clone()
         },
     );
@@ -8488,18 +8526,35 @@ pub(super) fn list_links_for(s: &mut Session, only: Option<u64>) -> Result<Value
             continue;
         }
         let file = resolve(own, &l.path);
+        let path = stored(own, &file);
+        let importer = link_source(s, l);
+        let initial_shown = file.to_string_lossy().into_owned();
+        // A refused path is not looked for at all: on Windows asking whether a file on
+        // `\\host\share` exists already connects to the host. Check `l.path` and folder consent
+        // before calling `kicad_board_path` (which lists directory entries / stats files).
+        match link_refusal(own, &l.path) {
+            Some(solidcraft_io::vfs::Remote::Network(host)) => {
+                entries.push(ListEntry::Network { c, name, configuration: l.configuration, importer, path, shown: initial_shown, host });
+                continue;
+            }
+            Some(solidcraft_io::vfs::Remote::Device) => {
+                entries.push(ListEntry::Device { c, name, configuration: l.configuration, importer, path, shown: initial_shown });
+                continue;
+            }
+            None => {}
+        }
+        if l.importer.is_some()
+            && let Some(reason) = importer_file_refusal(s, &file)
+        {
+            entries.push(ListEntry::ImporterNotAllowed { c, name, configuration: l.configuration, importer, path, shown: initial_shown, reason });
+            continue;
+        }
         let kicad_board = l.importer.as_ref().is_some_and(solidcraft_doc::LinkImporter::is_kicad);
         let target = if kicad_board { solidcraft_io::kicad_board_path(&file).unwrap_or_else(|_| file.clone()) } else { file.clone() };
-        let path = stored(own, &file);
         let shown = target.to_string_lossy().into_owned();
-        let importer = link_source(s, l);
-        // A refused path is not looked for at all: on Windows asking whether a file on
-        // `\\host\share` exists already connects to the host.
-        match link_refusal(own, &l.path).or_else(|| if kicad_board { link_refusal(own, &shown) } else { None }) {
+        match if kicad_board { link_refusal(own, &shown) } else { None } {
             None => {
-                if l.importer.is_some()
-                    && let Some(reason) = importer_file_refusal(s, &file).or_else(|| kicad_board.then(|| importer_file_refusal(s, &target)).flatten())
-                {
+                if kicad_board && let Some(reason) = importer_file_refusal(s, &target) {
                     // Not read, not even hashed: an importer's file outside the design's folder
                     // waits for its folder to be allowed.
                     entries.push(ListEntry::ImporterNotAllowed { c, name, configuration: l.configuration, importer, path, shown, reason });
@@ -13403,6 +13458,36 @@ mod tests {
         );
         drop(_digest_guard);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_links_refuses_network_kicad_path_before_resolving_board() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kicad-list-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = dir.join("seed.sc");
+        save_box(&seed, 10.0);
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": &seed, "name": "Board"}))["component"].as_u64().unwrap();
+        let feat = s.doc.links[&comp].feature;
+        let net_path = r"\\server.example\share\board.kicad_pro";
+        s.doc_mut().links.insert(
+            comp,
+            DesignLink {
+                path: net_path.into(),
+                feature: feat,
+                importer: Some(solidcraft_doc::LinkImporter { format: solidcraft_doc::LinkImporter::KICAD.into(), ..Default::default() }),
+                ..Default::default()
+            },
+        );
+
+        let calls_before = solidcraft_io::vfs::file_calls();
+        let listed = run(&mut s, "component.links", json!({}));
+        assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 0, "refused .kicad_pro link must not invoke VFS via kicad_board_path: {listed}");
+        assert_eq!(listed["links"][0]["state"], "not_allowed", "{listed}");
+        assert_eq!(listed["links"][0]["file"], net_path, "{listed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

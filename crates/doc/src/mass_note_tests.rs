@@ -60,6 +60,12 @@ fn a_saved_inertia_with_a_negative_moment_about_an_axis_counts_as_none() {
     let leaning =
         decoded(r#"{"id": 12, "name": "Leaning", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 0.5, 0.0, 0.0]}}}"#);
     assert_eq!(leaning.mass_values().and_then(|(o, _)| o.inertia), Some([1.0, 1.0, 1.0, 0.5, 0.0, 0.0]));
+    // A rotated slender rod rounded to 6 decimal places has a tiny ~1e-6 relative negative minor
+    // (`0.25 * 0.75 - 0.433013^2 ≈ -2.58e-7`); rounding noise must not discard the whole override.
+    let rounded_rod = decoded(
+        r#"{"id": 14, "name": "SlenderRounded", "physical_override": {"mass": 0.4, "inertia": [0.250000, 0.750000, 1.000000, -0.433013, 0.0, 0.0]}}"#,
+    );
+    assert_eq!(rounded_rod.mass_values().map(|(o, _)| (o.mass, o.inertia)), Some((0.4, Some([0.250000, 0.750000, 1.000000, -0.433013, 0.0, 0.0]))));
 }
 
 #[test]

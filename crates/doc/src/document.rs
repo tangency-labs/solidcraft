@@ -5054,10 +5054,11 @@ impl PhysicalOverride {
 }
 
 /// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis
-/// (positive semidefinite: no principal minor below 0, within rounding). Each minor is scaled by
-/// the product of the axes it spans so anisotropic slender parts cannot hide behind a larger axis.
+/// (positive semidefinite within rounding: no principal minor below 0, within rounding). Each
+/// minor is scaled by the product of the axes it spans so anisotropic slender parts cannot hide
+/// behind a larger axis.
 fn no_negative_moment([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> bool {
-    let rel = 1e-9;
+    let rel = 1e-5;
     let d_xy = xx * yy - xy * xy;
     let d_xz = xx * zz - xz * xz;
     let d_yz = yy * zz - yz * yz;
