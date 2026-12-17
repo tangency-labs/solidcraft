@@ -551,14 +551,15 @@ desktop app only:
   `bodies_count`, `features_count`, `failed_features`). `document` is a document id, tab id, path
   or title; the active tab when left out. `conversation` (`"main"` or `"dedicated"`) selects which
   conversation on that tab to address (`"main"` targets the shared Main conversation when Keep one
-  chat across design tabs is on, or that tab's own conversation when off; `"dedicated"` refuses if
-  no dedicated assistant is open on that tab; when left out, addresses the dedicated assistant if
-  open, else Main).
+  chat across design tabs is on — refused if that tab does not hold Main — or that tab's own
+  conversation when off; `"dedicated"` refuses if no dedicated assistant is open on that tab; when
+  left out, addresses the dedicated assistant if open, else Main).
 - `assistant_send {prompt, document?, conversation?}` sends a prompt as if it had been typed in that
   conversation: it starts at once when ready, queues behind a running turn, and starts the agent
-  first when it is not running. It returns at once with a `status`; wait for completion with
-  `assistant_wait` or read the outcome with `assistant_read`. A lost reply is never sent again by
-  the server, so read the conversation before sending twice.
+  first when it is not running (refused for `"main"` on a tab that does not hold the shared
+  conversation; dedicated assistants on background tabs run independently). It returns at once with a
+  `status`; wait for completion with `assistant_wait` or read the outcome with `assistant_read`. A
+  lost reply is never sent again by the server, so read the conversation before sending twice.
 - `assistant_stop {document?, conversation?}` stops the running turn in the selected conversation, as
   the Stop button does. A lost reply is never sent again by the server so a stale stop cannot cancel
   a later turn.
@@ -569,9 +570,12 @@ desktop app only:
   available list). A lost reply is never sent again by the server.
 - `assistant_wait {document?, documents?, conversation?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
   waits without polling until the watched Assistant conversation(s) settle (idle, failed, exited,
-  sign-in required, or paused awaiting approval), emit items past `since`, close, or `timeout_ms`
-  elapses (0 to 120000 ms, default 30000). With `documents`, `conversation` applies to every watched
-  tab; an accepted wait stays bound to the initially chosen conversation. Single-tab returns the
+  sign-in required, or paused awaiting approval), emit items past `since`, close (waking with
+  `closed: true` when a tab or its open Dedicated assistant closes), or `timeout_ms` elapses (0 to
+  120000 ms, default 30000). With `documents`, `conversation` applies to every watched tab (so when
+  Keep one chat across design tabs is on, listing two or more distinct tabs with `"main"` is refused
+  in full because only one tab holds Main); an accepted wait stays bound to the initially chosen
+  conversation. Single-tab returns the
   `assistant_read` snapshot (automatically including `model` when settled, or whenever
   `include_model_summary: true`) plus `timed_out`, `closed` and `awaiting_approval`; multi-tab
   (`documents`, 1 to 64 tabs, mutually exclusive with `document` and `since`) returns
