@@ -2,10 +2,12 @@
 //! labels and values set on paper by the cell text rule ([`solidcraft_geom::cell`]), in the
 //! drawing's font and language.
 //!
-//! - [`shown`] works out each text cell's text: the text typed over it on the sheet, or its content
+//! - [`shown`] works out each text cell's text: the text given over it on the sheet (typed, or a
+//!   built-in template's words in the drawing's language, [`crate::paper_words`]), or its content
 //!   with each field read ([`read`], [`Values::text`]). `drawing.inspect` lists it, and the sheet scene
 //!   sets it. A note's text reads its fields by the same [`read`].
-//! - [`lay`] measures each label as one line at its place, and each value's lines in its value box,
+//! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
+//!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
 //!   smaller, then clipped; what else doesn't fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
@@ -75,8 +77,8 @@ impl Set {
 }
 
 /// The text cells of sheet `at`'s title block as the sheet shows them, in the block's order: each
-/// the text typed over it, or its content as [`read`] reads it. A cell that shows a logo shows no
-/// text (`TextCell::image`).
+/// the text given over it, in the drawing's language when it is a built-in message, or its content
+/// as [`read`] reads it. A cell that shows a logo shows no text (`TextCell::image`).
 pub fn shown(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Vec<CellText> {
     let mut out = Vec::new();
     shown_with(s, tree, d, at, |cell, _, _| out.push(cell));
@@ -101,7 +103,10 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
         resolved.with(mass_unit, |values| {
             let value = values.text(content);
             let cell = match sheet.title_block_overrides.get(name) {
-                Some(typed) => CellText { name: name.clone(), text: typed.clone(), replaced: Some(value) },
+                Some(over) => {
+                    let text = crate::paper_words::resolve(&d.language, over).into_owned();
+                    CellText { name: name.clone(), text, replaced: Some(value) }
+                }
                 None => CellText { name: name.clone(), text: value, replaced: None },
             };
             each(cell, content, values);
@@ -118,7 +123,8 @@ pub fn read<'c>(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, conten
 
 /// `answer` given what sheet `at` of `d` reads its fields from ([`Values`]), for `contents`: the
 /// component the sheet documents, in the design its source names ([`Session::drawn`]; one that
-/// can't be read has nothing to show), weighed in `tree`, the tree of `s`'s design, only when one of
+/// can't be read has nothing to show), its name as the drawing prints it
+/// ([`crate::paper_words::given_name`]), weighed in `tree`, the tree of `s`'s design, only when one of
 /// them reads its material or mass, and its sheet metal bodies read ([`sheet_metal`]) only when one
 /// reads a sheet metal field. [`read`] and a note's inspect read through this one rule; a placed
 /// symbol's answers its prompts as well ([`Values::answers`]).
@@ -181,6 +187,16 @@ impl<'a> SheetValues<'a> {
                 .map_or(Documented::Gone, Documented::Present),
             (Some(None), _) => Documented::Gone,
             _ => Documented::Nothing,
+        };
+        // Its name as the drawing prints it: a default name in the drawing's language, as the screen
+        // shows it (#19884), so an untitled design's Title cell reads "Sans titre" in French.
+        let name = match component {
+            Documented::Present(component) => Some(crate::paper_words::given_name(&self.drawing.language, component.name)),
+            Documented::Gone | Documented::Nothing => None,
+        };
+        let component = match (component, name.as_deref()) {
+            (Documented::Present(component), Some(name)) => Documented::Present(Component { name, ..component }),
+            (other, _) => other,
         };
         answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), answers: None })
     }
@@ -249,16 +265,20 @@ fn format_mass(grams: f64, unit: MassUnit) -> String {
     }
 }
 
-/// `block`'s labels, and its text cells' values as `shown` gives them, measured in the drawing's
-/// lettering (`fonts`) where `layout` places them.
-pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText]) -> Laid {
+/// `block`'s labels, built-in ones in the drawing's `language` ([`crate::paper_words`]), and its text
+/// cells' values as `shown` gives them, measured in the drawing's lettering (`fonts`) where `layout`
+/// places them.
+pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str) -> Laid {
     let mut out = Laid::default();
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
         // A label has the width its value has below it: both are padded in from the cell's sides.
         let width = placed.value_box.size().x;
-        let label = label.map(|(label, at)| label_lines(&label.text, label.cap_mm, width, fonts, &mut notes).map(|lines| (lines, at)));
+        let label = label.map(|(label, at)| {
+            let text = crate::paper_words::resolve(language, &label.text);
+            label_lines(&text, label.cap_mm, width, fonts, &mut notes).map(|lines| (lines, at))
+        });
         let value = match (&cell.kind, shown.iter().find(|shown| shown.name == cell.name)) {
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, &mut notes)),
             _ => None,
@@ -283,7 +303,7 @@ const MIN_SHRINK: f64 = 0.4;
 const MIN_CAP_MM: f64 = 2.5;
 
 /// What stands for the characters a clipped value leaves off.
-const ELLIPSIS: &str = "...";
+pub(crate) const ELLIPSIS: &str = "...";
 
 /// The least cap height a value set at `cap_mm` is shrunk to: [`MIN_CAP_MM`], or `cap_mm` when
 /// that is smaller, and never less than [`MIN_SHRINK`] of `cap_mm`.

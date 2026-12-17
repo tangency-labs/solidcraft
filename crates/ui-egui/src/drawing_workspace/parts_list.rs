@@ -15,6 +15,7 @@ use solidcraft_engine::{
         Aabb2,
         table::{BALLOONED, Heading, Table},
     },
+    paper_words,
 };
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::points::point_distance;
@@ -116,9 +117,9 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         let drawing = app.session.drawing("drawing.inspect").ok()?;
         let table = drawing.tables.by_id(id)?;
         let Kind::PartsList(list) = &table.kind else { return None };
-        Some((id, table.table.clone(), list.hardware))
+        Some((id, table.table.clone(), list.hardware, drawing.language.clone()))
     });
-    let Some((id, saved, hardware)) = saved else {
+    let Some((id, saved, hardware, language)) = saved else {
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
@@ -133,12 +134,15 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // The box changes the list at once, as it did before the card had fields (PR 20112): its own
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
+    // Each heading as the sheet prints it: a built-in one in the drawing's language (#19884).
+    let headings: Vec<_> = saved.columns.iter().map(|column| paper_words::resolve(&language, &column.heading)).collect();
     let columns = saved
         .columns
         .iter()
+        .zip(&headings)
         .zip(&mut draft.columns)
-        .filter(|(column, _)| column.name != BALLOONED)
-        .map(|(column, field)| ColumnFields { name: &column.name, heading: &column.heading, shown: &mut field.shown, width: &mut field.width })
+        .filter(|((column, _), _)| column.name != BALLOONED)
+        .map(|((column, heading), field)| ColumnFields { name: &column.name, heading, shown: &mut field.shown, width: &mut field.width })
         .collect();
     let list = ListFields {
         model: &model,
