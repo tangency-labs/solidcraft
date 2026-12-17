@@ -111,3 +111,18 @@ fn a_face_area_is_kept_for_the_body_its_clones_and_moved_copies() {
     assert!(!other.has_kept_face_area(face), "another body measures its own");
     assert_close(ok(other.face_area(face)).unwrap_or_default(), area);
 }
+
+/// A face's centroid is kept for the body and its clones; a moved copy's is where it moved to.
+#[test]
+fn a_moved_copy_finds_its_own_face_centroid() {
+    let body = block([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]);
+    let kept = ok(body.face_centroid(0)).unwrap_or_else(|| panic!("face 0 has no centroid"));
+    assert_eq!(ok(body.clone().face_centroid(0)), Some(kept));
+    let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
+    let moved = ok(crate::transform_matrix(&body, shift));
+    let (area, at) = ok(moved.face_centroid(0)).unwrap_or_else(|| panic!("the moved face has no centroid"));
+    assert_close(area, kept.0);
+    assert_close(at.x, kept.1.x + 5.0);
+    assert_close(at.y, kept.1.y - 3.0);
+    assert_close(at.z, kept.1.z + 2.0);
+}

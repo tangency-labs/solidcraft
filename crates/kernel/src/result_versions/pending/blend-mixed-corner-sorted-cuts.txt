@@ -1,0 +1,1 @@
+blend: a mixed corner patch composes its surface along every patch crossing of its curve, in order; where a curve crossed a v break before a u break, the piece across it was expanded in the wrong patch (SCX catalogue mx-compose-unsorted-cuts, #33730)

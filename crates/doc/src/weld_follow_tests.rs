@@ -8,11 +8,19 @@ use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fi
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::{Model, ModelBody, ModelState};
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The record face of `b` that is a plane square to `n` through `p`.
+fn face_at(b: &solidcraft_kernel::Body, n: [f64; 3], p: [f64; 3]) -> usize {
+    (0..b.face_count())
+        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
 
 /// The design of `features`, evaluated.
 fn evaluated(features: Vec<Value>) -> Model {
@@ -719,10 +727,10 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
 }
 
 #[test]
-fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
-    // #15131: the tee's fillet weld is a body of the model after every feature, in the bead colour,
-    // named after the weld; a weld that does not build adds nothing, and an unchanged weld is
-    // not built again
+fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
+    // #15131: the tee's fillet weld builds its bead after every feature, in the bead colour, named
+    // after the weld, for the Welds folder only: the model's state keeps the two parts. A weld
+    // that does not build has no bead, and an unchanged weld is not built again
     let features = tee(0.0, 60.0);
     let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
     doc = crate::format::read(&doc.to_json()).unwrap();
@@ -730,39 +738,47 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
     model.evaluate(&doc);
     let st = model.state();
     assert_eq!(st.bodies.len(), 2);
+    assert!(model.weld_beads().is_empty());
     let weld = fillet(&st, 0.0);
     doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
     model.lay_weld_beads(&doc);
-    let welded = model.state();
-    assert_eq!(welded.bodies.len(), 3);
-    let bead = &welded.bodies[2];
+    // the state is the timeline's own: the bead is not a body of the model
+    assert!(std::sync::Arc::ptr_eq(&model.state(), &st));
+    let beads = model.weld_beads();
+    assert_eq!(beads.len(), 1);
+    let bead = &beads[0];
     assert_eq!((bead.name.as_str(), bead.feature), ("W1 bead", 3));
     assert_eq!(bead.body.color(), Some(crate::weld_beads::BEAD_COLOR));
+    // the viewport draws the parts and then the bead, from one state kept until the beads are
+    // laid again
+    let drawn = model.drawn_state();
+    let names = |st: &ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&drawn), [names(&st), vec!["W1 bead".to_owned()]].concat());
+    assert!(std::sync::Arc::ptr_eq(&drawn, &model.drawn_state()));
     // the bead is the weld's own body: the builder's, as weld.status builds it
     let (_, built) = built(&weld, &st);
     let volume = |b: &solidcraft_kernel::Body| b.volume_at(1e-6).unwrap();
     assert!((volume(&bead.body) - volume(&built[0])).abs() < 1e-6 * volume(&built[0]));
-    // the timeline's own state is left as it was: no feature reads a bead
-    assert_eq!(model.results.last().unwrap().state.bodies.len(), 2);
-    // laid again on the same model and welds: the same state, nothing built
+    // laid again on the same model and welds: the same beads, nothing built
     model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&welded, &model.state()));
+    assert!(std::sync::Arc::ptr_eq(&beads, &model.weld_beads()));
     // evaluated again with the timeline unchanged: the weld's parts are the same, its bead kept
     model.evaluate(&doc);
-    let again = model.state();
-    assert_eq!(again.bodies[2].body.solid_id(), bead.body.solid_id());
+    assert_eq!(model.state().bodies.len(), 2);
+    assert_eq!(model.weld_beads()[0].body.solid_id(), bead.body.solid_id());
     // a label names the bead
     doc.welds[0].label = Some("Rail".into());
     model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies[2].name, "Rail bead");
+    assert_eq!(model.weld_beads()[0].name, "Rail bead");
     // a weld too large for its joint builds nothing: no bead
     doc.welds[0].settings.size.insert("z".into(), 500.0);
     model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies.len(), 2);
-    // no welds: the timeline's state itself
+    assert!(model.weld_beads().is_empty());
+    // no welds: no beads, and the viewport draws the state itself
     doc.welds.clear();
     model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state));
+    assert!(model.weld_beads().is_empty());
+    assert!(std::sync::Arc::ptr_eq(&model.drawn_state(), &model.state()));
 }
 
 #[test]
@@ -887,10 +903,65 @@ fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
         model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
     };
     assert!(gap_told(&model));
-    let before = model.state_without_beads();
+    let before = model.state();
     let mut renamed = doc.clone();
     renamed.feature_mut(4).unwrap().name = "Datum A".into();
     assert!(model.rename_feature(&renamed, 4), "followed without evaluating");
-    assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
+    assert!(!std::sync::Arc::ptr_eq(&before, &model.state()), "the rename replaced the state");
     assert!(gap_told(&model), "after the rename");
+}
+
+/// CodeRabbit on #29090: a spot picked on its lower sheet alone finds the tilted upper sheet
+/// itself, and tells its tilt by that sheet's name. Renamed, the sheet is no part the weld picks,
+/// so its beads are kept; its notices name the sheet by its new name, not the old.
+#[test]
+fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
+    use crate::weld_build::WeldNotice;
+    use cad_values::Vec3;
+    use std::sync::Arc;
+    let sheet = |z: f64, t: f64| solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, z), Vec3::new(20.0, 20.0, z + t)).unwrap();
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let pick = WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0; 3]),
+        body: Some("lower".into()),
+        index: Some(under),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let s = saved(WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".into(), 5.0)].into_iter().collect(),
+        picks: [("point".into(), vec![pick])].into_iter().collect(),
+        spot_look: "marks_pin".into(),
+        ..WeldSettings::default()
+    });
+    let doc = crate::Document {
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        ..crate::Document::default()
+    };
+    let state = |upper: &str| {
+        let mut st = ModelState::default();
+        st.bodies = vec![ModelBody::new("lower".into(), lower.clone(), 1), ModelBody::new(upper.into(), tilted.clone(), 2)];
+        Arc::new(st)
+    };
+    let named = |beads: &crate::weld_beads::Beads, base: &Arc<ModelState>| -> Vec<String> {
+        let notices = beads.notices_on(base, 7).unwrap_or_default();
+        notices.iter().filter_map(|n| if let WeldNotice::FitUp { part, .. } = n { Some(part.clone()) } else { None }).collect()
+    };
+    let mut beads = crate::weld_beads::Beads::default();
+    let first = state("upper");
+    beads.lay(&doc, &first);
+    assert_eq!(named(&beads, &first), ["upper", "upper"]);
+    let renamed = state("top");
+    beads.lay(&doc, &renamed);
+    assert_eq!(named(&beads, &renamed), ["top", "top"]);
 }

@@ -2072,12 +2072,14 @@ mod tests {
         assert_ne!(line(&h), "No geometry yet", "a drawn rectangle is geometry");
     }
 
-    /// One Esc cancels the tool and keeps the sketch open; two quick presses finish it (the
-    /// sketch is kept and listed in the timeline), also when the first press cancelled a tool.
+    /// One Esc cancels the tool and keeps the sketch open; with "Double Esc finishes the sketch"
+    /// on, two quick presses finish it (the sketch is kept and listed in the timeline), also when
+    /// the first press cancelled a tool.
     #[test]
     fn escape_cancels_then_a_quick_second_escape_finishes_the_sketch() {
         let apart = |h: &mut crate::scenario::Harness| h.frames(60);
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.settle();
@@ -2118,15 +2120,15 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
     }
 
-    /// With "Double Esc finishes the sketch" off (#12069), any number of quick presses only cancel
-    /// the tool and the selection, and the sketch stays open, blank or not; Finish Sketch still
-    /// ends it. On (the default) keeps the double press finishing it.
+    /// With "Double Esc finishes the sketch" off (#12069, the default since the owner asked on
+    /// 2026-12-13), any number of quick presses only cancel the tool and the selection, and the
+    /// sketch stays open, blank or not; Finish Sketch still ends it. On keeps the double press
+    /// finishing it.
     #[test]
     fn escape_never_leaves_the_sketch_when_the_double_press_preference_is_off() {
-        assert!(crate::prefs::Prefs::default().escape_twice_finishes_sketch, "the default keeps today's double Esc");
+        assert!(!crate::prefs::Prefs::default().escape_twice_finishes_sketch, "by default a double Esc stays in the sketch");
         let mut h = crate::scenario::Harness::new();
-        h.call("ui.prefs", json!({"escape_twice_finishes_sketch": false}));
-        assert!(!h.app.preferences.escape_twice_finishes_sketch, "set through the control channel");
+        assert!(!h.app.preferences.escape_twice_finishes_sketch, "a new app starts with it off");
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
         let sketch = h.app.session.active_sketch;
@@ -2167,11 +2169,13 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none(), "on: a double Esc finishes the sketch");
     }
 
-    /// A double Esc on a sketch left blank takes it away (no empty sketch in the browser or the
-    /// timeline, one undo step) and leaves the view alone; one line is enough to keep it.
+    /// With "Double Esc finishes the sketch" on, a double Esc on a sketch left blank takes it away
+    /// (no empty sketch in the browser or the timeline, one undo step) and leaves the view alone;
+    /// one line is enough to keep it.
     #[test]
     fn a_quick_double_escape_discards_a_blank_sketch_and_keeps_one_with_a_line() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.call("ui.view", json!({"view": "iso"}));
         h.frames(3);
         let undo = h.app.session.undo.len();

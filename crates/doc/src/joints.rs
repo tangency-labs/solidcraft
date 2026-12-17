@@ -1242,11 +1242,14 @@ fn lookup_digest(doc: &Document) -> u64 {
 pub struct Params<'a> {
     doc: &'a Document,
     vals: std::cell::OnceCell<BTreeMap<String, crate::expr::Value>>,
+    /// The values features are evaluated with, which add the design's length unit: a plane is read
+    /// with these, as the rebuild reads it (`1 - w` in an inch design is in inches).
+    feature_vals: std::cell::OnceCell<BTreeMap<String, crate::expr::Value>>,
 }
 
 impl<'a> Params<'a> {
     pub fn new(doc: &'a Document) -> Params<'a> {
-        Params { doc, vals: std::cell::OnceCell::new() }
+        Params { doc, vals: std::cell::OnceCell::new(), feature_vals: std::cell::OnceCell::new() }
     }
 
     /// Every parameter's value, as `doc.param_values()` gives them, worked out once (`doc` is
@@ -1255,6 +1258,12 @@ impl<'a> Params<'a> {
         #[cfg(test)]
         PARAM_USES.with(|n| n.set(n.get() + 1));
         self.once()
+    }
+
+    /// Every parameter's value as the features read them ([`Document::evaluation_values`]), worked
+    /// out once: for planes, whose offsets a bare number beside a parameter gives in the design's unit.
+    pub(crate) fn plane_values(&self) -> &BTreeMap<String, crate::expr::Value> {
+        self.feature_vals.get_or_init(|| self.doc.evaluation_values())
     }
 
     fn once(&self) -> &BTreeMap<String, crate::expr::Value> {
@@ -1549,6 +1558,9 @@ pub struct Assembly {
     pub links: Vec<MotionLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contact_sets: Vec<crate::motion::ContactSet>,
+    /// Pairs of parts that touch or overlap by design (#32248).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended_contacts: Vec<crate::motion::IntendedContact>,
     /// Contact sets take effect.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contact_enabled: bool,
@@ -1693,6 +1705,7 @@ impl Assembly {
             && self.origins.is_empty()
             && self.links.is_empty()
             && self.contact_sets.is_empty()
+            && self.intended_contacts.is_empty()
             && !self.contact_enabled
             && !self.contact_all
             && self.studies.is_empty()
@@ -2146,11 +2159,11 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                     if doc.feature(feature.0).map(|f| f.component) != Some(comp) {
                         return Err(DocError::Unknown(format!("construction plane is not on this component (occurrence {})", o.occurrence)));
                     }
-                    doc.resolve_plane_in(params.values(), plane, 0, comp, Some(st))?
+                    doc.resolve_plane_in(params.plane_values(), plane, 0, comp, Some(st))?
                 }
                 _ => {
                     let inv = in_side(doc, side.occurrence, &side.inside)?;
-                    let world = doc.resolve_plane_in(params.values(), plane, 0, 0, Some(st))?;
+                    let world = doc.resolve_plane_in(params.plane_values(), plane, 0, 0, Some(st))?;
                     Plane::new(apply_point(&inv, world.origin), apply_vector(&inv, world.x), apply_vector(&inv, world.y)).ok_or_else(bad)?
                 }
             };
@@ -2311,6 +2324,17 @@ pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> O
     let comp = component_of(doc, o.part()).ok()?;
     // The end does not change the radius: none is looked for.
     face::named_round(doc, st, comp, *pick, name, None).ok().flatten().map(|r| r.cylinder.radius)
+}
+
+/// Whether a circle-centre origin still takes the end it names: `Some(true)` when a rim of its
+/// named round face meets the face its `end` names, `Some(false)` when neither rim does (it then
+/// takes the end nearer its pick, which can be another edge of the hole). `None`: another snap,
+/// no face or no end named, or the named face is gone or not round. By the names alone, as
+/// [`named_round_radius`].
+pub fn named_end_kept(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<bool> {
+    let Snap::CircleCenter { pick, face: Some(name), end: Some(end), .. } = &o.snap else { return None };
+    let comp = component_of(doc, o.part()).ok()?;
+    face::named_end_meets(doc, st, comp, *pick, name, end)
 }
 
 /// Where a joint origin picked on the placement `path` (occurrence ids from the root) goes: the
@@ -5001,15 +5025,15 @@ pub use reach::ball_values_from_rotation_vector;
 #[path = "joints_face.rs"]
 mod face;
 pub use face::{
-    between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at, round_end_at,
-    round_ends_at, round_face_end_near,
+    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at,
+    round_end_at, round_ends_at, round_face_end_near,
 };
 #[path = "joints_relations.rs"]
 mod relations;
 
 #[path = "joints_combine.rs"]
 pub mod combine;
-pub use reach::{FrameCarry, REACH_TOL, Reach, Reached, reach, reach_frame};
+pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
 #[path = "joints_rigid_groups.rs"]
@@ -5872,6 +5896,7 @@ mod tests {
                     placements: Vec::new(),
                     components: vec![parent],
                     occurrences: vec![inactive],
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },

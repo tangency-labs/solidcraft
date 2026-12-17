@@ -1815,15 +1815,27 @@ impl Assembly<'_> {
         let l = l.clone();
         let o = Vec3::from(frame.origin);
         let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
-        let Some((points, twice)) = self.sphere_patch(&l, o, x, y)? else { return Ok(false) };
+        // A loop that turns back along one edge at a pole has the sphere's seam already.
+        let z = x.cross(y) * radius;
+        for (&(e, way), &(next, back)) in l.iter().zip(l.iter().cycle().skip(1)) {
+            let v = self.start((next, back))?;
+            if e == next && way != back && (self.at(v, o + z)? || self.at(v, o - z)?) {
+                return Ok(false);
+            }
+        }
+        let Some((points, twice)) = self.sphere_patch(&l, o, x, y, radius)? else { return Ok(false) };
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
+        if twice.is_some_and(|a| !(a < 0.0)) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
             return Ok(false);
         }
-        // The new axis, towards the loop's mean point, and the x axis through its first vertex.
+        // The new axis, towards the loop's mean point, and the x axis through its first vertex. A
+        // great circle's mean is the centre: it has no side that is the patch.
         let mean = points.iter().fold(Vec3::ZERO, |s, p| s + (*p - o)) * (1.0 / points.len() as f64);
+        if !(mean.len() > tol) {
+            return Ok(false);
+        }
         let Some(up) = mean.normalized() else { return Ok(false) };
         let start = self.vpoint(self.start(*l.first().ok_or("empty loop")?)?)? - o;
         let Some(ex) = (start - up * start.dot(up)).normalized() else { return Ok(false) };
@@ -1855,14 +1867,19 @@ impl Assembly<'_> {
     /// patch: its samples' points, and twice the area it encloses in (longitude, latitude), the
     /// longitude unwrapped along it. The sphere's natural normal is ∂u × ∂v, outward, so a loop
     /// that runs clockwise about it has a negative area. `None` for a loop that winds round the
-    /// axis: it encloses a pole, not a patch.
-    fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3) -> R<Option<(Vec<Vec3>, f64)>> {
+    /// axis: it encloses a pole, not a patch. No area for a loop through a pole: every longitude
+    /// is the pole, so the one measured there, and the way round taken past it, is rounding (#31934).
+    fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3, radius: f64) -> R<Option<(Vec<Vec3>, Option<f64>)>> {
         let z = x.cross(y);
+        let mut through_pole = false;
         let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
         for &(e, forward) in l {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let [lo, hi] = edge.interval;
+            for pole in [o + z * radius, o - z * radius] {
+                through_pole = through_pole || self.at(self.start((e, forward))?, pole)? || self.through_at(e, pole)?.is_some();
+            }
             for k in 0..SAMPLES {
                 let s = k as f64 / SAMPLES as f64;
                 let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
@@ -1878,6 +1895,9 @@ impl Assembly<'_> {
                 path.push(q);
             }
         }
+        if through_pole {
+            return Ok(Some((points, None)));
+        }
         let (Some(first), Some(last)) = (path.first(), path.last()) else { return Ok(None) };
         // Back to the start.
         let back = [last[0] + wrap(first[0] - last[0]), first[1]];
@@ -1888,7 +1908,7 @@ impl Assembly<'_> {
         for (a, b) in path.iter().zip(path.iter().skip(1).chain(std::iter::once(&back))) {
             twice += a[0] * b[1] - b[0] * a[1];
         }
-        Ok(Some((points, twice)))
+        Ok(Some((points, Some(twice))))
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when its bounds are vertex
@@ -1946,7 +1966,7 @@ impl Assembly<'_> {
         }
         // Every loop is a hole: it encloses a patch, clockwise about the outward normal.
         for l in &loops {
-            if !self.sphere_patch(l, o, x, y)?.is_some_and(|(_, twice)| twice < 0.0) {
+            if !self.sphere_patch(l, o, x, y, radius)?.is_some_and(|(_, twice)| twice.is_some_and(|a| a < 0.0)) {
                 return Ok(false);
             }
         }
@@ -3477,9 +3497,9 @@ impl Perpendicular {
         cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
         cuts.push(b);
         cuts.dedup();
-        // A piece that reaches half a turn about the axis (a closed spline of two pieces, each
-        // half way round: a cylinder's end as some exporters write it) has no arc of its own:
-        // halved, exactly, until each part has.
+        // A piece that reaches half a turn about the axis, or comes within the tolerance of it (a
+        // closed spline of two pieces, each half way round: a cylinder's end as some exporters
+        // write it), has no arc of its own: halved, exactly, until each part has.
         let mut todo: Vec<(f64, f64, u32)> = cuts.windows(2).rev().filter_map(|w| if let &[s, t] = w { Some((s, t, 0)) } else { None }).collect();
         let mut out = Vec::new();
         while let Some((s, t, halvings)) = todo.pop() {
@@ -3518,7 +3538,10 @@ impl Perpendicular {
     /// rounding (each angle's `atan2` and coordinates, `γ` of the operations at the points'
     /// distance over their radius) and `tol` at the smallest radius the points' hull reaches (the
     /// least radius times the cosine of half the arc, as their convex hull lies within the wedge).
-    /// `None` when a point is not finite or on the axis, or they reach half a turn.
+    /// `None` when a point is not finite or on the axis, or they reach half a turn, or their hull
+    /// comes within `tol` of the axis: there `tol` is every angle, so the points have no arc (a
+    /// piece going half way round whose end angle is a rounding short of it would get its arc
+    /// widened to the whole turn).
     pub(crate) fn span(&self, points: &[Vec3], tol: f64) -> Option<([f64; 2], f64)> {
         let first = *points.first()?;
         let a0 = self.angle(first);
@@ -3543,7 +3566,7 @@ impl Perpendicular {
         }
         let r = least * det::cos(0.5 * (hi - lo));
         let pad = gamma(16) * (PI + far) + if tol > 0.0 { tol / r } else { 0.0 };
-        (pad.is_finite() && r > 0.0).then_some(([a0 + lo, a0 + hi], pad))
+        (pad.is_finite() && r > tol.max(0.0)).then_some(([a0 + lo, a0 + hi], pad))
     }
 
     /// A vertex loop's point as a blocked arc: its angle, widened as [`Self::span`] widens one.
