@@ -624,6 +624,7 @@ parts.fastener .at Point3
 parts.fastener .at[] Point3
 parts.fastener .picks[]<BorePick>.point Point3
 parts.fastener .point Point3
+parts.hole_size .picks[]<BorePick>.point Point3
 parts.insert .at Point3
 parts.insert .at[] Point3
 parts.insert .picks[]<BorePick>.point Point3
@@ -996,6 +997,7 @@ sketch.extend .at<SketchPickPoint> Point2
 sketch.extend .at<SketchPickPoint> Point3
 sketch.extend .at[]<SketchPickPoint> Point2
 sketch.extend .at[]<SketchPickPoint> Point3
+sketch.fillet .at Point2
 sketch.fillet .radius LengthExpr
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.edge Point3
 sketch.include_3d .ref<ProjectRefs><ProjectRef>.face Point3
