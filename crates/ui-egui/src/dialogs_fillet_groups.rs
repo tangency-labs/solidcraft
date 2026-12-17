@@ -371,7 +371,8 @@ pub(crate) fn refused_group(d: &Dialog, s: &Session, error: &str, fit_mm: Option
     }
     let Kind::Fillet { radius: first, .. } = &d.kind else { return Some(groups.active()) };
     let size = |g: usize| crate::length_input::eval(&s.doc, groups.radius(g, first), ValueKind::Length).ok().filter(|v| v.is_finite());
-    let over: Vec<usize> = (0..groups.groups.len()).filter(|g| groups.count(*g) > 0 && size(*g).is_some_and(|v| fit_mm.is_some_and(|f| v > f))).collect();
+    let over: Vec<usize> =
+        (0..groups.groups.len()).filter(|g| groups.count(*g) > 0 && size(*g).is_some_and(|v| fit_mm.is_some_and(|f| v > f))).collect();
     match over.as_slice() {
         [] => Some(groups.active()),
         [one] => Some(*one),
@@ -489,8 +490,8 @@ pub(crate) fn apply(d: &Dialog, s: &Session, p: &mut Value, body: Option<&str>) 
     // groups numbered as they were; but a fillet that opened with other radii per edge and has not
     // changed any keeps the order it was saved in.
     let texts: Vec<String> = per_edge.iter().map(|g| text_of(*g)).collect();
-    let unchanged = !groups.saved.is_empty()
-        && edges.iter().zip(&texts).all(|(at, t)| groups.saved.iter().any(|(q, r)| q.dist(*at) < 1e-9 && r == t));
+    let unchanged =
+        !groups.saved.is_empty() && edges.iter().zip(&texts).all(|(at, t)| groups.saved.iter().any(|(q, r)| q.dist(*at) < 1e-9 && r == t));
     let mut order: Vec<usize> = (0..per_edge.len()).collect();
     if !unchanged {
         order.sort_by_key(|i| per_edge[*i]);
@@ -702,7 +703,8 @@ pub(crate) fn note_field(ctx: &egui::Context, name: &str, field: egui::Id) {
 /// Group `g`'s Radius field, if its card drew one this pass (a folded card draws none).
 pub(crate) fn radius_field(ctx: &egui::Context, g: usize) -> Option<egui::Id> {
     let name = format!("fillet_group_radius_{}", g + 1);
-    ctx.data(|data| data.get_temp::<Vec<(String, egui::Id)>>(field_names())).and_then(|all| all.into_iter().find(|(n, _)| n.ends_with(&name)).map(|(_, id)| id))
+    ctx.data(|data| data.get_temp::<Vec<(String, egui::Id)>>(field_names()))
+        .and_then(|all| all.into_iter().find(|(n, _)| n.ends_with(&name)).map(|(_, id)| id))
 }
 
 /// Group `g`'s radius text, as the window shows it, for tests.
