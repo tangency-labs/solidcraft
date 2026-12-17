@@ -3813,6 +3813,43 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
     }
 }
 
+/// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
+/// a saved home camera as it is, never twice after a standard view, which already fits.
+#[test]
+fn bridged_screenshot_fit_fits_once_after_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let views = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = views.clone();
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("ui.view") => {
+            log.lock().unwrap().push(req["params"]["view"].as_str().unwrap_or_default().to_string());
+            json!({"ok": true, "result": {}})
+        }
+        Some("ui.render") => {
+            std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+            json!({"ok": true, "result": {}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (args, want) in [
+        (json!({"view": "home", "fit": true}), &["home", "fit"][..]),
+        (json!({"view": "home"}), &["home"][..]),
+        (json!({"view": "top", "fit": true}), &["top", "fit"][..]),
+        (json!({"fit": true}), &["fit"][..]),
+        (json!({"fit": false}), &[][..]),
+    ] {
+        views.lock().unwrap().clear();
+        let mut args = args;
+        args["source"] = json!("model");
+        args["path"] = json!(path);
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &args);
+        assert_ne!(reply["isError"], true, "{args}: {reply}");
+        assert_eq!(*views.lock().unwrap(), want, "{args}");
+    }
+}
+
 /// #1677: a hidden window gives no picture. With no `source`, a model render comes back and says
 /// it is one (`fallback`); asked for the window, the tool says why there is none, at once.
 #[test]
