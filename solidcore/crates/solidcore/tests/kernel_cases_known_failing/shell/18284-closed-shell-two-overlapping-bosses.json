@@ -1,0 +1,4 @@
+{
+  "issue": "tangency-labs/solidcraft#18284",
+  "reason": "refused as not a manifold solid: the two vertical edges where the bosses' sides cross are reflex, and their faces' extended insets (cylinders r 5 with axes 18 apart) do not meet, so the edges stay unmated and the faces keep open loops; the right result removes those edges and splits the faces' loops, which waits on the general arrangement (tangency-labs/solidcraft#18803)"
+}

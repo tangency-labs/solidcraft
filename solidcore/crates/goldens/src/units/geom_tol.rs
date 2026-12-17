@@ -14,8 +14,7 @@
 //! `RelateToMany` / `RemoveAll` / `RemovePair` steps on objects identified by index and reports, as
 //! integers `r`, every step's `SmStatus` (`SM_SUCCESS` = 1000; `RemoveAll` reports 0) and then every query (`GetSecond`,
 //! `GetSeconds`, `GetFirsts`, `GetAllFirsts`, `GetAllSeconds`). Upstream returns the sets in
-//! hash (address) order, which is unspecified, so the runner reports them sorted
-//! (see `plan/findings.md`).
+//! hash (address) order, which is unspecified, so the runner reports them sorted.
 //!
 //! A curve case (`op = "curve"`) runs the `SmCurve` overloads of `GetScaledZero`,
 //! `MapTo1d(.., dParam, ..)` and `IsDegenerate(.., SmExtent1d, ..)` on a real line,

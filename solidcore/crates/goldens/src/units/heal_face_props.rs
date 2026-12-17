@@ -32,8 +32,7 @@
 //!
 //! **Scripts are guarded.** [`script_contract`] is the reference wrapper's input contract:
 //! it rejects what crashes or is undefined upstream (including the scripts of UB-131:
-//! `SetProps_Stage2` / `Stage3` on a stage past `GAPSa` with no face pointer,
-//! `plan/upstream-issues.md`); the generator redraws until it holds. A fixture case with
+//! `SetProps_Stage2` / `Stage3` on a stage past `GAPSa` with no face pointer); the generator redraws until it holds. A fixture case with
 //! `expect_rejected` is a regression case for the guard: it must be rejected (the error
 //! `rejected`).
 //!

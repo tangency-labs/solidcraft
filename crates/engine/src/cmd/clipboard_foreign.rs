@@ -34,7 +34,7 @@ fn independent_links(sketch: &solidcraft_sketch::Sketch, features: &BTreeSet<u64
             L::Text { .. } | L::SketchAxis { .. } => true,
             L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => features.contains(sketch),
             L::Origin | L::Axis { .. } => !moved,
-            L::Plane { name } => !moved && solidcore_record::Plane::named(name).is_some(),
+            L::Plane { name } => !moved && cad_values::Plane::named(name).is_some(),
             _ => false,
         };
         if !supported {
@@ -47,9 +47,25 @@ fn independent_links(sketch: &solidcraft_sketch::Sketch, features: &BTreeSet<u64
     Ok(())
 }
 
-fn free_parameter_name(base: &str, taken: &mut BTreeSet<String>) -> Result<String> {
-    for index in 1..=solidcraft_doc::MAX_PARAMS + 1 {
-        let name = if index == 1 { base.to_string() } else { format!("{base}_{index}") };
+pub(super) fn copy_parameter_names(doc: &Document) -> BTreeSet<String> {
+    doc.param_defs()
+        .into_iter()
+        .map(|p| p.name)
+        .chain(doc.text_params.iter().map(|p| p.name.clone()))
+        .chain(doc.driven_params().into_iter().map(|p| p.name))
+        .chain(doc.user_parameter_groups.groups().iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.clone()))
+        .collect()
+}
+
+// A paste brings the dependency closure, not the source design's namespace tree.
+// Map every reference to an independent flat key, including at the byte limit.
+pub(super) fn free_parameter_name(base: &str, taken: &mut BTreeSet<String>) -> Result<String> {
+    let stem = base.replace('.', "_");
+    for index in 1..=taken.len() + 2 {
+        let suffix = if index == 1 { String::new() } else { format!("_{index}") };
+        let mut name = stem.clone();
+        name.truncate(stem.floor_char_boundary(64 - suffix.len()));
+        name.push_str(&suffix);
         if Document::param_name_problem(&name).is_none() && taken.insert(name.clone()) {
             return Ok(name);
         }
@@ -110,7 +126,8 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     if target.params.len() + target.text_params.len() + used.len() + texts.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
-    let mut taken: BTreeSet<_> = target.param_defs().into_iter().map(|p| p.name).chain(target.text_params.iter().map(|p| p.name.clone())).collect();
+    let mut taken = copy_parameter_names(target);
+    taken.extend(mapped.values().cloned());
     for name in &used {
         if mapped.contains_key(name) {
             continue;
@@ -138,6 +155,12 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     }
     for name in texts {
         let mut p = source.text_param(&name).cloned().ok_or_else(|| bad(CMD, format!("copied sketch uses missing text parameter {name}")))?;
+        // A text built from parameters (#26038) arrives as the text it reads now: the names it
+        // is built from mean other things, or nothing, in the target design.
+        if p.built {
+            p.text = source.text_value(&name, &source.param_values().0).map_err(|e| bad(CMD, format!("copied text parameter {name}: {e}")))?;
+            p.built = false;
+        }
         p.name = free_parameter_name(&name, &mut taken)?;
         mapped.insert(name, p.name.clone());
         target.text_params.push(p);
@@ -154,6 +177,76 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
         }
     }
     Ok(())
+}
+
+/// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
+/// display units. Before such a feature meets other units, write the old `units` into it: its
+/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
+/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// out of `(…)`. Replies whether anything was written.
+pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
+    use solidcraft_doc::expr::{self, Kind};
+    let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
+    let rewritten = |e: &str| -> Option<String> {
+        // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
+        // the design's units, so it follows them as the bare number did.
+        let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
+        if halved || expr::is_literal(e) {
+            return None;
+        }
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // One that doesn't read here is left for the rebuild to report.
+        let value = expr::eval_with(e, &look).ok()?;
+        // A length that adds a bare number (`w + 1`) reads the number in the design's units: it
+        // keeps the old unit by naming it.
+        if !value.unitless() {
+            return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
+        }
+        let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
+        // As long as an expression may be.
+        (written.len() <= 4096).then_some(written)
+    };
+    let mut changed = false;
+    for (_, e, input) in kind.inputs_mut() {
+        if input == Kind::Length
+            && let Some(new) = rewritten(e)
+        {
+            *e = new.into();
+            changed = true;
+        }
+    }
+    for e in kind.placement_lengths_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new.into();
+            changed = true;
+        }
+    }
+    let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
+    let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
+        solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
+        _ => None,
+    });
+    for slot in points.chain(texts.flatten()) {
+        if let Some(new) = slot.as_deref().and_then(rewritten) {
+            *slot = Some(new);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
+/// expressions are outside FeatureKind's numeric inputs, and a text word has a language of its own.
+pub(super) fn clone_sketch_word_and_pattern_expressions(sketch: &mut solidcraft_sketch::Sketch, mapped: &BTreeMap<String, String>) {
+    for pattern in &mut sketch.patterns {
+        for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
+            *e = solidcraft_doc::clone_expression(e, mapped);
+        }
+    }
+    for e in sketch.text_word_exprs_mut() {
+        *e = text_expression(e, mapped);
+    }
 }
 
 fn text_expression(source: &str, mapped: &BTreeMap<String, String>) -> String {
@@ -231,13 +324,17 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut names = BTreeMap::new();
     let mut made = Vec::new();
     for feature in &copy.features {
-        let taken = |name: &str| scratch.doc.features.iter().any(|f| f.name == name);
+        // A name that would clash is taken too: a sketch's in any letter case.
+        let taken = |name: &str| {
+            scratch.doc.features.iter().any(|f| f.name == name) || [0, component].iter().any(|c| scratch.doc.name_clash(&feature.kind, name, *c))
+        };
         let name = if taken(&feature.name) { solidcraft_doc::copy_name(&feature.name, taken) } else { feature.name.clone() };
         let id = scratch.doc_mut().add_feature(feature.kind.clone(), Some(&name))?;
-        let mut taken: BTreeSet<_> =
-            scratch.doc.param_defs().into_iter().map(|p| p.name).chain(scratch.doc.text_params.iter().map(|p| p.name.clone())).collect();
+        let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            added.plate_face_history = feature.plate_face_history;
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
@@ -262,39 +359,24 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
-        // Nonliteral unitless length inputs are interpreted in their design's display units.
-        // Make that unit explicit before moving the expressions to a design with other units.
         if copy.doc.units != s.doc.units {
-            for (_, e, kind) in feature.kind.inputs_mut() {
-                if kind == solidcraft_doc::expr::Kind::Length
-                    && !solidcraft_doc::expr::is_literal(e)
-                    && let Some((solidcraft_doc::expr::Kind::Length, scale)) = solidcraft_doc::expr::unit_info(copy.doc.units.trim())
-                    && solidcraft_doc::expr::eval_with(e, &|name| {
-                        source_values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")))
-                    })?
-                    .unitless()
-                {
-                    *e = format!("({e}) * {scale} mm").into();
-                }
-            }
+            keep_length_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            // A copy in the root reads its sources live, like any root sketch.
+            if component == 0 {
+                // Every source is copied with it, so no link names a placement of the other design.
+                solidcraft_doc::project::release_link_sketch_placements(sketch, transform, |_| true);
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            }
             solidcraft_doc::reframe_plane_placements(plane, transform, source)?;
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
-            // Patterns and text words have expressions outside FeatureKind's numeric inputs.
-            for pattern in &mut sketch.patterns {
-                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()) {
-                    *e = solidcraft_doc::clone_expression(e, &mapped);
-                }
-            }
-            for e in sketch.text_word_exprs_mut() {
-                *e = text_expression(e, &mapped);
-            }
+            clone_sketch_word_and_pattern_expressions(sketch, &mapped);
             if !solidcraft_doc::is_identity(transform) {
                 super::clipboard::explicit_planes(plane);
             }
@@ -370,13 +452,23 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         // the paste's shift along it (a point on the plane is then that far from it).
         // One the paste turns onto no origin plane goes, and so does one held to a plane
         // or face of the design it came from (#10616), which this design does not have.
-        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane } => {
+        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane }
+        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => {
             match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
                 Some((to, _, _)) => {
                     *plane = to.into();
                     true
                 }
                 None => false,
+            }
+        }
+        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
             }
         }
         solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => {
@@ -450,6 +542,43 @@ fn onto_plane(matrix: &solidcraft_doc::Mat, plane: solidcraft_sketch::OriginPlan
         Axis::Y => OriginPlane::Xz,
         Axis::Z => OriginPlane::Xy,
     };
-    let shift = solidcraft_doc::apply_point(matrix, solidcore_record::Vec3::ZERO).dot(to.normal());
+    let shift = solidcraft_doc::apply_point(matrix, cad_values::Vec3::ZERO).dot(to.normal());
     Some((to, n.dot(to.normal()) < 0.0, shift))
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+
+    #[test]
+    fn namespace_copy_maps_the_dependency_closure_without_shadowing_a_root() {
+        let mut source = Document::new("source");
+        source.create_parameter_group("servo", None, true).unwrap();
+        source.set_param("servo.width", "5 mm", None, None).unwrap();
+        source.set_param("servo.span", "2 * servo.width", None, None).unwrap();
+        let kind = serde_json::from_value(serde_json::json!({
+            "type":"box","length":"servo.span","width":"10 mm","height":"10 mm","corner":[0,0,0]
+        }))
+        .unwrap();
+        source.add_feature(kind, Some("Box")).unwrap();
+        let mut target = Document::new("target");
+        target.create_parameter_group("servo_width", None, true).unwrap();
+        target.create_parameter_group("servo", None, true).unwrap();
+        target.create_parameter_group("d1", None, true).unwrap();
+        let mut reserved = copy_parameter_names(&target);
+        assert_eq!(free_parameter_name("servo", &mut reserved).unwrap(), "servo_2");
+        assert_eq!(model_parameter_name(&mut reserved).unwrap(), "d2");
+        let mut mapped = BTreeMap::new();
+        parameters(&mut target, &source, &source.features, &mut mapped).unwrap();
+        assert_eq!(mapped["servo.width"], "servo_width_2");
+        assert_eq!(target.param("servo_span").unwrap().expr, "2 * servo_width_2");
+        assert_eq!(target.param_values().0["servo_span"].v, 10.0);
+        let reopened = Document::from_json(&target.to_json()).unwrap();
+        assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
+        assert_eq!(reopened.user_parameter_groups, target.user_parameter_groups);
+        let key = format!("a.{}", "界".repeat(20));
+        let mut taken = BTreeSet::from([key.replace('.', "_")]);
+        let copy = free_parameter_name(&key, &mut taken).unwrap();
+        assert!(copy.len() <= 64 && copy.ends_with("_2"));
+    }
 }

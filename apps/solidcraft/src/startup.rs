@@ -284,7 +284,7 @@ pub fn rollback_backend_start(path: &Path, attempt: &BackendAttempt) -> Result<(
 /// `graphics.json`'s record of how full-graphics launches went (safe graphics mode).
 pub const SAFE_GRAPHICS: &str = "safe_graphics";
 /// Full-graphics launches in a row that failed, after which safe graphics mode stays on until
-/// the user asks for full graphics again.
+/// the user asks for full graphics again, or the app or a graphics driver changes (#24655).
 pub const FAILED_FULL_LAUNCHES_FOR_STICKY: u32 = 2;
 /// How long a full-graphics launch runs after "app up" without losing its device before the
 /// failures before it are forgotten.
@@ -310,6 +310,9 @@ pub struct SafeGraphics {
     /// The graphics API an earlier full-graphics launch noted (`vulkan`, `dx12`, `gl`, `metal`).
     /// Kept so the record reads and writes as before; nothing chooses by it any more.
     pub backend: Option<String>,
+    /// The app build and graphics drivers the failures were counted on ([`Self::for_build`]).
+    /// `None` in a record written by 0.52.0 or older, which kept them for good.
+    pub build: Option<String>,
 }
 
 /// Why a launch is in safe graphics mode.
@@ -334,7 +337,8 @@ impl SafeGraphics {
             .and_then(serde_json::Value::as_str)
             .filter(|b| matches!(*b, "vulkan" | "dx12" | "gl" | "metal"))
             .map(str::to_string);
-        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend }
+        let build = record.get("build").and_then(serde_json::Value::as_str).map(|b| b.chars().take(1024).collect());
+        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend, build }
     }
 
     /// Put the record in `graphics`, leaving every other setting as it was.
@@ -348,8 +352,29 @@ impl SafeGraphics {
                 "next": self.next,
                 "last_safe": self.last_safe,
                 "backend": self.backend,
+                "build": self.build,
             }),
         );
+    }
+
+    /// The launch's app build and graphics drivers (`build`: version, commit and
+    /// `gpu_probe::drivers_fingerprint`). Failures counted on another build or other drivers, or
+    /// in a record from before builds were kept, say nothing about this one: they are forgotten,
+    /// so an update tries the graphics driver again instead of staying on the software renderer
+    /// for good (#24655: Intel GPUs that failed under Vulkan on 0.49 to 0.51 stayed on WARP on
+    /// 0.52, which starts them on Direct3D 12). The start-up test (`gpu_probe`) still guards that
+    /// first full-graphics launch. Returns the failures forgotten and whether they had stuck.
+    pub fn for_build(&mut self, build: &str) -> Option<(u32, bool)> {
+        if self.build.as_deref() == Some(build) {
+            return None;
+        }
+        let forgotten = (self.failures > 0 || self.sticky || self.trial).then_some((self.failures, self.sticky));
+        self.build = Some(build.to_string());
+        self.failures = 0;
+        self.sticky = false;
+        self.trial = false;
+        self.last_safe = false;
+        forgotten
     }
 
     /// A launch begins. `previous_failed`: the last launch did not reach "app up" (the start
@@ -403,6 +428,26 @@ impl SafeGraphics {
     }
 }
 
+/// Why this launch is in safe graphics mode, for the log a problem report attaches (#24655: the
+/// reports showed the software renderer picked with nothing in the log to say why).
+/// `failures`: the record's full-graphics failures on this build; `failed_starts`: launches in a
+/// row that stopped before the window opened; `after_driver_loss`: the last one lost its device.
+pub fn safe_graphics_why(reason: SafeGraphicsReason, failures: u32, failed_starts: u32, after_driver_loss: bool) -> String {
+    match reason {
+        SafeGraphicsReason::Asked => "safe graphics mode was asked for (Preferences › Graphics or --safe-mode)".into(),
+        SafeGraphicsReason::Sticky => format!(
+            "safe graphics mode stays on: {failures} full-graphics launches of this build failed (Try full graphics, an update or a new graphics driver tries the driver again)"
+        ),
+        SafeGraphicsReason::Failed if after_driver_loss => "safe graphics mode for this launch: the last one lost its graphics device".into(),
+        SafeGraphicsReason::Failed if failed_starts > 0 => {
+            format!("safe graphics mode for this launch: the last {failed_starts} launch(es) stopped before the window opened")
+        }
+        SafeGraphicsReason::Failed => {
+            "safe graphics mode for this launch: the last full-graphics launch ended within a minute without closing normally".into()
+        }
+    }
+}
+
 /// Read, change and save `graphics.json`'s safe graphics record at `path`. Unreadable settings
 /// are left alone.
 pub fn update_safe_graphics<T>(path: &Path, change: impl FnOnce(&mut SafeGraphics) -> T) -> Result<T, String> {
@@ -448,7 +493,9 @@ impl AdapterChoice {
 /// substring convention among surface-compatible adapters. A saved preference prefers an
 /// exact (then case-insensitive) name among compatible adapters, and if the named card is
 /// only listed as incompatible with the surface still picks it (#8341: otherwise the
-/// preference is kept in the dialog while wgpu silently uses another GPU).
+/// preference is kept in the dialog while wgpu silently uses another GPU). Only then does it
+/// take the same card under another graphics API's name (`same_graphics_card`: a card chosen
+/// under OpenGL is still found under Direct3D 12, and the other way round).
 /// No match leaves selection to the normal wgpu request.
 pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, preference: Option<&str>) -> Option<usize> {
     // wgpu's environment helper panics on a missing name; an override must remain recoverable.
@@ -467,6 +514,8 @@ pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, pre
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), true))
         .or_else(|| find(&|a| a.name == name, false))
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), false))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), true))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), false))
 }
 
 /// Automatic leaves the adapter to wgpu's own request (no selector). The software renderer
@@ -655,23 +704,23 @@ pub fn relaunch_with_version_compat() -> Result<bool, String> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Windows with OpenGL: the window keeps the system title bar (#2063). The window without OS
-/// decorations keeps its caption style while having no frame, and some OpenGL drivers (older
-/// Intel HD/UHD) then show the picture a caption's height lower than the window, so it no longer
-/// lines up with the pointer. Direct3D 12 and Vulkan draw it in place and keep the application bar
-/// as the title bar. `backends` are the ones wgpu starts: OpenGL alone is decided before the
-/// window opens.
-pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends) -> bool {
+/// Windows with OpenGL without a child surface host (e.g. eframe runner): the window keeps the
+/// system title bar (#2063). The window without OS decorations keeps its caption style while
+/// having no frame, and some OpenGL drivers (older Intel HD/UHD) then show the picture a caption's
+/// height lower than the window, so it no longer lines up with the pointer. With `child_surface_host`
+/// (our own runner), the OpenGL surface lives inside a borderless child `HWND` (`native_frame`),
+/// avoiding the offset while keeping the application bar as the title bar.
+/// `backends` are the ones wgpu starts: OpenGL alone is decided before the window opens.
+pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends, child_surface_host: bool) -> bool {
     use eframe::wgpu::Backends;
-    windows && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
+    windows && !child_surface_host && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
 }
 
 /// Windows with OpenGL, decided once the window is open: the adapter wgpu picked draws with
-/// `backend`. The standard GPU startup ([`crate::gpu_startup`]) starts every backend, so
-/// [`system_title_bar`] can't tell beforehand that the window ends up on OpenGL; such a window
-/// then switches to the system title bar (#22530), as an OpenGL-only start gets it.
-pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend) -> bool {
-    windows && backend == eframe::wgpu::Backend::Gl
+/// `backend`. When `child_surface_hosted` is false (eframe runner, or creating the borderless
+/// child `HWND` failed), an OpenGL window switches to the system title bar (#22530, #2063).
+pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend, child_surface_hosted: bool) -> bool {
+    windows && !child_surface_hosted && backend == eframe::wgpu::Backend::Gl
 }
 
 /// The `--max-file-size` value (#4086): a size such as `2GB` or `1500MB`, at most 16 GB. It raises
@@ -817,6 +866,17 @@ mod tests {
         assert_eq!(choose_adapter(&cards, Some(""), Some("Discrete small")), Some(1));
         assert_eq!(choose_adapter(&cards, None, Some("discrete small")), Some(1), "preference matches without regard to case");
         assert_eq!(choose_adapter(&cards, None, Some("Discrete")), None, "a preference is the full name, not a substring");
+        // One card, two names: OpenGL adds the driver's suffix, Direct3D 12 and Vulkan don't.
+        let card = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let dx12 = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080")];
+        let gl = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "chosen under OpenGL, found under Direct3D 12");
+        assert_eq!(choose_adapter(&gl, None, Some("NVIDIA GeForce RTX 3080")), Some(1), "chosen under Direct3D 12, found under OpenGL");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3090/PCIe/SSE2")), None, "another card is still missing");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce/PCIe/SSE2")), None, "a part of the name is not the card");
+        assert_eq!(choose_adapter(&dx12, None, Some("/PCIe/SSE2")), None);
+        let both = [card("NVIDIA GeForce RTX 3080"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&both, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "the exact name comes first");
     }
 
     #[test]
@@ -928,6 +988,67 @@ mod tests {
         assert_eq!(record.failures, 0);
         assert_eq!(launch(&mut record, false, "crash"), None);
         assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed), "a fresh first failure is not sticky");
+    }
+
+    /// #24655: Intel iGPUs whose full-graphics launches failed twice (under Vulkan, 0.49 to
+    /// 0.51) stayed on the software renderer (WARP) on 0.52, which starts them on Direct3D 12,
+    /// although the Intel adapter was listed. Failures belong to the build and drivers they
+    /// happened on: a new build or driver tries the hardware adapter again, which then wins over
+    /// WARP; the same build and drivers stay safe until Try full graphics.
+    #[test]
+    fn sticky_safe_graphics_from_another_build_or_driver_tries_the_hardware_adapter_again() {
+        use eframe::wgpu::DeviceType;
+        let old = "0.51.2 23e6bdd8|drivers-a";
+        let new = "0.53.0 00000000|drivers-a";
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.for_build(old), None, "a fresh record has nothing to forget");
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert_eq!(record.for_build(old), None, "the same build and drivers keep it");
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+
+        // The update: the failures are forgotten and the launch is full graphics.
+        assert_eq!(record.for_build(new), Some((2, true)));
+        assert_eq!(launch(&mut record, false, "proved"), None);
+        assert_eq!(record.for_build(new), None);
+        assert_eq!(launch(&mut record, false, "closed"), None, "and stays full graphics");
+
+        // A new graphics driver on the same build does the same.
+        let mut stuck = SafeGraphics { failures: 2, sticky: true, last_safe: true, build: Some(new.into()), ..SafeGraphics::default() };
+        assert_eq!(stuck.for_build("0.53.0 00000000|drivers-b"), Some((2, true)));
+        assert_eq!(stuck.begin(false, true, false), None);
+
+        // A record written before builds were kept (0.52.0 and older) is from another build.
+        let mut legacy = SafeGraphics { failures: 2, sticky: true, last_safe: true, ..SafeGraphics::default() };
+        assert_eq!(legacy.for_build(new), Some((2, true)));
+        assert_eq!(legacy.begin(false, true, false), None);
+        let dir = scratch("safe-graphics-build");
+        let path = dir.join("graphics.json");
+        std::fs::write(&path, r#"{"safe_graphics":{"failures":2,"trial":false,"sticky":true,"next":false,"last_safe":true,"backend":null}}"#)
+            .unwrap();
+        assert_eq!(update_safe_graphics(&path, |r| r.for_build(new).and(r.begin(false, true, false))).unwrap(), None);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved["safe_graphics"]["sticky"].as_bool(), saved["safe_graphics"]["build"].as_str()), (Some(false), Some(new)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Still failing on the new build: one safe launch, one more try, then it sticks again.
+        let mut record = SafeGraphics::default();
+        record.for_build(new);
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert!(safe_graphics_why(SafeGraphicsReason::Sticky, 2, 0, false).contains("2 full-graphics launches of this build failed"));
+
+        // Full graphics on the adapters these reports list: the Intel adapter, never WARP.
+        let choice = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let listed = [choice("Microsoft Basic Render Driver"), choice("Intel(R) UHD Graphics 630")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::Cpu, DeviceType::IntegratedGpu]), Some(1));
+        let listed = [choice("Intel(R) UHD Graphics 620"), choice("Microsoft Basic Render Driver")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::IntegratedGpu, DeviceType::Cpu]), Some(0));
+        assert_eq!(choose_adapter(&listed, None, Some("Intel(R) UHD Graphics 620")), Some(0), "a saved Intel choice is kept");
     }
 
     /// Asked for in Preferences: the next launch only. `--safe-mode` is safe graphics too.
@@ -1062,6 +1183,22 @@ mod tests {
         for missing_value in ["--control", "--theme-file", "--max-file-size"] {
             assert!(crate::graphics_restart_args([missing_value.to_string()]).is_empty());
         }
+    }
+
+    /// A launch for a `solidcraft://` link ignores every other argument, as split from a crafted
+    /// link; restarting its graphics must not then apply them.
+    #[test]
+    fn graphics_restart_of_a_link_launch_keeps_no_options() {
+        let crafted = ["--open-url", "solidcraft://workshop/model/a", "--theme-file", "theme.json", "--control", "7878", "--max-file-size=3GB"];
+        assert!(open_url_argument(crafted.iter().map(std::ffi::OsString::from)).is_some(), "a link launch");
+        assert!(crate::graphics_restart_args(crafted.into_iter().map(str::to_string)).is_empty());
+        let after = ["--theme-file", "theme.json", "--open-url", "solidcraft://workshop/model/a"];
+        assert!(crate::graphics_restart_args(after.into_iter().map(str::to_string)).is_empty(), "options before the link too");
+        assert_eq!(
+            crate::graphics_restart_args(["--theme-file", "theme.json"].map(str::to_string)),
+            ["--theme-file", "theme.json"],
+            "an ordinary launch keeps them"
+        );
     }
 
     #[test]
@@ -1392,29 +1529,36 @@ mod tests {
     }
 
     #[test]
-    fn only_opengl_on_windows_gets_the_system_title_bar() {
+    fn only_opengl_on_windows_without_child_host_gets_the_system_title_bar() {
         use eframe::wgpu::Backends;
-        assert!(system_title_bar(true, Backends::GL));
+        assert!(system_title_bar(true, Backends::GL, false));
+        assert!(!system_title_bar(true, Backends::GL, true), "child surface host keeps SolidCraft's title bar");
         for b in [Backends::DX12, Backends::VULKAN, Backends::DX12 | Backends::GL, Backends::VULKAN | Backends::GL, Backends::all()] {
-            assert!(!system_title_bar(true, b), "{b:?}");
+            assert!(!system_title_bar(true, b, false), "{b:?}");
+            assert!(!system_title_bar(true, b, true), "{b:?}");
         }
         for b in [Backends::GL, Backends::VULKAN, Backends::METAL] {
-            assert!(!system_title_bar(false, b), "{b:?}");
+            assert!(!system_title_bar(false, b, false), "{b:?}");
+            assert!(!system_title_bar(false, b, true), "{b:?}");
         }
     }
 
     /// #22530: the standard startup starts every backend, and the adapter it then picks on an
-    /// older Intel GPU is OpenGL; that window gets the system title bar too.
+    /// older Intel GPU is OpenGL; without a hosted child surface (eframe or child creation failure)
+    /// that window gets the system title bar too, while a hosted child surface keeps ours.
     #[test]
-    fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar() {
+    fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar_only_without_child_host() {
         use eframe::wgpu::{Backend, Backends};
-        assert!(!system_title_bar(true, Backends::all()), "decided only once the adapter is known");
-        assert!(system_title_bar_for_adapter(true, Backend::Gl));
+        assert!(!system_title_bar(true, Backends::all(), false), "decided only once the adapter is known");
+        assert!(system_title_bar_for_adapter(true, Backend::Gl, false));
+        assert!(!system_title_bar_for_adapter(true, Backend::Gl, true), "hosted child surface avoids the caption offset");
         for b in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
-            assert!(!system_title_bar_for_adapter(true, b), "{b:?}");
+            assert!(!system_title_bar_for_adapter(true, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(true, b, true), "{b:?}");
         }
         for b in [Backend::Gl, Backend::Vulkan, Backend::Metal] {
-            assert!(!system_title_bar_for_adapter(false, b), "{b:?}");
+            assert!(!system_title_bar_for_adapter(false, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(false, b, true), "{b:?}");
         }
     }
 
@@ -1459,6 +1603,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge: crate::nav_bridge::NavBridge::inactive(),
+            openaxis: crate::openaxis::OpenAxis::inactive(),
+            pointers: crate::winit_pointers::WinitPointers::default(),
             dialog_folder: crate::DialogFolder::default(),
             ctx: ctx.clone(),
             #[cfg(target_os = "windows")]
@@ -1466,6 +1612,10 @@ mod tests {
             clear_stored_background: false,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: None,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: false,
         };
         let mut frame = eframe::Frame::_new_kittest();
         let input = egui::RawInput::default();

@@ -8,7 +8,7 @@
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::{EdgeAxis, Snap, component_bodies, frame};
@@ -52,7 +52,7 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
     let beside: Vec<usize> = if b.body.is_mesh() {
         Vec::new()
     } else {
-        b.body.record().edges.get(i).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
+        b.body.topology().edge_uses(i).map(|uses| uses.map(|u| u.face as usize).collect()).unwrap_or_default()
     };
     let infos = b.joint_faces()?;
     let planar = |f: usize| infos.iter().find(|x| x.index == f).and_then(|x| x.plane_normal.map(|n| (x.index, n, x.centroid, x.area)));

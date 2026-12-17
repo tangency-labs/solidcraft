@@ -4,10 +4,15 @@
 //! are ordinary sketch lines and arcs. The 3D Line, Arc, Spline, Control Point Spline and Point
 //! commands have their own tools: every point they take is a world point, with no on-plane
 //! downgrade.
-//! A drawn 3D point drags parallel to the sketch plane, as other sketch points do; moving along
-//! X, Y or Z is Move/Copy's job (its triad, `sketch.move` with `z`). A control point spline drawn
+//! A drawn 3D point drags in the plane of the view (the plane through the point that faces the
+//! camera), as the centre ball of Move/Copy's triad does, so it follows the pointer from every
+//! view direction (#27651); moving along X, Y or Z is Move/Copy's job (its triad, `sketch.move`
+//! with `z`). A control point spline drawn
 //! in 3D shows its control polygon, dashed: its inner control points lie off the curve.
-//! Everything runs `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`,
+//! The 3D Blend Curve tool takes two curve ends instead of points: an end of a curve drawn in 3D
+//! or of a model edge included in the sketch, each picked near where it is on screen, and it shows
+//! the curve the second click would make (`sketch.blend_curve3d`).
+//! Everything else runs `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`,
 //! `sketch.spline3d.control_point`, `sketch.point3d`, `sketch.move3d`, `sketch.move_point`,
 //! `sketch.line`, `sketch.arc.three_point`, `sketch.spline.fit_point` and
 //! `sketch.spline.control_point`.
@@ -16,24 +21,52 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::tools::Tool;
 use crate::viewport::{Hit, Proj, pick_3d};
+use solidcraft_engine::sketch::WireEnd;
 use solidcraft_theme::Tokens;
 
 thread_local! {
     /// Points of the curve being drawn in 3D (with the tool they belong to).
     static CHAIN: RefCell<(Option<&'static str>, Vec<Vec3>)> = const { RefCell::new((None, Vec::new())) };
-    /// The selected drawn 3D point (wire id, fit index), for Delete.
-    static SELECTED: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
+    /// The selected drawn 3D point, for Delete and Move/Copy.
+    static SELECTED: RefCell<Option<Picked>> = const { RefCell::new(None) };
     /// A drawn point being dragged.
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     /// Where the cursor would put a point (for the rubber band), and its snap label.
     static HOVER: RefCell<Option<(Vec3, &'static str)>> = const { RefCell::new(None) };
+    /// The curve end the 3D Blend Curve tool took first.
+    static BLEND_FIRST: RefCell<Option<CurveEnd>> = const { RefCell::new(None) };
+    /// The curve end under the cursor while the 3D Blend Curve tool is on.
+    static BLEND_HOVER: RefCell<Option<CurveEnd>> = const { RefCell::new(None) };
+}
+
+/// The 3D Blend Curve tool's command: it takes two curve ends, not points.
+const BLEND: &str = "sketch.blend_curve3d";
+
+/// How near the cursor a curve end is picked by the 3D Blend Curve tool (screen px).
+const END_REACH: f32 = 10.0;
+
+/// An end of a 3D curve of the sketch being edited: the sketch, the curve, which end, and where
+/// it is.
+#[derive(Clone, Debug, PartialEq)]
+struct CurveEnd {
+    sketch: u64,
+    curve: String,
+    end: WireEnd,
+    at: Vec3,
+}
+
+impl CurveEnd {
+    /// The end as `sketch.blend_curve3d` takes it: `w1.start`, `w1.end`.
+    fn reference(&self) -> String {
+        format!("{}.{}", self.curve, if self.end == WireEnd::End { "end" } else { "start" })
+    }
 }
 
 /// A clicked drawn point's arrow length (screen px), under the Older sketch move handles preference.
@@ -104,6 +137,27 @@ fn drawn_points(app: &SolveApp) -> Vec<(String, usize, Vec3)> {
     ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()).flat_map(|w| w.fit.iter().enumerate().map(|(i, p)| (w.id.clone(), i, *p))).collect()
 }
 
+/// Included 3D reference points in the active sketch: (point, link is lost).
+fn linked_points(app: &SolveApp) -> Vec<(Vec3, bool)> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    let sk = &ss.sketch;
+    if sk.view.hide_points || sk.view.hide_projected {
+        return Vec::new();
+    }
+    sk.wires
+        .iter()
+        .filter(|w| w.ink_diameter.is_none() && w.fit.is_empty() && w.pts.len() == 1 && w.link.is_some())
+        .filter_map(|w| {
+            let link = w.link.as_deref().and_then(|l| sk.link(l));
+            if link.is_some_and(|l| l.hidden) {
+                return None;
+            }
+            w.pts.first().copied().map(|p| (p, link.is_some_and(|l| l.lost)))
+        })
+        .collect()
+}
+
 /// The control polygons of the control point splines drawn in 3D: each one's control points in
 /// order.
 pub fn control_polygons(app: &SolveApp) -> Vec<Vec<Vec3>> {
@@ -127,6 +181,11 @@ fn seg_ray_closest(a: Vec3, b: Vec3, o: Vec3, d: Vec3) -> Vec3 {
 /// point on a model edge or face, a sketch point, or the sketch plane.
 pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
     for (_, _, p) in drawn_points(app) {
+        if proj.to_screen(p).is_some_and(|s| s.distance(pos) < 8.0) {
+            return Some((p, "Pt"));
+        }
+    }
+    for (p, _) in linked_points(app) {
         if proj.to_screen(p).is_some_and(|s| s.distance(pos) < 8.0) {
             return Some((p, "Pt"));
         }
@@ -177,8 +236,100 @@ fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
     CHAIN.with(|c| *c.borrow_mut() = (cmd, pts));
 }
 
+/// The end of a 3D curve of the sketch being edited that is nearest `pos`, within [`END_REACH`]:
+/// an end of a curve drawn in 3D or of a model edge included in the sketch.
+fn end_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<CurveEnd> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let sketch = app.session.active_sketch?;
+    let ss = st.sketch(sketch)?;
+    ss.sketch
+        .wires
+        .iter()
+        .filter(|w| w.pts.len() >= 2 && w.ink_diameter.is_none())
+        .flat_map(|w| [(w, WireEnd::Start, w.pts.first()), (w, WireEnd::End, w.pts.last())])
+        .filter_map(|(w, end, at)| {
+            let at = *at?;
+            let away = (proj.to_screen(at)? - pos).length();
+            (away < END_REACH).then(|| (away, CurveEnd { sketch, curve: w.id.clone(), end, at }))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, end)| end)
+}
+
+/// The end the 3D Blend Curve tool took first, where it is now: its curve may have moved since
+/// (an undo, a constraint solved). It is let go when its curve is gone or another sketch is being
+/// edited, so the next click takes a first end again.
+fn first_end(app: &SolveApp) -> Option<CurveEnd> {
+    let first = BLEND_FIRST.with(|f| f.borrow().clone())?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = if app.session.active_sketch == Some(first.sketch) { st.sketch(first.sketch) } else { None };
+    let at = ss.and_then(|ss| {
+        let w = ss.sketch.wires.iter().find(|w| w.id == first.curve && w.pts.len() >= 2)?;
+        if first.end == WireEnd::Start { w.pts.first().copied() } else { w.pts.last().copied() }
+    });
+    let now = at.map(|at| CurveEnd { at, ..first });
+    BLEND_FIRST.with(|f| f.borrow_mut().clone_from(&now));
+    now
+}
+
+/// The curve a 3D Blend Curve from `a` to `b` would be, as world points: what the command makes.
+fn blend_polyline(app: &SolveApp, a: &CurveEnd, b: &CurveEnd) -> Vec<Vec3> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    match ss.sketch.blend_control_points((a.curve.as_str(), a.end), (b.curve.as_str(), b.end)) {
+        Ok((control, _)) => solidcraft_engine::sketch::control_polyline(&control, CONTROL_DEGREE),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A click of the 3D Blend Curve tool: the first takes a curve end, the second takes another and
+/// makes the curve. The tool stays for the next one.
+fn blend_click(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
+    let Some(end) = end_at(app, proj, pos) else {
+        app.set_status(tr!(app, "sketch.blend_curve3d.no_end"), true);
+        return;
+    };
+    let first = first_end(app);
+    BLEND_FIRST.with(|f| *f.borrow_mut() = None);
+    match first {
+        // A second click on the end just taken (a double-click, say) keeps it.
+        Some(first) if first.curve != end.curve || first.end != end.end => {
+            let r = app.run(BLEND, json!({"a": first.reference(), "b": end.reference()}));
+            report(app, r);
+        }
+        _ => BLEND_FIRST.with(|f| *f.borrow_mut() = Some(end)),
+    }
+}
+
+/// The 3D Blend Curve tool's preview: the end taken, the end under the cursor, and the curve a
+/// click there would make.
+fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    // Drawn straight onto the view: its side's colours (#4146).
+    let tk = Tokens::view();
+    let stroke = Stroke::new(1.5, tk.sketch_accent);
+    let first = first_end(app);
+    let hover = BLEND_HOVER.with(|h| h.borrow().clone());
+    for end in first.iter().chain(&hover) {
+        if let Some(s) = proj.to_screen(end.at) {
+            painter.circle_stroke(s, 6.0, stroke);
+        }
+    }
+    if let (Some(a), Some(b)) = (&first, &hover) {
+        let curve: Vec<Pos2> = blend_polyline(app, a, b).into_iter().filter_map(|p| proj.to_screen(p)).collect();
+        if curve.len() >= 2 {
+            painter.add(Shape::line(curve, stroke));
+        }
+    }
+}
+
 /// The pointer moved: remember where a click would put the point.
 pub fn on_hover(app: &SolveApp, proj: &Proj, pos: Pos2) {
+    let blending = app.tool.as_ref().is_some_and(|t| t.cmd == BLEND) && active(app);
+    BLEND_HOVER.with(|h| *h.borrow_mut() = if blending { end_at(app, proj, pos) } else { None });
+    if !blending {
+        // Another tool, or none: an end taken earlier is forgotten.
+        BLEND_FIRST.with(|f| *f.borrow_mut() = None);
+    }
     let h = if app.tool.as_ref().is_some_and(|t| takes(t.cmd) || lifts(t.cmd)) && active(app) { point_at(app, proj, pos) } else { None };
     HOVER.with(|x| *x.borrow_mut() = h);
 }
@@ -204,6 +355,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
             c.push(p);
         }
         set_chain(Some(tool.cmd), c);
+        return true;
+    }
+    if tool.cmd == BLEND && active(app) {
+        blend_click(app, proj, pos);
         return true;
     }
     if !takes(tool.cmd) || !active(app) {
@@ -284,6 +439,10 @@ fn report(app: &mut SolveApp, r: Result<Value, String>) {
 /// spline in 3D needs three), a line chain ends (true: handled here; the tool stays for the next
 /// curve).
 pub fn finish(app: &mut SolveApp) -> bool {
+    if app.tool.as_ref().is_some_and(|t| t.cmd == BLEND) {
+        // The 3D Blend Curve tool lets go of the end it took and stays; with none taken, it ends.
+        return BLEND_FIRST.with(|f| f.borrow_mut().take()).is_some();
+    }
     let (cmd, pts) = CHAIN.with(|c| c.borrow().clone());
     let Some(cmd) = cmd.filter(|c| app.tool.as_ref().is_some_and(|t| t.cmd == *c)) else {
         set_chain(None, Vec::new());
@@ -325,6 +484,10 @@ pub fn finish(app: &mut SolveApp) -> bool {
 
 /// Rubber band and snap marker of the curve being drawn in 3D (true: drawn here).
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -> bool {
+    if t.cmd == BLEND && active(app) {
+        blend_preview(app, painter, proj);
+        return true;
+    }
     let hover = HOVER.with(|h| *h.borrow());
     // The planar Control Point Spline tool draws its own preview until its curve has left the
     // plane, or the cursor is where a click would lift it.
@@ -413,9 +576,32 @@ pub(crate) fn drawn_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(String
     drawn_points(app).into_iter().find(|(_, _, p)| proj.to_screen(*p).is_some_and(|s| s.distance(pos) < 8.0))
 }
 
+/// A selected drawn 3D point: the design (`Session::uid`) and sketch it was picked in, its wire
+/// id and fit index. Another sketch or design can have a wire of the same id, so the point
+/// counts only while its own sketch is the one being edited (#29821).
+#[derive(Clone, PartialEq, Eq)]
+struct Picked {
+    session: u64,
+    sketch: u64,
+    wire: String,
+    index: usize,
+}
+
+/// Keep `(wire, index)` as the selected drawn point of the sketch being edited, or none.
+fn pick(app: &SolveApp, point: Option<(String, usize)>) {
+    let picked = point.zip(app.session.active_sketch).map(|((wire, index), sketch)| Picked { session: app.session.uid, sketch, wire, index });
+    SELECTED.with(|t| *t.borrow_mut() = picked);
+}
+
+/// The selected drawn point (wire id, fit index) when it is of the sketch being edited.
+fn picked(app: &SolveApp) -> Option<(String, usize)> {
+    let p = SELECTED.with(|t| t.borrow().clone())?;
+    (p.session == app.session.uid && Some(p.sketch) == app.session.active_sketch).then_some((p.wire, p.index))
+}
+
 /// The selected drawn point and where it is now.
 pub(crate) fn selected(app: &SolveApp) -> Option<(String, usize, Vec3)> {
-    let (w, i) = SELECTED.with(|t| t.borrow().clone())?;
+    let (w, i) = picked(app)?;
     drawn_points(app).into_iter().find(|(id, k, _)| *id == w && *k == i)
 }
 
@@ -448,12 +634,12 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
         return true;
     }
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
-    SELECTED.with(|t| *t.borrow_mut() = hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
+    pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
     let how = if app.preferences.sketch_move_classic {
         "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
     } else {
-        "drag it to move it parallel to the sketch plane, or use Move/Copy to move it along X, Y or Z"
+        "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
     };
     app.set_tool_hint(format!(
         "{w} at {}, {}, {}: {how}; Delete removes it",
@@ -466,16 +652,21 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
 
 /// The selected drawn curve, for Delete.
 pub fn delete_selected(app: &mut SolveApp) -> bool {
-    let Some((w, _)) = SELECTED.with(|t| t.borrow_mut().take()) else { return false };
+    let Some((w, _)) = picked(app) else { return false };
+    SELECTED.with(|t| t.borrow_mut().take());
     let r = app.run("sketch.delete", json!({ "entities": [w] }));
     report(app, r);
     true
 }
 
-/// A drag in progress: its axis or plane, the undo depth when it began and the pointer's offset.
+/// A drag in progress: its axis or its plane's normal, the undo depth when it began and the
+/// pointer's offset.
 #[derive(Clone, Copy)]
 struct Drag {
     axis: Option<Vec3>,
+    /// The drag plane's normal when there is no axis: the view direction at the press, or the
+    /// sketch plane's normal for the square of the older handles.
+    normal: Vec3,
     depth: usize,
     grab: Vec3,
 }
@@ -485,34 +676,38 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     if !active(app) {
         return false;
     }
-    let (axis, p) = if app.preferences.sketch_move_classic {
+    // The view direction at the press: the drag plane faces the camera for the whole drag.
+    let view = proj.ray(press).1;
+    let (axis, normal, p) = if app.preferences.sketch_move_classic {
         let Some((axis, _, _)) = handles(app, proj).into_iter().find(|(_, tip, _)| tip.distance(press) < 9.0) else { return false };
         let Some((_, _, p)) = selected(app) else { return false };
-        (axis, p)
+        // The older handles' square stays in the sketch plane, as its hint says.
+        (axis, sketch_normal(app).unwrap_or(view), p)
     } else {
         let Some((w, i, p)) = drawn_at(app, proj, press) else { return false };
-        SELECTED.with(|t| *t.borrow_mut() = Some((w, i)));
-        (None, p)
+        pick(app, Some((w, i)));
+        (None, view, p)
     };
-    let grab = target(app, proj, press, axis, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, depth: app.session.undo.len(), grab }));
+    let grab = target(proj, press, axis, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, normal, depth: app.session.undo.len(), grab }));
     true
 }
 
-/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p`
-/// parallel to the sketch plane.
-fn target(app: &SolveApp, proj: &Proj, pos: Pos2, axis: Option<Vec3>, p: Vec3) -> Option<Vec3> {
-    let (o, d) = proj.ray(pos);
-    if let Some(u) = axis {
-        let w0 = p - o;
-        let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
-        let den = a * c - b * b;
-        return (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den));
-    }
+/// The open sketch's plane normal, in the world.
+fn sketch_normal(app: &SolveApp) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(&app.session);
-    let n = app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal();
-    let den = d.dot(n);
-    (den.abs() > 1e-12).then(|| o + d * ((p - o).dot(n) / den))
+    Some(app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal())
+}
+
+/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p` with
+/// `normal` (the view direction: the plane faces the camera, so the pointer's ray always meets it).
+fn target(proj: &Proj, pos: Pos2, axis: Option<Vec3>, normal: Vec3, p: Vec3) -> Option<Vec3> {
+    let Some(u) = axis else { return crate::gizmo::on_plane(proj, pos, p, normal) };
+    let (o, d) = proj.ray(pos);
+    let w0 = p - o;
+    let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
+    let den = a * c - b * b;
+    (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den))
 }
 
 pub fn dragging() -> bool {
@@ -520,9 +715,9 @@ pub fn dragging() -> bool {
 }
 
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
-    let Some(Drag { axis, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
+    let Some(Drag { axis, normal, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
     let Some((w, i, p)) = selected(app) else { return };
-    let Some(to) = target(app, proj, pos, axis, p).map(|t| t + grab) else { return };
+    let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
     if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
         app.session.undo.truncate(depth + 1);
     }
@@ -546,11 +741,21 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.extend(crate::ui_kit::dashed_line(&legs, painter.clip_rect(), Stroke::new(1.0, tk.rubber_band), 4.0, 3.0));
         }
     }
-    let sel = SELECTED.with(|t| t.borrow().clone());
+    let sel = picked(app);
     for (w, i, p) in drawn_points(app) {
         if let Some(s) = proj.to_screen(p) {
             let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);
             painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if on { tk.accent } else { tk.sketch_point_free });
+            // The selected point wears the ring a planar sketch point's selection wears (#26634),
+            // so a click on it reads as selected from any distance.
+            if on {
+                painter.circle_stroke(s, 6.0, Stroke::new(2.0, tk.sel_edge));
+            }
+        }
+    }
+    for (p, lost) in linked_points(app) {
+        if let Some(s) = proj.to_screen(p) {
+            painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if lost { tk.sketch_lost } else { tk.sketch_projected });
         }
     }
     if !active(app) {

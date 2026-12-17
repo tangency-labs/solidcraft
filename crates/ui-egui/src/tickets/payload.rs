@@ -36,11 +36,15 @@ pub struct Ticks {
     pub screenshot: bool,
     pub design: bool,
     pub crash: bool,
+    /// The failing operation's kernel case: only the geometry it took, as a rig entry. Off until
+    /// ticked, like the design.
+    #[serde(default)]
+    pub kernel_case: bool,
 }
 
 impl Default for Ticks {
     fn default() -> Self {
-        Self { system: true, repro: true, log: true, screenshot: true, design: false, crash: true }
+        Self { system: true, repro: true, log: true, screenshot: true, design: false, crash: true, kernel_case: false }
     }
 }
 
@@ -90,6 +94,28 @@ pub struct Evidence {
     pub design_from: Option<&'static str>,
     /// A crash report: its id and JSON.
     pub crash: Option<(String, String)>,
+    /// Pictures the person attached themselves (an annotated screenshot, a photo): each file's
+    /// name and PNG or JPEG bytes, sent as they are, as screenshots.
+    pub images: Vec<(String, Vec<u8>)>,
+    /// The failed operation rebuilt as a kernel rig case ([`solidcraft_engine::kernel_case`]):
+    /// the geometry the failing operation took, not the design.
+    pub kernel_case: Option<solidcraft_engine::kernel_case::KernelCase>,
+}
+
+/// The most pictures a report takes from the person.
+pub const MAX_IMAGES: usize = 5;
+/// The largest picture a report takes from the person: the same as the design it attaches.
+pub const MAX_IMAGE_BYTES: usize = solidcraft_engine::crash::MAX_DESIGN_BYTES;
+
+/// The type of a picture a report takes, by its bytes rather than its name: PNG or JPEG only.
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
 }
 
 /// One file to upload.
@@ -115,6 +141,10 @@ pub struct Outgoing {
     /// The ticket's number once the server filed it (a resumed report then only uploads).
     #[serde(default)]
     pub filed: Option<u64>,
+    /// The dialog whose form it was sent from in this run (0: none, or an earlier run's): what
+    /// tells two reports with the same text apart (#26540).
+    #[serde(skip)]
+    pub form: u64,
 }
 
 /// What the user typed.
@@ -205,20 +235,33 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
         screenshot: ticks.screenshot && evidence.screenshot.is_some(),
         design: ticks.design && evidence.design.is_some(),
         crash: ticks.crash && evidence.crash.is_some(),
+        kernel_case: ticks.kernel_case && evidence.kernel_case.is_some(),
     };
     let kinds: Vec<&str> = [
         (ticks.system, "system"),
         (ticks.repro, "repro"),
         (ticks.log, "log"),
-        (ticks.screenshot, "screenshot"),
+        // The person's own pictures go as screenshots: they chose each one.
+        (ticks.screenshot || !evidence.images.is_empty(), "screenshot"),
         (ticks.design, "design"),
         (ticks.crash, "crash"),
+        (ticks.kernel_case, "kernel_case"),
     ]
     .into_iter()
     .filter_map(|(on, k)| on.then_some(k))
     .collect();
     let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut consent = json!({ "kinds": kinds, "at": solidcraft_engine::crash::utc(now), "client": client });
+    // The app offers no test-set choice: what it sends (the design, a kernel case) reproduces this
+    // report only. Tickets reads a file into SolidCraft's test set only when the reporter agrees
+    // to keep it (`retain`) or to publish it as a CC0 test case (`public_test_case`), which they
+    // choose on the report's page, never here; saying no outright keeps any reader from taking
+    // the app's ticks for that agreement.
+    let mut consent = json!({
+        "kinds": kinds,
+        "at": solidcraft_engine::crash::utc(now),
+        "client": client,
+        "agreements": {"retain": false, "public_test_case": false},
+    });
     match via {
         Via::Dialog => consent["via"] = json!("dialog"),
         Via::Agent { confirmed_by } => {
@@ -245,6 +288,17 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
     if ticks.repro {
         ticket["repro"] = repro_json(evidence, ticks.design);
     }
+    // The kernel case goes with what names it; the ticket's repro says which build it ran on.
+    if ticks.kernel_case
+        && let Some(case) = &evidence.kernel_case
+    {
+        let (solidcraft, solidcore) = commits(case);
+        let meta = json!({"name": case.name, "solidcraft": solidcraft, "solidcore": solidcore});
+        match ticket.get_mut("repro").and_then(|r| r.get_mut("failing")) {
+            Some(failing) => failing["kernel_case"] = meta,
+            None => ticket["repro"]["failing"] = json!({"kernel_case": meta}),
+        }
+    }
     let mut files = Vec::new();
     let mut add = |name: String, content_type: &str, kind: &str, bytes: Vec<u8>| {
         // The server takes no empty file.
@@ -261,6 +315,13 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
     {
         add("screenshot.png".into(), "image/png", "screenshot", png.clone());
     }
+    for (name, bytes) in evidence.images.iter().take(MAX_IMAGES) {
+        if bytes.len() <= MAX_IMAGE_BYTES
+            && let Some(content_type) = image_type(bytes)
+        {
+            add(cut(name, 200), content_type, "screenshot", bytes.clone());
+        }
+    }
     if ticks.design
         && let Some((name, bytes)) = &evidence.design
     {
@@ -271,7 +332,20 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
     {
         add(format!("crash-{id}.json"), "application/json", "crash", json.clone().into_bytes());
     }
-    Outgoing { ticket, files, filed: None }
+    if ticks.kernel_case
+        && let Some(case) = &evidence.kernel_case
+    {
+        add(case.entry_name(), "application/json", "kernel_case", case.entry.clone());
+        add(case.bodies_name(), "application/gzip", "kernel_case", case.bodies.clone());
+    }
+    Outgoing { ticket, files, filed: None, form: 0 }
+}
+
+/// The SolidCraft and solidcore commits a kernel case ran on, as its entry names them.
+fn commits(case: &solidcraft_engine::kernel_case::KernelCase) -> (String, String) {
+    let entry: Value = serde_json::from_slice(&case.entry).unwrap_or_default();
+    let text = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    (text("solidcraft"), text("solidcore"))
 }
 
 /// A size as people read it.

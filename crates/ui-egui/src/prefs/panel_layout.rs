@@ -179,7 +179,7 @@ fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesV
                         ui_kit::dropdown(ui, "panel_layout_workspace", &mut selected, &options);
                     }
                 });
-                let response = reset_button(ui, reset_label, !view.default_matches);
+                let response = reset_button(ui, reset_label, !view.default_matches || view.restore_pending);
                 let workspace = labels.get(current).map(String::as_str).unwrap_or_default();
                 let hint = tr!("ui.panel_layout.reset_hint", workspace = workspace);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &hint));
@@ -355,7 +355,18 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
                                         response.scroll_to_me(Some(egui::Align::Center));
                                     }
                                 }
-                                let clicked = response.clicked() || (activate && state.focused == index);
+                                // Asked for from the workspace switcher's options: the tile's own click, on a
+                                // pass that is shown (the window's first, sizing pass keeps no popover).
+                                let requested = matches!(item, Tile::Save)
+                                    && ui.is_visible()
+                                    && !ui.is_sizing_pass()
+                                    && std::mem::take(&mut app.prefs_window.save_layout_requested);
+                                if requested {
+                                    state.focused = index;
+                                    list.request_focus();
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                let clicked = response.clicked() || (activate && state.focused == index) || requested;
                                 if response.clicked() {
                                     state.focused = index;
                                     list.request_focus();

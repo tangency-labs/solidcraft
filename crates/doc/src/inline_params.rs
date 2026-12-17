@@ -148,6 +148,9 @@ impl Document {
                         };
                         found.take(e, Reads::Typed(kind));
                     }
+                    for e in p.kind.row_expressions_mut() {
+                        found.take(e, Reads::Typed(Kind::Length));
+                    }
                 }
                 for link in &mut sketch.links {
                     if let solidcraft_sketch::LinkSource::Text { exprs, .. } = &mut link.source {
@@ -179,8 +182,8 @@ impl Document {
                 found.take(e, Reads::Typed(k));
             }
         }
-        for c in &mut next.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
+        for plane in next.canvases.iter_mut().map(|c| &mut c.plane).chain(next.assembly.mirrors.iter_mut().map(|m| &mut m.plane)) {
+            plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
         }
         if let Some(problem) = found.problem {
             return Err(DocError::Invalid(problem));
@@ -189,9 +192,7 @@ impl Document {
             return Ok(Vec::new());
         }
         for d in &found.defs {
-            if let Some(problem) = Self::param_name_problem(&d.name) {
-                return Err(DocError::Invalid(problem));
-            }
+            self.user_parameter_namespace(&d.name)?;
             if self.name_taken(&d.name) && !self.defines_again(d) {
                 return Err(DocError::Invalid(format!(
                     "there is already a parameter `{}`: type `{}` to use it, or change it in Parameters",

@@ -3,13 +3,19 @@
 //! the window froze until it was done: no redraw, no orbit, no way to stop it.
 //!
 //! The window thread still owns the design. What leaves it is the computing:
-//! - **Design changes** (`engine.execute` of a modelling command, `engine.batch`) are evaluated
-//!   ahead on a copy of the session ([`solidcraft_engine::Session::ahead`]), as the history
-//!   marker and undo are ([`crate::deferred`]). What that computes is kept
+//! - **Design changes** (`engine.execute` of a modelling command, `engine.batch`,
+//!   `engine.script`) are evaluated ahead on a copy of the session
+//!   ([`solidcraft_engine::Session::ahead`]), as the history marker and undo are
+//!   ([`crate::deferred`]); a batch's steps that leave the design as it is (a measure, a save) are
+//!   passed over there and run here at their turn. What that computes is kept
 //!   ([`solidcraft_engine::doc::KeptResults`]); once it is in, the request runs here for real, as
 //!   it always did (undo step, recovery autosave, crash journal, agent cursor, reply), and finds
 //!   every feature it computed there, whatever the bounded evaluation cache dropped meanwhile.
 //!   One design change computes at a time; later ones wait their turn, in order.
+//! - **A batch that only reads** (`inspect.free_occurrences`, `inspect.sweep_clearance`, …,
+//!   [`reads_ahead`]) has its readings answered ahead on a copy ([`ReadAnswers`]); the batch then
+//!   runs here as any other, but each of those steps takes its answer from there rather than
+//!   computing it on the window thread.
 //! - **Exports** (`file.export`, `file.save_mesh`) change nothing in the design: they run on a
 //!   copy of it as it was when they were asked for, and their reply comes from there. Nothing
 //!   waits behind them.
@@ -108,6 +114,7 @@ const AHEAD_AREAS: &[&str] = &[
     "model",
     "occurrence",
     "parameters",
+    "parts",
     "plastic",
     "sheet",
     "sketch",
@@ -119,8 +126,34 @@ const AHEAD_AREAS: &[&str] = &[
 /// Parameters that name a file or folder: a command given one runs here, as before.
 const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder", "url", "out"];
 
+/// Whether the command `id` (as registered) only reads the file its `params` name: a saved design
+/// Insert Design or Relink Source links, which saves no file and runs no importer plugin. Its
+/// `path` does not keep it here: an agent's batch that inserted a part and checked its clearances
+/// ran whole on the window thread, which measured every pair there and froze for up to a minute
+/// and a half. A file an importer plugin reads (another extension, or a `format`) still runs
+/// here. The copy has no file of its own (`Session::scratch`): a design linked into itself is
+/// refused by the window's run, as before, not by the copy.
+fn only_reads_a_design(id: &str, params: &Value) -> bool {
+    let Some(given) = params.as_object() else { return false };
+    let path = given.get("path").and_then(Value::as_str).unwrap_or_default();
+    // The extensions Insert Design reads itself, without an importer.
+    let design = std::path::Path::new(path)
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| ["sc", "solidcraft", "json"].iter().any(|d| x.eq_ignore_ascii_case(d)));
+    let reads = match id {
+        "component.insert_design" => design && given.get("format").is_none_or(Value::is_null),
+        "component.relink" => solidcraft_engine::io::is_design_path(path),
+        _ => false,
+    };
+    reads && given.keys().all(|k| k == "path" || !NAMES_A_FILE.contains(&k.as_str()))
+}
+
 /// Commands that change nothing in the design and write a file: they run on a copy.
 const ANSWERED_ON_A_COPY: &[&str] = &[
+    // Opens, updates and saves the designs above a design, each in a session of its own, never
+    // this one (a dry run, the default, saves none).
+    "assembly.propagate",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -143,14 +176,25 @@ const READ_ON_A_COPY: &[&str] = &[
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
+    "model.edges",
+    "model.faces",
+    "model.select",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
     "document.inspect",
     "inspect.clearance",
+    "inspect.free_occurrences",
+    "inspect.holes",
     "inspect.interference",
+    "inspect.socket_reach",
+    // Rebuilds the design once per value, 200 at most.
+    "inspect.parameter_sweep",
     "inspect.parameter_variants",
+    "inspect.sweep_clearance",
+    // Every face against every other, on each body.
+    "inspect.machinability",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -158,10 +202,17 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // The mass, centre and inertia of every placement, and the centre of mass of every body:
+    // up to a minute on an assembly of about a thousand bodies.
+    "assembly.mass_properties",
+    "inspect.center_of_mass",
+    // Reads the links of every design under a folder, never the design open here: 14 to 21 s
+    // on a large folder.
+    "inspect.where_used",
 ];
 
-/// Exports and readings computing at once; more run here.
-const MAX_ANSWERING: usize = 4;
+/// Exports and readings computing at once on copies; more wait held until one ends.
+pub(crate) const MAX_ANSWERING: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FORM_VALIDATION_WAITING: usize = 256;
 
@@ -271,11 +322,15 @@ fn names_a_file(params: &Value) -> bool {
 /// Can `command` be evaluated ahead on a copy of the session with no effect outside it?
 pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
-    if matches!(id, "edit.undo" | "edit.redo") {
+    // A checkpoint restored is evaluated ahead too (the copy takes it, `Session::ahead_for`); one
+    // only forgotten evaluates nothing.
+    if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
     let area = id.split('.').next().unwrap_or_default();
-    AHEAD_AREAS.contains(&area) && !["export", "import", "save", "library"].iter().any(|w| id.contains(w)) && !names_a_file(params)
+    AHEAD_AREAS.contains(&area)
+        && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))
+        && (!names_a_file(params) || only_reads_a_design(id, params))
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -298,8 +353,182 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
+/// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
+pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
+    let (id, params) = reading(req)?;
+    if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
+        return None;
+    }
+    Some((id, params))
+}
+
+/// An export answered on a copy ([`ANSWERED_ON_A_COPY`]): the command and its parameters.
+fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return None;
+    }
+    let (command, params) = executed(&req.params)?;
+    spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+}
+
+/// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
+/// export when `exports` (the `agent_off_thread` preference).
+fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest, exports: bool) -> bool {
+    copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
+}
+
+fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+    let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
+    // Where the parts show now: these read the bodies in place.
+    if matches!(id, "model.edges" | "model.faces" | "model.select" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties")
+    {
+        copy.pending_poses.clone_from(&session.pending_poses);
+        copy.drag_preview.clone_from(&session.drag_preview);
+    }
+    copy
+}
+
+/// Answer the requests at the front of `held` that their client cancelled while they waited, so
+/// none of them keeps the requests behind it waiting. Whether it answered any.
+pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<ControlRequest>) -> bool {
+    let mut answered = false;
+    while held.front().is_some_and(|r| r.ticket.is_cancelled()) {
+        if let Some(req) = held.pop_front() {
+            let _ = req.reply.send(cancelled_reply(&req.method));
+            answered = true;
+        }
+    }
+    answered
+}
+
+/// Whether a batch step runs on a copy as it runs here: a design change computed ahead
+/// ([`computes_ahead`]) other than a history step (a copy has none), a sketch step (the window
+/// picks its view) or playback, or a reading answered on a copy when sent alone
+/// ([`READ_ON_A_COPY`]) other than those that read the history, a drawing's live sheet or a
+/// plugin package. Nothing that writes a file, names one or follows the design's links: a copy
+/// has no file of its own, so it would resolve them elsewhere.
+fn runs_on_a_copy(command: &str, params: &Value) -> bool {
+    let Some(id) = spec_id(command) else { return false };
+    if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
+        return false;
+    }
+    let changes = computes_ahead(command, params) && !id.starts_with("edit.") && !id.starts_with("sketch.") && id != "timeline.play";
+    let reads = READ_ON_A_COPY.contains(&id)
+        && !matches!(id, "document.inspect" | "drawing.scene" | "drawing.view.snapshot" | "plugin.inspect" | "plugin.check");
+    (changes || reads)
+        && !ANSWERED_ON_A_COPY.contains(&id)
+        && solidcraft_engine::control_pending::command_effect(id, params) != solidcraft_control::Effect::WritesFile
+}
+
+/// The batch of a request whose client throws away what it changes (`discard: true`, a dry run),
+/// when every step runs on a copy as it runs here ([`runs_on_a_copy`]) and no run of consecutive
+/// `timeline.edit` steps defers its refreshes on the window (`defers_to_next_edit`): it is
+/// answered whole from a copy, so the window's design is never changed, restored or evaluated
+/// again for it. `None`: it runs here, as before.
+fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<crate::control_params::Batch> {
+    if req.method != "engine.batch" || req.params.get("discard").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    // Parts shown where they do not stand, an open sketch, a Form or a design still rebuilding:
+    // the window's run reads them, a copy does not.
+    if session.pending_poses.is_some()
+        || session.drag_preview.is_some()
+        || session.active_sketch.is_some()
+        || session.forms_prototype.is_some()
+        || session.provisional
+    {
+        return None;
+    }
+    let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
+    let defers_edits =
+        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let copied = !defers_edits
+        && q.commands.len() <= crate::control::MAX_BATCH
+        && crate::control::batch_refusal(&q.commands).is_none()
+        && batch_runs(&req.params).into_iter().all(|run| run.is_some_and(|(command, params)| runs_on_a_copy(&command, &params)));
+    copied.then_some(q)
+}
+
+fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
+    req.ticket.computing(false);
+    if req.ticket.wait_again() {
+        req.started.store(false, Ordering::Relaxed);
+        held.push_back(req);
+    } else {
+        let _ = req.reply.send(cancelled_reply(&req.method));
+    }
+}
+
+/// Engine commands that only read the design or the open documents.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.inspect",
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "joint.inspect",
+    "configuration.list",
+    "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "model.select",
+    "sketch.inspect",
+];
+
+/// Metadata/status/catalog commands whose replies do not depend on the active design's evaluated
+/// geometry, so they still answer immediately while an in-place reload (`UpdateLinks` /
+/// `ReloadCloud`) updates the active tab.
+const METADATA_ONLY_COMMANDS: &[&str] = &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+
+fn is_in_command_list(command: &str, list: &[&str]) -> bool {
+    let trimmed = command.trim();
+    list.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed)) || spec_id(trimmed).is_some_and(|id| list.contains(&id))
+}
+
+/// Pure read-only control/engine requests that do not mutate design state and must not stall
+/// behind a loading document (`doc.open new_tab`) or queued edit.
+pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
+        "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
+            // Read-only commands match by name first: some (`body.list`) are not engine specs.
+            // Anything else the engine does not know, such as a namespaced plugin command that
+            // later runs as `plugin.run`, may change the design, so it waits like any change.
+            is_in_command_list(command, READ_ONLY_COMMANDS)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a read-only request inspects the active design's contents or geometry (as opposed to
+/// tab/status/catalog metadata) and should wait for an in-place link or cloud reload on the active
+/// tab before reading.
+pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" => true,
+        "engine.execute" | "command" => executed(&req.params)
+            .is_some_and(|(command, _)| is_in_command_list(command, READ_ONLY_COMMANDS) && !is_in_command_list(command, METADATA_ONLY_COMMANDS)),
+        _ => false,
+    }
+}
+
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
 /// designs are open, so it answers while a file loads or a save is written.
+#[cfg(test)]
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
@@ -337,15 +566,23 @@ fn design_replaced(label: &str) -> Value {
 enum Work {
     /// Evaluated ahead: once in, the request runs here. `doc` and `revision` are the design it
     /// was computed for.
-    Ahead { commands: Vec<(String, Value)>, doc: Arc<solidcraft_engine::doc::Document>, revision: u64, tries: u8, kept: Arc<KeptResults> },
+    /// `answers`: those of the readings a batch starts with, answered ahead ([`reads_ahead`]).
+    Ahead {
+        commands: Vec<(String, Value)>,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        tries: u8,
+        kept: Arc<KeptResults>,
+        answers: Option<Arc<ReadAnswers>>,
+    },
     /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)> },
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
     Plugin {
-        prepared: Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
+        prepared: Receiver<Result<solidcraft_engine::ComputedCommands, PluginRunError>>,
         disabled: std::collections::BTreeSet<String>,
         grants: std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>,
         limits: solidcraft_engine::plugin::HostLimits,
@@ -355,6 +592,39 @@ enum Work {
         /// The plugin's name and the entry's, for the operations panel.
         names: (String, String),
     },
+}
+
+/// Error returned by a plugin worker: carries the formatted message alongside any structured
+/// refusal (`invalid-input` or `unsupported`) so callers can distinguish a normal refusal from a
+/// plugin crash or unexpected failure (#29069).
+struct PluginRunError {
+    text: String,
+    refusal: Option<Value>,
+    /// The worker refused the run because the design moved on (`expected`, `actual`): the reply
+    /// says `stale_revision`, and the plugin's last failure stays as it was (#30451).
+    stale: Option<(solidcraft_engine::plugin::DesignToken, solidcraft_engine::plugin::DesignToken)>,
+}
+
+fn plugin_run_error(error: solidcraft_engine::EngineError) -> PluginRunError {
+    let refusal = plugin_error_value(&error);
+    let stale = match error.host_error() {
+        Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) => Some((expected.clone(), actual.clone())),
+        _ => None,
+    };
+    PluginRunError { text: error.to_string(), refusal, stale }
+}
+
+fn plugin_error_value(error: &solidcraft_engine::EngineError) -> Option<Value> {
+    let solidcraft_engine::EngineError::PluginFailed(failure) = error else { return None };
+    match &failure.error {
+        solidcraft_engine::plugin::HostError::InvalidInput { field, reason } => {
+            Some(json!({"kind": "invalid_input", "plugin": failure.plugin, "field": field, "reason": reason}))
+        }
+        solidcraft_engine::plugin::HostError::Unsupported { reason } => {
+            Some(json!({"kind": "unsupported", "plugin": failure.plugin, "reason": reason}))
+        }
+        _ => None,
+    }
 }
 
 /// A control request computing off the window thread.
@@ -380,6 +650,13 @@ pub(crate) enum JobTarget {
 }
 
 impl ControlJob {
+    /// Stop a reviewed edit that the Assistant already handed to the background worker.
+    pub(crate) fn cancel_reviewed_edit(&self) {
+        if self.req.design_guard.is_some() {
+            self.req.ticket.cancel();
+        }
+    }
+
     fn poll(&self) -> Option<Option<Value>> {
         match self.done.try_recv() {
             Ok(r) => Some(r),
@@ -393,7 +670,14 @@ impl ControlJob {
     pub(crate) fn from_ahead(req: ControlRequest, ahead: Ahead) -> Self {
         ControlJob {
             req,
-            work: Work::Ahead { commands: ahead.commands, doc: ahead.doc, revision: ahead.revision, tries: ahead.tries, kept: ahead.kept },
+            work: Work::Ahead {
+                commands: ahead.commands,
+                doc: ahead.doc,
+                revision: ahead.revision,
+                tries: ahead.tries,
+                kept: ahead.kept,
+                answers: ahead.answers,
+            },
             done: ahead.done,
             started: ahead.started,
             label: ahead.label,
@@ -413,13 +697,17 @@ impl ControlJob {
             self.req.started.store(false, Ordering::Relaxed);
             Some(self.req)
         } else {
-            let writes_file = matches!(self.work, Work::Plugin { .. });
+            let writes_file = matches!(self.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
             let _ = self.req.reply.send(stopped_reply(&self.label, writes_file));
             None
         }
     }
 
     /// Stop the worker and refuse the request when its owning tab closes or is replaced.
+    pub(crate) fn is_chat(&self) -> bool {
+        self.req.chat_turn.is_some()
+    }
+
     pub(crate) fn cancel_for_close(self) {
         self.req.ticket.stop();
         if let Some(steps) = &self.steps {
@@ -428,16 +716,24 @@ impl ControlJob {
         if let Work::Plugin { progress, .. } = &self.work {
             progress.cancel();
         }
-        let _ = self.req.reply.send(crate::control::cancelled_chat_response());
+        let reply = if self.req.chat_turn.is_some() {
+            crate::control::cancelled_chat_response()
+        } else {
+            json!({"ok": false, "error": "the design tab was closed"})
+        };
+        let _ = self.req.reply.send(reply);
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
     /// tab switch: keep an in-flight `Ahead` job aligned with the new view revision.
     pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
-        if let Work::Ahead { revision, .. } = &mut self.work
+        if let Work::Ahead { revision, answers, .. } = &mut self.work
             && *revision == before
         {
             *revision = after;
+            if let Some(answers) = answers {
+                let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -502,10 +798,15 @@ pub(crate) fn spawn<T: Send + 'static>(
 /// each step's command as the toolbar names it.
 pub(crate) struct Steps {
     now: AtomicUsize,
+    /// The commands done before those `now` counts: a batch's readings answered ahead, before
+    /// its design changes are evaluated ([`reads_ahead`]).
+    before: AtomicUsize,
+    /// Every step of the request (a batch's steps, also those not computed ahead), for the
+    /// command running and the list of what is still to come.
     labels: Vec<String>,
-    /// The batch's steps after those computed ahead (the first that can't ends them), for the
-    /// list of what is still to come only.
-    later: Vec<String>,
+    /// Where each command computed ahead is in `labels`: a batch passes over the steps that
+    /// leave the design as it is ([`batch_ahead`]).
+    at: Vec<usize>,
     total: usize,
     /// The evaluation's progress inside the step it is on, and its Cancel: Stop stops it at its
     /// next feature rather than leaving it to compute unseen.
@@ -515,19 +816,24 @@ pub(crate) struct Steps {
 impl Steps {
     #[cfg(test)]
     fn new(app: &SolveApp, request: &Value, commands: &[(String, Value)]) -> Arc<Steps> {
-        Self::new_for(&app.preferences.language, request, commands)
+        Self::new_for(&app.preferences.language, request, commands, 0)
     }
 
-    fn new_for(language: &str, request: &Value, commands: &[(String, Value)]) -> Arc<Steps> {
+    /// `reads`: how many readings a batch starts with are answered ahead before `commands`
+    /// ([`reads_ahead`]).
+    fn new_for(language: &str, request: &Value, commands: &[(String, Value)], reads: usize) -> Arc<Steps> {
+        let computed = reads + commands.len();
         // A batch counts all its steps, also those after the ones computed ahead.
-        let total = request.get("commands").and_then(Value::as_array).map_or(commands.len(), Vec::len).max(commands.len());
-        Arc::new(Steps {
-            now: AtomicUsize::new(0),
-            labels: commands.iter().map(|(c, _)| label_for(language, c)).collect(),
-            later: batch_runs(request).into_iter().skip(commands.len()).flatten().map(|(c, _)| label_for(language, &c)).collect(),
-            total,
-            progress: Default::default(),
-        })
+        let total = request_steps(request).map_or(computed, Vec::len).max(computed);
+        // Only as many as it computes ahead: a batch with `timings` computes none after its readings.
+        let ahead = batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads).take(commands.len());
+        let at: Vec<usize> = (0..reads).chain(ahead).collect();
+        let (labels, at) = if !at.is_empty() && at.len() == computed {
+            (batch_runs(request).into_iter().flatten().map(|(c, _)| label_for(language, &c)).collect(), at)
+        } else {
+            (commands.iter().map(|(c, _)| label_for(language, c)).collect(), (0..commands.len()).collect())
+        };
+        Arc::new(Steps { now: AtomicUsize::new(0), before: AtomicUsize::new(0), labels, at, total, progress: Default::default() })
     }
 
     /// What the chip says: the command running, and in a batch which step it is
@@ -538,63 +844,91 @@ impl Steps {
         if total > 1 { format!("{}/{total} · {label}", done + 1) } else { label }
     }
 
+    /// Where the command running is in `labels` (from 0).
+    fn running(&self) -> usize {
+        let now = (self.before.load(Ordering::Relaxed) + self.now.load(Ordering::Relaxed)).max(1);
+        self.at.get(now - 1).or(self.at.last()).copied().unwrap_or_default()
+    }
+
     /// The command running, as the toolbar names it.
     pub(crate) fn current(&self) -> String {
-        let now = self.now.load(Ordering::Relaxed).max(1);
-        self.labels.get(now - 1).or(self.labels.last()).cloned().unwrap_or_default()
+        self.labels.get(self.running()).or(self.labels.last()).cloned().unwrap_or_default()
     }
 
     /// The steps still to come, as (index, command), after the one running.
     pub(crate) fn upcoming(&self) -> impl Iterator<Item = (usize, &str)> {
-        let running = self.now.load(Ordering::Relaxed).max(1);
-        self.labels.iter().chain(&self.later).enumerate().skip(running).map(|(i, l)| (i, l.as_str()))
+        self.labels.iter().enumerate().skip(self.running() + 1).map(|(i, l)| (i, l.as_str()))
     }
 
     /// Steps done (the one running not yet) and how many there are.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        (self.now.load(Ordering::Relaxed).max(1).saturating_sub(1).min(self.total), self.total)
+        (self.running().min(self.total), self.total)
     }
 }
 
+/// An evaluation ahead: its worker's channel, what it keeps, how far it has got, and the answers
+/// of the readings it computed ([`reads_ahead`]).
+type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>);
+
 /// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
 /// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
-/// run here.
-fn evaluate_ahead(
-    app: &SolveApp,
-    request: &Value,
-    ticket: &Ticket,
-    commands: Vec<(String, Value)>,
-) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    evaluate_ahead_for(&app.session, &app.preferences.language, request, ticket, commands)
-}
-
+/// run here. The readings `reads` a batch starts with are answered first, on a copy of their own
+/// ([`reads_ahead`]): what they answer comes back too.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_ahead_for(
     session: &solidcraft_engine::Session,
     language: &str,
+    method: &str,
     request: &Value,
+    in_chat_turn: bool,
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
-) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    let scope = crate::control::request_scope_for_session(session, request).ok()?;
-    let ahead = session.ahead();
+    reads: Vec<(String, Value)>,
+) -> Option<Evaluation> {
+    let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
+    let ahead = if commands.is_empty() {
+        session.ahead()
+    } else {
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+    };
     let kept = ahead.kept();
-    let steps = Steps::new_for(language, request, &commands);
+    let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();
+    let answers = (!reads.is_empty()).then(|| Arc::new(ReadAnswers::new(session, batch_timed(request))));
+    // As a reading sent alone is answered (`answer_on_a_copy_into`): on a copy, checked at the
+    // request's own level.
+    let reading = answers.clone().map(|answers| {
+        let mut copy = session.scratch();
+        if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
+            copy.param_check = level;
+        }
+        (answers, copy, reads)
+    });
     let rx = spawn(scope, progress_of(ticket), move || {
-        let _ = ahead.evaluate_counting(&commands, &counting.now);
+        let mut ok = true;
+        if let Some((answers, mut copy, reads)) = reading {
+            ok = answers.compute(&mut copy, &reads, &counting.now);
+            counting.before.store(reads.len(), Ordering::Relaxed);
+            counting.now.store(0, Ordering::Relaxed);
+        }
+        if ok && !commands.is_empty() {
+            let _ = ahead.evaluate_counting(&commands, &counting.now);
+        }
         None
     })?;
-    Some((rx, kept, steps))
+    Some((rx, kept, steps, answers))
 }
 
-/// Start computing a design change ahead, for the design as it is now.
+/// Start computing a design change ahead, for the design as it is now: on the window's own
+/// design, the readings the batch starts with are answered ahead too ([`ahead_here`]).
 fn begin_ahead(
     app: &SolveApp,
     req: &ControlRequest,
     commands: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    begin_ahead_for(&app.session, &app.preferences.language, req, commands, tries)
+    let reads = reads_ahead(&req.method, &req.params);
+    begin_ahead_for(&app.session, &app.preferences.language, req, commands, reads, tries)
 }
 
 fn begin_ahead_for(
@@ -602,10 +936,12 @@ fn begin_ahead_for(
     language: &str,
     req: &ControlRequest,
     commands: Vec<(String, Value)>,
+    reads: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.params, &req.ticket, commands.clone())?;
-    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept }, rx, steps))
+    let (rx, kept, steps, answers) =
+        evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
+    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, answers }, rx, steps))
 }
 
 impl SolveApp {
@@ -638,6 +974,19 @@ impl SolveApp {
         Ok(())
     }
 
+    /// Wait for the worker of the agent's request computing off the window thread, so the next
+    /// [`SolveApp::poll_control_jobs`] finds it done, as a frame after it would.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_control_job_for_test(&mut self) {
+        if let Some(job) = self.control_job.as_mut() {
+            let (tx, done) = std::sync::mpsc::channel();
+            if let Ok(result) = job.done.recv() {
+                let _ = tx.send(result);
+            }
+            job.done = done;
+        }
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn advance_form_validation_for_test(&mut self, stamp: Option<&FormStamp>, input: Option<&Arc<FormInput>>, error: Option<&str>) {
         self.poll_form_validation_prepared(stamp, input, error);
@@ -667,7 +1016,7 @@ impl SolveApp {
                 return;
             }
         };
-        let scope = match crate::control::request_scope(self, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&self.session, &req) {
             Ok(scope) => scope,
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));
@@ -803,6 +1152,21 @@ impl SolveApp {
         }
         r
     }
+
+    /// [`SolveApp::run_with_kept`], with the answers of the readings computed ahead at hand too
+    /// ([`ReadAnswers`]).
+    pub(crate) fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
+        let before = std::mem::replace(&mut self.read_answers, answers);
+        let r = self.run_with_kept(Some(kept), run);
+        self.read_answers = before;
+        r
+    }
+
+    /// The answer a batch's reading `id` with `params` takes from the copy that computed it
+    /// ahead ([`ReadAnswers::take`]), rather than computing it here.
+    pub(crate) fn read_ahead_answer(&self, id: &str, params: &Value) -> Option<Value> {
+        self.read_answers.as_ref().and_then(|answers| answers.take(&self.session, id, params))
+    }
 }
 
 /// A command the agent cursor acts out, evaluating ahead while the pointer glides to it.
@@ -821,25 +1185,40 @@ pub struct Ahead {
     doc: Arc<solidcraft_engine::doc::Document>,
     revision: u64,
     tries: u8,
+    /// The answers of the readings the batch starts with, computed ahead too ([`reads_ahead`]).
+    pub(crate) answers: Option<Arc<ReadAnswers>>,
 }
 
 impl Ahead {
     /// Start evaluating the design changes of the `request` (`method`: an `engine.execute` or an
-    /// `engine.batch`) the pointer acts out; `None` when it just runs once the pointer is there
-    /// (not computed off the window thread, or nothing to compute).
-    pub(crate) fn begin(app: &SolveApp, method: &str, request: &Value, ticket: &Ticket) -> Option<Ahead> {
+    /// `engine.batch`) the pointer acts out, and answering the readings it starts with
+    /// ([`ahead_here`]); `None` when it just runs once the pointer is there (not computed off the
+    /// window thread, or nothing to compute).
+    pub(crate) fn begin(app: &SolveApp, req: &ControlRequest) -> Option<Ahead> {
         app.apply_off_thread?;
         if !app.preferences.agent_off_thread || app.file_load_holds() || app.file_picker.is_some() {
             return None;
         }
-        Self::start(app, request, ticket, ahead_commands(method, request), 0)
+        let (reads, commands) = ahead_here(&req.method, &req.params);
+        Self::start(app, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands, reads, 0)
     }
 
-    fn start(app: &SolveApp, request: &Value, ticket: &Ticket, commands: Vec<(String, Value)>, tries: u8) -> Option<Ahead> {
-        let label = label(app, &commands.first()?.0);
-        let (done, kept, steps) = evaluate_ahead(app, request, ticket, commands.clone())?;
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        app: &SolveApp,
+        method: &str,
+        request: &Value,
+        in_chat_turn: bool,
+        ticket: &Ticket,
+        commands: Vec<(String, Value)>,
+        reads: Vec<(String, Value)>,
+        tries: u8,
+    ) -> Option<Ahead> {
+        let label = label(app, &reads.first().or(commands.first())?.0);
+        let (done, kept, steps, answers) =
+            evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
-        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries })
+        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
     }
 
     /// A person's edit went first (as for [`Work::Ahead`]): this was computed for another design.
@@ -848,8 +1227,9 @@ impl Ahead {
     }
 
     /// Computed again for the design as it is now, off the window thread.
-    pub(crate) fn restart(&self, app: &SolveApp, request: &Value, ticket: &Ticket) -> Option<Ahead> {
-        let again = Self::start(app, request, ticket, self.commands.clone(), self.tries + 1)?;
+    pub(crate) fn restart(&self, app: &SolveApp, method: &str, request: &Value, in_chat_turn: bool, ticket: &Ticket) -> Option<Ahead> {
+        let reads = reads_ahead(method, request);
+        let again = Self::start(app, method, request, in_chat_turn, ticket, self.commands.clone(), reads, self.tries + 1)?;
         ticket.computing(false);
         Some(Ahead { started: self.started, ..again })
     }
@@ -861,7 +1241,7 @@ impl Ahead {
 }
 
 /// The design changes a request (`method`, `params`) would make that can be computed ahead: an
-/// `engine.execute` of such a command, or the steps of a batch up to the first that can't.
+/// `engine.execute` of such a command, or those of a batch or a script ([`batch_ahead`]).
 /// Empty: it just runs.
 fn ahead_commands(method: &str, p: &Value) -> Vec<(String, Value)> {
     match method {
@@ -869,21 +1249,270 @@ fn ahead_commands(method: &str, p: &Value) -> Vec<(String, Value)> {
             Some((command, params)) if computes_ahead(command, &params) => vec![(command.to_string(), params)],
             _ => Vec::new(),
         },
-        "engine.batch" => {
-            // Timings measure the run here: it must do the work.
-            if ["timings", "profile"].iter().any(|k| p.get(*k).and_then(Value::as_bool) == Some(true)) {
-                return Vec::new();
-            }
-            batch_runs(p).into_iter().map_while(|c| c.filter(|(command, params)| computes_ahead(command, params))).collect()
-        }
+        "engine.batch" | "engine.script" if batch_computes_ahead(p) => batch_ahead(p).into_iter().map(|(_, c)| c).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether the design changes of a batch's or a script's steps are computed ahead.
+fn batch_computes_ahead(p: &Value) -> bool {
+    !batch_timed(p) && !batch_refused(p)
+}
+
+/// Whether a batch asks for its steps' times (`timings`, `profile`): its design changes are not
+/// computed ahead then, as a design change's time is the window's run of it. Its readings
+/// answered on a copy are, as without them ([`reads_ahead`]): their time is the copy's, which
+/// their timing row reports, and the other steps run only on the window ([`ReadAnswers::compute`]).
+fn batch_timed(p: &Value) -> bool {
+    ["timings", "profile"].iter().any(|k| p.get(*k).and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether a batch is refused before any step runs (a step loads a file, runs a plugin or goes
+/// to another design): nothing to compute, the refusal comes at once.
+fn batch_refused(p: &Value) -> bool {
+    request_steps(p).is_some_and(|steps| crate::control::batch_refusal(steps).is_some())
+}
+
+/// What a request computes ahead for the window's own design: the readings a batch starts with
+/// that are answered on a copy ([`reads_ahead`]), and the design changes after them computed
+/// ahead as [`ahead_commands`] computes them.
+fn ahead_here(method: &str, p: &Value) -> (Vec<(String, Value)>, Vec<(String, Value)>) {
+    let reads = reads_ahead(method, p);
+    if reads.is_empty() {
+        return (reads, ahead_commands(method, p));
+    }
+    if !batch_computes_ahead(p) {
+        return (reads, Vec::new());
+    }
+    let after = batch_ahead(p).into_iter().filter(|(i, _)| *i >= reads.len()).map(|(_, c)| c).collect();
+    (reads, after)
+}
+
+/// The steps a batch (or a script) starts with that leave the session as they find it
+/// ([`steady`]), when one of them is a reading answered on a copy ([`answered_ahead`]): an agent
+/// checking an assembly of about a thousand bodies sent `inspect.free_occurrences` and
+/// `inspect.sweep_clearance` in batches, which held the window for three to nine minutes, while
+/// the same reading sent alone ran on a copy. These steps run on a copy, in their order, before
+/// the batch runs here; each of those readings then takes its answer from the copy
+/// ([`ReadAnswers`]). Nothing before them changes the session, so they read there what they
+/// would read here. A batch with `timings` or `profile` has them answered ahead too: such a
+/// batch with one `inspect.sweep_clearance` held the window for ten minutes (#32483). Empty: none.
+fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
+    if !matches!(method, "engine.batch" | "engine.script") || batch_refused(p) {
+        return Vec::new();
+    }
+    let reads: Vec<(String, Value)> = batch_runs(p).into_iter().map_while(|run| run.filter(|(c, params)| steady(c, params))).collect();
+    if reads.iter().any(|(c, _)| spec_id(c).is_some_and(answered_ahead)) { reads } else { Vec::new() }
+}
+
+/// Whether a batch step leaves the session as the steps after it find it: a reading (one that
+/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
+fn steady(command: &str, params: &Value) -> bool {
+    spec_id(command).is_some_and(|id| {
+        id == "edit.checkpoint"
+            || READ_ON_A_COPY.contains(&id)
+            || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly
+    })
+}
+
+/// Whether a batch's reading of [`READ_ON_A_COPY`] takes its answer from the copy that computed
+/// it ahead ([`reads_ahead`]). A measure and `document.inspect` are measured ahead already (the
+/// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
+/// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
+/// they read on the window's session, and the parts' edges and faces are read where they show
+/// now.
+fn answered_ahead(id: &str) -> bool {
+    READ_ON_A_COPY.contains(&id)
+        && !matches!(
+            id,
+            "inspect.measure"
+                | "document.inspect"
+                | "drawing.scene"
+                | "drawing.view.snapshot"
+                | "plugin.inspect"
+                | "plugin.check"
+                | "model.edges"
+                | "model.faces"
+                | "model.select"
+                | "inspect.machinability"
+        )
+}
+
+/// The answers of a batch's readings computed ahead on a copy ([`reads_ahead`]), in the batch's
+/// order, for its run here: each reading takes the next answer rather than computing it on the
+/// window thread ([`SolveApp::run`]), while the design is still the one the copy read.
+pub(crate) struct ReadAnswers {
+    doc: Arc<solidcraft_engine::doc::Document>,
+    /// The design's revision then, which a tab switch moves on ([`ControlJob::view_changed`]).
+    revision: std::sync::atomic::AtomicU64,
+    /// Each reading's command id, its parameters, its answer and the time it took on the copy
+    /// (its kernel share too).
+    answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Value, solidcraft_engine::timing::Step)>>,
+    /// The copy's time of the answer taken last, for the timing row of its step ([`Self::took_ahead`]).
+    taken: std::sync::Mutex<Option<solidcraft_engine::timing::Step>>,
+    /// The batch asks for its steps' times ([`batch_timed`]).
+    timed: bool,
+}
+
+impl ReadAnswers {
+    fn new(session: &solidcraft_engine::Session, timed: bool) -> Self {
+        ReadAnswers { doc: session.doc.clone(), revision: session.revision.into(), answers: Default::default(), taken: Default::default(), timed }
+    }
+
+    /// Run `reads` on `copy` in turn (`step`: the one running, from 1), keeping the answers of
+    /// those answered ahead. Stops at the first reading that fails, returning `false` so the
+    /// remaining steps and any ahead evaluation after them stay for the window. In a timed batch
+    /// the other steps are passed over: they leave the session as they find it, so the readings
+    /// after them answer the same, and the window runs them, timing the work they do (a measure
+    /// run on the copy would leave the window's run of it a measure already taken, #3340).
+    fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) -> bool {
+        for (i, (command, params)) in reads.iter().enumerate() {
+            step.store(i + 1, Ordering::Relaxed);
+            let answered = spec_id(command).filter(|id| answered_ahead(id));
+            if self.timed && answered.is_none() {
+                continue;
+            }
+            // Timed, with its kernel share in a timed batch: its timing row is the copy's.
+            let (r, took) = solidcraft_engine::timing::time(self.timed, || copy.execute(command, params));
+            match r {
+                Ok(answer) => {
+                    if let Some(id) = answered
+                        && let Ok(mut answers) = self.answers.lock()
+                    {
+                        answers.push_back((id.to_string(), params.clone(), answer, took));
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// The answer computed ahead for the reading `id` (as registered) with `params`, when it is
+    /// the next one and `session` still shows the design the copy read, the parts where they
+    /// stand. Any other reading answered ahead, or another design, drops the answers left: the
+    /// window computes it, and the readings after it.
+    pub(crate) fn take(&self, session: &solidcraft_engine::Session, id: &str, params: &Value) -> Option<Value> {
+        if !answered_ahead(id) {
+            return None;
+        }
+        let mut answers = self.answers.lock().ok()?;
+        let same = Arc::ptr_eq(&session.doc, &self.doc)
+            && session.revision == self.revision.load(Ordering::Relaxed)
+            && session.pending_poses.is_none()
+            && session.drag_preview.is_none();
+        let next = answers.front().is_some_and(|(next, given, ..)| next == id && given == params);
+        if same && next {
+            let (_, _, answer, took) = answers.pop_front()?;
+            if let Ok(mut taken) = self.taken.lock() {
+                *taken = Some(took);
+            }
+            Some(answer)
+        } else {
+            answers.clear();
+            None
+        }
+    }
+
+    /// The time the answer taken last ([`Self::take`]) took on the copy, once: the step that took
+    /// it reports that time in its timing row rather than the take's.
+    pub(crate) fn took_ahead(&self) -> Option<solidcraft_engine::timing::Step> {
+        self.taken.lock().ok()?.take()
+    }
+}
+
+/// A batch step's timing row (`timings`, `profile`): `took`, its run here, or for a reading that
+/// took its answer from the copy that computed it ahead ([`ReadAnswers`]), the copy's time (the
+/// batch's `total_ms` counts it too).
+pub(crate) fn step_timing(
+    took: solidcraft_engine::timing::Step,
+    ahead: Option<solidcraft_engine::timing::Step>,
+    profile: bool,
+    index: usize,
+    command: &str,
+) -> Value {
+    match ahead {
+        Some(ahead) => solidcraft_engine::timing::Step { kernel: ahead.kernel.filter(|_| profile), ..ahead }.to_json(index, command),
+        None => took.to_json(index, command),
+    }
+}
+
+/// Whether a batch step leaves the design as it is: it only reads it (a measure, an
+/// inspection), writes a file of it (a save, an export), or moves the view, the selection or a
+/// checkpoint. The window runs it at its turn, as ever; the evaluation ahead passes over it.
+fn leaves_the_design(command: &str, params: &Value) -> bool {
+    let Some(id) = spec_id(command) else { return false };
+    solidcraft_engine::control_pending::command_effect(id, params) != solidcraft_control::Effect::Changes
+        || id == "edit.checkpoint"
+        || id.starts_with("view.")
+        || id.starts_with("select.")
+}
+
+/// Whether a batch step measures the bodies (`inspect.measure`, an inspection that measures) or
+/// pairs of them (`inspect.clearance`, `inspect.interference`): it runs ahead on the copy too. A
+/// body keeps its measure (`ModelBody::measure`, shared by the copy and the design the window
+/// then finds), and a pair what it came to (the session's pair caches, which the copy shares,
+/// keyed by the bodies' geometry where they stand), so the step's run on the window finds every
+/// body and pair measured and measures none: a cold measure of a large body took seconds on the
+/// window (#29189), and the clearance checks of an agent's batch that drove the joints of an
+/// assembly of about a thousand bodies held it for minutes. The copy's own answer is not used.
+fn measures_bodies(command: &str) -> bool {
+    matches!(spec_id(command), Some("inspect.measure" | "document.inspect" | "inspect.clearance" | "inspect.interference"))
+}
+
+/// The steps of a batch (or a script) computed ahead, each with its place among the batch's
+/// steps ([`batch_runs`]): every design change that can be, and the measures
+/// ([`measures_bodies`]), passing over the other steps that leave the design as it is
+/// ([`leaves_the_design`]), up to the first other step. A batch that measured or saved before
+/// its modelling steps had none computed ahead, and the window computed them all in one frame,
+/// answering nothing meanwhile (#25448). What is computed ahead only fills the cache and the
+/// bodies' measures: the window still runs the batch, every step at its turn, as before.
+fn batch_ahead(p: &Value) -> Vec<(usize, (String, Value))> {
+    let runs = batch_runs(p);
+    // A batch that goes back to a checkpoint has its checkpoints taken on the copy too, so the
+    // copy has the one it goes back to (#32460), unless a deferred run of `timeline.edit` steps
+    // comes before it.
+    let restores =
+        runs.iter().flatten().any(|(command, params)| spec_id(command) == Some("edit.restore_checkpoint") && computes_ahead(command, params));
+    let mut ahead = Vec::new();
+    for (i, run) in runs.into_iter().enumerate() {
+        let Some((command, params)) = run else { break };
+        if computes_ahead(&command, &params) || measures_bodies(&command) || (restores && spec_id(&command) == Some("edit.checkpoint")) {
+            ahead.push((i, (command, params)));
+        } else if !leaves_the_design(&command, &params) {
+            break;
+        }
+    }
+    ahead
+}
+
+/// Whether `request` is a batch that goes back to its checkpoint when a step fails (`rollback`,
+/// the default): it takes that checkpoint before its first step (`control::batch_steps`).
+fn rolls_back(method: &str, request: &Value) -> bool {
+    method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
+}
+
+/// How many of a batch's `edit.checkpoint` steps come before `commands`, the last of the steps it
+/// computes ahead ([`batch_ahead`]): those its readings answered first took ([`reads_ahead`]).
+/// 0 when it computes no step ahead: the copy runs nothing then.
+fn checkpoints_before(request: &Value, commands: &[(String, Value)]) -> u64 {
+    if commands.is_empty() {
+        return 0;
+    }
+    let ahead = batch_ahead(request);
+    let before = ahead.len().saturating_sub(commands.len());
+    ahead.iter().take(before).filter(|(_, (command, _))| spec_id(command) == Some("edit.checkpoint")).count() as u64
+}
+
+/// A batch's or a script's steps: its `commands` array, or the script's bare array.
+fn request_steps(p: &Value) -> Option<&Vec<Value>> {
+    solidcraft_engine::script_steps(p).ok()
 }
 
 /// Every step of a batch as it will run: its command and params, `None` for a step that names
 /// no command.
 fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
-    let Some(steps) = p.get("commands").and_then(Value::as_array) else { return Vec::new() };
+    let Some(steps) = request_steps(p) else { return Vec::new() };
     // With `coalesce_parameters`, a run of parameter edits is one edit (#5822).
     let coalesce = p.get("coalesce_parameters").and_then(Value::as_bool).unwrap_or(false);
     solidcraft_engine::batch_params::plan(steps, coalesce)
@@ -959,28 +1588,30 @@ impl SolveApp {
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
-        let held = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method));
-        held.map(|r| {
-            let first = match r.method.as_str() {
-                "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
-                _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
-            };
-            let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
-            let steps: Vec<String> = if is_batch {
-                let all = r.params.get("commands").and_then(Value::as_array);
-                all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
-            } else {
-                Vec::new()
-            };
-            if steps.len() > 1 {
-                let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
-                let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
-                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                return (r.serial, crate::agent_label::batch_in(language, &names));
-            }
-            (r.serial, label(self, first.unwrap_or(&r.method)))
-        })
-        .collect()
+        let mut held: Vec<&ControlRequest> = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method)).collect();
+        held.sort_by_key(|r| r.serial);
+        held.into_iter()
+            .map(|r| {
+                let first = match r.method.as_str() {
+                    "engine.execute" | "command" => executed(&r.params).map(|(c, _)| c),
+                    _ => r.params.get("commands").and_then(Value::as_array).and_then(|s| s.first()).and_then(crate::control::batch_step_command),
+                };
+                let is_batch = matches!(r.method.as_str(), "engine.batch" | "engine.script");
+                let steps: Vec<String> = if is_batch {
+                    let all = r.params.get("commands").and_then(Value::as_array);
+                    all.into_iter().flatten().take(4).filter_map(crate::control::batch_step_command).map(|c| label(self, c)).collect()
+                } else {
+                    Vec::new()
+                };
+                if steps.len() > 1 {
+                    let count = r.params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
+                    let names = if count > steps.len() { steps[..3.min(steps.len())].iter().cloned().chain(["…".into()]).collect() } else { steps };
+                    let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                    return (r.serial, crate::agent_label::batch_in(language, &names));
+                }
+                (r.serial, label(self, first.unwrap_or(&r.method)))
+            })
+            .collect()
     }
 
     /// Cancel the held request with this serial (its client is told it was cancelled; it never runs).
@@ -1009,7 +1640,7 @@ impl SolveApp {
         let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
                 job.req.ticket.stop();
-                let writes_file = matches!(job.work, Work::Plugin { .. });
+                let writes_file = matches!(job.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
                 Some((job.req.reply, job.label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
@@ -1029,8 +1660,25 @@ impl SolveApp {
 
     /// Take a control request off the window thread when it computes long (see the module
     /// notes). Returns it when it should simply run here now.
+    #[cfg(test)]
     pub(crate) fn offload_control(&mut self, ctx: &egui::Context, req: ControlRequest) -> Option<ControlRequest> {
         self.offload_control_into(ctx, req, JobTarget::App)
+    }
+
+    /// Whether `req` should run on a copy off-thread (a reading, an export with
+    /// `agent_off_thread`, or a dry run's batch, see `discarded_batch`), and `target`'s concurrent
+    /// answering slots are all busy, so it must wait in `held` instead of falling back onto the
+    /// window thread.
+    pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
+        if self.apply_off_thread.is_none() {
+            return false;
+        }
+        let answering_len = match target {
+            JobTarget::App => self.control_answering.len(),
+            JobTarget::Chat => self.chat_jobs.answering.len(),
+        };
+        answering_len >= MAX_ANSWERING
+            && (answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread) || discarded_batch(&self.session, req).is_some())
     }
 
     pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
@@ -1053,7 +1701,7 @@ impl SolveApp {
                 }
                 return None;
             }
-            let scope = match crate::control::request_scope(self, &req.params) {
+            let scope = match crate::control::request_scope_for_control(&self.session, &req) {
                 Ok(scope) => scope,
                 Err(e) => {
                     let _ = req.reply.send(json!({"ok":false,"error":e}));
@@ -1091,7 +1739,7 @@ impl SolveApp {
                         warm_plugin_display(&prepared, quality, &warm_progress)?;
                         Ok(prepared)
                     })
-                    .map_err(|e| e.to_string());
+                    .map_err(plugin_run_error);
                 let _ = tx.send(result);
                 None
             }) else {
@@ -1136,32 +1784,95 @@ impl SolveApp {
         // on the window thread, and the window, answering nothing meanwhile, was closed as not
         // responding (#4604, #20484). A deferred drawing's `drawing.scene` settles the live sheet
         // cache, so it stays on the window thread.
-        if answering_len < MAX_ANSWERING
-            && let Some((id, params)) = reading(&req)
-            && (id != "drawing.scene"
-                || self.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
+        if let Some((id, params)) = copy_read_for(&self.session, &req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
+        }
+        // A dry run's batch: whole on a copy, answered from there, preference or not. Its client
+        // throws away what it changes, so the window's design is never touched for it.
+        if let Some(q) = discarded_batch(&self.session, &req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_batch_on_a_copy_into(req, q, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
+        }
+        // A model render (`ui.render`): drawn beside the window from a copy, preference or not, as
+        // a reading is. Building its scene and drawing it took the window seconds on a large design.
+        if cfg!(not(target_arch = "wasm32"))
+            && answering_len < MAX_ANSWERING
+            && let Some(render) = crate::control::ui_render_beside(self, &req)
         {
-            return self.answer_on_a_copy_into(req, id, params, target);
+            let writes_file = render.writes_file();
+            #[cfg(test)]
+            let gate = self.apply_gate.clone();
+            let Some(done) = draw_beside(
+                render,
+                &req.ticket,
+                #[cfg(test)]
+                gate,
+            ) else {
+                return Some(req);
+            };
+            let job = ControlJob {
+                label: label(self, "ui.render"),
+                req,
+                work: Work::Answer { inspection: None, writes_file },
+                done,
+                started: crate::now_ms(),
+                steps: None,
+            };
+            match within_wait(self, &job.done) {
+                Some(reply) => self.answered(job, reply),
+                None => {
+                    job.req.ticket.computing(writes_file);
+                    match target {
+                        JobTarget::App => self.control_answering.push(job),
+                        JobTarget::Chat => self.chat_jobs.answering.push(job),
+                    }
+                }
+            }
+            return None;
         }
         if !self.preferences.agent_off_thread {
             return Some(req);
         }
-        // An export: on a copy, answered from there.
-        if matches!(req.method.as_str(), "engine.execute" | "command")
-            && answering_len < MAX_ANSWERING
-            && let Some((command, params)) = executed(&req.params)
-            && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
-        {
-            return self.answer_on_a_copy_into(req, id, params, target);
+        // An export: on a copy, answered from there. When every place is taken it waits held,
+        // as a reading does: on the window thread, a large design's export held it for minutes.
+        if let Some((id, params)) = exporting(&req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
         }
-        let commands = ahead_commands(&req.method, &req.params);
-        let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
+        // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
+        if is_read_only_request(&req) {
+            return Some(req);
+        }
+        let (reads, commands) = ahead_here(&req.method, &req.params);
+        let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
         let Some((work, rx, steps)) = begin_ahead(self, &req, commands, 0) else { return Some(req) };
         let job = ControlJob { label: label(self, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
         if within_wait(self, &job.done).is_some() {
             // Computed within the wait: it runs now, as before, finding what was computed.
-            let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
-            self.run_with_kept(Some(kept), |app| app.run_control(ctx, job.req));
+            let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+            self.run_with_ahead(kept, answers, |app| app.run_control(ctx, job.req));
             return None;
         }
         job.req.ticket.computing(false);
@@ -1176,11 +1887,11 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
-        let Ok(scope) = crate::control::request_scope(self, &req.params) else { return Some(req) };
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let mut copy = if id == "drawing.scene" { self.session.scratch_as_shown() } else { self.session.scratch() };
+        let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -1212,12 +1923,65 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let job = ControlJob { label: label(self, id), req, work: Work::Answer { inspection }, done: rx, started: crate::now_ms(), steps: None };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        let job = ControlJob {
+            label: label(self, id),
+            req,
+            work: Work::Answer { inspection, writes_file },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait(self, &job.done) {
             Some(reply) => self.answered(job, reply),
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
-                job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+                job.req.ticket.computing(writes_file);
+                match target {
+                    JobTarget::App => self.control_answering.push(job),
+                    JobTarget::Chat => self.chat_jobs.answering.push(job),
+                }
+            }
+        }
+        None
+    }
+
+    /// Run a dry run's batch ([`discarded_batch`]) whole on a copy of the session, off the window
+    /// thread, and answer `req` from there with what its run here would reply, plus
+    /// `discarded: true`. `Some`: it runs here (no threads).
+    fn answer_batch_on_a_copy_into(&mut self, req: ControlRequest, q: crate::control_params::Batch, target: JobTarget) -> Option<ControlRequest> {
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
+        let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let mut copy = self.session.scratch();
+        if let Some(level) = level {
+            copy.param_check = level;
+        }
+        let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
+        let rx = spawn(scope, progress_of(&req.ticket), move || {
+            let mut result =
+                crate::control::batch_on(&mut copy, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
+            if let Some(o) = result.as_object_mut() {
+                o.insert("discarded".into(), json!(true));
+            }
+            let mut reply = json!({"ok": true, "result": result});
+            if let Some(level) = level {
+                reply["param_check"] = json!(level.name());
+            }
+            Some(reply)
+        });
+        let Some(rx) = rx else { return Some(req) };
+        let job = ControlJob {
+            label: label(self, &first),
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
+        match within_wait(self, &job.done) {
+            Some(reply) => self.answered(job, reply),
+            None => {
+                job.req.ticket.computing(false);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -1241,6 +2005,7 @@ impl SolveApp {
         if len == 0 {
             return;
         }
+        let mut removed = false;
         let mut i = 0;
         loop {
             let list = match target {
@@ -1265,6 +2030,7 @@ impl SolveApp {
                 }
                 if let Some(reply) = job.poll() {
                     let job = list.remove(i);
+                    removed = true;
                     self.answered(job, reply);
                 } else {
                     i += 1;
@@ -1273,16 +2039,21 @@ impl SolveApp {
             }
             if list.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
                 list.remove(i);
+                removed = true;
                 continue;
             }
             let cancelled = list.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
             match list.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
                 Some(reply) => {
                     let job = list.remove(i);
+                    removed = true;
                     self.answered(job, reply);
                 }
                 None => i += 1,
             }
+        }
+        if removed {
+            ctx.request_repaint();
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -1297,7 +2068,7 @@ impl SolveApp {
             JobTarget::Chat => self.chat_jobs.job.as_ref(),
         };
         let Some(job) = job_ref else { return };
-        if job.req.refuse_cancelled_chat() {
+        if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
             match target {
                 JobTarget::App => self.control_job = None,
                 JobTarget::Chat => self.chat_jobs.job = None,
@@ -1334,6 +2105,7 @@ impl SolveApp {
                 return;
             }
             let mut stale_revision = None;
+            let mut plugin_refusal = None;
             let result = if self.file_load_holds()
                 || self.file_picker.is_some()
                 || disabled != &self.preferences.disabled_plugins
@@ -1345,7 +2117,13 @@ impl SolveApp {
                 prepared
                     .try_recv()
                     .map_err(|_| tr!(self, "ui.plugin_no_result").to_string())
-                    .and_then(|r| r)
+                    .and_then(|r| {
+                        r.map_err(|error| {
+                            plugin_refusal = error.refusal;
+                            stale_revision = error.stale;
+                            error.text
+                        })
+                    })
                     .and_then(|prepared| {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
@@ -1362,6 +2140,7 @@ impl SolveApp {
                             self.session.redo = redo;
                         }
                         replies.map_err(|error| {
+                            plugin_refusal = plugin_error_value(&error);
                             if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
                                 stale_revision = Some((expected.clone(), actual.clone()));
                                 error.to_string()
@@ -1412,10 +2191,13 @@ impl SolveApp {
             };
             if let Some(reason) = reply.get("error").and_then(Value::as_str).and_then(solidcraft_engine::plugin::structured_tool_error) {
                 reply["plugin_error"] = reason;
+            } else if let Some(refusal) = plugin_refusal {
+                reply["plugin_error"] = refusal;
             }
             if let Some(level) = level {
                 reply["param_check"] = json!(level.name());
             }
+            crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;
@@ -1433,7 +2215,7 @@ impl SolveApp {
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
-        let Work::Ahead { commands, doc, revision, tries, kept } = job.work else { return };
+        let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { return };
         let s = &self.session;
         let same = Arc::ptr_eq(&s.doc, &doc);
         if !shows_design(s, &doc) {
@@ -1457,7 +2239,7 @@ impl SolveApp {
         let mut req = job.req;
         let (tap, tapped) = std::sync::mpsc::channel();
         let reply_to = std::mem::replace(&mut req.reply, tap);
-        self.run_with_kept(Some(kept), |app| app.run_control(ctx, req));
+        self.run_with_ahead(kept, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
     }
@@ -1472,9 +2254,7 @@ impl SolveApp {
         self.poll_answering(ctx, JobTarget::Chat);
         self.poll_foreground_job(ctx, JobTarget::App);
         self.poll_foreground_job(ctx, JobTarget::Chat);
-        if !self.preferences.agent_shared_session {
-            self.poll_background_chat_jobs(ctx);
-        }
+        self.poll_background_chat_jobs(ctx);
     }
 
     /// Snapshot the open designs and window configuration needed to serve background-tab chat
@@ -1491,9 +2271,9 @@ impl SolveApp {
                 dirty: s.is_dirty(),
             })
             .collect();
-        let active_document_id = self.session.document_id.clone();
+        let shown_document_id = self.session.document_id.clone();
         let open_paths = crate::documents::open_sessions(self).into_iter().filter_map(|s| s.path.clone()).collect();
-        (open_documents, active_document_id, open_paths)
+        (open_documents, shown_document_id, open_paths)
     }
 
     fn finish_background_effects(
@@ -1529,7 +2309,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
-        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
         let view_fov = self.view_fov();
@@ -1539,8 +2319,10 @@ impl SolveApp {
         let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
+        let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1553,13 +2335,14 @@ impl SolveApp {
                 custom_titlebar,
                 persist_design_present,
                 open_documents,
-                active_document_id,
+                shown_document_id,
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                read_answers: None,
             };
             for slot in docs.background_mut() {
                 if !slot.jobs.chat_jobs.answering.is_empty() {
@@ -1567,6 +2350,7 @@ impl SolveApp {
                     while i < slot.jobs.chat_jobs.answering.len() {
                         if slot.jobs.chat_jobs.answering.get(i).is_some_and(|job| job.req.refuse_cancelled_chat()) {
                             slot.jobs.chat_jobs.answering.remove(i);
+                            check_idle_release = true;
                             continue;
                         }
                         let cancelled = slot.jobs.chat_jobs.answering.get(i).is_some_and(|j| j.req.ticket.is_cancelled());
@@ -1575,6 +2359,7 @@ impl SolveApp {
                                 let job = slot.jobs.chat_jobs.answering.remove(i);
                                 answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
                                 need_repaint = true;
+                                check_idle_release = true;
                             }
                             None => i += 1,
                         }
@@ -1584,14 +2369,16 @@ impl SolveApp {
                     }
                 }
                 let Some(job) = &slot.jobs.chat_jobs.job else { continue };
-                if job.req.refuse_cancelled_chat() {
+                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     slot.jobs.chat_jobs.job = None;
+                    check_idle_release = true;
                     continue;
                 }
                 let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         let _ = job.req.reply.send(design_replaced(&job.label));
+                        check_idle_release = true;
                     }
                     continue;
                 }
@@ -1601,6 +2388,7 @@ impl SolveApp {
                 }
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
+                check_idle_release = true;
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
@@ -1608,6 +2396,7 @@ impl SolveApp {
                     }
                     let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
                     let mut stale_revision = None;
+                    let mut plugin_refusal = None;
                     let result = if disabled != &bg.preferences.disabled_plugins
                         || grants != &bg.preferences.plugin_grants
                         || *limits != crate::plugins::host_limits(bg.preferences)
@@ -1617,19 +2406,26 @@ impl SolveApp {
                         prepared
                             .try_recv()
                             .map_err(|_| locale.text("ui.plugin_no_result").to_string())
-                            .and_then(|r| r)
+                            .and_then(|r| {
+                                r.map_err(|error| {
+                                    plugin_refusal = error.refusal;
+                                    stale_revision = error.stale;
+                                    error.text
+                                })
+                            })
                             .and_then(|prepared| {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let replies =
-                                    crate::agent_chat::with_tool_request_on(&mut slot.agent_chat, &mut slot.session, chat_turn, |session| {
-                                        session.accept_commands(prepared)
-                                    });
+                                let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
+                                let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
+                                    session.accept_commands(prepared)
+                                });
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
                                 }
                                 replies.map_err(|error| {
+                                    plugin_refusal = plugin_error_value(&error);
                                     if let Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) = error.host_error() {
                                         stale_revision = Some((expected.clone(), actual.clone()));
                                         error.to_string()
@@ -1666,10 +2462,13 @@ impl SolveApp {
                     };
                     if let Some(reason) = reply.get("error").and_then(Value::as_str).and_then(solidcraft_engine::plugin::structured_tool_error) {
                         reply["plugin_error"] = reason;
+                    } else if let Some(refusal) = plugin_refusal {
+                        reply["plugin_error"] = refusal;
                     }
                     if let Some(level) = level {
                         reply["param_check"] = json!(level.name());
                     }
+                    crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
                     continue;
                 }
@@ -1677,15 +2476,16 @@ impl SolveApp {
                     let _ = job.req.reply.send(stopped_reply(&job.label, false));
                     continue;
                 }
-                let Work::Ahead { commands, doc, revision, tries, kept } = job.work else { continue };
+                let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { continue };
                 let same = Arc::ptr_eq(&slot.session.doc, &doc);
                 if !shows_design(&slot.session, &doc) {
                     let _ = job.req.reply.send(design_replaced(&job.label));
                     continue;
                 }
+                let reads = reads_ahead(&job.req.method, &job.req.params);
                 if (!same || slot.session.revision != revision)
                     && tries < MAX_TRIES
-                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, tries + 1)
+                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1)
                 {
                     job.req.ticket.computing(false);
                     slot.jobs.chat_jobs.job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
@@ -1693,14 +2493,28 @@ impl SolveApp {
                     continue;
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                // Its readings take the answers computed ahead ([`ReadAnswers`]), as on the window.
+                bg.read_answers = answers;
+                // The change computed beside the window is applied on it: a frame stuck in that
+                // names it (#29140), as `run_control` names the shown tab's.
+                let _named = crate::frame_watch::background_request(frame_watch, &job.req);
                 slot.session.model.keep(Some(kept));
-                let reply = crate::control::handle_background_slot(slot, &mut bg, &job.req);
+                let reply = crate::control::handle_background_slot(
+                    slot,
+                    &mut bg,
+                    shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some()),
+                    &job.req,
+                );
                 slot.session.model.keep(None);
+                bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if check_idle_release {
+            crate::documents::release_idle_background_forms(self);
+        }
         if need_repaint {
             ctx.request_repaint();
         } else if need_poll_repaint {
@@ -1716,7 +2530,30 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
-        let (open_documents, active_document_id, open_paths) = self.snapshot_background_docs();
+        // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
+        // before mutably borrowing `self.docs`.
+        let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut reserved_reasons: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for idx in 0..self.docs.count() {
+            if idx == self.docs.active {
+                continue;
+            }
+            let Some(slot) = self.docs.slot(idx) else {
+                continue;
+            };
+            if slot.jobs.chat_jobs.held.is_empty() {
+                continue;
+            }
+            if self.file_load.holds_tab(slot.tab, slot.session.path.as_deref()) {
+                held_tabs.insert(slot.tab);
+            } else if let Some(front) = slot.jobs.chat_jobs.held.front()
+                && !is_read_only_request(front)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, front.chat_turn.as_ref())
+            {
+                reserved_reasons.insert(slot.tab, reason);
+            }
+        }
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
         let view_fov = self.view_fov();
@@ -1729,8 +2566,12 @@ impl SolveApp {
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
+        let mut check_idle_release = false;
+        // A request waits for its design's checks: a frame looks at them again soon.
+        let mut checks_running = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1743,26 +2584,66 @@ impl SolveApp {
                 custom_titlebar,
                 persist_design_present,
                 open_documents,
-                active_document_id,
+                shown_document_id,
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                read_answers: None,
             };
             for slot in docs.background_mut() {
+                if held_tabs.contains(&slot.tab) {
+                    continue;
+                }
                 for _ in 0..PER_FRAME {
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             req.refuse_cancelled_chat();
+                            check_idle_release = true;
                         }
                     }
                     if slot.jobs.chat_jobs.job.is_some() {
                         break;
                     }
+                    // A request cancelled while it waited is answered now: it does not wait for an
+                    // answering place or for the checks.
+                    check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
+                    if apply_off_thread.is_some()
+                        && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
+                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
+                    {
+                        break;
+                    }
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && !is_read_only_request(front)
+                        && let Some(reason) = reserved_reasons.get(&slot.tab)
+                    {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                            check_idle_release = true;
+                        }
+                        continue;
+                    }
+                    // It would wait for this design's checks on the window thread: it waits held,
+                    // first in line, and runs on a frame that finds them ended (#29136).
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && background_checks_hold(
+                            &mut slot.session,
+                            &mut slot.jobs.chat_jobs.checks_waiting,
+                            slot.jobs.chat_jobs.answering.len(),
+                            front,
+                            apply_off_thread,
+                            bg.preferences.agent_off_thread,
+                        )
+                    {
+                        checks_running = true;
+                        break;
+                    }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
-                    if req.refuse_cancelled_chat() {
+                    check_idle_release = true;
+                    if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
                     }
                     if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
@@ -1775,9 +2656,13 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
+                    // A frame stuck in it names it (#29140), until the end of this request's turn.
+                    let _named = crate::frame_watch::background_request(frame_watch, &req);
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
+                        req_shared,
                         req,
                         apply_off_thread,
                         quality,
@@ -1786,16 +2671,101 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let reply = crate::control::handle_background_slot(slot, &mut bg, &req);
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
                 }
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        if check_idle_release {
+            crate::documents::release_idle_background_forms(self);
+        }
         if need_repaint {
             ctx.request_repaint();
+        } else if checks_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+    }
+
+    /// Execute a single non-mutating control request directly against background `tab_id` without
+    /// switching the active tab or waiting behind unrelated foreground work.
+    pub(crate) fn run_background_control_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest) {
+        if req.refuse_cancelled_chat() {
+            return;
+        }
+        // A frame stuck in it names it (#29140).
+        let _named = crate::frame_watch::background_request(&self.frame_watch, &req);
+        let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
+        let viewport_dark = self.viewport_dark();
+        let show_grid = self.ui.show_grid;
+        let view_fov = self.view_fov();
+        let has_gpu = self.viewport.gpu.is_some();
+        let custom_titlebar = self.custom_titlebar;
+        let persist_design_present = self.services.persist_design.is_some();
+        let start_page = self.home.open;
+        let quality = crate::prefs::drawn_quality(self);
+        let apply_off_thread = self.apply_off_thread;
+        #[cfg(test)]
+        let apply_gate = self.apply_gate.clone();
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+            let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
+                let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                return;
+            };
+            if crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
+                return;
+            }
+            if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {
+                let _ = req.reply.send(json!({"ok": false, "error": error}));
+                return;
+            }
+            if !req.ticket.take() {
+                let _ = req.reply.send(cancelled_reply(&req.method));
+                return;
+            }
+            req.started.store(true, Ordering::Relaxed);
+            let mut bg = crate::control::BackgroundContext {
+                preferences,
+                policy,
+                keymap,
+                viewport_dark,
+                show_grid,
+                view_fov,
+                has_gpu,
+                help_gpu: help.gpu.as_deref(),
+                custom_titlebar,
+                persist_design_present,
+                open_documents,
+                shown_document_id,
+                start_page,
+                open_paths,
+                inspection_versions: &mut plugins.inspection_versions,
+                saved_events: Vec::new(),
+                saved_recent_paths: Vec::new(),
+                revoked_plugins: Vec::new(),
+                read_answers: None,
+            };
+            if let Some(req) = offload_background_chat_control(
+                slot,
+                &mut bg,
+                None,
+                req,
+                apply_off_thread,
+                quality,
+                #[cfg(test)]
+                &apply_gate,
+            ) {
+                let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
+                let _ = req.reply.send(reply);
+            }
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+        };
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        crate::documents::release_background_forms_for_tab(self, tab_id);
+        ctx.request_repaint();
     }
 
     /// Pass the replies of agents' commands that computed off the window thread on to the agent,
@@ -1881,8 +2851,9 @@ fn answered_on(
         return;
     }
     let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
-        let _ = job.req.reply.send(stopped_reply(&job.label, export));
+        let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
         return;
     }
     let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
@@ -1894,7 +2865,7 @@ fn answered_on(
         && let (Some(id), Some(path)) = (reply.pointer("/result/manifest/id").and_then(Value::as_str), params.get("path").and_then(Value::as_str))
     {
         let current = match job.work {
-            Work::Answer { inspection: Some((uid, version)) } if uid == session.uid => {
+            Work::Answer { inspection: Some((uid, version)), .. } if uid == session.uid => {
                 let key = (uid, id.to_owned());
                 if inspection_versions.get(&key).is_some_and(|latest| *latest > version) {
                     false
@@ -1953,9 +2924,9 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
-    let Ok(scope) = crate::control::request_scope_for_session(&slot.session, &req.params) else { return Some(req) };
+    let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
+    let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
     }
@@ -1986,10 +2957,11 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection },
+        work: Work::Answer { inspection, writes_file },
         done: rx,
         started: crate::now_ms(),
         steps: None,
@@ -1997,18 +2969,91 @@ fn answer_on_a_copy_for(
     match within_wait_duration(apply_off_thread, &job.done) {
         Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
         None => {
-            job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+            job.req.ticket.computing(writes_file);
             slot.jobs.chat_jobs.answering.push(job);
         }
     }
     None
 }
 
+/// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
+/// channel its reply comes on, or `None` when no worker starts (it is drawn here then).
+fn draw_beside(
+    mut render: crate::control::RenderBeside,
+    ticket: &Ticket,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<Receiver<Option<Value>>> {
+    spawn(render.take_scope(), progress_of(ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        render.draw()
+    })
+}
+
+/// Whether `req` for a background tab's design would wait on the window thread for the SMLib
+/// checks that design's last refresh left running (`control::handle_background_slot` answers with
+/// every feature checked, whatever `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` says). In the desktop app
+/// it waits for them held in the tab's queue instead, as a request on the active design does
+/// (`SolveApp::control_checks_hold`, #29136), and runs on a frame that finds them ended, with the
+/// same answer. Checks that end within [`crate::dialogs::APPLY_AT_ONCE`] are waited for here, once
+/// per hold. What [`offload_background_chat_control`] answers on a copy of the design does not
+/// wait for the checks, as before.
+pub(crate) fn background_checks_hold(
+    session: &mut solidcraft_engine::Session,
+    waiting: &mut bool,
+    answering: usize,
+    req: &ControlRequest,
+    apply_off_thread: Option<std::time::Duration>,
+    agent_off_thread: bool,
+) -> bool {
+    let checking = |session: &solidcraft_engine::Session| apply_off_thread.is_some() && session.model.checking_features();
+    if !checking(session) {
+        *waiting = false;
+        return false;
+    }
+    // Answered on a copy without the checks: a request still held for them keeps waiting, and
+    // the window does not wait for them again.
+    if answered_on_a_copy_now(session, answering, req, agent_off_thread) {
+        return false;
+    }
+    if *waiting || cfg!(target_arch = "wasm32") {
+        session.settle_feature_checks(false);
+    } else {
+        let deadline = std::time::Instant::now() + crate::dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            session.settle_feature_checks(false);
+            if !checking(session) {
+                break;
+            }
+        }
+    }
+    *waiting = checking(session);
+    *waiting
+}
+
+/// [`offload_background_chat_control`] answers `req` beside the window on a copy of the design
+/// as it is: a plugin run, a reading on a copy, or an export while an answering place is free
+/// ([`answered_on_a_copy`]).
+pub(crate) fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answering: usize, req: &ControlRequest, agent_off_thread: bool) -> bool {
+    // A plugin's own command (`acme.gear`) is a plugin run too: the queue makes it one
+    // (`plugins::normalize_request`) only once it takes the request.
+    let plugin_run = cfg!(not(target_arch = "wasm32")) && matches!(req.method.as_str(), "engine.execute" | "command") && {
+        let mut params = req.params.clone();
+        crate::plugins::normalize_request(session, &req.method, &mut params).is_ok()
+            && executed(&params).is_some_and(|(command, _)| command.eq_ignore_ascii_case("plugin.run"))
+    };
+    plugin_run || answered_on_a_copy(session, req, agent_off_thread && answering < MAX_ANSWERING)
+}
+
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
-/// per-tab Assistant onto worker threads; returns `Some(req)` when it should run inline now.
+/// agent chat onto worker threads; returns `Some(req)` when it should run inline now.
 fn offload_background_chat_control(
     slot: &mut crate::documents::DocSlot,
     bg: &mut crate::control::BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
     req: ControlRequest,
     apply_off_thread: Option<std::time::Duration>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -2024,7 +3069,7 @@ fn offload_background_chat_control(
             slot.jobs.chat_jobs.held.push_back(req);
             return None;
         }
-        let scope = match crate::control::request_scope_for_session(&slot.session, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&slot.session, &req) {
             Ok(scope) => scope,
             Err(e) => {
                 let _ = req.reply.send(json!({"ok": false, "error": e}));
@@ -2061,7 +3106,7 @@ fn offload_background_chat_control(
                     warm_plugin_display(&prepared, quality, &warm_progress)?;
                     Ok(prepared)
                 })
-                .map_err(|e| e.to_string());
+                .map_err(plugin_run_error);
             let _ = tx.send(result);
             None
         }) else {
@@ -2091,50 +3136,82 @@ fn offload_background_chat_control(
     if apply_off_thread.is_none() {
         return Some(req);
     }
-    if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
-        && let Some((id, params)) = reading(&req)
-        && (id != "drawing.scene"
-            || slot.session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic))
+    if let Some((id, params)) = copy_read_for(&slot.session, &req) {
+        if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING {
+            return answer_on_a_copy_for(
+                slot,
+                bg,
+                req,
+                id,
+                params,
+                apply_off_thread,
+                #[cfg(test)]
+                apply_gate,
+            );
+        }
+        requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
+    }
+    // A model render: drawn beside the window from a copy, as on the active design.
+    if cfg!(not(target_arch = "wasm32"))
+        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req)
     {
-        return answer_on_a_copy_for(
-            slot,
-            bg,
-            req,
-            id,
-            params,
-            apply_off_thread,
+        let writes_file = render.writes_file();
+        let Some(done) = draw_beside(
+            render,
+            &req.ticket,
             #[cfg(test)]
-            apply_gate,
-        );
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let label = label_for(&bg.preferences.language, "ui.render");
+        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        match within_wait_duration(apply_off_thread, &job.done) {
+            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+            None => {
+                job.req.ticket.computing(writes_file);
+                slot.jobs.chat_jobs.answering.push(job);
+            }
+        }
+        return None;
     }
     if !bg.preferences.agent_off_thread {
         return Some(req);
     }
-    if matches!(req.method.as_str(), "engine.execute" | "command")
-        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
-        && let Some((command, params)) = executed(&req.params)
-        && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
-    {
-        return answer_on_a_copy_for(
-            slot,
-            bg,
-            req,
-            id,
-            params,
-            apply_off_thread,
-            #[cfg(test)]
-            apply_gate,
-        );
+    if let Some((id, params)) = exporting(&req) {
+        if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING {
+            return answer_on_a_copy_for(
+                slot,
+                bg,
+                req,
+                id,
+                params,
+                apply_off_thread,
+                #[cfg(test)]
+                apply_gate,
+            );
+        }
+        requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
     }
-    let commands = ahead_commands(&req.method, &req.params);
-    let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
-    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, 0) else { return Some(req) };
+    if is_read_only_request(&req) {
+        return Some(req);
+    }
+    // As on the window's own design (`ahead_here`): the readings a batch starts with are answered
+    // on a copy too, and the design changes after them computed ahead.
+    let (reads, commands) = ahead_here(&req.method, &req.params);
+    let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
+    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
+        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+        bg.read_answers = answers;
         slot.session.model.keep(Some(kept));
-        let reply = crate::control::handle_background_slot(slot, bg, &job.req);
+        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
+        bg.read_answers = None;
         let _ = job.req.reply.send(reply);
         return None;
     }
@@ -2160,8 +3237,14 @@ mod tests {
         let (req, _reply) = ControlRequest::new("engine.batch", request);
         // The worker never answers: the batch stays where the test puts it.
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         let rows = |h: &mut crate::scenario::Harness| {
             let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
             listed["operations"].as_array().unwrap().clone()
@@ -2180,19 +3263,1169 @@ mod tests {
         }
         // A step that can't be computed ahead ends the prefix, but the steps after it still come.
         let box_step = json!({"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "join"}});
-        let mixed = json!({"commands": [box_step, {"command": "file.export_step", "params": {"path": "out.step"}}, hole(20.0)]});
+        let mixed = json!({"commands": [box_step, {"command": "file.import", "params": {"path": "in.step"}}, hole(20.0)]});
         let commands = ahead_commands("engine.batch", &mixed);
         assert_eq!(commands.len(), 1, "only the box is computed ahead: {commands:?}");
         let steps = Steps::new(&h.app, &mixed, &commands);
         let (req, _reply) = ControlRequest::new("engine.batch", mixed);
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         steps.now.store(1, Ordering::Relaxed);
         let rows = rows(&mut h);
         assert_eq!(rows[0]["steps"], json!({"done": 0, "total": 3}));
         let next = rows[0]["next"].as_array().unwrap();
-        assert_eq!(next.len(), 2, "the export and the hole: {next:?}");
+        assert_eq!(next.len(), 2, "the import and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.
+    #[test]
+    fn a_part_moved_on_screen_only_is_read_where_it_shows() {
+        let mut s = solidcraft_engine_app::session();
+        for (id, p) in [
+            ("component.create", json!({"name": "Part"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": 10})),
+            ("component.activate", json!({"component": "root"})),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        let placed = |s: &solidcraft_engine::Session| format!("{:?}", s.world_state().unwrap().bodies[0].mesh_bounds());
+        let at = placed(&s);
+        let (id, mut pose) = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+        pose[3][0] += 50.0;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert_ne!(placed(&s), at);
+        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+            assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        }
+    }
+
+    /// A dry run's batch that drives a joint and then sweeps a clearance, timed: sent with
+    /// `discard: true` it runs whole on a copy, beside the window, and the window's design is not
+    /// touched (no checkpoint, no drive, no restore). Its reply is that of the same batch run on
+    /// the window thread, plus `discarded: true`. Without `discard` it runs on the window thread.
+    #[test]
+    fn a_dry_run_batch_is_answered_whole_on_a_copy() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let request = |arm: u64| {
+            json!({"commands": [
+                step("joint.drive", json!({"joint": arm, "value": 30})),
+                step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30})),
+            ], "rollback": true, "timings": true})
+        };
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (here, _) = offload(&mut h, &request(arm));
+        assert!(here.is_some(), "without `discard` it runs on the window thread");
+        let mut dry = request(arm);
+        dry["discard"] = json!(true);
+        let s = &h.app.session;
+        let (doc, revision, generation, undo) = (s.doc.clone(), s.revision, s.doc_revision(), s.undo.len());
+        let (left, reply) = offload(&mut h, &dry);
+        assert!(left.is_none(), "answered beside the window");
+        assert!(h.app.control_job.is_none(), "nothing computed ahead for the window");
+        let job = h.app.control_answering.last_mut().expect("answered on a copy");
+        let answer = job.done.recv().expect("the copy answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(answer).unwrap();
+        job.done = done;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once the copy is done");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["discarded"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 2, "{beside}");
+        assert!(beside["result"]["results"][1]["pairs"].is_array(), "the sweep's result: {beside}");
+        assert_eq!(beside["result"]["timings"].as_array().map(Vec::len), Some(2), "{beside}");
+        let s = &h.app.session;
+        assert!(Arc::ptr_eq(&doc, &s.doc), "the window's design is the one it was");
+        assert_eq!((s.revision, s.doc_revision(), s.undo.len()), (revision, generation, undo), "nothing ran on the window");
+
+        // The same batch run on the window thread of a twin replies the same.
+        let (mut twin, twin_arm, _) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = offload(&mut twin, &request(twin_arm));
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let window = at_once.try_recv().expect("answered at once");
+        let mut copied = untimed(&beside);
+        copied["result"].as_object_mut().unwrap().remove("discarded");
+        assert_eq!(copied, untimed(&window));
+    }
+
+    /// A dry run's batch with a step that only the window answers as it should (the view, the
+    /// history, the views of the tab, the design's links) runs on the window thread, as before,
+    /// with `discard` or not.
+    /// One whose extra step is a reading runs on a copy.
+    #[test]
+    fn a_dry_run_batch_with_a_window_step_runs_here() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let drive = step("joint.drive", json!({"joint": arm, "value": 30}));
+        let sweep = step("inspect.sweep_clearance", json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30}));
+        let dry = |middle: Value| json!({"commands": [drive.clone(), middle, sweep.clone()], "timings": true, "discard": true});
+        let doc = h.app.session.doc.clone();
+        let window_steps = ["view.fit", "edit.undo", "tab.view.list", "component.update_links"];
+        for middle in window_steps.map(|command| step(command, json!({}))) {
+            let (left, _reply) = offload(&mut h, &dry(middle.clone()));
+            assert!(left.is_some(), "runs on the window thread: {middle}");
+            assert!(h.app.control_answering.is_empty(), "{middle}");
+        }
+        let mut kept = dry(step("inspect.clearance", json!({})));
+        kept["discard"] = json!(false);
+        let (left, _reply) = offload(&mut h, &kept);
+        assert!(left.is_some(), "without `discard` it runs on the window thread");
+        let (left, _reply) = offload(&mut h, &dry(step("inspect.clearance", json!({}))));
+        assert!(left.is_none(), "a reading runs on the copy with the rest");
+        assert_eq!(h.app.control_answering.len(), 1);
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc), "nothing ran on the window");
+    }
+
+    /// A dry run's batch with consecutive `timeline.edit` steps stays on the window path so it
+    /// defers refreshes like the window and answers `completed: 2` without `failed` when an
+    /// intermediate edit (`height: "0"`) is repaired by the next (`height: "20"`).
+    #[test]
+    fn a_dry_run_batch_of_edits_stays_on_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        let doc = h.app.session.doc.clone();
+        let request = |id: u64| {
+            json!({
+                "commands": [
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "0"}}},
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "20"}}},
+                ],
+                "rollback": true,
+                "timings": true,
+            })
+        };
+        let mut dry = request(box_id);
+        dry["discard"] = json!(true);
+        let (left, reply) = offload(&mut h, &dry);
+        let req = left.expect("consecutive timeline.edit steps stay on the window thread");
+        assert!(h.app.control_answering.is_empty(), "not run on a copy");
+        h.app.run_control(&h.ctx, req);
+        let here = reply.try_recv().expect("answered on the window thread");
+        assert_eq!(here["ok"], true, "{here}");
+        assert_eq!(here["result"]["completed"], 2, "{here}");
+        assert!(here["result"].get("failed").is_none(), "{here}");
+        assert!(here["result"].get("discarded").is_none(), "{here}");
+
+        // The same batch on a twin's window thread replies the same.
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        twin.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let twin_id = twin.app.session.doc.features[0].id;
+        assert_eq!(twin_id, box_id);
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req_twin, reply_twin) = offload(&mut twin, &request(twin_id));
+        twin.app.run_control(&twin.ctx, req_twin.expect("runs at once"));
+        let window = reply_twin.try_recv().expect("answered at once");
+        assert_eq!(untimed(&here), untimed(&window));
+    }
+
+    #[test]
+    fn model_edges_and_model_faces_are_read_on_a_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let here_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let here_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        assert!(copy_read_for(&h.app.session, &req_edges).is_some());
+        assert!(copy_read_for(&h.app.session, &req_faces).is_some());
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.control_answering.len(), 2, "both read a copy off the window thread");
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
+            }
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert_eq!(got_edges.expect("edges reply")["result"], here_edges);
+        assert_eq!(got_faces.expect("faces reply")["result"], here_faces);
+    }
+
+    #[test]
+    fn copy_reads_wait_in_held_when_answering_slots_are_full() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let mut holders = Vec::new();
+        for _ in 0..MAX_ANSWERING {
+            let (dummy_req, _dummy_reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+            let (worker, done) = std::sync::mpsc::channel();
+            holders.push(worker);
+            h.app.control_answering.push(ControlJob {
+                label: String::new(),
+                req: dummy_req,
+                work: Work::Answer { inspection: None, writes_file: false },
+                done,
+                started: 0.0,
+                steps: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.control_answering.len(), MAX_ANSWERING);
+        assert_eq!(h.app.control_held.len(), 1, "5th copy-read waits in held instead of running on window thread");
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+
+        // Opening a file picker while answering slots are full still keeps the saturated read held.
+        h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        h.app.pick_open(|_, _| {});
+        assert!(h.app.file_picker_busy());
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1, "saturated copy-read stays held even while a file picker is open");
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        h.app.file_picker = None;
+
+        let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(r) = reply.try_recv() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let got = got.expect("held copy-read dispatches once a slot clears");
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(h.app.control_held.is_empty());
+        for w in holders {
+            let _ = w.send(Some(json!({"ok": true, "result": {}})));
+        }
+        h.frames(1);
+    }
+
+    #[test]
+    fn held_copy_reads_keep_their_document_across_tab_switches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let doc_a = h.app.session.document_id.clone();
+
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+
+        let mut holders = Vec::new();
+        for _ in 0..MAX_ANSWERING {
+            let (dummy_req, _dummy_reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+            let (worker, done) = std::sync::mpsc::channel();
+            holders.push(worker);
+            h.app.control_answering.push(ControlJob {
+                label: String::new(),
+                req: dummy_req,
+                work: Work::Answer { inspection: None, writes_file: false },
+                done,
+                started: 0.0,
+                steps: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1);
+
+        // Switch to Tab B (1-face sphere) before an answering slot frees; held request must still read Tab A (6-face box).
+        crate::documents::switch(&mut h.app, 1);
+        assert_ne!(h.app.session.document_id, doc_a);
+        let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(r) = reply.try_recv() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let got = got.expect("held copy-read resolves after tab switch");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["faces"].as_array().map(Vec::len), Some(6), "must read Tab A's box faces, not Tab B's sphere: {got}");
+        for w in holders {
+            let _ = w.send(Some(json!({"ok": true, "result": {}})));
+        }
+        h.frames(1);
+    }
+
+    #[test]
+    fn model_edges_and_model_faces_copy_reads_reflect_drag_preview() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("component.create", json!({"name": "Slider"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let occ = h.app.session.doc.occurrences[0].clone();
+        let mut moved = occ.transform;
+        moved[3][0] += 25.0;
+        h.app.session.drag_preview = Some(solidcraft_engine::DragPreview {
+            design: std::sync::Arc::clone(&h.app.session.doc),
+            moves: [(occ.id, moved)].into_iter().collect(),
+        });
+        let expected_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let expected_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        assert!(expected_faces["faces"][0]["centroid"][0].as_f64().unwrap() >= 25.0, "preview shift applied: {expected_faces}");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        h.frames(1);
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
+            }
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert_eq!(got_edges.expect("edges")["result"], expected_edges);
+        assert_eq!(got_faces.expect("faces")["result"], expected_faces);
+    }
+
+    /// The desktop app (`apply_off_thread` set) with a box the user made, its checks ended. Each
+    /// test then holds a check of it running beside the window (`timeline::tick_feature_checks`)
+    /// with `running_feature_checks_for_tests`, which ends when the test says so.
+    fn desktop_window_with_a_box() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        // An agent's design change runs here, as it did before it computed on a copy.
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        h.frames(1);
+        h
+    }
+
+    /// Frames until `reply` comes (the frame that settles the ended check answers).
+    fn frames_until(h: &mut crate::scenario::Harness, reply: &std::sync::mpsc::Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            h.frames(1);
+            if let Ok(v) = reply.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer once the check ended");
+            std::thread::yield_now();
+        }
+    }
+
+    /// #29136: an agent's read that comes while the user's last edit is still being checked
+    /// waits for the check held, not on the window thread: the frames that take it return with
+    /// the check still running and nothing answered. Once the check ends, the frame that settles
+    /// it answers the read as `control::handle` answers it with every feature checked.
+    #[test]
+    fn an_agent_read_waits_held_for_running_feature_checks() {
+        let mut h = desktop_window_with_a_box();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (read, reply) = ControlRequest::new("document.selection", json!({}));
+        tx.send(read).unwrap();
+        h.frames(2);
+        assert!(h.app.session.model.checking_features(), "no frame waited for the check");
+        assert_eq!(h.app.control_held.len(), 1, "the read waits held");
+        assert!(reply.try_recv().is_err(), "not answered before the check ends");
+        end();
+        let got = frames_until(&mut h, &reply);
+        assert!(!h.app.session.model.checking_features());
+        assert!(h.app.control_held.is_empty());
+        // What the read got is what it gets on the window thread, every feature checked.
+        let (read, _reply) = ControlRequest::new("document.selection", json!({}));
+        let crate::control::Outcome::Done(direct) = crate::control::handle(&mut h.app, &h.ctx, &read) else {
+            panic!("a selection is answered at once")
+        };
+        assert_eq!(got, direct);
+        assert_eq!(got["ok"], true, "{got}");
+    }
+
+    /// A request for a background tab held for its design's checks keeps waiting when a read
+    /// answered on a copy comes meanwhile: the window waits for those checks once per hold, not
+    /// again after each such read.
+    #[test]
+    fn a_read_on_a_copy_leaves_a_background_request_waiting_for_the_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (revision, _revision_reply) = ControlRequest::new("engine.execute", json!({"command": "document.revision", "params": {}}));
+        let (edges, _edges_reply) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        assert!(copy_read_for(&s, &edges).is_some() && copy_read_for(&s, &revision).is_none());
+        let mut waiting = false;
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false), "the request waits held");
+        assert!(waiting);
+        assert!(!background_checks_hold(&mut s, &mut waiting, 0, &edges, on, false), "a read on a copy does not wait");
+        assert!(waiting, "the held request still waits for the checks");
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false));
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false) {
+            assert!(std::time::Instant::now() < deadline, "the checks never ended");
+            std::thread::yield_now();
+        }
+        assert!(!waiting && !s.model.checking_features());
+    }
+
+    /// A plugin's command called by its own id (`acme.gear`) is a plugin run, answered beside the
+    /// window: on a background tab whose checks run it does not wait for them, as `plugin.run`
+    /// does not, though the queue makes it a `plugin.run` only once it takes it.
+    #[test]
+    fn a_plugin_command_by_its_own_id_does_not_wait_for_a_background_designs_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        s.plugin_state.packages.insert("acme".into(), "plugins/acme".into());
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (gear, _gear_reply) = ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {"approval": "a"}}));
+        let mut normalized = gear.params.clone();
+        crate::plugins::normalize_request(&s, &gear.method, &mut normalized).unwrap();
+        assert_eq!(normalized["command"], "plugin.run", "{normalized}");
+        let mut waiting = false;
+        if cfg!(not(target_arch = "wasm32")) {
+            assert!(!background_checks_hold(&mut s, &mut waiting, 0, &gear, on, false), "the plugin's command does not wait");
+            assert!(!waiting);
+        }
+        let (other, _other_reply) = ControlRequest::new("engine.execute", json!({"command": "other.gear", "params": {"approval": "a"}}));
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &other, on, false), "a command of no installed plugin waits");
+        end();
+        s.settle_feature_checks(true);
+    }
+
+    /// #29136: requests that come while a check runs run in the order they came once it ends:
+    /// a read sent after a design change reads the design changed, as when the window waited
+    /// for the check, though a read can otherwise answer while a design change waits.
+    #[test]
+    fn requests_held_for_running_feature_checks_keep_their_order() {
+        let mut h = desktop_window_with_a_box();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (change, change_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"command": "solid.box", "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}}),
+        );
+        let (read, read_reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(change).unwrap();
+        tx.send(read).unwrap();
+        h.frames(2);
+        assert!(h.app.session.model.checking_features(), "no frame waited for the check");
+        assert!(change_reply.try_recv().is_err() && read_reply.try_recv().is_err(), "nothing answered before the check ends");
+        assert_eq!(h.app.session.model.state().bodies.len(), 1, "the design is as the user left it");
+        end();
+        let read_got = frames_until(&mut h, &read_reply);
+        let change_got = change_reply.try_recv().expect("the design change was answered first");
+        assert_eq!(change_got["ok"], true, "{change_got}");
+        assert_eq!(h.app.session.model.state().bodies.len(), 2);
+        let (read, _reply) = ControlRequest::new("document.revision", json!({}));
+        let crate::control::Outcome::Done(direct) = crate::control::handle(&mut h.app, &h.ctx, &read) else {
+            panic!("a revision is answered at once")
+        };
+        assert_eq!(read_got, direct, "the read came after the change and read it");
+    }
+
+    /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read
+    /// (`document.selection`, sent after every MCP tool reply) that comes while SMLib checks the
+    /// user's last edit, a pattern of `n` x `n` holes through a plate. Both sides take the same
+    /// steps: the edit from the window, one frame drawn (its check goes on beside it), then the
+    /// read. Before: the frame that takes the read runs `control::handle`, which waits for the
+    /// check on the window thread (the call main's frame makes, unchanged here). Now: the read is
+    /// sent on the control channel; the longest frame until it is answered, and that time. A
+    /// third design measures what is left of the check at that point (`settle_feature_checks`).
+    /// One untimed design of each size first, then two rounds, the sides in alternate order.
+    #[test]
+    #[ignore = "measure: run with --include-ignored"]
+    fn measure_window_held_by_an_agent_read_during_feature_checks() {
+        const SIZES: [u32; 2] = [40, 60];
+        fn ms(d: std::time::Duration) -> f64 {
+            d.as_secs_f64() * 1000.0
+        }
+        /// The plate edited from the window and one frame drawn after the edit; that frame's time.
+        fn edited_plate(n: u32) -> (crate::scenario::Harness, std::time::Duration) {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.apply_off_thread = Some(crate::dialogs::APPLY_AT_ONCE);
+            let size = 10.0 * f64::from(n) + 10.0;
+            h.app.run("solid.box", json!({"body_name": "Plate", "length": size, "width": size, "height": 5})).unwrap();
+            h.app.run("solid.cylinder", json!({"radius": 2, "height": 20, "base": [10, 10, -5], "operation": "cut", "name": "Hole"})).unwrap();
+            h.app.session.settle_feature_checks(true);
+            h.frames(1);
+            // The user's edit, from the window: its check goes on beside it.
+            h.app
+                .run(
+                    "solid.pattern.rectangular",
+                    json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            h.frames(1);
+            (h, started.elapsed())
+        }
+        fn before(round: u32, n: u32) {
+            let (mut h, idle) = edited_plate(n);
+            let running = h.app.session.model.checking_features();
+            let (read, _reply) = ControlRequest::new("document.selection", json!({}));
+            let started = std::time::Instant::now();
+            let _ = crate::control::handle(&mut h.app, &h.ctx, &read);
+            let held = started.elapsed();
+            println!(
+                "I42_MEASURE round={round} holes={} side=before checks_running={running} idle_frame_ms={:.1} window_held_ms={:.1} answered_ms={:.1}",
+                n * n,
+                ms(idle),
+                ms(held),
+                ms(held)
+            );
+        }
+        fn now(round: u32, n: u32) {
+            let (mut h, idle) = edited_plate(n);
+            let running = h.app.session.model.checking_features();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (read, reply) = ControlRequest::new("document.selection", json!({}));
+            let sent = std::time::Instant::now();
+            tx.send(read).unwrap();
+            let mut longest = std::time::Duration::ZERO;
+            let mut frames = 0_u32;
+            let answer = loop {
+                let frame = std::time::Instant::now();
+                h.frames(1);
+                longest = longest.max(frame.elapsed());
+                frames += 1;
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            let answered = sent.elapsed();
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "I42_MEASURE round={round} holes={} side=now checks_running={running} idle_frame_ms={:.1} window_held_ms={:.1} answered_ms={:.1} frames={frames}",
+                n * n,
+                ms(idle),
+                ms(longest),
+                ms(answered)
+            );
+        }
+        for n in SIZES {
+            let (mut h, _) = edited_plate(n);
+            h.app.session.settle_feature_checks(true);
+        }
+        for round in 1..=2 {
+            for n in SIZES {
+                let (mut h, idle) = edited_plate(n);
+                let running = h.app.session.model.checking_features();
+                let started = std::time::Instant::now();
+                h.app.session.settle_feature_checks(true);
+                let left = started.elapsed();
+                println!(
+                    "I42_CHECK round={round} holes={} checks_running={running} idle_frame_ms={:.1} check_left_after_the_frame_ms={:.1}",
+                    n * n,
+                    ms(idle),
+                    ms(left)
+                );
+                drop(h);
+                if round == 1 {
+                    before(round, n);
+                    now(round, n);
+                } else {
+                    now(round, n);
+                    before(round, n);
+                }
+            }
+        }
+    }
+
+    /// #25448: the steps of a batch that leave the design as it is (a measure, an inspection, a
+    /// save or an export to a file, the view, the selection, a checkpoint) no longer end what is
+    /// computed ahead: the design changes after them are computed too, and the chip and the
+    /// operations panel name each by its place in the batch. A design change that can't be
+    /// computed ahead still ends them; a timed batch or one refused before it runs computes none.
+    #[test]
+    fn a_batch_computes_ahead_past_its_measures_and_saves() {
+        let h = crate::scenario::Harness::new();
+        let hole = |x: f64| json!({"command": "solid.cylinder", "params": {"base": [x, 10, -1], "axis": [0, 0, 1], "radius": 3, "height": 20, "operation": "cut"}});
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let ids = |method: &str, request: &Value| ahead_commands(method, request).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        let passed = json!({"commands": [
+            step("inspect.measure", json!({})),
+            hole(20.0),
+            step("file.save_as", json!({"path": "part.solidcraft"})),
+            step("document.inspect", json!({})),
+            step("view.front", json!({})),
+            step("select.clear", json!({})),
+            step("edit.checkpoint", json!({})),
+            step("file.export", json!({"path": "part.stl"})),
+            hole(30.0),
+        ]});
+        // The measures run ahead too (#29189), so that the window finds the bodies measured.
+        let computed = ["inspect.measure", "solid.cylinder", "document.inspect", "solid.cylinder"];
+        assert_eq!(ids("engine.batch", &passed), computed);
+        assert_eq!(batch_ahead(&passed).into_iter().map(|(i, _)| i).collect::<Vec<_>>(), [0, 1, 3, 8]);
+        // A script too, as an object or as its bare array.
+        assert_eq!(ids("engine.script", &passed), computed);
+        assert_eq!(ids("engine.script", &passed["commands"]), computed);
+
+        // The chip says the step of the batch being computed, of all of them.
+        let steps = Steps::new(&h.app, &passed, &ahead_commands("engine.batch", &passed));
+        steps.now.store(2, Ordering::Relaxed);
+        assert_eq!(steps.counts(), (1, 9));
+        assert_eq!(steps.current(), label_for(&h.app.preferences.language, "solid.cylinder"));
+        assert_eq!(steps.upcoming().count(), 7, "the save to the second hole");
+        steps.now.store(4, Ordering::Relaxed);
+        assert_eq!(steps.counts(), (8, 9));
+        assert_eq!(steps.upcoming().count(), 0);
+
+        // Parameter edits coalesced into one rebuild are computed ahead as that one edit.
+        let width = |w: &str| step("parameters.change", json!({"name": "w", "expression": w}));
+        let coalesced = json!({"commands": [step("inspect.measure", json!({})), width("20 mm"), width("30 mm")], "coalesce_parameters": true});
+        assert_eq!(ids("engine.batch", &coalesced), ["inspect.measure", "parameters.change"]);
+
+        // An import changes the design and is not computed ahead: it ends them.
+        let import =
+            json!({"commands": [step("inspect.measure", json!({})), hole(20.0), step("file.import", json!({"path": "in.step"})), hole(30.0)]});
+        assert_eq!(ids("engine.batch", &import), ["inspect.measure", "solid.cylinder"]);
+        // Timings measure the run on the window thread.
+        let mut timed = passed.clone();
+        timed["timings"] = json!(true);
+        assert!(ids("engine.batch", &timed).is_empty());
+        // Refused before any step runs: the refusal comes at once.
+        let refused = json!({"commands": [step("inspect.measure", json!({})), hole(20.0), step("doc.open", json!({"path": "x.solidcraft"}))]});
+        assert!(ids("engine.batch", &refused).is_empty());
+    }
+
+    /// A 200 × 200 × 10 plate with `holes` 4 mm holes through it, in rows from its corner.
+    fn plate_with_holes(holes: u32) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 200, "width": 200, "height": 10})).unwrap();
+        for i in 0..holes {
+            let (x, y) = (10.0 + 12.0 * f64::from(i % 15), 10.0 + 12.0 * f64::from(i / 15));
+            h.app.run("solid.cylinder", json!({"base": [x, y, -1], "axis": [0, 0, 1], "radius": 2, "height": 12, "operation": "cut"})).unwrap();
+        }
+        h
+    }
+
+    /// A batch as an agent sends it: a measure first, then `cuts` holes through the plate (clear of
+    /// [`plate_with_holes`]' rows), a measure again, and an export to `export` when given.
+    fn measure_first_batch(cuts: u32, export: Option<&std::path::Path>) -> Value {
+        let measure = json!({"command": "inspect.measure", "params": {}});
+        let mut commands = vec![measure.clone()];
+        for i in 0..cuts {
+            let (x, y) = (10.0 + 12.0 * f64::from(i % 15), 150.0 + 12.0 * f64::from(i / 15));
+            commands.push(json!({"command": "solid.cylinder", "params": {"base": [x, y, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}}));
+        }
+        commands.push(measure);
+        if let Some(path) = export {
+            commands.push(json!({"command": "file.export", "params": {"path": path}}));
+        }
+        json!({"commands": commands})
+    }
+
+    /// Wait for the worker of the design change computing (an explicit wait on its channel, not a
+    /// sleep), and leave its result for the frame that polls it.
+    fn worker_done(app: &mut SolveApp) {
+        let job = app.control_job.as_mut().expect("a design change computes");
+        let result = job.done.recv().expect("the worker answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        job.done = done;
+    }
+
+    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+    fn untimed(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => {
+                Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+            }
+            Value::Array(a) => Value::Array(a.iter().map(untimed).collect()),
+            _ => v.clone(),
+        }
+    }
+
+    /// `request`, taken by the window as a frame takes it, and offloaded: `None` when it left the
+    /// window thread.
+    fn offload(h: &mut crate::scenario::Harness, request: &Value) -> (Option<ControlRequest>, Receiver<Value>) {
+        let (req, reply) = ControlRequest::new("engine.batch", request.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, JobTarget::App), reply)
+    }
+
+    /// A second plate with `holes` holes, made as the first was, that runs `request` at once on
+    /// the window thread, as it ran before #25448 (with the preference off it still does): the
+    /// plate and its reply. It is no undo of the first plate, since a feature made after an undo
+    /// takes a new id (#28014).
+    fn again_at_once(holes: u32, base: &solidcraft_engine::doc::Document, request: &Value) -> (crate::scenario::Harness, Value) {
+        let mut h = plate_with_holes(holes);
+        h.app.apply_off_thread = None;
+        assert!(*base == *h.app.session.doc, "the design the batch was sent for");
+        let (req, reply) = offload(&mut h, request);
+        h.app.run_control(&h.ctx, req.expect("runs at once"));
+        let reply = reply.try_recv().expect("answered at once");
+        (h, reply)
+    }
+
+    /// #25448: a batch that measures first, then changes the design, then exports it. The frame it
+    /// arrives in only starts the evaluation of its design changes on a worker; once that is in,
+    /// the frame that runs it computes no feature again, and the evaluation ahead wrote no file.
+    /// The reply, the design, its history and the file written are those of the same batch run at
+    /// once on the window thread, as before.
+    #[test]
+    fn a_batch_that_measures_first_computes_its_design_changes_beside_the_window() {
+        let mut h = plate_with_holes(12);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let path = h.dir.join("plate.stl");
+        let request = measure_first_batch(6, Some(&path));
+        let base = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        let ahead = h.app.control_job.as_ref().and_then(|job| match &job.work {
+            Work::Ahead { commands, .. } => Some(commands.len()),
+            _ => None,
+        });
+        assert_eq!(ahead, Some(8), "its measures and its six cuts are computed ahead");
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        assert!(reply.try_recv().is_err());
+        worker_done(&mut h.app);
+        assert!(!path.exists(), "the evaluation ahead writes no file");
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 9, "{beside}");
+        assert_eq!(h.app.session.model.recomputed, recomputed, "the window computed no feature again");
+        let (doc, history, file) = (h.app.session.doc.clone(), h.app.session.undo.len(), std::fs::read(&path).unwrap());
+        assert!(history > undo);
+
+        std::fs::remove_file(&path).unwrap();
+        let (twin, here) = again_at_once(12, &base, &request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+        assert!(file == std::fs::read(&path).unwrap(), "the same file, to the byte");
+    }
+
+    /// #25448: a batch that measures first and fails at a later step answers as it did, with the
+    /// failing step and its error, and leaves the design as it did: back where it was with
+    /// `rollback`, the steps before the failure kept without.
+    #[test]
+    fn a_measure_first_batch_that_fails_answers_and_rolls_back_as_before() {
+        for rollback in [true, false] {
+            let mut h = plate_with_holes(4);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            let mut request = measure_first_batch(2, None);
+            let commands = request["commands"].as_array_mut().unwrap();
+            commands.insert(2, json!({"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 2}}));
+            request["rollback"] = json!(rollback);
+            let base = h.app.session.doc.clone();
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "the batch leaves the window thread");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its evaluation is in");
+            assert_eq!(beside["result"]["failed"]["index"], 2, "{beside}");
+            assert_eq!(beside["result"]["rolled_back"], rollback, "{beside}");
+            assert_eq!(*base == *h.app.session.doc, rollback, "rollback {rollback}");
+            let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+
+            let (twin, here) = again_at_once(4, &base, &request);
+            assert_eq!(untimed(&beside), untimed(&here), "rollback {rollback}");
+            assert!(*doc == *twin.app.session.doc, "rollback {rollback}: the same design");
+            assert_eq!(history, twin.app.session.undo.len(), "rollback {rollback}: the same history");
+        }
+    }
+
+    /// #29189: a batch's measures run ahead on the copy, with its design changes. Before the window
+    /// runs the batch, the bodies each measure reads (the plate after the first cut, after the
+    /// second) are already measured, and the design the window finds shares them. The reply, the
+    /// design and its history are those of the batch run at once on the window thread.
+    #[test]
+    fn a_batchs_measures_are_taken_beside_the_window() {
+        let mut h = plate_with_holes(4);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let cut = |x: f64| json!({"command": "solid.cylinder", "params": {"base": [x, 150, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let measure = json!({"command": "inspect.measure", "params": {}});
+        let request = json!({"commands": [cut(20.0), measure.clone(), cut(40.0), measure]});
+        let base = h.app.session.doc.clone();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        let kept = match h.app.control_job.as_ref().map(|job| &job.work) {
+            Some(Work::Ahead { commands, kept, .. }) => {
+                assert_eq!(commands.len(), 4, "both cuts and both measures: {commands:?}");
+                kept.clone()
+            }
+            _ => panic!("computed ahead"),
+        };
+        // Each design a measure reads, as the window's run will find it: measured already.
+        let mut probe = h.app.session.scratch();
+        probe.model.keep(Some(kept));
+        for step in [cut(20.0), cut(40.0)] {
+            probe.execute("solid.cylinder", &step["params"]).unwrap();
+            let world = probe.world_state().unwrap();
+            assert!(world.bodies.iter().all(|body| body.has_cached_measure()), "measured beside the window");
+        }
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["result"]["completed"], 4, "{beside}");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+
+        let (twin, here) = again_at_once(4, &base, &request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #32463: an agent searches the Browser in the middle of its batch. `browser.find` only reads
+    /// the design, so the evaluation ahead passes over it as it passes over a measure: the cut and
+    /// the measure after it are computed beside the window too, and the window's run of the batch
+    /// computes no feature again. The evaluation ahead stopped at the search, and every step after
+    /// it ran on the window thread. The reply, the design and its history are those of the batch
+    /// run at once on the window thread.
+    #[test]
+    fn a_batch_computes_ahead_past_a_search_of_the_browser() {
+        let mut h = plate_with_holes(4);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let cut = |x: f64| json!({"command": "solid.cylinder", "params": {"base": [x, 150, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let find = json!({"command": "browser.find", "params": {"kinds": ["body", "feature"]}});
+        let measure = json!({"command": "inspect.measure", "params": {}});
+        let ids = |request: &Value| ahead_commands("engine.batch", request).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        let request = json!({"commands": [cut(20.0), find.clone(), cut(40.0), measure.clone()]});
+        assert_eq!(ids(&request), ["solid.cylinder", "solid.cylinder", "inspect.measure"], "the steps after the search are computed ahead");
+        // A batch that starts with the search has its steps computed ahead too.
+        assert_eq!(ids(&json!({"commands": [find, cut(20.0), measure]})), ["solid.cylinder", "inspect.measure"]);
+
+        let base = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        let kept = match h.app.control_job.as_ref().map(|job| &job.work) {
+            Some(Work::Ahead { commands, kept, .. }) => {
+                assert_eq!(commands.len(), 3, "both cuts and the measure: {commands:?}");
+                kept.clone()
+            }
+            _ => panic!("computed ahead"),
+        };
+        // The design the measure reads, as the window's run will find it: measured already.
+        let mut probe = h.app.session.scratch();
+        probe.model.keep(Some(kept));
+        for step in [cut(20.0), cut(40.0)] {
+            probe.execute("solid.cylinder", &step["params"]).unwrap();
+        }
+        assert!(probe.world_state().unwrap().bodies.iter().all(|body| body.has_cached_measure()), "measured beside the window");
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        assert!(reply.try_recv().is_err());
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 4, "{beside}");
+        assert_eq!(h.app.session.model.recomputed, recomputed, "the window computed no feature again");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        assert!(history > undo);
+
+        let (twin, here) = again_at_once(4, &base, &request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #32463: every engine command the control channel answers as a read at once
+    /// ([`READ_ONLY_COMMANDS`]) only reads for the evaluation ahead too, so a batch passes over it
+    /// and the readings it starts with are answered on a copy. `browser.find` and
+    /// `component.links` were said to change the design, and the evaluation ahead stopped there.
+    #[test]
+    fn a_batch_passes_over_every_read_only_command() {
+        let none = json!({});
+        let mut engine = 0;
+        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+            let Some(id) = spec_id(command) else { continue };
+            engine += 1;
+            assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");
+            assert!(leaves_the_design(id, &none), "{id}");
+            assert!(steady(id, &none), "{id}");
+        }
+        assert!(engine > 10, "the list names engine commands");
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        for first in [step("browser.find", json!({"text": "Plate"})), step("component.links", json!({}))] {
+            let request = json!({"commands": [first, step("inspect.clearance", json!({}))]});
+            assert_eq!(reads_ahead("engine.batch", &request).len(), 2, "{request}");
+        }
+    }
+
+    /// #32483: a batch with `timings` has the readings it starts with answered on a copy, but a
+    /// measure among them is left to the window: taken on the copy, it would leave the window's
+    /// run of it a measure already taken, and its timing row the time of no work (#3340). Without
+    /// times the copy takes it, as before. Either way the reply, the design and its history are
+    /// those of the batch run at once on the window thread, and `total_ms` counts every row.
+    #[test]
+    fn a_timed_batch_leaves_its_measures_to_the_window() {
+        let step = |command: &str| json!({"command": command, "params": {}});
+        let measured = |app: &SolveApp| app.session.world_state().unwrap().bodies.iter().any(|body| body.has_cached_measure());
+        for timed in [true, false] {
+            let mut h = plate_with_holes(4);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            let mut request = json!({"commands": [step("inspect.measure"), step("inspect.holes")]});
+            if timed {
+                request["timings"] = json!(true);
+            }
+            assert!(!measured(&h.app), "nothing measured yet");
+            let base = h.app.session.doc.clone();
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "timed {timed}: the batch leaves the window thread");
+            worker_done(&mut h.app);
+            assert_eq!(measured(&h.app), !timed, "timed {timed}: the copy measures the bodies only in a batch without times");
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its readings are in");
+            assert_eq!(beside["result"]["completed"], 2, "timed {timed}: {beside}");
+            if timed {
+                let rows = beside["result"]["timings"].as_array().cloned().unwrap_or_default();
+                assert_eq!(rows.len(), 2, "{beside}");
+                let sum: f64 = rows.iter().filter_map(|row| row["ms"].as_f64()).sum();
+                let total = beside["result"]["total_ms"].as_f64().unwrap_or_default();
+                assert!(total + 0.01 >= sum, "total_ms counts every row, the copy's too: {beside}");
+            }
+            let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+            let (twin, here) = again_at_once(4, &base, &request);
+            assert_eq!(untimed(&beside), untimed(&here), "timed {timed}");
+            assert!(*doc == *twin.app.session.doc, "timed {timed}: the same design");
+            assert_eq!(history, twin.app.session.undo.len(), "timed {timed}: the same history");
+        }
+    }
+
+    /// #32483: the chip of a timed batch names the reading the copy answers. Such a batch computes
+    /// no design change ahead, so the steps the copy runs are its readings alone; the chip read a
+    /// cut after them as computed ahead too, and said `1/3 · ` with no name.
+    #[test]
+    fn a_timed_batch_names_the_reading_it_answers() {
+        let h = crate::scenario::Harness::new();
+        let language = &h.app.preferences.language;
+        let step = |command: &str| json!({"command": command, "params": {}});
+        let cut =
+            json!({"command": "solid.cylinder", "params": {"base": [20, 20, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let request = json!({"commands": [step("inspect.clearance"), step("inspect.measure"), cut], "timings": true});
+        let (reads, commands) = ahead_here("engine.batch", &request);
+        assert_eq!((reads.len(), commands.len()), (2, 0), "the readings alone: {reads:?} {commands:?}");
+        let steps = Steps::new_for(language, &request, &commands, reads.len());
+        steps.now.store(1, Ordering::Relaxed);
+        assert_eq!(steps.shown(), format!("1/3 · {}", label_for(language, "inspect.clearance")));
+        steps.now.store(2, Ordering::Relaxed);
+        assert_eq!(steps.shown(), format!("2/3 · {}", label_for(language, "inspect.measure")));
+    }
+
+    /// An agent exploring a mechanism sends a checkpoint, drives a joint and checks the clearance
+    /// at each pose. The checks were passed over by the evaluation ahead and measured every pair
+    /// on the window thread, which froze for minutes on a large assembly. They now run ahead with
+    /// the drives: the window's run of the batch measures no pair, each comes from the pair cache
+    /// the copy filled. The reply (but for how many pairs were reused), the design and its history
+    /// are those of the batch run at once on the window thread.
+    #[test]
+    fn a_batchs_clearance_checks_are_measured_beside_the_window() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let batch = |arm: u64, follower: u64| {
+            let clearance = step("inspect.clearance", json!({"clearance": 50}));
+            let interference = step("inspect.interference", json!({}));
+            json!({"commands": [
+                step("edit.checkpoint", json!({})),
+                step("joint.motion_link", json!({"a": arm, "b": follower, "ratio": 0.5})),
+                step("joint.drive", json!({"joint": arm, "value": 30})),
+                clearance.clone(),
+                step("joint.drive", json!({"joint": arm, "value": 60})),
+                clearance,
+                interference,
+            ]})
+        };
+        let (mut h, arm, follower) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = batch(arm, follower);
+        let ids: Vec<String> = ahead_commands("engine.batch", &request).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            ids,
+            ["joint.motion_link", "joint.drive", "inspect.clearance", "joint.drive", "inspect.clearance", "inspect.interference"],
+            "the checks are computed ahead with the drives"
+        );
+        let base = h.app.session.doc.clone();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["result"]["completed"], 7, "{beside}");
+        for k in [3, 5] {
+            let check = &beside["result"]["results"][k];
+            let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+            assert!(tested > 0, "step {k} checks pairs: {check}");
+            assert_eq!(check["pairs_reused"].as_u64(), Some(tested), "step {k}: the window measured no pair: {check}");
+        }
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+
+        let (mut twin, twin_arm, twin_follower) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = offload(&mut twin, &batch(twin_arm, twin_follower));
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let here = at_once.try_recv().expect("answered at once");
+        let unreused = |v: &Value| {
+            let mut v = untimed(v);
+            for k in [3, 5] {
+                if let Some(check) = v["result"]["results"][k].as_object_mut() {
+                    check.remove("pairs_reused");
+                }
+            }
+            v
+        };
+        assert_eq!(unreused(&beside), unreused(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #25448 and #29189, measured (run with `--include-ignored`; prints one `MEASURE` line): how
+    /// long the window thread is held by an agent's batch that measures a plate with 150 holes,
+    /// cuts 20 more and measures again, and the time until its reply. Three ways:
+    /// - at once, as `main` runs it (the measure first left nothing to compute ahead, so the
+    ///   batch ran where it arrived, as it does with the preference off);
+    /// - its cuts computed ahead and its measures left to the window, as #25448 does (the same
+    ///   evaluation ahead without the measures);
+    /// - its cuts and its measures computed ahead (this change).
+    ///
+    /// The median of three runs of each, each on a design of its own, in turns that start with
+    /// each in turn.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_the_window_held_by_a_measure_first_batch() {
+        const HOLES: u32 = 150;
+        const CUTS: u32 = 20;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let request = measure_first_batch(CUTS, None);
+        let mut here = Vec::new();
+        // (arrival frame, run frame, time to reply) for the cuts alone ahead, then everything.
+        let mut ahead: [(Vec<f64>, Vec<f64>, Vec<f64>); 2] = Default::default();
+        for round in 0..9 {
+            let way = (round + round / 3) % 3;
+            let mut h = plate_with_holes(HOLES);
+            if way == 0 {
+                h.app.apply_off_thread = None;
+                let (req, reply) = offload(&mut h, &request);
+                let req = req.expect("runs at once");
+                let start = std::time::Instant::now();
+                h.app.run_control(&h.ctx, req);
+                here.push(ms(start.elapsed()));
+                assert_eq!(reply.try_recv().unwrap()["result"]["completed"], CUTS + 2);
+                continue;
+            }
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            let start = std::time::Instant::now();
+            let reply = if way == 1 {
+                let (req, reply) = ControlRequest::new("engine.batch", request.clone());
+                assert!(req.ticket.take());
+                let cuts: Vec<_> = ahead_commands("engine.batch", &request).into_iter().filter(|(c, _)| !measures_bodies(c)).collect();
+                let (work, done, steps) = begin_ahead(&h.app, &req, cuts, 0).expect("computes ahead");
+                req.ticket.computing(false);
+                h.app.control_job = Some(ControlJob { label: String::new(), req, work, done, started: crate::now_ms(), steps: Some(steps) });
+                reply
+            } else {
+                let (left, reply) = offload(&mut h, &request);
+                assert!(left.is_none());
+                reply
+            };
+            let (arrive, run, total) = &mut ahead[way - 1];
+            arrive.push(ms(start.elapsed()));
+            worker_done(&mut h.app);
+            let at = std::time::Instant::now();
+            h.app.poll_control_jobs(&h.ctx);
+            run.push(ms(at.elapsed()));
+            total.push(ms(start.elapsed()));
+            assert_eq!(reply.try_recv().unwrap()["result"]["completed"], CUTS + 2);
+        }
+        let here = median(here);
+        let [cuts, all] = ahead.map(|(a, r, t)| (median(a), median(r), median(t)));
+        println!(
+            "MEASURE #29189 plate {HOLES} holes, measure + {CUTS} cuts + measure: at once (main) window held {here:.0} ms (= time to reply); \
+             cuts ahead, measures on the window (#25448): arrival {:.1} ms, run {:.1} ms, reply {:.0} ms; \
+             cuts and measures ahead (#29189): arrival {:.1} ms, run {:.1} ms, reply {:.0} ms",
+            cuts.0, cuts.1, cuts.2, all.0, all.1, all.2
+        );
+    }
+
+    /// A stale-design refusal from the plugin worker keeps its class, so the foreground and the
+    /// background tab paths both answer `stale_revision` and keep the last failure (#30451).
+    #[test]
+    fn a_worker_stale_refusal_keeps_its_class() {
+        let token = solidcraft_engine::Session::default().design_token();
+        let stale = solidcraft_engine::plugin::HostError::StaleRevision { expected: token.clone(), actual: token.clone() };
+        let error = plugin_run_error(stale.into());
+        assert_eq!(error.stale, Some((token.clone(), token)));
+        assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
     }
 }

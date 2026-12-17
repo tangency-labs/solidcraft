@@ -1,9 +1,13 @@
 //! Notes: text anchored to a point in model space, drawn in the viewport as a small
 //! screen-facing callout (#1631). Personal design documentation — reminders, decisions,
 //! warnings — saved with the design, not collaboration.
+//!
+//! A note belongs to a component (0, the root, for one saved before components had notes), and a
+//! note written in Annotate mode lies on that mode's annotation plane (RFC 0025, §4.1): it is
+//! listed under the plane, hidden with it and removed with it. It stays a screen-facing callout.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// Longest text a note may hold (characters).
 pub const MAX_NOTE_CHARS: usize = 4000;
@@ -29,6 +33,16 @@ pub struct Note {
     /// only: face and edge indices can change when the design rebuilds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NoteTarget>,
+    /// The component it belongs to (0 = the design's root).
+    #[serde(default, skip_serializing_if = "is_root")]
+    pub component: u64,
+    /// The annotation plane it lies on, one of its component's, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+}
+
+fn is_root(component: &u64) -> bool {
+    *component == 0
 }
 
 /// Longest body name a note target keeps (characters).
@@ -58,7 +72,16 @@ mod tests {
     use super::*;
 
     fn note(id: u64) -> Note {
-        Note { id, anchor: Vec3::new(1.0, 2.0, 3.0), text: format!("Check clearance here.\nLine {id}"), hidden: false, done: false, target: None }
+        Note {
+            id,
+            anchor: Vec3::new(1.0, 2.0, 3.0),
+            text: format!("Check clearance here.\nLine {id}"),
+            hidden: false,
+            done: false,
+            target: None,
+            component: 0,
+            plane: None,
+        }
     }
 
     #[test]
@@ -72,6 +95,8 @@ mod tests {
             hidden: true,
             done: true,
             target: Some(NoteTarget { kind: "face".into(), body: "Plate".into(), index: Some(15) }),
+            component: 3,
+            plane: Some(7),
         });
         let json = serde_json::to_string(&doc).unwrap();
         let back: crate::Document = serde_json::from_str(&json).unwrap();
@@ -80,6 +105,7 @@ mod tests {
         assert!(back.notes[1].hidden);
         assert!(back.notes[1].done);
         assert_eq!(back.notes[1].target.as_ref().map(|t| t.body.as_str()), Some("Plate"));
+        assert_eq!((back.notes[1].component, back.notes[1].plane), (3, Some(7)));
     }
 
     #[test]
@@ -100,6 +126,8 @@ mod tests {
         let note_json = serde_json::to_string(&doc.notes[0]).unwrap();
         assert!(!note_json.contains("done"));
         assert!(!note_json.contains("target"));
+        let saved = serde_json::to_value(&doc.notes[0]).unwrap();
+        assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
     }
 
