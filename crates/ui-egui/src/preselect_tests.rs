@@ -4846,6 +4846,94 @@ fn split_body_edit_preserves_the_saved_name_point_in_a_placed_component() {
 }
 
 #[test]
+fn split_body_keeps_all_pieces_from_several_planes_and_reopens_the_plane_list() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[0,0,0],"length":20,"width":10,"height":10,"body_name":"Target"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":5,"name":"First Cut"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":10,"name":"Middle Cut"}},
+        {"command":"construct.plane.offset","params":{"base":"YZ","offset":15,"name":"Last Cut"}}
+    ]));
+    let names = ["First Cut", "Middle Cut", "Last Cut"];
+    let ids = names.map(|name| app.session.doc.find_feature(name).unwrap().id);
+    let planes: [Sel; 3] = std::array::from_fn(|i| Sel::Plane { name: names[i].into(), feature: Some(ids[i]) });
+    let keys: [String; 3] = std::array::from_fn(|i| Sel::pick_key(names[i], Some(ids[i])));
+    let target = Sel::Body { name: "Target".into() };
+    let mut d = start(&mut app, vec![target, planes[0].clone(), planes[1].clone()], "solid.split_body");
+    assert_eq!(d.inputs[1].items, planes[..2]);
+    d.active = 1;
+    d.pick(&app.session, planes[0].clone());
+    let single = crate::dialogs::apply_commands(&app, &d).unwrap();
+    assert_eq!(single[0].1, json!({"body":"Target","plane":keys[1]}));
+    d.pick(&app.session, planes[2].clone());
+    let commands = crate::dialogs::apply_commands(&app, &d).unwrap();
+    assert_eq!(commands.as_slice(), &[("solid.split_body".into(), json!({"body":"Target","trim_planes":keys[1..]}))]);
+    let count = app.session.doc.features.len();
+    let made = app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+    assert_eq!(app.session.doc.features.len(), count + 1);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+
+    app.dialog = None;
+    app.edit_feature(made["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    assert!(matches!(edit.kind, crate::dialogs::Kind::Split { trim: false, .. }));
+    assert_eq!(edit.inputs[1].items, planes[1..]);
+    edit.active = 1;
+    edit.remove_listed(&app.session, 1, 0, &planes[1]);
+    let remaining = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(remaining[0].1["params"], json!({"body":"Target","trim_planes":[keys[2]]}));
+    edit.pick(&app.session, planes[0].clone());
+    let changed = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(changed[0].1["params"], json!({"body":"Target","trim_planes":[keys[2],keys[0]]}));
+    crate::dialogs::run_dialog(&mut app, &edit).unwrap();
+    assert_eq!(app.session.doc.features.len(), count + 1);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+}
+
+#[test]
+fn split_body_reselecting_the_same_crossing_planes_keeps_piece_names_in_order() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"corner":[-5,-5,-5],"length":10,"width":10,"height":10,"body_name":"Target"}}
+    ]));
+    let params = json!({"body":"Target","trim_planes":["XY","XZ"]});
+    let split = app.session.execute("solid.split_body", &params).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    edit.active = 1;
+    let first = edit.inputs[1].items[0].clone();
+    edit.remove_listed(&app.session, 1, 0, &first);
+    edit.pick(&app.session, first);
+    let commands = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"], params);
+}
+
+#[test]
+fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Target"}}
+    ]));
+    let plane = |name: &str| Sel::Plane { name: name.into(), feature: None };
+    let face = Sel::Face { body: "Target".into(), index: 0, point: Vec3::new(0.0, 0.0, 0.0) };
+    let mut d = start(&mut app, vec![Sel::Body { name: "Target".into() }, plane("XY"), plane("XZ")], "solid.split_body");
+    d.active = 1;
+    d.pick(&app.session, face.clone());
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&face));
+    assert!(!d.inputs[1].multi);
+    d.take_box(&app.session, vec![Sel::Body { name: "Target".into() }, plane("XY"), face.clone(), plane("XZ")], false);
+    assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+    d.take_box(&app.session, vec![face.clone(), plane("YZ")], true);
+    assert_eq!(d.inputs[1].items, [face]);
+    d.pick(&app.session, plane("YZ"));
+    assert_eq!(d.inputs[1].items, [plane("YZ")]);
+    d.pick(&app.session, plane("XY"));
+    assert_eq!(d.inputs[1].items, [plane("XY")]);
+    assert!(!d.inputs[1].multi);
+    d.prepare_add_pick(&app.session, &plane("XZ"));
+    d.pick(&app.session, plane("XZ"));
+    assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+}
+
+#[test]
 fn split_body_by_a_curved_face_sends_it_as_a_tool() {
     let mut app = app_with(json!([
         {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
@@ -5015,6 +5103,18 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
         d.pick(&app.session, Sel::Body { name: name.into() });
         d
     };
+
+    let mut switched = tool_pick(&mut app, "Bend");
+    switched.active = 1;
+    let planes = ["XY", "XZ"].map(|name| Sel::Plane { name: name.into(), feature: None });
+    for plane in &planes {
+        switched.prepare_add_pick(&app.session, plane);
+        switched.pick(&app.session, plane.clone());
+    }
+    switched.pick(&app.session, Sel::Body { name: "Block".into() });
+    assert_eq!(switched.inputs[1].items, planes);
+    switched.pick(&app.session, Sel::Body { name: "Bend".into() });
+    assert_eq!(switched.inputs[1].items, [Sel::Body { name: "Bend".into() }]);
 
     // The body it splits and a solid are refused, saying why, and the tool stays empty.
     for (name, why) in
