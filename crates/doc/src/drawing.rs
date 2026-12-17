@@ -83,6 +83,7 @@ pub mod cutting_line;
 pub mod dimension;
 pub mod fields;
 mod fill;
+pub mod flat_ref;
 pub mod fold;
 pub mod gdt;
 pub mod hardware_callout;
@@ -1598,7 +1599,7 @@ impl Drawing {
                         point(p, old, new);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, old, new),
                 K::Faces { a, b, .. } => {
                     name(&mut a.body, old, new);
                     name(&mut b.body, old, new);
@@ -1607,6 +1608,7 @@ impl Drawing {
                     name(&mut a.face.body, old, new);
                     name(&mut b.face.body, old, new);
                 }
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, old, new),
             }
         }
         for b in self.balloons.iter_mut() {

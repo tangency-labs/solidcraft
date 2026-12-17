@@ -159,8 +159,13 @@ pub struct ExportStepParams {
     /// `component` exports the only top-level occurrence as the root. It must have no rotation
     /// or translation, the design must have no root bodies, and no bodies may be selected.
     /// Face names and PMI need a flat export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
+    /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -602,6 +607,11 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
+    /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
+    /// names (#31153). Not read for the other formats.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
     /// ASCII STL (`stla`) only: `face` writes one named solid for each B-rep face, as
     /// `file.export_stl` has it; refused for the other formats. Default: body.
     #[serde(default)]
@@ -846,6 +856,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            instance_suffix: None,
             solids: None,
             physics: None,
             render_setup: None,
@@ -1032,6 +1043,12 @@ impl<'de> Deserialize<'de> for ExportParams {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
+        };
+        out.instance_suffix = match m.get("instance_suffix") {
+            _ if format != Format::Step => None,
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
     }

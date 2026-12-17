@@ -1177,7 +1177,18 @@ fn exploded_views_show_without_changing_the_design() {
     assert!(
         (run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-6
     );
-    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["views"].as_array().map(Vec::len), Some(2));
+    // The list says which view is shown, so a view switch can mark it (#26898).
+    assert_eq!(list["shown"], list["views"][1]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["shown"], list["views"][0]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null());
+    run(&mut s, "explode.show", json!({"view": "Hand"}));
+    run(&mut s, "explode.delete", json!({"view": "Hand"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "a deleted view is not shown");
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
@@ -6108,6 +6119,166 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #26898: of two exploded views that move the same way, `explode.list` reports the one shown,
+/// and deleting it leaves no view reported (its placements stay shown, #30315), not its twin.
+#[test]
+fn the_view_shown_is_the_one_picked_among_twins() {
+    let mut s = rail();
+    let moves = json!([{"occurrence": "B", "translate": [0, 0, 40]}]);
+    let first = run(&mut s, "explode.create", json!({"name": "Twin1", "moves": moves}))["view"].clone();
+    let second = run(&mut s, "explode.create", json!({"name": "Twin2", "moves": moves}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "explode.show", json!({"view": "Twin1"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], first);
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    run(&mut s, "explode.delete", json!({"view": "Twin2"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "not the twin");
+    assert!(!s.exploded.is_empty(), "the placements stay shown");
+}
+
+/// A part of a sub-assembly placed twice is in the export once for each placement, and each
+/// follows its own sub-assembly.
+#[test]
+fn motion_export_lists_each_placement_of_a_shared_part() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    for sample in e["samples"].as_array().unwrap() {
+        let rows: Vec<(&str, f64)> = sample["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["occurrence"].as_str().unwrap(), p["pose"]["origin"][1].as_f64().unwrap().round()))
+            .filter(|(n, _)| n.contains("Part") || n.contains("Sub"))
+            .collect();
+        assert_eq!(rows, [("Sub:1", 0.0), ("Part:1", 0.0), ("Sub:2", 40.0), ("Sub:2/Part:1", 40.0)]);
+    }
+}
+
+/// Sub-assemblies placed twice inside each other give many placements from few occurrences: at
+/// the cap on rows the export stops adding placements and says so.
+#[test]
+fn motion_export_stops_adding_placements_at_its_row_cap() {
+    let mut s = rail();
+    for level in 0..8 {
+        run(&mut s, "component.create", json!({"name": format!("L{level}")}));
+    }
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    for level in (0..8).rev() {
+        let parent = (level > 0).then(|| s.doc.find_component(&format!("L{}", level - 1)).unwrap());
+        run(&mut s, "component.activate", json!({"component": parent.unwrap_or(0)}));
+        let o = occ(&s, &format!("L{level}"));
+        run(&mut s, "occurrence.copy", json!({"occurrence": o, "translate": [0, 10, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    // 100 samples leave room for 20 rows in each.
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 100}));
+    assert_eq!(e["samples"].as_array().unwrap().len(), 100);
+    assert_eq!(e["samples"][99]["positions"].as_array().unwrap().len(), 20);
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert!(e.get("warnings").is_none(), "{e}");
+    let leaves = e["samples"][0]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["occurrence"].as_str().is_some_and(|n| n.rsplit('/').next().unwrap().starts_with("L7:")))
+        .count();
+    assert_eq!(leaves, 256);
+}
+
+/// The rows of the occurrences alone can pass the cap: all of them are written, and only the
+/// further placements of a repeated part are left out.
+#[test]
+fn motion_export_writes_every_occurrence_past_its_row_cap() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 500}));
+    assert!(500 * s.doc.occurrences.len() > 2_000);
+    assert_eq!(e["samples"][499]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}
+
+/// A joint inside a sub-assembly placed twice moves both placements, and each row of the shared
+/// part follows its own sub-assembly at every sample.
+#[test]
+fn motion_export_moves_a_shared_part_with_each_sub_assembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    for (name, x) in [("Base", 0), ("Slide", 20)] {
+        let sub = s.doc.find_component("Sub").unwrap();
+        run(&mut s, "component.activate", json!({"component": sub}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 7]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 3}));
+    let mut seen = Vec::new();
+    for sample in e["samples"].as_array().unwrap() {
+        let at = |name: &str| {
+            let row = sample["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == name).unwrap_or_else(|| panic!("{name}: {sample}"));
+            [row["pose"]["origin"][0].as_f64().unwrap(), row["pose"]["origin"][1].as_f64().unwrap()]
+        };
+        let (first, second) = (at("Slide:1"), at("Sub:2/Slide:1"));
+        assert!((second[0] - first[0]).abs() < 1e-9 && (second[1] - first[1] - 40.0).abs() < 1e-9, "{first:?} {second:?}");
+        seen.push(first[0]);
+    }
+    assert!((seen[2] - seen[0]).abs() > 6.0, "the part moves: {seen:?}");
+}
+
+/// A design file can nest more levels than the placement walk goes down: the export still has
+/// a row for each occurrence, and warns only where a repeated sub-assembly is then short of rows.
+#[test]
+fn motion_export_writes_an_assembly_deeper_than_the_placement_walk() {
+    let mut s = rail();
+    let mut levels = Vec::new();
+    for level in 0..70 {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        levels.push(run(&mut s, "component.create", json!({"name": format!("D{level}")}))["component"].as_u64().unwrap());
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A lone part placed twice: both placements are occurrences, so no row is missing.
+    let lone = occ(&s, "A");
+    run(&mut s, "occurrence.copy", json!({"occurrence": lone, "translate": [0, 80, 0]}));
+    // The commands refuse to nest this deep, so the nesting is made as a file would hold it.
+    for pair in levels.windows(2) {
+        s.doc_mut().occurrences.iter_mut().filter(|o| o.component == pair[1]).for_each(|o| o.parent = pair[0]);
+    }
+    assert!(!s.doc.placements_complete());
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e.get("warnings").is_none(), "{e}");
+    run(&mut s, "component.create", json!({"name": "Rep"}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let outer = occ(&s, "Rep");
+    run(&mut s, "occurrence.copy", json!({"occurrence": outer, "translate": [0, 10, 0]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}
+
 /// #32658: a corner whose radius is less than half the cable's outside diameter cannot be bent
 /// without folding the cable's inner side, and Route Check says so on that turn. Half the 8 mm
 /// cable's diameter is 4: a 1 mm corner folds, a 4 mm or 6 mm one does not, and a route with no
@@ -6254,4 +6425,30 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
     run(&mut s, "explode.show", json!({}));
     assert_eq!(s.pending_moves, moved);
+}
+
+/// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
+/// reports the view whose placements it brings back.
+#[test]
+fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    let mut view = |name: &str, z: i32| {
+        run(&mut s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let (low, _high) = (view("Low", 20), view("High", 50));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    assert!(s.moved_uncaptured(), "the user's move stays beside the view");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low);
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    for view in ["High", "none"] {
+        run(&mut s, "explode.show", json!({"view": view}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "after {view} and Undo");
+        run(&mut s, "edit.redo", json!({}));
+    }
 }
