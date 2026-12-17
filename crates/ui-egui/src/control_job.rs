@@ -3535,7 +3535,7 @@ mod tests {
     #[test]
     fn control_checks_barrier_stays_up_when_held_loop_hits_frame_budget() {
         let mut h = desktop_window_with_a_box();
-        let rev_before = h.app.session.revision;
+        let before = h.app.session.design_revision();
         let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.control_rx = Some(rx);
@@ -3573,11 +3573,12 @@ mod tests {
         let edit_got = frames_until(&mut h, &edit_reply);
         assert_eq!(edit_got["ok"], true, "{edit_got}");
         assert_eq!(late_got["ok"], true, "{late_got}");
-        let post_rev = h.app.session.revision;
-        assert!(post_rev > rev_before);
-        assert!(
-            late_got["result"]["revision"].as_u64().unwrap() >= post_rev,
-            "late read must observe the edit ahead of it (before={rev_before}, after={post_rev}, got={late_got})"
+        // What `document.revision` answers now: the read answered with it, so it ran after the edit.
+        let after = h.app.session.design_revision();
+        assert_ne!(after, before, "the edit changed the design");
+        assert_eq!(
+            late_got["result"]["revision"], after,
+            "late read must observe the edit ahead of it (before={before}, after={after}, got={late_got})"
         );
     }
 
