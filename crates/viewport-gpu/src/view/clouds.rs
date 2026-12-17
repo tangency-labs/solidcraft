@@ -150,7 +150,7 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
     pipes: [wgpu::RenderPipeline; 3],
-    bead: wgpu::Buffer,
+    bead: crate::GpuBuf,
 }
 
 impl CloudPipes {
@@ -194,10 +194,10 @@ impl CloudPipes {
             })
         };
         let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
-        let bead = wgpu::util::DeviceExt::create_buffer_init(
+        let bead = crate::GpuBuf::new(wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor { label: Some("sc_cloud_bead"), contents: &indices, usage: wgpu::BufferUsages::INDEX },
-        );
+        ));
         CloudPipes {
             pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)],
             layout,
@@ -210,7 +210,7 @@ impl CloudPipes {
 struct Uploaded {
     version: u64,
     kinds: [Option<Batch>; 3],
-    style: wgpu::Buffer,
+    style: crate::GpuBuf,
     bind: wgpu::BindGroup,
 }
 
@@ -224,12 +224,12 @@ impl CloudDraws {
         self.0.retain(|id, _| clouds.iter().any(|c| c.id == *id));
         for c in clouds {
             if self.0.get(&c.id).is_none_or(|u| u.version != c.version) {
-                let style = device.create_buffer(&wgpu::BufferDescriptor {
+                let style = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sc_cloud_style"),
                     size: STYLE_SIZE,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }));
                 let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("sc_cloud_style"),
                     layout: &pipes.layout,
