@@ -7893,7 +7893,6 @@
   "ui.drawing_first.choose_sheet": "Set up blank sheet",
   "ui.drawing_first.choose_template": "Browse templates",
   "ui.drawing_first.defaults": "{paper} · third angle · follows the model’s units",
-  "ui.drawing_first.empty_model": "Add something to the design before making a drawing.",
   "ui.drawing_first.landscape": "Landscape",
   "ui.drawing_first.long_side": "Long side (mm)",
   "ui.drawing_first.make": "Create standard views",

@@ -1549,7 +1549,8 @@ fn from_sheet(e: drawing_sheet::Invalid) -> DocError {
 
 impl crate::Document {
     /// Whether a drawing of this design has anything to draw: a design with no features is empty.
-    /// `drawing.create` refuses an empty design, and the app greys its New Drawing entry by the same rule.
+    /// An empty design still gets a drawing, with no views: `drawing.create` refuses its standard
+    /// views, and the app's Standard view layout card is off by the same rule.
     pub fn has_something_to_draw(&self) -> bool {
         !self.features.is_empty()
     }

@@ -667,7 +667,6 @@ impl FileAction {
         // with unsaved changes under the report, and ask about it where it can't be answered.
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
-            Self::NewDrawing => app.session.doc.has_something_to_draw(),
             Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
@@ -4904,14 +4903,19 @@ mod header_report_tests {
     }
 
     /// File › New Drawing draws the open design: it enters Drawing and shows the new drawing's first
-    /// sheet, in one undo step. With nothing to draw the row is greyed and nothing changes.
+    /// sheet, in one undo step. An empty design gets a drawing from the default template with no
+    /// views: a sheet can be set up before the model.
     #[test]
     fn file_menu_new_drawing_opens_the_first_sheet_of_the_open_design() {
+        let mut empty = crate::scenario::Harness::new();
+        empty.app.home.open = false;
+        assert!(FileAction::NewDrawing.enabled(&empty.app), "an empty design makes a drawing too");
+        FileAction::NewDrawing.run(&mut empty.app);
+        assert!(crate::drawing_workspace::active(&empty.app), "New Drawing enters Drawing");
+        let made = empty.app.run("drawing.inspect", json!({})).unwrap();
+        assert_eq!((made["sheets"].as_array().map(Vec::len), &made["sheets"][0]["views"]), (Some(1), &json!([])), "one sheet, no views: {made}");
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        assert!(!FileAction::NewDrawing.enabled(&h.app), "an empty design has nothing to draw");
-        FileAction::NewDrawing.run(&mut h.app);
-        assert!(h.app.session.doc.drawings.is_empty() && !crate::drawing_workspace::active(&h.app));
         h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
         let undo = h.app.session.undo.len();
         h.frames(3);

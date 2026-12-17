@@ -6404,7 +6404,6 @@
   "ui.drawing_first.choose_sheet": "Налаштувати порожній аркуш",
   "ui.drawing_first.choose_template": "Переглянути шаблони",
   "ui.drawing_first.defaults": "{paper} · третій кут · за одиницями моделі",
-  "ui.drawing_first.empty_model": "Додайте щось до проєкту, перш ніж створювати креслення.",
   "ui.drawing_first.landscape": "Альбомна",
   "ui.drawing_first.long_side": "Довша сторона (мм)",
   "ui.drawing_first.make": "Створити стандартні види",

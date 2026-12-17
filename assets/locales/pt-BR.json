@@ -6707,7 +6707,6 @@
   "ui.drawing_first.choose_sheet": "Configurar folha em branco",
   "ui.drawing_first.choose_template": "Procurar modelos",
   "ui.drawing_first.defaults": "{paper} · terceiro ângulo · segue as unidades do modelo",
-  "ui.drawing_first.empty_model": "Adicione algo ao projeto antes de criar um desenho.",
   "ui.drawing_first.landscape": "Paisagem",
   "ui.drawing_first.long_side": "Lado longo (mm)",
   "ui.drawing_first.make": "Criar vistas padrão",

@@ -7893,7 +7893,6 @@
   "ui.drawing_first.choose_sheet": "Configurer une feuille vierge",
   "ui.drawing_first.choose_template": "Parcourir les modèles",
   "ui.drawing_first.defaults": "{paper} · projection du troisième dièdre · unités du modèle",
-  "ui.drawing_first.empty_model": "Ajoutez un élément à la conception avant de créer un plan.",
   "ui.drawing_first.landscape": "Paysage",
   "ui.drawing_first.long_side": "Grand côté (mm)",
   "ui.drawing_first.make": "Créer les vues standard",

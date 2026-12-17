@@ -7892,7 +7892,6 @@
   "ui.drawing_first.choose_sheet": "Iestatīt tukšu lapu",
   "ui.drawing_first.choose_template": "Pārlūkot veidnes",
   "ui.drawing_first.defaults": "{paper} · trešā leņķa projekcija · seko modeļa mērvienībām",
-  "ui.drawing_first.empty_model": "Pirms rasējuma izveides pievienojiet modelim kaut ko.",
   "ui.drawing_first.landscape": "Ainava",
   "ui.drawing_first.long_side": "Garā mala (mm)",
   "ui.drawing_first.make": "Izveidot standarta skatus",

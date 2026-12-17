@@ -6663,7 +6663,6 @@
   "ui.drawing_first.choose_sheet": "Määritä tyhjä arkki",
   "ui.drawing_first.choose_template": "Selaa pohjia",
   "ui.drawing_first.defaults": "{paper} · kolmas kulma · noudattaa mallin yksiköitä",
-  "ui.drawing_first.empty_model": "Lisää malliin jotain ennen piirustuksen tekemistä.",
   "ui.drawing_first.landscape": "Vaaka",
   "ui.drawing_first.long_side": "Pitkä sivu (mm)",
   "ui.drawing_first.make": "Luo vakionäkymät",

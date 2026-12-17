@@ -6405,7 +6405,6 @@
   "ui.drawing_first.choose_sheet": "Przygotuj pusty arkusz",
   "ui.drawing_first.choose_template": "Przeglądaj szablony",
   "ui.drawing_first.defaults": "{paper} · rzutowanie amerykańskie · jednostki modelu",
-  "ui.drawing_first.empty_model": "Przed utworzeniem rysunku dodaj coś do projektu.",
   "ui.drawing_first.landscape": "Poziomo",
   "ui.drawing_first.long_side": "Dłuższy bok (mm)",
   "ui.drawing_first.make": "Utwórz widoki standardowe",

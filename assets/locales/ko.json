@@ -7859,7 +7859,6 @@
   "ui.drawing_first.choose_sheet": "빈 시트 설정",
   "ui.drawing_first.choose_template": "템플릿 찾아보기",
   "ui.drawing_first.defaults": "{paper} · 제3각법 · 모델 단위 사용",
-  "ui.drawing_first.empty_model": "도면을 만들기 전에 설계에 내용을 추가하세요.",
   "ui.drawing_first.landscape": "가로",
   "ui.drawing_first.long_side": "긴 변 (mm)",
   "ui.drawing_first.make": "표준 뷰 만들기",

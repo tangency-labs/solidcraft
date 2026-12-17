@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_first.standard_needs_part": "Add a part first to place views."
+  },
+  "ar": {
+    "ui.drawing_first.standard_needs_part": "أضف جزءًا أولًا لوضع المساقط."
+  },
+  "de": {
+    "ui.drawing_first.standard_needs_part": "Fügen Sie zuerst ein Bauteil hinzu, um Ansichten zu platzieren."
+  },
+  "he": {
+    "ui.drawing_first.standard_needs_part": "הוסיפו קודם חלק כדי למקם מבטים."
+  },
+  "ja": {
+    "ui.drawing_first.standard_needs_part": "ビューを配置するには、先に部品を追加してください。"
+  },
+  "ko": {
+    "ui.drawing_first.standard_needs_part": "뷰를 배치하려면 먼저 부품을 추가하세요."
+  },
+  "vi": {
+    "ui.drawing_first.standard_needs_part": "Hãy thêm một chi tiết trước để đặt hình chiếu."
+  },
+  "zh": {
+    "ui.drawing_first.standard_needs_part": "请先添加零件，再放置视图。"
+  }
+}

@@ -7215,7 +7215,6 @@
   "ui.drawing_first.choose_sheet": "Nastavit prázdný list",
   "ui.drawing_first.choose_template": "Procházet šablony",
   "ui.drawing_first.defaults": "{paper} · americké promítání · podle jednotek modelu",
-  "ui.drawing_first.empty_model": "Před vytvořením výkresu přidejte něco do návrhu.",
   "ui.drawing_first.landscape": "Na šířku",
   "ui.drawing_first.long_side": "Delší strana (mm)",
   "ui.drawing_first.make": "Vytvořit standardní pohledy",

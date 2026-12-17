@@ -6068,7 +6068,6 @@
   "ui.drawing_first.choose_sheet": "設置空白圖紙",
   "ui.drawing_first.choose_template": "瀏覽模板",
   "ui.drawing_first.defaults": "{paper} · 第三角投影 · 使用模型單位",
-  "ui.drawing_first.empty_model": "請先在設計中添加內容，再創建工程圖。",
   "ui.drawing_first.landscape": "橫向",
   "ui.drawing_first.long_side": "長邊 (mm)",
   "ui.drawing_first.make": "創建標準視圖",

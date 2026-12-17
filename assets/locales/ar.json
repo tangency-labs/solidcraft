@@ -7893,7 +7893,6 @@
   "ui.drawing_first.choose_sheet": "إعداد ورقة فارغة",
   "ui.drawing_first.choose_template": "استعراض القوالب",
   "ui.drawing_first.defaults": "{paper} · الإسقاط بالزاوية الثالثة · وحدات النموذج",
-  "ui.drawing_first.empty_model": "أضف شيئًا إلى التصميم قبل إنشاء لوحة.",
   "ui.drawing_first.landscape": "أفقي",
   "ui.drawing_first.long_side": "الضلع الطويل (mm)",
   "ui.drawing_first.make": "إنشاء المساقط القياسية",

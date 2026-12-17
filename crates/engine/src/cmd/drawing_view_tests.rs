@@ -858,7 +858,7 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.drawing("test").unwrap().views.len(), before - 1, "one undo takes the view away");
     assert!(s.drawing("test").unwrap().views.iter().all(|v| v.id != top));
-    // Nothing to measure: one sketch, something to draw (an empty design isn't), and no bodies.
+    // Nothing to measure: one sketch, so the design has something to draw, and no bodies.
     let mut sketch_only = Session::default();
     run(&mut sketch_only, "sketch.create", json!({"plane": "XY"}));
     run(&mut sketch_only, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 5]}));
@@ -2934,7 +2934,7 @@ fn a_view_with_nothing_to_measure_gets_a_placeholder() {
     }
     assert_box(&placeholder(&mut s, front, "past_walk_limit"), [140.0, 140.0], [160.0, 160.0]);
     assert_box(&placeholder(&mut s, right, "past_walk_limit"), [290.0, 140.0], [310.0, 160.0]);
-    // One sketch: something to draw (an empty design isn't), and no bodies.
+    // One sketch: the design has something to draw, and no bodies.
     let mut sketch_only = Session::default();
     run(&mut sketch_only, "sketch.create", json!({"plane": "XY"}));
     run(&mut sketch_only, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 5]}));

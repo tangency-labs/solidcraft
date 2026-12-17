@@ -7890,7 +7890,6 @@
   "ui.drawing_first.choose_sheet": "Configurar hoja en blanco",
   "ui.drawing_first.choose_template": "Examinar plantillas",
   "ui.drawing_first.defaults": "{paper} · tercer diedro · sigue las unidades del modelo",
-  "ui.drawing_first.empty_model": "Añade algo al diseño antes de crear un dibujo.",
   "ui.drawing_first.landscape": "Horizontal",
   "ui.drawing_first.long_side": "Lado largo (mm)",
   "ui.drawing_first.make": "Crear vistas estándar",

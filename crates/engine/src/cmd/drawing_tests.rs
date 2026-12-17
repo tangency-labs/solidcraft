@@ -703,11 +703,19 @@ fn drawing_ids_come_from_the_sessions_seed() {
     assert_ne!(ids(7, true), ids(8, true));
 }
 
-/// What making a drawing refuses, the design unchanged: an empty design, units, a language and a
-/// name the record can't take, and a design that holds the most drawings already.
+/// What making a drawing refuses, the design unchanged: standard views of an empty design, units, a
+/// language and a name the record can't take, and a design that holds the most drawings already.
+/// An empty design still makes a drawing with no views: a sheet can be set up before the model.
 #[test]
-fn a_drawing_is_made_only_of_a_design_with_something_in_it() {
-    assert!(refused(&mut Session::default(), "drawing.create", json!({})).contains("nothing to draw"));
+fn a_drawing_of_an_empty_design_has_no_views_and_bad_settings_are_refused() {
+    let mut empty = Session::default();
+    let e = refused(&mut empty, "drawing.create", json!({"standard_views": true}));
+    assert!(e.contains("add a part first"), "{e}");
+    assert!(empty.doc.drawings.is_empty() && empty.open_drawing.is_none() && empty.undo.is_empty(), "nothing changed");
+    let made = run(&mut empty, "drawing.create", json!({}));
+    assert_eq!(made["sheets"].as_array().map(Vec::len), Some(1), "{made}");
+    assert_eq!(made["sheets"][0]["views"], json!([]), "no views: {made}");
+    assert_eq!((empty.doc.drawings.len(), empty.undo.len()), (1, 1), "one drawing, one undo step");
     let mut s = design();
     let before = s.doc.clone();
     for (p, says) in [

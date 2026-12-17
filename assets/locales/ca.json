@@ -7892,7 +7892,6 @@
   "ui.drawing_first.choose_sheet": "Configurar un full en blanc",
   "ui.drawing_first.choose_template": "Explorar plantilles",
   "ui.drawing_first.defaults": "{paper} · tercer diedre · segueix les unitats del model",
-  "ui.drawing_first.empty_model": "Afegiu alguna cosa al disseny abans de crear un dibuix.",
   "ui.drawing_first.landscape": "Horitzontal",
   "ui.drawing_first.long_side": "Costat llarg (mm)",
   "ui.drawing_first.make": "Crear vistes estàndard",

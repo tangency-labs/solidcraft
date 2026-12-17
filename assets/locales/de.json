@@ -7823,7 +7823,6 @@
   "ui.drawing_first.choose_sheet": "Leeres Blatt einrichten",
   "ui.drawing_first.choose_template": "Vorlagen durchsuchen",
   "ui.drawing_first.defaults": "{paper} · Projektionsmethode 3 · Einheiten des Modells",
-  "ui.drawing_first.empty_model": "Fügen Sie dem Entwurf etwas hinzu, bevor Sie eine Zeichnung erstellen.",
   "ui.drawing_first.landscape": "Querformat",
   "ui.drawing_first.long_side": "Lange Seite (mm)",
   "ui.drawing_first.make": "Standardansichten erstellen",

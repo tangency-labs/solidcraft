@@ -3438,6 +3438,57 @@ mod tests {
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
     }
 
+    /// Whether the button labelled `label` is greyed, as last drawn; None when it isn't shown.
+    fn button_off(h: &Harness, label: &str) -> Option<bool> {
+        let tree = h.output.accesskit_update.as_ref()?;
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some(label)).then(|| node.is_disabled()))
+    }
+
+    /// An empty design starts a drawing from a blank sheet or a saved template. Standard view
+    /// layout stays off, its card saying why, and the cards stay one size. A part added while the
+    /// page shows (here by the engine, as an agent would) turns it on.
+    #[test]
+    fn an_empty_design_starts_a_blank_drawing_and_standard_views_wait_for_a_part() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        let (standard, blank, template) =
+            (tr!("ui.drawing_first.make"), tr!("ui.drawing_first.choose_sheet"), tr!("ui.drawing_first.choose_template"));
+        assert_eq!([button_off(&h, standard), button_off(&h, blank), button_off(&h, template)], [Some(true), Some(false), Some(false)]);
+        let why = tr!("ui.drawing_first.standard_needs_part");
+        let card = crate::scenario::rect_of("drawing:first:card:standard").expect("the Standard card");
+        let shown = h.widget(why).expect("the Standard card says why it is off");
+        assert!(card.contains(egui::pos2(shown[0] as f32, shown[1] as f32)), "the reason is on the Standard card: {card:?} {shown:?}");
+        let cards = first_sheet_cards().expect("the page that starts a drawing shows");
+        assert!(cards.iter().all(|(other, _)| (other.size() - cards[0].0.size()).length() < 1.0), "every card is one size: {cards:?}");
+        let subtitle = tr!("ui.drawing_first.subtitle", name = &h.app.session.doc.name);
+        assert!(h.widget(&subtitle).is_some(), "the subtitle names the design, as for any design");
+
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:standard"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.drawings.is_empty(), "the greyed Standard button makes nothing");
+
+        h.app.session.execute("solid.box", &serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.frames(3);
+        assert_eq!(button_off(&h, standard), Some(false), "a part turns Standard view layout on");
+        assert!(h.widget(why).is_none(), "and its reason goes");
+
+        h.app.session.execute("edit.undo", &serde_json::json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(button_off(&h, standard), Some(true), "empty again, off again");
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!((drawing.sheets.len(), drawing.views.len()), (1, 0), "a blank sheet with no views");
+        assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
     #[test]
     fn gost_paper_stays_standard_when_adding_a_sheet_and_can_be_changed_to_a5() {
         use serde_json::json;
@@ -3489,6 +3540,85 @@ mod tests {
         assert_eq!(drawing.sheets.len(), 1);
         assert_eq!(drawing.views.len(), 4);
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
+    /// The page that starts a drawing: the Standard, Blank and Template cards' rects, each with
+    /// its button's, as last drawn.
+    fn first_sheet_cards() -> Option<Vec<(egui::Rect, egui::Rect)>> {
+        ["standard", "blank", "template"]
+            .into_iter()
+            .map(|card| {
+                Some((crate::scenario::rect_of(&format!("drawing:first:card:{card}"))?, crate::scenario::rect_of(&format!("drawing:first:{card}"))?))
+            })
+            .collect()
+    }
+
+    /// The three cards of the page that starts a drawing are one size, whatever their text: the
+    /// tallest title and description set every card, so each button sits at one place in its card
+    /// and the buttons share one line. The cards sit side by side only while every button fits
+    /// its card, and stack otherwise. No card overlaps another or leaves the page, at 1280×720,
+    /// at 900×600 and at the window widths around them.
+    #[test]
+    fn the_new_drawing_cards_are_one_size_and_stack_before_a_button_overflows() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        let (mut beside, mut stacked) = (0, 0);
+        // Fine steps below 1000 so the page's width crosses the band where the cards would fit side
+        // by side but their buttons wouldn't (a page of about 590-640 points).
+        let widths = (560..1000).step_by(4).chain((1000..=1600).step_by(16));
+        for (width, height) in [(1280, 720), (900, 600)].into_iter().chain(widths.map(|width| (width, 720))) {
+            h.call("ui.resize", serde_json::json!({"width": width, "height": height}));
+            h.frames(3);
+            let size = format!("{width}×{height}");
+            let cards = first_sheet_cards().unwrap_or_else(|| panic!("{size}: the page that starts a drawing shows"));
+            let page = crate::shell::workspace_content(&h.app, h.app.viewport.rect.unwrap());
+            let (card, button) = cards[0];
+            for (other, its_button) in &cards {
+                assert!((other.size() - card.size()).length() < 1.0, "{size}: every card is one size: {cards:?}");
+                let (at, first_at) = (its_button.top() - other.top(), button.top() - card.top());
+                assert!((at - first_at).abs() < 0.5, "{size}: each button at one place in its card: {cards:?}");
+                assert!(other.expand(1.0).contains_rect(*its_button), "{size}: each button inside its card: {cards:?}");
+                assert!(page.left() <= other.left() && other.right() <= page.right(), "{size}: each card on the page {page:?}: {cards:?}");
+            }
+            let side_by_side = cards.iter().all(|(other, _)| (other.top() - card.top()).abs() < 0.5);
+            if side_by_side {
+                beside += 1;
+                assert!(cards.windows(2).all(|pair| pair[0].0.right() <= pair[1].0.left()), "{size}: side by side, none overlapping: {cards:?}");
+            } else {
+                stacked += 1;
+                assert!(cards.windows(2).all(|pair| pair[0].0.bottom() <= pair[1].0.top()), "{size}: stacked, one under another: {cards:?}");
+            }
+            if width == 560 {
+                assert!(!side_by_side, "a 560-point window is too narrow for the cards side by side: {cards:?}");
+            }
+            if width == 1600 {
+                assert!(side_by_side, "a 1600-point window has room for the cards side by side: {cards:?}");
+            }
+            if (width, height) == (1280, 720) {
+                assert!(side_by_side, "1280×720 has room for the cards side by side: {cards:?}");
+                assert!(cards.iter().all(|(_, its_button)| its_button.bottom() <= page.bottom()), "1280×720: every button shows: {page:?} {cards:?}");
+            }
+        }
+        assert!(beside > 0 && stacked > 0, "the widths tried show both: {beside} side by side, {stacked} stacked");
+    }
+
+    /// A card's title or description block is as tall as the tallest of the three texts at the
+    /// card's width, in any order: a one-line text keeps the longest one's lines.
+    #[test]
+    fn a_new_drawing_card_text_block_takes_the_tallest_text() {
+        let texts = ["Short", "A middling text that wraps", "A long text that wraps onto several lines at this narrow width, more than the others"];
+        crate::fonts::test_context()
+            .run_ui(Default::default(), |ui| {
+                ui.set_width(120.0);
+                let height = |texts: &[&str]| first_sheet::tallest(ui, texts.iter().map(|text| egui::RichText::new(*text)));
+                let (short, middling, long) = (height(&texts[..1]), height(&texts[1..2]), height(&texts[2..]));
+                assert!(short < middling && middling < long, "the texts wrap to more lines in turn: {short} {middling} {long}");
+                assert_eq!(height(&texts), long, "the tallest");
+                assert_eq!(height(&[texts[2], texts[0], texts[1]]), long, "in any order");
+            })
+            .drop_without_applying_deltas();
     }
 
     #[test]

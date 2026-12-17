@@ -7112,7 +7112,6 @@
   "ui.drawing_first.choose_sheet": "Настроить пустой лист",
   "ui.drawing_first.choose_template": "Просмотреть шаблоны",
   "ui.drawing_first.defaults": "{paper} · третий угол · по единицам модели",
-  "ui.drawing_first.empty_model": "Прежде чем делать чертёж, добавьте что-нибудь в дизайн.",
   "ui.drawing_first.landscape": "Альбомная",
   "ui.drawing_first.long_side": "Длинная сторона (mm)",
   "ui.drawing_first.make": "Создать стандартные виды",

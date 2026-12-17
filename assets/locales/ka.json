@@ -6939,7 +6939,6 @@
   "ui.drawing_first.choose_sheet": "ცარიელი ფურცლის მომზადება",
   "ui.drawing_first.choose_template": "შაბლონების დათვალიერება",
   "ui.drawing_first.defaults": "{paper} · მესამე კუთხის პროექცია · მოდელის ერთეულებით",
-  "ui.drawing_first.empty_model": "ნახაზის შექმნამდე პროექტს რაიმე დაამატეთ.",
   "ui.drawing_first.landscape": "ჰორიზონტალური",
   "ui.drawing_first.long_side": "გრძელი მხარე (mm)",
   "ui.drawing_first.make": "სტანდარტული ხედების შექმნა",

@@ -2771,7 +2771,6 @@
     "ui.drawing_first.choose_sheet": "Prepara un foglio vuoto",
     "ui.drawing_first.choose_template": "Sfoglia modelli",
     "ui.drawing_first.defaults": "{paper} · terzo diedro · segue le unità del modello",
-    "ui.drawing_first.empty_model": "Aggiungi qualcosa al progetto prima di creare un disegno.",
     "ui.drawing_first.landscape": "Orizzontale",
     "ui.drawing_first.long_side": "Lato lungo (mm)",
     "ui.drawing_first.make": "Crea viste standard",

@@ -7893,7 +7893,6 @@
   "ui.drawing_first.choose_sheet": "Thiết lập tờ trống",
   "ui.drawing_first.choose_template": "Duyệt mẫu",
   "ui.drawing_first.defaults": "{paper} · góc chiếu thứ ba · theo đơn vị của mô hình",
-  "ui.drawing_first.empty_model": "Hãy thêm nội dung vào thiết kế trước khi tạo bản vẽ.",
   "ui.drawing_first.landscape": "Ngang",
   "ui.drawing_first.long_side": "Cạnh dài (mm)",
   "ui.drawing_first.make": "Tạo hình chiếu tiêu chuẩn",
