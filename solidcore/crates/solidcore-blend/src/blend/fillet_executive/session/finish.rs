@@ -1612,12 +1612,7 @@ fn range_subinterval_midpoints(
     for (fe_curve, fe_ivl, fe_tol) in boundary_edges {
         k.check_cancelled(OP)?;
         let cc_tol = etol.max(*fe_tol);
-        let Some(cc_sols) = crate::error::ignored(
-            curve.global_curve_intersect(k, &sub_ivl, fe_curve, fe_ivl, cc_tol, &opts),
-        )?
-        else {
-            continue;
-        };
+        let cc_sols = curve.global_curve_intersect(k, &sub_ivl, fe_curve, fe_ivl, cc_tol, &opts)?;
         for s in cc_sols.as_slice() {
             let p0 = s.start.param(0)?;
             if p0 > lo + eps && p0 < hi - eps {
@@ -1644,6 +1639,38 @@ fn range_subinterval_midpoints(
         mids.push(0.5 * (lo + hi));
     }
     Ok(mids)
+}
+
+/// Operands passed to `Surface::global_curve_intersect` when checking a blend face for
+/// interior contact with a non-incident edge: the edge's curve and the blend face's surface
+/// with their natural parameter domains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InteriorContactOperand {
+    Curve(crate::geom::extent1d::Extent1d),
+    Surface(crate::geom::extent2d::Extent2d),
+}
+
+impl crate::geom::solution_array::SolutionObject for InteriorContactOperand {
+    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+        match self {
+            Self::Curve(_) => crate::geom::solution_array::ObjectKind::Curve,
+            Self::Surface(_) => crate::geom::solution_array::ObjectKind::Surface,
+        }
+    }
+
+    fn natural_interval(&self) -> Option<crate::geom::extent1d::Extent1d> {
+        match self {
+            Self::Curve(ivl) => Some(*ivl),
+            Self::Surface(_) => None,
+        }
+    }
+
+    fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
+        match self {
+            Self::Surface(dom) => Some(*dom),
+            Self::Curve(_) => None,
+        }
+    }
 }
 
 /// Refuses a blend/chamfer on a closed solid when any newly built face grazes or crosses a
@@ -1683,9 +1710,8 @@ fn check_blend_faces_no_interior_contact(
         };
         let f_tol = f_data.tolerance.max(body_tol);
         let f_dom = fp2::uv_domain(b, face)?;
-        let Some(f_box) = crate::error::ignored(face_bbox(k, &*b, face, false))? else {
-            continue;
-        };
+        let surf_nat_dom = surf.natural_uv_domain_with_nurb(k)?;
+        let f_box = face_bbox(k, &*b, face, false)?;
         let f_edges = fp4::edges(b, face, None, false, None)?;
         let f_verts = fp4::vertices(b, face, None, false, None)?;
         let mut face_boundary_tol = f_tol;
@@ -1724,7 +1750,7 @@ fn check_blend_faces_no_interior_contact(
             }
             let classify_tol = face_boundary_tol.max(vtol);
             let mut pc = PointClassification::new(classify_tol);
-            if let Some(Some(uv)) = crate::error::ignored(point_3d_classify_at(
+            if let Some(uv) = point_3d_classify_at(
                 k,
                 b,
                 face,
@@ -1733,10 +1759,9 @@ fn check_blend_faces_no_interior_contact(
                 true,
                 &mut pc,
                 Point3dClassifyOptions::default(),
-            ))? {
+            )? {
                 if pc.point_class() == PointClassType::Face
-                    && crate::error::ignored(surf.evaluate_point(k, uv))?
-                        .is_some_and(|sp| sp.distance(vpt) <= vtol)
+                    && surf.evaluate_point(k, uv)?.distance(vpt) <= vtol
                 {
                     return Err(SolidError::blend(
                         OP,
@@ -1763,27 +1788,23 @@ fn check_blend_faces_no_interior_contact(
             };
             let ivl = ed.interval;
             let etol = ed.tolerance.max(f_tol);
-            let Some(Some(e_box)) =
-                crate::error::ignored(curve.calculate_bounding_box(k, &ivl, bb_req, false))?
-                    .map(|bb| bb.normal)
-            else {
+            let Some(e_box) = curve.calculate_bounding_box(k, &ivl, bb_req, false)?.normal else {
                 continue;
             };
             if e_box.are_disjoint(&f_box, 2.0 * etol) {
                 continue;
             }
-            let Some(solutions) = crate::error::ignored(surf.global_curve_intersect_in(
+            let solutions = surf.global_curve_intersect(
                 k,
-                [None::<FilletObject>, None],
-                None,
+                [
+                    InteriorContactOperand::Curve(curve.natural_interval()),
+                    InteriorContactOperand::Surface(surf_nat_dom),
+                ],
                 &f_dom,
                 &curve,
                 &ivl,
                 etol,
-            ))?
-            else {
-                continue;
-            };
+            )?;
             let classify_tol = face_boundary_tol.max(etol);
             for sol in solutions.as_slice() {
                 let params: Vec<f64> = if sol.solution_type == SolutionType::RangeOfValues {
@@ -1799,9 +1820,7 @@ fn check_blend_faces_no_interior_contact(
                     vec![sol.start.param(0)?]
                 };
                 for t in params {
-                    let Some(pt) = crate::error::ignored(curve.evaluate_point(k, t))? else {
-                        continue;
-                    };
+                    let pt = curve.evaluate_point(k, t)?;
                     if sol.solution_type != SolutionType::RangeOfValues
                         && f_vert_pts
                             .iter()
@@ -1810,7 +1829,7 @@ fn check_blend_faces_no_interior_contact(
                         continue;
                     }
                     let mut pc = PointClassification::new(classify_tol);
-                    if let Some(Some(uv)) = crate::error::ignored(point_3d_classify_at(
+                    if let Some(uv) = point_3d_classify_at(
                         k,
                         b,
                         face,
@@ -1819,10 +1838,9 @@ fn check_blend_faces_no_interior_contact(
                         true,
                         &mut pc,
                         Point3dClassifyOptions::default(),
-                    ))? {
+                    )? {
                         if pc.point_class() == PointClassType::Face
-                            && crate::error::ignored(surf.evaluate_point(k, uv))?
-                                .is_some_and(|sp| sp.distance(pt) <= etol)
+                            && surf.evaluate_point(k, uv)?.distance(pt) <= etol
                         {
                             return Err(SolidError::blend(
                                 OP,
