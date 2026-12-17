@@ -1401,13 +1401,13 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
 /// closed section with no area are refused.
 #[test]
 fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
-    use crate::{PathPiece, PathSeg, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
     let ring = |order: &[usize], z: f64| {
         let mut pts: Vec<Vec3> = order.iter().map(|i| quad[*i] + Vec3::new(0.0, 0.0, z)).collect();
         pts.push(pts[0]);
-        SpaceLoftSection::Space(PointPath { pieces: vec![PathPiece::Polyline(pts)] })
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(pts)] })
     };
     for (what, second) in [("as drawn", ring(&[0, 1, 2, 3], 30.0)), ("started at another corner, the other way", ring(&[2, 1, 0, 3], 30.0))] {
         let b = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), second], &[], RailFit::Scale).unwrap();
@@ -1428,13 +1428,13 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
         let at = |x: f64, y: f64, h: f64| Vec3::new(x, y, h + z);
         SpaceLoftSection::Space(PointPath {
             pieces: vec![
-                PathPiece::Spans(vec![PathSeg::Arc {
+                PointPiece::Spans(vec![PathSeg::Arc {
                     a: at(10.0, 0.0, 0.0),
                     center: at(0.0, 0.0, 0.0),
                     axis: Vec3::new(0.0, 0.0, 1.0),
                     angle: std::f64::consts::PI,
                 }]),
-                PathPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
+                PointPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
             ],
         })
     };
@@ -1447,14 +1447,14 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
         assert!(off(&b, Vec3::new(0.0, 10.0, z)) < 1e-9 && off(&b, Vec3::new(0.0, -5.0, z - 4.0)) < 1e-9, "at z = {z}");
     }
 
-    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
+    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
     let mixed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), open], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&mixed, KernelError::Invalid(m) if m.contains("all open or all closed")), "{mixed:?}");
     let rail = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 30.0)];
     let railed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), ring(&[0, 1, 2, 3], 30.0)], &[rail], RailFit::Scale).unwrap_err();
     assert!(matches!(&railed, KernelError::Failed(m) if m.contains("not supported yet") && m.contains("guide rails")), "{railed:?}");
     let flat = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
     });
     let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
