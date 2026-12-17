@@ -1016,6 +1016,7 @@ fn body_pattern_copies_share_one_measure_within_placement_tolerances() {
         add_fillet_plate(&mut doc, "Spin", Vec3::new(40.0, 0.0, 0.0));
         let circular: FeatureKind = serde_json::from_value(serde_json::json!({
             "type": "pattern",
+            "features": [],
             "bodies": ["Spin"],
             "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "4", "angle": "360 deg"},
         }))
@@ -1041,6 +1042,7 @@ fn body_pattern_copies_share_one_measure_within_placement_tolerances() {
         let sk = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: path }, None).unwrap();
         let path_pat: FeatureKind = serde_json::from_value(serde_json::json!({
             "type": "pattern",
+            "features": [],
             "bodies": ["Rail"],
             "pattern": {"type": "path", "path_sketch": sk, "path": [curve], "count": "3", "spacing": "35 mm", "orient": true},
         }))
