@@ -213,7 +213,8 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
     let limit = triangle_limit();
-    if mesh.triangles.len() > limit || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > MAX_MESH_SIZE {
+    let (triangles, vertices) = (mesh.triangles.len(), mesh.positions.len());
+    if triangles > limit || vertices.saturating_add(triangles.saturating_mul(4)) > MAX_MESH_SIZE {
         let mut per_face: BTreeMap<u32, usize> = BTreeMap::new();
         for face in &mesh.tri_face {
             *per_face.entry(*face).or_default() += 1;
@@ -221,7 +222,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
         let mut faces: Vec<(u32, usize)> = per_face.into_iter().collect();
         faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         faces.truncate(NAMED_FACES);
-        let counts = MeshCounts { triangles: mesh.triangles.len(), vertices: mesh.positions.len(), faces };
+        let counts = MeshCounts { triangles, vertices, faces };
         return Err(too_finely_meshed(setup, &body.name, &place(), &counts, tolerance, limit));
     }
     let extent = mesh.bounds().size();
