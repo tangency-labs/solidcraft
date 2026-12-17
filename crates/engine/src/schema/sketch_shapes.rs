@@ -418,7 +418,9 @@ pub struct PointParams {
     /// With `connect` on and a point not placed by expressions, it is made coincident with it.
     /// An `id` that names a point already held in place (fixed, placed by expressions, or with a
     /// Fix constraint; not the origin or a projection) puts that point at `point`, or on its
-    /// expressions, instead of drawing one: it keeps its id and its constraints.
+    /// expressions, instead of drawing one: it keeps its id and its constraints. That point is
+    /// not joined to a point it lands on, whatever `connect` says, and plain numbers take its
+    /// expressions off and leave it fixed there.
     #[serde(default)]
     pub id: Option<DrawId>,
     /// Join the new point to an existing point it lands exactly on (the origin too): merged into
