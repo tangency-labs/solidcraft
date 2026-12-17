@@ -20,6 +20,8 @@ pub use solidcraft_kernel_api::BoolOp;
 /// SMLib's own tags, or none where a body's order cannot be matched to SMLib's. A cut by a tool
 /// apart from the body is the body itself (its faces and edges kept), and their intersection empty.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    // What an earlier boolean left unread is not this one's, however this one returns.
+    let _ = take_empty_near_coincident();
     // Stopped by its watch (an agent's request cancelled while it computes, #1989): no more
     // booleans. One SMLib already runs to its end.
     if crate::watch::cancelled() {
