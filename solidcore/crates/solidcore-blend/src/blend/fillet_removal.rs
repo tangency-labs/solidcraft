@@ -161,6 +161,11 @@ fn stopped(stop: RemovalStop) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalStopped(stop))
 }
 
+/// Whether `e` is the removal's stop `stop` ([`stopped`]).
+fn is_stop(e: &SolidError, stop: RemovalStop) -> bool {
+    e.blend_failure() == Some(&BlendFailure::RemovalStopped(stop))
+}
+
 /// The removal stops, for `stop`, after a call it made failed with `cause`, which is kept
 /// (upstream `SER(SM_ERR)` of the call's status): the cause decides whether it is a defect
 /// or a refusal. An unported or cancelled call passes on as it is.
@@ -953,36 +958,41 @@ impl FilletRemoval {
 
         // Not upstream: an end plane with both tangent faces ruled square to it (planes square
         // to it, cylinders about its normal) meets them in lines and circles, and the corner
-        // is where those cross: a closed form, decided from the surfaces before any solve.
+        // is where those cross: a closed form, decided from the surfaces before any solve. It
+        // only ever adds a corner: where the sections do not cross, or the crossing does not
+        // drop onto the three surfaces within the tolerance, the general solve below decides,
+        // as without it.
         if let Some(section) = EndSection::of(k, &end_surf, [&tan0, &tan1], self.tol_3d)? {
             let near = end_surf.evaluate_point(k, uv_end)?;
-            let Some(point) = section.corner(near) else {
-                return Err(refused(R::TangentSurfacesDoNotMeet));
-            };
-            let drop = |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Point2> {
-                use crate::surface::surface::p4::NoObject;
-                use crate::surface::surface::p5::DropPointOptions;
-                let opts = DropPointOptions {
-                    guess_uv: Some(guess),
-                    ..DropPointOptions::default()
-                };
-                let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
-                if dropped.success {
-                    Ok(dropped.result_uv)
-                } else {
-                    Err(stopped(RemovalStop::CornerNotSolved))
+            if let Some(point) = section.corner(near, self.tol_3d) {
+                let drop =
+                    |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Option<Point2>> {
+                        use crate::surface::surface::p4::NoObject;
+                        use crate::surface::surface::p5::DropPointOptions;
+                        let opts = DropPointOptions {
+                            guess_uv: Some(guess),
+                            ..DropPointOptions::default()
+                        };
+                        let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
+                        Ok(dropped.success.then_some(dropped.result_uv))
+                    };
+                if let (Some(e), Some(t0), Some(t1)) = (
+                    drop(&end_surf, &end_dom, uv_end)?,
+                    drop(&tan0, &tan_dom0, uv_tan0)?,
+                    drop(&tan1, &tan_dom1, uv_tan1)?,
+                ) {
+                    match self.set_new_corner(
+                        k,
+                        which_end,
+                        [(&end_surf, e), (&tan0, t0), (&tan1, t1)],
+                    ) {
+                        Ok(()) => return Ok(()),
+                        // the crossing past the surfaces' domains: the general solve decides
+                        Err(err) if is_stop(&err, RemovalStop::CornerSurfacesApart) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
-            };
-            let at = [
-                drop(&end_surf, &end_dom, uv_end)?,
-                drop(&tan0, &tan_dom0, uv_tan0)?,
-                drop(&tan1, &tan_dom1, uv_tan1)?,
-            ];
-            return self.set_new_corner(
-                k,
-                which_end,
-                [(&end_surf, at[0]), (&tan0, at[1]), (&tan1, at[2])],
-            );
+            }
         }
 
         let sol = match end_surf.local_surface_surface_intersect(
@@ -2318,13 +2328,13 @@ impl EndSection {
     }
 
     /// Where the two section curves cross nearest `near` (a point of the end plane), in 3D;
-    /// `None` where they do not cross.
-    fn corner(&self, near: Point3) -> Option<Point3> {
+    /// `None` where they do not cross. Curves within `tol` of touching touch.
+    fn corner(&self, near: Point3, tol: f64) -> Option<Point3> {
         let g = Point2::new(
             (near - self.origin).dot(self.x),
             (near - self.origin).dot(self.y),
         );
-        let crossings = section_crossings(self.curves[0], self.curves[1]);
+        let crossings = section_crossings(self.curves[0], self.curves[1], tol);
         let best = crossings
             .into_iter()
             .min_by(|a, b| a.distance(g).total_cmp(&b.distance(g)))?;
@@ -2337,8 +2347,9 @@ fn cross2(a: Vec2, b: Vec2) -> f64 {
     a.x * b.y - a.y * b.x
 }
 
-/// Where two section curves cross: none, one or two points.
-fn section_crossings(a: SectionCurve, b: SectionCurve) -> Vec<Point2> {
+/// Where two section curves cross: none, one or two points. A line within `tol` of touching a
+/// circle, or two circles within `tol` of touching, touch at one point.
+fn section_crossings(a: SectionCurve, b: SectionCurve, tol: f64) -> Vec<Point2> {
     use SectionCurve::{Circle, Line};
     match (a, b) {
         (Line { at: p, dir: d }, Line { at: q, dir: e }) => {
@@ -2352,11 +2363,15 @@ fn section_crossings(a: SectionCurve, b: SectionCurve) -> Vec<Point2> {
         | (Circle { centre, radius }, Line { at, dir }) => {
             // the foot of the centre on the line, then half the chord either way
             let foot = at + dir * (centre - at).dot(dir);
-            let h2 = radius * radius - (centre - foot).dot(centre - foot);
-            if h2 < 0.0 {
+            let off = (centre - foot).length();
+            if off > radius + tol {
                 return Vec::new();
             }
-            let h = h2.sqrt();
+            if off >= radius - tol {
+                // touching: the point of the circle nearest the line
+                return vec![foot];
+            }
+            let h = (radius * radius - off * off).sqrt();
             vec![foot + dir * h, foot - dir * h]
         }
         (
@@ -2371,12 +2386,21 @@ fn section_crossings(a: SectionCurve, b: SectionCurve) -> Vec<Point2> {
         ) => {
             let d = c1 - c0;
             let dist = d.length();
-            if dist <= EFF_ZERO_SQRT || dist > r0 + r1 || dist < (r0 - r1).abs() {
+            if dist <= EFF_ZERO_SQRT || dist > r0 + r1 + tol || dist < (r0 - r1).abs() - tol {
                 return Vec::new();
+            }
+            let u = d * (1.0 / dist);
+            if dist >= r0 + r1 - tol {
+                // touching outside: the point between them on the line of centres
+                return vec![c0 + u * (r0 + (dist - r0 - r1) / 2.0)];
+            }
+            if dist <= (r0 - r1).abs() + tol {
+                // touching inside: the point on the larger circle's side
+                let s = if r0 >= r1 { r0 } else { -r0 };
+                return vec![c0 + u * s];
             }
             let a = (r0 * r0 - r1 * r1 + dist * dist) / (2.0 * dist);
             let h = (r0 * r0 - a * a).max(0.0).sqrt();
-            let u = d * (1.0 / dist);
             let mid = c0 + u * a;
             let perp = Vec2::new(-u.y, u.x);
             vec![mid + perp * h, mid - perp * h]
@@ -3383,5 +3407,56 @@ mod tests {
             ..e0
         };
         assert_eq!(pair_meets(&not_straight, &e2, tol), Meet::Unknown);
+    }
+
+    /// The end section's crossings (#33759 review): a line and a circle, or two circles, a
+    /// rounding apart from touching, touch at one point (the general solve was never needed
+    /// for them, and a refusal there would be new); clear of touching by more than the
+    /// tolerance, none; crossing, the two closed-form points.
+    #[test]
+    fn end_sections_within_the_tolerance_of_touching_touch() {
+        let tol = 1e-6;
+        let line = |y: f64| SectionCurve::Line {
+            at: Point2::new(0.0, y),
+            dir: Vec2::new(1.0, 0.0),
+        };
+        let circle = |x: f64, r: f64| SectionCurve::Circle {
+            centre: Point2::new(x, 0.0),
+            radius: r,
+        };
+        // a line a rounding outside the circle's top touches it at the top
+        let touch = section_crossings(line(2.0 + 1e-9), circle(0.0, 2.0), tol);
+        assert_eq!(touch.len(), 1, "{touch:?}");
+        assert!(touch[0].distance(Point2::new(0.0, 2.0)) < 1e-8, "{touch:?}");
+        // clear by more than the tolerance: none
+        assert!(section_crossings(line(2.0 + 1e-3), circle(0.0, 2.0), tol).is_empty());
+        // crossing: x = +-sqrt(4 - 1)
+        let two = section_crossings(line(1.0), circle(0.0, 2.0), tol);
+        assert_eq!(two.len(), 2);
+        for p in &two {
+            assert!(
+                (p.x.abs() - 3.0_f64.sqrt()).abs() < 1e-12 && (p.y - 1.0).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        // circles touching outside, a rounding apart: at the point between them
+        let out = section_crossings(circle(0.0, 2.0), circle(5.0 + 1e-9, 3.0), tol);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].distance(Point2::new(2.0, 0.0)) < 1e-8, "{out:?}");
+        // touching inside: on the larger circle's side
+        let inside = section_crossings(circle(0.0, 5.0), circle(2.0 - 1e-9, 3.0), tol);
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(
+            inside[0].distance(Point2::new(5.0, 0.0)) < 1e-8,
+            "{inside:?}"
+        );
+        let inside = section_crossings(circle(0.0, 3.0), circle(2.0, 5.0), tol);
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(
+            inside[0].distance(Point2::new(-3.0, 0.0)) < 1e-8,
+            "{inside:?}"
+        );
+        // apart: none
+        assert!(section_crossings(circle(0.0, 2.0), circle(6.0, 3.0), tol).is_empty());
     }
 }
