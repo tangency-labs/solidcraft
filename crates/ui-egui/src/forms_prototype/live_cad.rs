@@ -298,7 +298,7 @@ impl ExactSelection {
             let inverse =
                 solidcraft_engine::doc::mat_inverse(&self.definition.placement.matrix()).ok_or("the CAD source placement is not invertible")?;
             let matrix = solidcraft_engine::doc::mat_mul(&placement.matrix(), &inverse);
-            if solidcraft_kernel::services::Rigid::of_matrix(&matrix).is_none() {
+            if !solidcraft_kernel::form_maths::is_rigid_placement(&matrix) {
                 return Err("exact CAD placement requires the topology-preserving rigid path".into());
             }
             // The rigid-record path preserves native parameter and topology
@@ -599,7 +599,7 @@ pub(super) fn restore_fixed_profile_handles(app: &mut SolveApp) {
         // Profile.preview has one mesh vertex per logical control. Restore the
         // same derived geometry for rendering and ray tests, not just markers.
         let mesh = &mut surface.mesh;
-        if let Ok(normals) = solidcraft_kernel::services::form_subdivision::vertex_normals(&mesh.positions, mesh.triangle_indices()) {
+        if let Ok(normals) = solidcraft_kernel::form_maths::vertex_normals(&mesh.positions, mesh.triangle_indices()) {
             mesh.normals = normals;
         }
         surface.index = solidcraft_engine::geom::MeshIndex::new(mesh);
@@ -889,7 +889,6 @@ pub(super) fn try_install_for_test(app: &mut SolveApp) -> Result<(), String> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
-    use solidcraft_engine::geom::tess::from_kernel;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -972,7 +971,7 @@ mod tests {
             assert!(query.is_current(&app));
             let prepared = query.prepare().unwrap();
             let exact = selection_geometry(&app).unwrap();
-            let faces = &exact.body.record().faces;
+            let faces = &exact.body.try_record().unwrap().faces;
             let mut found = 0;
             for (native, face) in faces.iter().enumerate().step_by(faces.len().div_ceil(16).max(1)) {
                 let [[u0, u1], [v0, v1]] = face.domain;
@@ -2155,7 +2154,7 @@ mod tests {
         let original = mesh(&app).unwrap().positions.clone();
         let exact = selection_geometry(&app).unwrap();
         let owners = exact.faces.clone();
-        let native_point = from_kernel(solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0);
+        let native_point = solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0;
         let source = exact.definition.as_ref().clone();
         let logical_points = exact.points.as_ref().unwrap().clone();
         let document = app.session.doc.clone();
@@ -2167,7 +2166,7 @@ mod tests {
         assert_eq!(app.forms_prototype.live.placement_reuses, 1);
         let exact = selection_geometry(&app).unwrap();
         assert_eq!(exact.faces, owners);
-        let placed = from_kernel(solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0);
+        let placed = solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0;
         assert!(placed.dist(solidcraft_engine::doc::apply_point(&matrix, native_point)) < 1e-9);
         assert_eq!(*exact.definition, app.session.forms_prototype.as_ref().unwrap().definition());
         assert_eq!(exact.definition.cage, source.cage);
@@ -2187,7 +2186,7 @@ mod tests {
             assert!(p.dist(*q) < 1e-9);
         }
         let exact = selection_geometry(&app).unwrap();
-        let restored = from_kernel(solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0);
+        let restored = solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0;
         assert!(restored.dist(native_point) < 1e-9);
         assert_eq!(exact.faces, owners);
         assert_eq!(*exact.definition, source);
@@ -2197,7 +2196,7 @@ mod tests {
         app.session.execute("form.prototype.transform", &json!({"matrix":matrix})).unwrap();
         accept(&mut app, 0.01, source, computed);
         let exact = selection_geometry(&app).unwrap();
-        let arrived = from_kernel(solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0);
+        let arrived = solidcraft_engine::doc::kernel::face_geometry(&exact.body, 0).unwrap().surface.eval(0.37, 0.43).0;
         assert!(arrived.dist(solidcraft_engine::doc::apply_point(&matrix, native_point)) < 1e-9);
         assert_eq!(exact.faces, owners);
         assert!(Arc::ptr_eq(&app.session.doc, &document));

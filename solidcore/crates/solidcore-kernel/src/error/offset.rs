@@ -45,6 +45,7 @@
 //! | [`OffsetFailure::TubeNotCertified`]    | `SM_ERR` (#13685, solidcore-native)       |
 //! | [`OffsetFailure::Unsound`]             | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::WallsMeetAcross`]     | `SM_ERR` (#18239, solidcore-native)       |
+//! | [`OffsetFailure::BossInsetsPart`]      | `SM_ERR` (#18284, solidcore-native)       |
 //! | [`OffsetFailure::WallsTouch`]          | `SM_ERR_OFFSET_WALLS_TOUCH` (fork a759622) |
 //! | the other causes of `offset_geometry_creation` ([`OffsetFailure::VertexCurveNotArc`] to [`OffsetFailure::VertexArcsNotOneSphere`]) | `SM_ERR` |
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
@@ -101,6 +102,14 @@ pub enum OffsetFailure {
     BlendSectionNotFound {
         /// The blend face, of the operation's input.
         face: FaceId,
+    },
+    /// A local-operation breakthrough merged offset sheets, but oriented winding-number
+    /// selection could not resolve every region's side: a surviving face lacks an
+    /// `OFFSET_VOID_ORIENT` tag (such as an unoriented closing cap), bounds the same region
+    /// on both sides, or adjacent regions disagree on their winding number.
+    BreakthroughWindingUnresolved {
+        /// The untagged or conflicting face of the merged result, if known.
+        face: Option<FaceId>,
     },
     /// The operation was given no B-rep (a null body: upstream's `NER`, or its native 1007
     /// at the shell and offset APIs).
@@ -506,7 +515,10 @@ pub enum OffsetFailure {
     /// The two met at an angle before the move (a plane moved off a round it was tangent to
     /// is not this: a wall closes that gap). `largest` is how far the plane could move and
     /// still meet the side: the distance from its old place to the side's extent there
-    /// (#18564). Refused before anything changes.
+    /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
+    /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
+    /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
+    /// before their circles there part (solidcraft#29693). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
@@ -788,6 +800,21 @@ pub enum OffsetFailure {
         /// The largest wall that fits.
         largest: f64,
     },
+    /// Not upstream (solidcraft#18284): an inward shell of a closed solid with two bosses whose
+    /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
+    /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
+    /// or touch along one line: the reflex edge where the sides cross has no offset, and the
+    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
+    /// itself does not (the limit is open). Named only once the shell has been refused.
+    BossInsetsPart {
+        /// The side face of the first boss of the narrowest such pair.
+        face: FaceId,
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
+    },
     /// Loops of the offset of `face` touch without crossing, so the offset walls they
     /// come from meet there.
     WallsTouch {
@@ -919,6 +946,7 @@ impl OffsetFailure {
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
+            | Self::BossInsetsPart { face, .. }
             | Self::SeamOpened { face }
             | Self::SectionOrderLost {
                 faces: [face, _], ..
@@ -937,6 +965,7 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { face, .. }
             | Self::FaceHasNoFaceuse { face } => Some(EntityRef::Face(face)),
             Self::WallsTouch { face, .. }
+            | Self::BreakthroughWindingUnresolved { face }
             | Self::LoopsCross { face, .. }
             | Self::LoopGapUncertified { face }
             | Self::LoopGapPassLimit { face, .. }
@@ -1111,6 +1140,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
             | Self::CrossingUndecided
@@ -1193,6 +1223,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
                 true
@@ -1214,6 +1245,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
             | Self::CrossingUndecided
@@ -1294,6 +1326,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
             | Self::Inconsistent(_)
@@ -1333,6 +1366,7 @@ impl OffsetFailure {
             | Self::UnnamedFaceHasNoSurface
             | Self::VertexNotGiven => SM_ERR_NULL_POINTER,
             Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::Collapses { .. }
             | Self::CrossingUndecided
             | Self::Defect { .. }
@@ -1380,7 +1414,8 @@ impl OffsetFailure {
             | Self::VertexArcMissesPlane { .. }
             | Self::VertexArcsNotOneSphere
             | Self::VertexCurveNotArc
-            | Self::WallsMeetAcross { .. } => SM_ERR,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
             }
@@ -1405,6 +1440,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::DraftClosesWall { .. }
@@ -1446,7 +1482,8 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
-            | Self::WallsMeetAcross { .. } => ErrorKind::OffsetCollapses,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => ErrorKind::OffsetCollapses,
             Self::Defect { .. }
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
@@ -1683,6 +1720,16 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "the offset of face {} by {distance} vanishes: the wall reaches half the width \
                  between two opposite faces (the largest wall that fits is {largest})",
+                face.index()
+            ),
+            Self::BossInsetsPart {
+                face,
+                distance,
+                below,
+            } => write!(
+                f,
+                "the offset of face {} by {distance} leaves no edge where two bosses' sides \
+                 cross: their insets part there (a wall must be thinner than {below})",
                 face.index()
             ),
             Self::WallsTouch { face, contact } => {
@@ -1926,6 +1973,13 @@ impl core::fmt::Display for OffsetFailure {
             Self::BlendSectionNotFound { .. } => f.write_str(
                 "the section of a blend that follows a moved face is not found: a rail's point \
                  drops onto neither the other rail nor the blend's surface",
+            ),
+            Self::BreakthroughWindingUnresolved { face: Some(face) } => write!(
+                f,
+                "local-operation breakthrough winding could not be resolved at face {face:?}"
+            ),
+            Self::BreakthroughWindingUnresolved { face: None } => f.write_str(
+                "local-operation breakthrough winding could not be resolved across the merged regions",
             ),
             Self::FollowedBlendIncomplete => f.write_str(
                 "invalid input: a followed blend not taken off has no blend face or rail",
@@ -2390,6 +2444,24 @@ mod tests {
                 false,
                 false,
                 true,
+            ),
+            (
+                O::BossInsetsPart {
+                    face,
+                    distance: 2.0,
+                    below: 1.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::BreakthroughWindingUnresolved { face: Some(face) },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
             ),
             (O::BrepNotGiven, ErrorKind::InvalidInput, false, false, true),
             (
@@ -3097,6 +3169,7 @@ mod tests {
             match o {
                 O::BlendRailWithoutSupport { .. } => "BlendRailWithoutSupport",
                 O::BlendSectionNotFound { .. } => "BlendSectionNotFound",
+                O::BreakthroughWindingUnresolved { .. } => "BreakthroughWindingUnresolved",
                 O::BrepNotGiven => "BrepNotGiven",
                 O::Collapses { .. } => "Collapses",
                 O::CrossingUndecided => "CrossingUndecided",
@@ -3183,6 +3256,7 @@ mod tests {
                 O::VertexCurveNotArc => "VertexCurveNotArc",
                 O::VertexNotGiven => "VertexNotGiven",
                 O::WallsMeetAcross { .. } => "WallsMeetAcross",
+                O::BossInsetsPart { .. } => "BossInsetsPart",
                 O::WallsTouch { .. } => "WallsTouch",
             }
         };

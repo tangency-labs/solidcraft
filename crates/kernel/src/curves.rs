@@ -14,7 +14,8 @@ use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
+    PlaneSection,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -83,6 +84,19 @@ pub fn closest_point(curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Optio
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.closest_point(curve, p, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The closest points of `ellipse` (an ellipse or circle record) over `range` of its parameter
+/// and `target`, with whether they are proved closest ([`EllipseClosest::certified`]) and how
+/// much lower the true distance could be ([`EllipseClosest::gap`]). The search stops once the
+/// watch over this thread's work asks it to ([`crate::watch`]), refused then.
+pub fn ellipse_closest(ellipse: &Curve, range: [f64; 2], target: &EllipseTarget) -> Result<EllipseClosest, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.ellipse_closest(ellipse, range, target, &crate::watch::cancelled),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
@@ -252,6 +266,18 @@ pub fn point_at_arc_length(curve: &Curve, interval: Option<[f64; 2]>, from_end: 
         Which::Solidcore => Solidcore.point_at_arc_length(curve, interval, from_end, distance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// `curve`'s arc length over `interval` (or its natural range when `None`) and the point halfway
+/// along it, as [`arc_length`] and [`point_at_arc_length`] give them; `None` where either refuses,
+/// the length is not finite and positive, or the point is not finite.
+pub fn length_and_midpoint(curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.length_and_midpoint(curve, interval),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

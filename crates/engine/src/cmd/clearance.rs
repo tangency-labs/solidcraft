@@ -4,7 +4,8 @@
 //! chord tolerance of the faces); distances are measured on the exact faces and edges
 //! ([`solidcraft_kernel::body_distance`]) and overlaps by intersecting the bodies. The pairs
 //! that are left run in parallel. A pair whose bodies have not changed or moved since a call
-//! with the same settings measured it is not measured again ([`PairCache`]).
+//! with the same settings measured it is not measured again ([`PairCache`]), nor are a body's box
+//! and the nearest neighbours' distances.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -16,9 +17,11 @@ use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
+use super::interference::{BothOrders, CheckedOrder};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
-    Clearance as ClearanceReply, ClearanceParams, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds, Unchecked,
+    Clearance as ClearanceReply, ClearanceParams, IntendedPair, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds,
+    SavedContactSides, Unchecked,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -32,11 +35,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
     .output(output_schema_for::<ClearanceReply>)
     .params(
     "bodies?: [names] (default: every solid body, in world placement, but those in `against`; mesh bodies are not measured); against?: [names] (only pairs with one body in `bodies` and the other here); \
-     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near); \
+     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in overlaps and near either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]); \
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
-     below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
+     below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence?}} (the saved contact's sides, for assembly.intended_contact.remove; absent for a pair declared for this session only)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took); note?: string (when `bodies` names one body and there is no `against`: no pair, nothing checked). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
@@ -75,11 +78,12 @@ struct PlacedMeshRef<'a> {
     mesh_bounds: Aabb3,
 }
 
-/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` when
-/// the command finishes or exits early, preserving any forms that were already cached beforehand.
-struct KernelFormGuard<'a> {
-    bodies: &'a [&'a solidcraft_doc::ModelBody],
-    initial: &'a [KernelFormMask],
+/// Releases transient SMLib / solidcore-ops kernel forms created during `inspect.clearance` (and
+/// `inspect.interference`) when the command finishes or exits early, preserving any forms that
+/// were already cached beforehand.
+pub(super) struct KernelFormGuard<'a> {
+    pub(super) bodies: &'a [&'a solidcraft_doc::ModelBody],
+    pub(super) initial: &'a [KernelFormMask],
 }
 
 impl Drop for KernelFormGuard<'_> {
@@ -176,14 +180,159 @@ const MAX_CACHED: usize = 2 * MAX_PAIRS;
 
 /// Pairs measured before, by the two bodies' geometry where they stood
 /// ([`solidcraft_doc::ModelBody::geometry_key`]) and the settings that shape the result
-/// (clearance, smallest overlap, tolerance).
+/// (clearance, smallest overlap, tolerance), and what else an earlier call worked out ([`Kept`]).
 #[derive(Default)]
-pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>);
+pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>, Kept);
 
 impl PairCache {
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+        self.1 = Kept::default();
     }
+}
+
+/// Most bodies' boxes [`Kept`] keeps; it starts over when full.
+const MAX_KEPT_BOXES: usize = 4 * MAX_BODIES;
+
+/// What `inspect.clearance` worked out besides the pairs, by geometry as [`PairCache`] keeps them.
+#[derive(Default)]
+struct Kept {
+    /// The nearest-neighbour search's exact distances (`nearest`), by the two bodies' geometry in
+    /// the order they were measured and the tolerance. Only measured distances are kept; failures
+    /// and missing shapes are tried again next time.
+    distances: HashMap<(u64, u64, u64), f64>,
+    /// Each body's exact box over its placed mesh (or exact bounds when a face was unmeshed), and
+    /// whether some face was left unmeshed.
+    boxes: HashMap<u64, (Aabb3, bool)>,
+}
+
+/// Result of computing one body's clearance box: the box itself, whether any face was left
+/// unmeshed, and whether the box is exact enough to keep in [`Kept::boxes`] (every face meshed,
+/// or exact bounds succeeded; `false` on an outline-bounds fallback or missing mesh).
+#[derive(Clone, Copy)]
+struct ComputedBox {
+    bbox: Aabb3,
+    incomplete: bool,
+    exact: bool,
+}
+
+/// Completes a body's mesh box when the mesh was empty or left any face unmeshed: uses
+/// [`solidcraft_kernel::Body::exact_bounds`] when available (`exact: true`) and falls back to
+/// [`solidcraft_doc::ModelBody::outline_bounds`] (`exact: false`) when exact bounds fail,
+/// releasing any transient kernel forms created while computing them.
+fn complete_unmeshed_box(b: &solidcraft_doc::ModelBody, mesh_box: Aabb3, initial_form: Option<KernelFormMask>) -> ComputedBox {
+    let (bounds, exact) = match b.body.exact_bounds() {
+        Ok(eb) => (eb, true),
+        Err(_) => (b.outline_bounds(), false),
+    };
+    let bounds = bounds.inflated(2.0 * b.body.tolerance());
+    if let Some(mask) = initial_form {
+        b.body.release_kernel_forms_since(mask);
+    }
+    ComputedBox { bbox: mesh_box.union(&bounds), incomplete: true, exact }
+}
+
+/// Resolves each body's bounding box and `incomplete` flag from `cache`, computing only missing
+/// entries via `compute_box` and keeping only exact boxes (`ComputedBox::exact`).
+fn resolve_boxes(
+    n: usize,
+    idx: &[usize],
+    avail_start: Option<u64>,
+    cache: &std::sync::Mutex<PairCache>,
+    box_key: impl Fn(usize) -> Option<u64>,
+    compute_box: impl Fn(&usize) -> ComputedBox + Sync,
+) -> (Vec<Aabb3>, Vec<bool>) {
+    let mut incomplete = vec![false; n];
+    let mut boxes = vec![Aabb3::EMPTY; n];
+    let mut kept_boxes: Vec<(usize, (Aabb3, bool))> = Vec::new();
+    let mut make: Vec<usize> = Vec::new();
+    {
+        let guard = cache.lock().ok();
+        for &i in idx {
+            match guard.as_ref().and_then(|c| c.1.boxes.get(&box_key(i)?)) {
+                Some(&kept) => kept_boxes.push((i, kept)),
+                None => make.push(i),
+            }
+        }
+    }
+    #[cfg(test)]
+    tests::reuse::BOXES_MADE.with(|c| c.set(c.get() + make.len()));
+    let computed: Vec<Option<ComputedBox>> = if make.len() > 1 {
+        let threads = clearance_worker_limit(make.len(), avail_start);
+        solidcraft_kernel::map_on_threads(&make, threads, compute_box)
+    } else {
+        make.iter().map(|i| Some(compute_box(i))).collect()
+    };
+    if let Ok(mut guard) = cache.lock() {
+        for (&i, made) in make.iter().zip(&computed) {
+            // Only keep an exact box (every face meshed, or exact bounds succeeded): a worker
+            // failure, a missing mesh, or an outline-bounds fallback is worked out again next time.
+            let (Some(made), Some(key)) = (made, box_key(i)) else { continue };
+            if !made.exact {
+                continue;
+            }
+            if guard.1.boxes.len() >= MAX_KEPT_BOXES {
+                guard.1.boxes.clear();
+            }
+            guard.1.boxes.insert(key, (made.bbox, made.incomplete));
+        }
+    }
+    let made = make.iter().zip(computed).map(|(&i, r)| match r {
+        Some(b) => (i, (b.bbox, b.incomplete)),
+        None => (i, (Aabb3::EMPTY, false)),
+    });
+    for (i, (bx, is_incomplete)) in kept_boxes.into_iter().chain(made) {
+        if let Some(slot) = boxes.get_mut(i) {
+            *slot = bx;
+        }
+        if let Some(slot) = incomplete.get_mut(i) {
+            *slot = is_incomplete;
+        }
+    }
+    (boxes, incomplete)
+}
+
+/// Measures the exact distance between two distance shapes for the nearest-neighbour search,
+/// returning `Ok(None)` when either shape is missing.
+fn measure_nearest_pair(shapes: &[Option<DistanceShape<'_>>], i: usize, j: usize, tolerance: f64) -> solidcraft_kernel::Result<Option<f64>> {
+    let (Some(a), Some(b)) = (shapes.get(i).and_then(Option::as_ref), shapes.get(j).and_then(Option::as_ref)) else {
+        return Ok(None);
+    };
+    Ok(solidcraft_kernel::body_distance(a, b, f64::INFINITY)?.map(|d| if d.distance < tolerance { 0.0 } else { d.distance }))
+}
+
+/// Resolves nearest-neighbour distances for `asked` from `cache`, calling `measure` only on cache
+/// misses and keeping only actually measured distances (`Ok(Some(d))`). Failures, cancellations,
+/// and missing shapes (`Ok(None)`) are left uncached so the next call measures them again.
+fn resolve_nearest(
+    asked: &[(usize, usize)],
+    cache: &std::sync::Mutex<PairCache>,
+    distance_key: impl Fn(usize, usize) -> Option<(u64, u64, u64)>,
+    mut measure: impl FnMut(&[(usize, usize)]) -> Option<Vec<solidcraft_kernel::Result<Option<f64>>>>,
+) -> Vec<solidcraft_kernel::Result<Option<f64>>> {
+    let kept: Vec<Option<f64>> = {
+        let guard = cache.lock().ok();
+        asked.iter().map(|&(i, j)| guard.as_ref().and_then(|c| c.1.distances.get(&distance_key(i, j)?)).copied()).collect()
+    };
+    let pairs: Vec<(usize, usize)> = asked.iter().zip(&kept).filter(|(_, k)| k.is_none()).map(|(&pair, _)| pair).collect();
+    #[cfg(test)]
+    tests::reuse::NEAREST_MEASURED.with(|c| c.set(c.get() + pairs.len()));
+    let Some(out) = measure(&pairs) else {
+        return Vec::new();
+    };
+    // Only keep a measured distance: a failure, cancellation, or missing shape/mesh
+    // (`Ok(None)`) is tried again next time.
+    if let Ok(mut guard) = cache.lock() {
+        for (&(i, j), r) in pairs.iter().zip(&out) {
+            let (Ok(Some(d)), Some(key)) = (r, distance_key(i, j)) else { continue };
+            if guard.1.distances.len() >= MAX_CACHED {
+                guard.1.distances.clear();
+            }
+            guard.1.distances.insert(key, *d);
+        }
+    }
+    let mut measured = out.into_iter();
+    kept.into_iter().map(|k| k.map_or_else(|| measured.next().unwrap_or(Ok(None)), |d| Ok(Some(d)))).collect()
 }
 
 /// What one pair came to.
@@ -382,9 +531,12 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         out
     };
-    let compute_box = |&i: &usize| -> (Aabb3, bool) {
+    // Tests stand in for a mesher that leaves faces out.
+    #[cfg(test)]
+    let placed_meshes = unmeshed_tests::leave_out(placed_meshes, &solid);
+    let compute_box = |&i: &usize| -> ComputedBox {
         let (Some(b), Some((m, transform))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
-            return (Aabb3::EMPTY, false);
+            return ComputedBox { bbox: Aabb3::EMPTY, incomplete: false, exact: false };
         };
         // Over the triangles with finite corners, as a shape's set of them is. Also track
         // whether any face was left unmeshed so an incomplete or empty display mesh never
@@ -409,31 +561,15 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         let g = cad_values::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
         let mesh_box = if bx.is_empty() { bx } else { Aabb3 { min: bx.min - g, max: bx.max + g } };
         if bx.is_empty() || seen_faces.iter().any(|&seen| !seen) {
-            let exact = b.body.exact_bounds().ok().unwrap_or_else(|| b.outline_bounds()).inflated(2.0 * b.body.tolerance());
-            if let Some(&mask) = initial_forms.get(i) {
-                b.body.release_kernel_forms_since(mask);
-            }
-            (mesh_box.union(&exact), true)
+            complete_unmeshed_box(b, mesh_box, initial_forms.get(i).copied())
         } else {
-            (mesh_box, false)
+            ComputedBox { bbox: mesh_box, incomplete: false, exact: true }
         }
     };
-    let mut incomplete = vec![false; n];
-    let mut boxes = vec![Aabb3::EMPTY; n];
-    let computed: Vec<(Aabb3, bool)> = if idx.len() > 1 {
-        let threads = clearance_worker_limit(idx.len(), avail_start);
-        solidcraft_kernel::map_on_threads(&idx, threads, compute_box).into_iter().map(|r| r.unwrap_or((Aabb3::EMPTY, false))).collect()
-    } else {
-        idx.iter().map(compute_box).collect()
-    };
-    for (&i, (bx, is_incomplete)) in idx.iter().zip(computed) {
-        if let Some(slot) = boxes.get_mut(i) {
-            *slot = bx;
-        }
-        if let Some(slot) = incomplete.get_mut(i) {
-            *slot = is_incomplete;
-        }
-    }
+    // A box is the body's alone, where it stands: one worked out by an earlier call is taken as
+    // it was ([`Kept`]), the others are worked out here and kept when exact.
+    let box_key = |i: usize| solid.get(i).and_then(|b| b.geometry_key());
+    let (boxes, incomplete) = resolve_boxes(n, &idx, avail_start, &s.clearance_cache, box_key, compute_box);
 
     // Pairs whose boxes, grown by half the clearance each, meet.
     let half = cad_values::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
@@ -493,6 +629,8 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let mut shapes: Vec<Option<DistanceShape<'_>>> = (0..n).map(|_| None).collect();
     let mut active_shape_bytes: usize = 0;
     let masses: Vec<super::interference::MassSlot> = (0..n).map(|_| std::sync::OnceLock::new()).collect();
+    // Each body's face boxes, for the pairs answered on the B-rep ([`faces_distance`]).
+    let face_boxes: Vec<FaceBoxes> = (0..n).map(|_| std::sync::OnceLock::new()).collect();
     let evict_body = |i: usize, shapes: &mut [Option<DistanceShape<'_>>], active_bytes: &mut usize| {
         if let Some(slot) = shapes.get_mut(i)
             && let Some(old) = slot.take()
@@ -588,6 +726,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let pa = PlacedMeshRef { mesh: ma, transform: *ta, mesh_bounds: a.mesh_bounds() };
             let pb = PlacedMeshRef { mesh: mb, transform: *tb, mesh_bounds: b.mesh_bounds() };
             let incomplete_pair = flag(&incomplete, i) || flag(&incomplete, j);
+            let (Some(fa), Some(fb)) = (face_boxes.get(i), face_boxes.get(j)) else { return Ok(PairResult::default()) };
             Ok(measure_pair(
                 (i, &ba.body, &pa),
                 a,
@@ -597,6 +736,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 min_volume,
                 tolerance,
                 incomplete_pair,
+                (fa, fb),
                 ba.is_surface() || bb.is_surface(),
                 &masses,
             ))
@@ -674,93 +814,136 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let names: Vec<&str> = solid.iter().map(|b| b.name.as_str()).collect();
     let ctx = PairContext { names: &names, subjects: &subjects, boxes: &boxes, allowed: &allowed, gap, min_volume, nearest };
     let mut nearest_oom: Option<crate::EngineError> = None;
-    let summary = collect_pair_results(&ctx, &close, results, &mut unchecked, |pairs| {
+    // The nearest-neighbour search's distances: one measured by an earlier call, the two bodies
+    // where they stood then and the same tolerance, is taken as it was ([`Kept`]); the others are
+    // measured here and kept.
+    let distance_key = |i: usize, j: usize| Some((solid.get(i)?.geometry_key()?, solid.get(j)?.geometry_key()?, tolerance.to_bits()));
+    let kept_cache = &s.clearance_cache;
+    let summary = collect_pair_results(&ctx, &close, results, &mut unchecked, |asked| {
         if nearest_oom.is_some() {
             return Vec::new();
         }
-        let mut out: Vec<solidcraft_kernel::Result<Option<f64>>> = Vec::new();
-        if out.try_reserve_exact(pairs.len()).is_err() {
-            nearest_oom = Some(bad(cmd, "not enough memory to compute nearest neighbours in inspect.clearance; reduce the number of bodies"));
-            return Vec::new();
-        }
-        let mut pos = 0usize;
-        while pos < pairs.len() {
-            let avail = solidcraft_kernel::available_memory_bytes();
-            if let Err(err) = check_memory_headroom(cmd, avail, pairs.len() - pos, pairs.len()) {
-                nearest_oom = Some(err);
-                return Vec::new();
+        resolve_nearest(asked, kept_cache, distance_key, |pairs| {
+            let mut out: Vec<solidcraft_kernel::Result<Option<f64>>> = Vec::new();
+            if out.try_reserve_exact(pairs.len()).is_err() {
+                nearest_oom = Some(bad(cmd, "not enough memory to compute nearest neighbours in inspect.clearance; reduce the number of bodies"));
+                return None;
             }
-            let chunk_len = chunk_size_for_memory(avail);
-            let end = (pos + chunk_len).min(pairs.len());
-            let chunk = pairs.get(pos..end).unwrap_or(&[]);
-            let mut missing: Vec<usize> = Vec::new();
-            let mut seen: HashSet<usize> = HashSet::new();
-            for &(i, j) in chunk {
-                for b in [i, j] {
-                    if shapes.get(b).is_some_and(Option::is_none) && seen.insert(b) {
-                        missing.push(b);
+            let mut pos = 0usize;
+            while pos < pairs.len() {
+                let avail = solidcraft_kernel::available_memory_bytes();
+                if let Err(err) = check_memory_headroom(cmd, avail, pairs.len() - pos, pairs.len()) {
+                    nearest_oom = Some(err);
+                    return None;
+                }
+                let chunk_len = chunk_size_for_memory(avail);
+                let end = (pos + chunk_len).min(pairs.len());
+                let chunk = pairs.get(pos..end).unwrap_or(&[]);
+                let mut missing: Vec<usize> = Vec::new();
+                let mut seen: HashSet<usize> = HashSet::new();
+                for &(i, j) in chunk {
+                    for b in [i, j] {
+                        if shapes.get(b).is_some_and(Option::is_none) && seen.insert(b) {
+                            missing.push(b);
+                        }
                     }
                 }
-            }
-            if !missing.is_empty() {
-                let build_threads = clearance_worker_limit(missing.len(), avail);
-                let built = solidcraft_kernel::map_on_threads(&missing, build_threads, |&i| -> Result<Option<DistanceShape<'_>>> {
-                    let (Some(b), Some((m, mat))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
-                        return Ok(None);
-                    };
-                    let set = TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat.as_ref()).map_err(|_| {
-                        bad(cmd, format!("not enough memory to index body `{}` for inspect.clearance; reduce the number of bodies/pairs", b.name))
-                    })?;
-                    Ok(Some(DistanceShape::with_triangle_set(&b.body, m, *mat, set, b.display_tol())))
-                });
-                for (&i, item) in missing.iter().zip(built) {
-                    let shape = match item {
-                        Some(Ok(s)) => s,
-                        Some(Err(err)) => {
-                            nearest_oom = Some(err);
-                            return Vec::new();
+                if !missing.is_empty() {
+                    let build_threads = clearance_worker_limit(missing.len(), avail);
+                    let built = solidcraft_kernel::map_on_threads(&missing, build_threads, |&i| -> Result<Option<DistanceShape<'_>>> {
+                        let (Some(b), Some((m, mat))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
+                            return Ok(None);
+                        };
+                        let set = TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat.as_ref()).map_err(|_| {
+                            bad(cmd, format!("not enough memory to index body `{}` for inspect.clearance; reduce the number of bodies/pairs", b.name))
+                        })?;
+                        Ok(Some(DistanceShape::with_triangle_set(&b.body, m, *mat, set, b.display_tol())))
+                    });
+                    for (&i, item) in missing.iter().zip(built) {
+                        let shape = match item {
+                            Some(Ok(s)) => s,
+                            Some(Err(err)) => {
+                                nearest_oom = Some(err);
+                                return None;
+                            }
+                            None => {
+                                nearest_oom = Some(bad(cmd, "worker failed while indexing body for inspect.clearance"));
+                                return None;
+                            }
+                        };
+                        if let (Some(slot), Some(shape)) = (shapes.get_mut(i), shape) {
+                            active_shape_bytes = active_shape_bytes.saturating_add(shape.estimated_bytes());
+                            *slot = Some(shape);
                         }
-                        None => {
-                            nearest_oom = Some(bad(cmd, "worker failed while indexing body for inspect.clearance"));
-                            return Vec::new();
-                        }
-                    };
-                    if let (Some(slot), Some(shape)) = (shapes.get_mut(i), shape) {
-                        active_shape_bytes = active_shape_bytes.saturating_add(shape.estimated_bytes());
-                        *slot = Some(shape);
                     }
                 }
-            }
-            let threads = clearance_worker_limit(chunk.len(), avail);
-            out.extend(solidcraft_kernel::map_with_local_pools(chunk, threads, |&(i, j)| {
-                let (Some(a), Some(b)) = (shapes.get(i).and_then(Option::as_ref), shapes.get(j).and_then(Option::as_ref)) else {
-                    return Ok(None);
-                };
-                Ok(solidcraft_kernel::body_distance(a, b, f64::INFINITY)?.map(|d| if d.distance < tolerance { 0.0 } else { d.distance }))
-            }));
-            let budget = shape_cache_budget(avail);
-            if active_shape_bytes > budget {
-                let next_end = (end + chunk_len).min(pairs.len());
-                let mut keep_next: HashSet<usize> = HashSet::new();
-                for &(i, j) in pairs.get(end..next_end).unwrap_or(&[]) {
-                    keep_next.insert(i);
-                    keep_next.insert(j);
+                let threads = clearance_worker_limit(chunk.len(), avail);
+                out.extend(solidcraft_kernel::map_with_local_pools(chunk, threads, |&(i, j)| {
+                    if flag(&incomplete, i) || flag(&incomplete, j) {
+                        // A mesh that left faces out cannot tell how near the bodies are: measured on
+                        // every face of both B-reps.
+                        let (Some(x), Some(y)) = (solid.get(i), solid.get(j)) else { return Ok(None) };
+                        let (fx, fy): (Vec<usize>, Vec<usize>) = ((0..x.body.face_count()).collect(), (0..y.body.face_count()).collect());
+                        if fx.is_empty() || fy.is_empty() {
+                            return Ok(None);
+                        }
+                        let d = solidcraft_kernel::faces_closest(&x.body, &fx, &y.body, &fy)?;
+                        return Ok(d.map(|d| if d.distance < tolerance { 0.0 } else { d.distance }));
+                    }
+                    measure_nearest_pair(&shapes, i, j, tolerance)
+                }));
+                let budget = shape_cache_budget(avail);
+                if active_shape_bytes > budget {
+                    let next_end = (end + chunk_len).min(pairs.len());
+                    let mut keep_next: HashSet<usize> = HashSet::new();
+                    for &(i, j) in pairs.get(end..next_end).unwrap_or(&[]) {
+                        keep_next.insert(i);
+                        keep_next.insert(j);
+                    }
+                    trim_shapes(&keep_next, budget, &mut shapes, &mut active_shape_bytes);
                 }
-                trim_shapes(&keep_next, budget, &mut shapes, &mut active_shape_bytes);
+                pos = end;
             }
-            pos = end;
-        }
-        out
+            Some(out)
+        })
     });
     if let Some(err) = nearest_oom {
         return Err(err);
     }
 
-    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked);
+    // one in a tapped hole of its size but of the other hand stays, with the hand as the reason.
     let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let thread_hand_mismatches =
+        engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
+    // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
+    let declared = super::interference::Declared::new(s);
+    let mut intended = Vec::new();
+    let overlaps: Vec<_> = overlaps
+        .into_iter()
+        .filter(|o| match declared.declaration(&o.a, &o.b) {
+            Some((reason, saved)) => {
+                let (reason, saved) = (reason.to_string(), saved.map(SavedContactSides::of));
+                intended.push(IntendedPair { a: o.a.clone(), b: o.b.clone(), reason, volume_mm3: Some(o.volume_mm3), distance_mm: None, saved });
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let near: Vec<_> = near
+        .into_iter()
+        .filter(|n| match declared.declaration(&n.a, &n.b) {
+            Some((reason, saved)) => {
+                let (reason, saved) = (reason.to_string(), saved.map(SavedContactSides::of));
+                intended.push(IntendedPair { a: n.a.clone(), b: n.b.clone(), reason, volume_mm3: None, distance_mm: Some(n.distance_mm), saved });
+                false
+            }
+            None => true,
+        })
+        .collect();
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -771,7 +954,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = ClearanceReply {
         overlaps,
         near,
+        intended,
         thread_engagements,
+        thread_hand_mismatches,
         nearest: summary.nearest,
         unchecked,
         unchecked_count,
@@ -894,7 +1079,9 @@ fn collect_pair_results(
 }
 
 /// One pair: its overlap when the meshes meet or one holds the other, otherwise its distance
-/// when it may be closer than `gap`.
+/// when it may be closer than `gap`. `incomplete_pair`: a body's display mesh left faces out, so
+/// the meshes alone cannot rule an overlap out, and the distance is measured on the exact faces
+/// alone ([`faces_distance`], with the two bodies' `faces` boxes).
 #[allow(clippy::too_many_arguments)]
 fn measure_pair(
     (ia, ka, pa): (usize, &solidcraft_kernel::Body, &PlacedMeshRef<'_>),
@@ -905,6 +1092,7 @@ fn measure_pair(
     min_volume: f64,
     tolerance: f64,
     incomplete_pair: bool,
+    faces: (&FaceBoxes, &FaceBoxes),
     open_pair: bool,
     masses: &[super::interference::MassSlot],
 ) -> PairResult {
@@ -966,35 +1154,101 @@ fn measure_pair(
             return out;
         }
     }
-    if mesh.is_none() {
-        if incomplete_pair && gap > 0.0 {
-            out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
+    if incomplete_pair {
+        // The meshes miss faces: whatever they cover, every face of both bodies is checked on
+        // the B-rep.
+        if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
+            out.unchecked = Some("cancelled".into());
+            return out;
+        }
+        match faces_distance((ka, faces.0), (kb, faces.1), gap) {
+            Ok(Some(mut d)) => {
+                if d.distance < tolerance {
+                    d.distance = 0.0;
+                }
+                out.distance = Some(d);
+            }
+            Ok(None) => {}
+            Err(e) => out.unchecked = Some(format!("mesh incomplete: clearance could not be verified on unmeshed faces: {e}")),
         }
         return out;
     }
-    match solidcraft_kernel::body_distance(a, b, gap) {
-        Ok(Some(mut d)) => {
+    let Some(mesh) = mesh else {
+        return out;
+    };
+    // `mesh` is the nearest pair `body_distance(a, b, gap)` would look for first (same limit,
+    // `gap` is finite): measured from it, the meshes are not walked again.
+    match solidcraft_kernel::body_distance_from_mesh(a, b, mesh) {
+        Ok(mut d) => {
             if d.distance < tolerance {
                 d.distance = 0.0;
             }
-            if incomplete_pair && (d.distance > 0.0 || !d.exact) {
-                out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
-            } else {
-                out.distance = Some(d);
-            }
-        }
-        Ok(None) => {
-            if incomplete_pair && gap > 0.0 {
-                out.unchecked = Some("mesh incomplete: clearance could not be verified on unmeshed faces".into());
-            }
+            out.distance = Some(d);
         }
         Err(e) => out.unchecked = Some(e.to_string()),
     }
     out
 }
 
+/// Each face's kernel box ([`solidcraft_kernel::Body::face_boxes`], which holds the face), grown by
+/// twice the body's tolerance, in face order; `None` for a face the kernel boxes empty or not at
+/// all. The outer `None`: the kernel could not box the body's faces. Worked out once a body, when
+/// a pair first needs it.
+type FaceBoxes = std::sync::OnceLock<Option<Vec<Option<Aabb3>>>>;
+
+fn boxes_of_faces<'a>(k: &solidcraft_kernel::Body, slot: &'a FaceBoxes) -> Option<&'a [Option<Aabb3>]> {
+    let boxes = slot.get_or_init(|| {
+        let grow = 2.0 * k.tolerance();
+        let all = k.face_boxes()?;
+        Some(all.into_iter().map(|x| (!x.is_empty() && x.min.is_finite() && x.max.is_finite()).then(|| x.inflated(grow))).collect())
+    });
+    boxes.as_deref()
+}
+
+/// The distance between B-rep bodies `a` and `b` when it is within `gap`, from their exact faces
+/// alone, never a mesh. The faces of each body whose boxes ([`FaceBoxes`]) come within `gap` of a
+/// face box of the other body are measured against each other on the trimmed faces, in one
+/// [`solidcraft_kernel::faces_closest`]: every pair of faces within `gap` of each other is among
+/// them (a face further than `gap` from a box that holds the other face is further than `gap` from
+/// that face), so the minimum over them is the bodies' distance whenever it is within `gap`. A
+/// face the kernel cannot box is taken. `None` when no face comes within `gap`, and for a `gap` of
+/// 0 (no distance is reported then).
+fn faces_distance(
+    (a, boxes_a): (&solidcraft_kernel::Body, &FaceBoxes),
+    (b, boxes_b): (&solidcraft_kernel::Body, &FaceBoxes),
+    gap: f64,
+) -> std::result::Result<Option<BodyDistance>, String> {
+    if gap.is_nan() || gap <= 0.0 {
+        return Ok(None);
+    }
+    let unboxed = "the kernel could not box the faces";
+    let of_a = boxes_of_faces(a, boxes_a).ok_or(unboxed)?;
+    let of_b = boxes_of_faces(b, boxes_b).ok_or(unboxed)?;
+    let near = |x: &Option<Aabb3>, y: &Option<Aabb3>| match (x, y) {
+        (Some(x), Some(y)) => box_gap(x, y) <= gap,
+        _ => true,
+    };
+    // A face is taken when some face of the other body comes within `gap` of it; the box of all
+    // the other body's faces rules most out first.
+    let taken = |mine: &[Option<Aabb3>], theirs: &[Option<Aabb3>]| -> Vec<usize> {
+        let all = theirs.iter().try_fold(Aabb3::EMPTY, |held, y| y.as_ref().map(|y| held.union(y)));
+        mine.iter()
+            .enumerate()
+            .filter(|&(_, x)| all.is_none_or(|all| near(x, &Some(all))) && theirs.iter().any(|y| near(x, y)))
+            .map(|(f, _)| f)
+            .collect()
+    };
+    let (faces_a, faces_b) = (taken(of_a, of_b), taken(of_b, of_a));
+    if faces_a.is_empty() || faces_b.is_empty() {
+        return Ok(None);
+    }
+    let d = solidcraft_kernel::faces_closest(a, &faces_a, b, &faces_b).map_err(|e| e.to_string())?.ok_or("no exact faces to measure")?;
+    Ok((d.distance <= gap).then_some(d))
+}
+
 /// Runs the exact intersection boolean for one pair under `Validation::EachStep`, retrying in
-/// reversed operand order, checking certified disjointness (`interiors_disjoint`), retrying in
+/// reversed operand order when the first order fails or misreads (a shared part bigger than the
+/// smaller body or outside both boxes), checking certified disjointness (`interiors_disjoint`), retrying in
 /// recentered and rigidly rotated local frames on kernel failure (verifying empty local-frame
 /// results via `overlap_witness`), and falling back to a sanity-checked `Validation::Off`
 /// measurement when SMLib's check alone refused the temporary overlap solid while both operands
@@ -1002,6 +1256,22 @@ fn measure_pair(
 /// overlap is never silently reported as clear; and attaches a non-boolean fallback distance
 /// when a pair still lands in `unchecked`.
 fn intersect_pair(
+    a: (usize, &solidcraft_kernel::Body, &DistanceShape),
+    b: (usize, &solidcraft_kernel::Body, &DistanceShape),
+    min_volume: f64,
+    tolerance: f64,
+    incomplete_pair: bool,
+    masses: &[super::interference::MassSlot],
+    out: &mut PairResult,
+) {
+    intersect_pair_with(run_intersect, a, b, min_volume, tolerance, incomplete_pair, masses, out);
+}
+
+/// [`intersect_pair`], with the two direct operand orders run by `run_direct` (tests inject a
+/// boolean that misreads one order).
+#[allow(clippy::too_many_arguments)]
+fn intersect_pair_with(
+    run_direct: impl Fn(&solidcraft_kernel::Body, &solidcraft_kernel::Body) -> solidcraft_kernel::Result<Option<solidcraft_kernel::Body>>,
     (ia, ka, a): (usize, &solidcraft_kernel::Body, &DistanceShape),
     (ib, kb, b): (usize, &solidcraft_kernel::Body, &DistanceShape),
     min_volume: f64,
@@ -1029,10 +1299,12 @@ fn intersect_pair(
             }
         }
     };
+    // Why a measured shared part cannot be this pair's (the boolean misread it).
+    let misread = |m: &solidcraft_kernel::MassMeasure| {
+        (m.volume > 0.0).then(|| super::interference::impossible_overlap_cached(m, (ia, ka), (ib, kb), masses)).flatten()
+    };
     let record_overlap = |m: solidcraft_kernel::MassMeasure, out: &mut PairResult| {
-        if m.volume > 0.0
-            && let Some(why) = super::interference::impossible_overlap_cached(&m, (ia, ka), (ib, kb), masses)
-        {
+        if let Some(why) = misread(&m) {
             if !is_cancelled() && solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
                 return;
             }
@@ -1082,74 +1354,84 @@ fn intersect_pair(
     // A pair whose shared part can't be worked out is reported, not passed as clear. SMLib's
     // check of the shared part runs here: a part it refuses is reported unless a sanity-checked
     // measurement-only fallback recovers a valid overlap when both operands passed SMLib's check.
-    match run_intersect(ka, kb) {
-        Ok(Some(o)) => match measure_near_origin(&o, at) {
-            Ok(m) => record_overlap(m, out),
-            Err(e) => {
-                out.unchecked = Some(e.to_string());
-                fallback_distance(out);
-            }
-        },
-        Err(first_err) => {
-            if is_cancelled() {
-                out.unchecked = Some(first_err.to_string());
-                return;
-            }
-            match run_intersect(kb, ka) {
-                Ok(Some(o)) => match measure_near_origin(&o, at) {
-                    Ok(m) => record_overlap(m, out),
-                    Err(e) => {
-                        out.unchecked = Some(e.to_string());
-                        fallback_distance(out);
-                    }
+    // A part bigger than the smaller body or outside both boxes (a misread) is not the end either:
+    // the other order and the re-framed retries may read the pair right.
+    let checked = |swapped: bool| {
+        let (x, y) = if swapped { (kb, ka) } else { (ka, kb) };
+        match run_direct(x, y) {
+            Ok(None) => CheckedOrder::Empty,
+            Ok(Some(o)) => match measure_near_origin(&o, at) {
+                Ok(m) => match misread(&m) {
+                    Some(why) => CheckedOrder::Misread(why),
+                    None => CheckedOrder::Overlap(m),
                 },
-                Ok(None) => verify_empty(out),
-                Err(second_err) => {
-                    if is_cancelled() {
-                        out.unchecked = Some(first_err.to_string());
-                        return;
-                    }
-                    if solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
-                        return;
-                    }
-                    match retry_reframed_intersect(ka, kb, at, &is_cancelled) {
-                        ReframedIntersect::Overlap(m) => {
-                            record_overlap(m, out);
-                            return;
-                        }
-                        ReframedIntersect::Empty => {
-                            verify_empty(out);
-                            return;
-                        }
-                        ReframedIntersect::Cancelled => {
-                            out.unchecked = Some(first_err.to_string());
-                            return;
-                        }
-                        ReframedIntersect::Failed => {}
-                    }
-                    match super::interference::fallback_unchecked_overlap(
-                        ka,
-                        kb,
-                        (&first_err, &second_err),
-                        |o| measure_near_origin(o, at),
-                        |v| v > 0.0 && v >= min_volume,
-                        is_cancelled,
-                    ) {
-                        super::interference::UncheckedFallback::Measured(m) => {
-                            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
-                        }
-                        super::interference::UncheckedFallback::Cancelled => {
-                            out.unchecked = Some(first_err.to_string());
-                        }
-                        super::interference::UncheckedFallback::NotRecovered => {
-                            out.unchecked = Some(first_err.to_string());
-                            fallback_distance(out);
-                        }
-                    }
-                }
-            }
+                Err(e) => CheckedOrder::Unmeasured(e.to_string()),
+            },
+            Err(e) => CheckedOrder::Failed(e),
         }
-        Ok(None) => verify_empty(out),
+    };
+    // `misread` checks every part with a volume (a re-framed part always has one): after a
+    // misread, only a part without one is no answer.
+    let unsettled = match super::interference::run_both_orders(checked, |m| m.volume > 0.0, is_cancelled) {
+        BothOrders::Empty => return verify_empty(out),
+        BothOrders::Overlap(m) => {
+            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+            return;
+        }
+        BothOrders::Unmeasured(why) => {
+            out.unchecked = Some(why);
+            fallback_distance(out);
+            return;
+        }
+        BothOrders::Cancelled(why) => {
+            out.unchecked = Some(why);
+            return;
+        }
+        BothOrders::Unsettled(u) => u,
+    };
+    if is_cancelled() {
+        out.unchecked = Some(unsettled.reason());
+        return;
+    }
+    if solidcraft_kernel::interiors_disjoint(ka, kb) == Some(true) {
+        return;
+    }
+    match retry_reframed_intersect(ka, kb, at, &is_cancelled) {
+        ReframedIntersect::Overlap(m) => {
+            record_overlap(m, out);
+            return;
+        }
+        ReframedIntersect::Empty if unsettled.misread.is_none() => {
+            verify_empty(out);
+            return;
+        }
+        // After a misread, an empty answer is one opinion against another: the pair stays
+        // unchecked unless the measurement-only fallback below recovers it.
+        ReframedIntersect::Empty => {}
+        ReframedIntersect::Cancelled => {
+            out.unchecked = Some(unsettled.reason());
+            return;
+        }
+        ReframedIntersect::Failed => {}
+    }
+    match super::interference::fallback_unchecked_overlap(
+        ka,
+        kb,
+        (unsettled.errs.0.as_ref(), unsettled.errs.1.as_ref()),
+        |o| measure_near_origin(o, at),
+        |v| v > 0.0 && v >= min_volume,
+        is_cancelled,
+    ) {
+        super::interference::UncheckedFallback::Measured(m) => {
+            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+        }
+        super::interference::UncheckedFallback::Cancelled => {
+            out.unchecked = Some(unsettled.reason());
+        }
+        super::interference::UncheckedFallback::NotRecovered => {
+            out.unchecked = Some(unsettled.reason());
+            fallback_distance(out);
+        }
     }
 }
 
@@ -1663,3 +1945,7 @@ fn count_allowed_pairs(
 #[cfg(test)]
 #[path = "clearance_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "clearance_unmeshed_tests.rs"]
+mod unmeshed_tests;
