@@ -6058,6 +6058,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::X },
                     },
+                    reverse: false,
                 },
                 Some("Clocking"),
             )
@@ -6120,6 +6121,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::X },
                     },
+                    reverse: false,
                 },
                 Some("Foreign"),
             )
@@ -6149,6 +6151,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 50.0) },
                     },
+                    reverse: false,
                 },
                 Some("Spine"),
             )

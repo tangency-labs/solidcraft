@@ -578,7 +578,6 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::Dogbone { body, .. }
-        | FeatureKind::SplitFace { body, .. }
         | FeatureKind::OffsetFace { body, .. }
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
@@ -586,6 +585,7 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Lip { body, .. }
         | FeatureKind::SnapFit { body, .. }
         | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() && body.is_none() => Some(body),
         _ => None,
     }
 }
