@@ -133,8 +133,15 @@ impl IdOrName {
 pub(crate) struct Execute {
     #[serde(alias = "id")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_or_null")]
     pub params: Value,
+}
+
+/// A command's parameters: an object, or null for none. Text or a list would run the command as
+/// if it were given none.
+fn object_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_object() || v.is_null() { Ok(v) } else { Err(serde::de::Error::custom("`params` must be an object")) }
 }
 
 impl Execute {

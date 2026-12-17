@@ -38,7 +38,8 @@ pub struct ConfigFaceTarget {
     pub body: String,
     pub origin_feature: u64,
     pub name: String,
-    /// Definition-frame point for diagnostics and rendering; never a resolver fallback.
+    /// Definition-frame point for diagnostics and rendering, never a resolver fallback.
+    /// Anchored planes keep their own pick in PlaneRef::Face.at.
     pub point: Vec3,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<super::FaceCertificate>,
@@ -495,8 +496,19 @@ impl Document {
         Ok(result)
     }
     /// Maintain columns and row cell alignment when component definitions are deleted.
+    pub fn remove_configuration_bodies(&mut self, gone: &std::collections::BTreeSet<String>) {
+        let keep: Vec<bool> =
+            self.configs.columns.iter().map(|c| !matches!(c, Column::Material(body) | Column::Appearance(body) if gone.contains(body))).collect();
+        self.retain_configuration_columns(&keep);
+    }
+
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
+        self.retain_configuration_columns(&keep);
+        self.appearances.components.retain(|id, _| !ids.contains(id));
+    }
+
+    fn retain_configuration_columns(&mut self, keep: &[bool]) {
         // Rows another snapshot shares are copied only when a column actually goes.
         if keep.contains(&false) {
             let mut mask = keep.iter();
@@ -507,6 +519,5 @@ impl Document {
                 row.cells.retain(|_| mask.next().copied().unwrap_or(false));
             }
         }
-        self.appearances.components.retain(|id, _| !ids.contains(id));
     }
 }
