@@ -338,8 +338,10 @@ fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) ->
     let percent = |s: f64| if total > 0.0 { (100.0 * s / total).clamp(0.0, 99.9) } else { 0.0 };
     match ends_between {
         Some(s) => {
-            let short = format!("{:.3}", total - s);
-            let short = short.trim_end_matches('0').trim_end_matches('.');
+            // A shortfall under the last shown digit is said as such, never as 0 mm.
+            let rounded = format!("{:.3}", total - s);
+            let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+            let short = if rounded == "0" { "less than 0.001" } else { rounded };
             KernelError::Invalid(format!(
                 "a guide rail stops {short} mm short of the path's end (it reaches the path's plane {:.1}% of the way along it): {tail}",
                 percent(s)
