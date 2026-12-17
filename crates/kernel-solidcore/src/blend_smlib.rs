@@ -576,14 +576,20 @@ mod imp {
         Ok(super::OpenCorners { sheet, holes })
     }
 
-    /// The body's vertex nearest each point, within the pick tolerance: the ends of its edges.
-    fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
-        let mesh = body.mesh(&crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3)))?;
-        let ends: Vec<Vec3> = mesh.edges.iter().flat_map(|l| l.first().into_iter().chain(l.last())).copied().collect();
+    /// The body's vertex nearest each point, within the pick tolerance: of the vertices that end
+    /// its edges (one held alone in a face's one-vertex loop names no corner), at its own
+    /// position in the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body).
+    /// These are the points solidcore's mesh puts at its edges' ends; no mesh is made to find
+    /// them.
+    pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
+        let topology = body.topology();
+        let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
+        let vertices: Vec<Vec3> = ends.into_iter().filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
             .map(|p| {
-                ends.iter()
+                vertices
+                    .iter()
                     .map(|v| (v.dist(p), *v))
                     .filter(|(d, _)| *d <= reach)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -1179,30 +1185,21 @@ mod tests {
 
     /// #16404: a 35 mm boss on a 50 mm base, 7.5 mm off its centre, so the boss's base circle
     /// touches the base's rim at (0, -25, 15) and the top face between them narrows to a point
-    /// there. A round of the boss's base circle is refused at any radius, naming that point. With
-    /// the boss 1 mm clear of the rim (#31695), r = 2 mm overflows cleanly onto the continued
-    /// cylindrical disc wall instead of being refused.
+    /// there. This was refused at any radius, naming that point; since
+    /// tangency-labs/solidcore#3466 (T-7053) it builds, as the boss 1 mm clear of the rim does
+    /// (#31695): the round keeps its radius and the base's cylindrical wall, continued up past
+    /// the rim, trims it, so it dies out at the touch. Both are measured against the same slice
+    /// integral: at the height `w` of the round's section above the top face the round reaches
+    /// out to the circle of radius `17.5 + w` about the boss's axis, kept within the disc's
+    /// circle of radius 25 (`circle_inter_area`), with `w = r (1 - cos(theta))` so the
+    /// integrand has no endpoint singularity (Simpson, 128 intervals, within 1e-3).
     #[test]
-    fn a_round_beside_a_face_that_narrows_to_a_point_is_refused_naming_it() {
+    fn a_round_beside_a_face_that_narrows_to_a_point_builds_trimmed_by_the_rim() {
         let on_base = |offset: f64| {
             let base = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 25.0, 15.0).unwrap();
             let boss = crate::cylinder(Vec3::new(0.0, -offset, 15.0), Vec3::new(0.0, 0.0, 1.0), 17.5, 25.0).unwrap();
             crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap()
         };
-        let touching = on_base(7.5);
-        let joint = Vec3::new(17.5, -7.5, 15.0);
-        for radius in [2.0, 0.5] {
-            let e = imp::blend(&touching, "fillet", Kind::Round(FilletTurn::Mitre), &[joint], &[radius]).unwrap_err();
-            let KernelError::Invalid(text) = &e else { panic!("r{radius}: {e:?}") };
-            assert!(text.contains("the fillet cannot be built: a face beside its edge narrows to a point at ("), "r{radius}: {text}");
-            assert!(text.contains("-25.000, 15.000), where the edge touches another edge of that face tangentially"), "r{radius}: {text}");
-        }
-        let clear = on_base(6.5);
-        let clear_vol = volume(&clear);
-        let built = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap();
-        assert!(built.validity().is_empty(), "{:?}", built.validity());
-        // Exact slice-integrated volume added by the R = 2 concave round clipped to the R = 25 disc:
-        // substitute h = r (1 - sin(theta)) to eliminate the endpoint derivative singularity.
         let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
             if d >= r1 + r2 {
                 return 0.0;
@@ -1216,28 +1213,40 @@ mod tests {
             let t = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
             r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * t
         };
-        let (r_disc, r_boss, offset, r) = (25.0, 17.5, 6.5, 2.0);
-        let boss_area = std::f64::consts::PI * r_boss * r_boss;
-        let n = 128_u32;
-        let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
-        let mut sum = 0.0;
-        for i in 0..=n {
-            let th = f64::from(i) * dth;
-            let w = r * (1.0 - cad_geom::det::cos(th));
-            let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
-            let wt = if i == 0 || i == n {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            sum += wt * extra * r * cad_geom::det::cos(th);
+        let expected_added = |offset: f64, r: f64| {
+            let (r_disc, r_boss) = (25.0, 17.5);
+            let boss_area = std::f64::consts::PI * r_boss * r_boss;
+            let n = 128_u32;
+            let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let th = f64::from(i) * dth;
+                let w = r * (1.0 - cad_geom::det::cos(th));
+                let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
+                let wt = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += wt * extra * r * cad_geom::det::cos(th);
+            }
+            sum * dth / 3.0
+        };
+        for (offset, radius) in [(7.5, 2.0), (7.5, 0.5), (6.5, 2.0)] {
+            let part = on_base(offset);
+            let before = volume(&part);
+            let joint = Vec3::new(17.5, -offset, 15.0);
+            let built = imp::blend(&part, "fillet", Kind::Round(FilletTurn::Mitre), &[joint], &[radius])
+                .unwrap_or_else(|e| panic!("offset {offset} r{radius}: {e:?}"));
+            assert!(built.validity().is_empty(), "offset {offset} r{radius}: {:?}", built.validity());
+            let added = volume(&built) - before;
+            let expected = expected_added(offset, radius);
+            assert!((added - expected).abs() < 1e-3, "offset {offset} r{radius}: added={added:.6} vs expected={expected:.6}");
+            // past the rim, over the trimmed round: outside
+            assert_eq!(built.classify_point(Vec3::new(0.0, -25.05, 15.0 + 0.5 * radius)).unwrap(), crate::PointClass::Outside);
         }
-        let expected_added = sum * dth / 3.0;
-        let added = volume(&built) - clear_vol;
-        assert!((added - expected_added).abs() < 1e-3, "added={added:.6} vs expected={expected_added:.6}");
-        assert_eq!(built.classify_point(Vec3::new(0.0, -25.05, 16.0)).unwrap(), crate::PointClass::Outside);
     }
 
     /// #31899: the same boss on a truncated cone, top radius 25, base radius 30 (its wall leans in
@@ -1350,6 +1359,110 @@ mod tests {
         }
         let r = imp::sides(&b, &[at], 5.0, crate::ChamferSide::Angle(45f64.to_radians()), false).unwrap();
         assert!(near(volume(&r), 8000.0 - 12.5 * 20.0), "{}", volume(&r));
+    }
+
+    /// The setback corner a point names ([`imp::corner_vertices`]) is the body's vertex nearest
+    /// it, within the pick tolerance, handed on at the vertex's own position in the B-rep; a
+    /// point near no vertex is refused. On a 60 × 40 × 20 box as it is and turned (by the
+    /// rotation of the quaternion (1, 2, 3, 4), whose matrix is 1/30 of integers) and moved, and
+    /// on both held by a kernel that cannot mesh them: the corners come from the B-rep, which
+    /// that kernel's bodies have, not from a mesh, which they do not.
+    #[test]
+    fn a_setback_corner_is_the_nearest_vertex_of_the_brep_at_its_own_position() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldMesh};
+        #[derive(Debug)]
+        struct Unmeshed(solidcore_record::brep::Brep);
+        impl HeldBody for Unmeshed {
+            fn backend(&self) -> BackendId {
+                BackendId("unmeshed")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+                Some(Err(BackendError::Invalid("this kernel makes no meshes".into())))
+            }
+        }
+        let r = [[-20.0, 4.0, 22.0], [20.0, -10.0, 20.0], [10.0, 28.0, 4.0]].map(|row| row.map(|x| x / 30.0));
+        let t = Vec3::new(5.0, -7.0, 11.0);
+        let turn = |p: Vec3| {
+            let row = |k: usize| r[k][0] * p.x + r[k][1] * p.y + r[k][2] * p.z;
+            Vec3::new(row(0), row(1), row(2)) + t
+        };
+        // Column-major, as `transform_matrix` takes it.
+        let m = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [t.x, t.y, t.z, 1.0]];
+        let plain = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let turned = crate::transform_matrix(&plain, m).unwrap();
+        let held = |b: &Body| Body::held(std::sync::Arc::new(Unmeshed(b.record().clone())));
+        let unmeshed = held(&plain);
+        assert!(unmeshed.mesh(&crate::MeshTolerance::chord(0.1)).is_err(), "the held box has no mesh");
+        let corners: Vec<Vec3> =
+            [0.0, 60.0].into_iter().flat_map(|x| [0.0, 40.0].into_iter().flat_map(move |y| [0.0, 20.0].map(move |z| Vec3::new(x, y, z)))).collect();
+        let middle = Vec3::new(30.0, 20.0, 10.0);
+        for (what, body, turned) in [
+            ("as it is", plain.clone(), false),
+            ("turned", turned.clone(), true),
+            ("held, as it is", unmeshed, false),
+            ("held, turned", held(&turned), true),
+        ] {
+            let place = |p: Vec3| if turned { turn(p) } else { p };
+            assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8), "{what}");
+            let vertices: Vec<Vec3> = (0..8).map(|v| body.vertex_point(v).unwrap()).collect();
+            // Each corner's own vertex, where the box puts it, and a pick 0.935 mm in from it
+            // (a fortieth of the way to the middle).
+            let want: Vec<[f64; 3]> = corners
+                .iter()
+                .map(|c| {
+                    let v = vertices.iter().copied().min_by(|a, b| a.dist(place(*c)).total_cmp(&b.dist(place(*c)))).unwrap();
+                    assert!(v.dist(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
+                    [v.x, v.y, v.z]
+                })
+                .collect();
+            let picks = corners.iter().map(|c| place(*c + (middle - *c) * 0.025));
+            let got = imp::corner_vertices(&body, picks).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bits = |ps: &[[f64; 3]]| ps.iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{what}: each corner at its vertex's own position");
+            let far = imp::corner_vertices(&body, std::iter::once(place(middle)));
+            assert!(far.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{what}: {far:?}");
+        }
+    }
+
+    /// A vertex that ends no edge names no setback corner ([`imp::corner_vertices`] takes the
+    /// vertices its edges end at, as the mesh it replaced had nodes only there): a box whose top
+    /// face holds a one-vertex loop (as a pole is held) at its middle, (30, 20, 20). A pick there
+    /// is refused, as no edge ends within the pick tolerance; a pick by a corner names it.
+    #[test]
+    fn a_vertex_that_ends_no_edge_names_no_setback_corner() {
+        use solidcore_record::brep::{Loop, Vertex};
+        let mut record = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap().record().clone();
+        let on_top = |e: u32| {
+            record
+                .edges
+                .get(e as usize)
+                .is_some_and(|e| e.vertices.iter().all(|&v| record.vertices.get(v as usize).is_some_and(|v| v.point[2] == 20.0)))
+        };
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                record.faces[f].loops.iter().all(|l| match l {
+                    Loop::Edges { edges } => edges.iter().all(|u| on_top(u.edge)),
+                    Loop::Vertex { .. } => false,
+                })
+            })
+            .unwrap();
+        let lone = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [30.0, 20.0, 20.0], tolerance: 1e-7 });
+        record.faces[top].loops.push(Loop::Vertex { vertex: lone });
+        let body = Body::from_record(record).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 9));
+        assert_eq!(body.vertex_point(lone as usize), Some(Vec3::new(30.0, 20.0, 20.0)));
+        let middle = imp::corner_vertices(&body, std::iter::once(Vec3::new(30.0, 20.0, 20.5)));
+        assert!(middle.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{middle:?}");
+        let corner = imp::corner_vertices(&body, std::iter::once(Vec3::new(59.5, 39.5, 19.5))).unwrap();
+        assert_eq!(corner, [[60.0, 40.0, 20.0]]);
     }
 
     /// The ladder's 08/006: a 2 mm chamfer of a cylinder's top rim. SMLib's cone and rail lie some

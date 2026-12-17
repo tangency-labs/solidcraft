@@ -871,6 +871,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Certified contact between two bodies held by this kernel. They meet if they share
+    /// material or their boundaries come within `tol`, a finite positive length.
+    /// [`BackendError::ContactUndecided`] reports an undecided contact. `None` lets the router
+    /// ask on the exchanged records.
+    fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Whether this body and `other` (both this kernel's) share no interior volume, certified:
     /// `Some(true)` apart or touching flush with no overlap, `Some(false)` an overlap proved,
     /// `None` undecided. What an interference or clearance check asks of each pair of parts.
@@ -1024,7 +1032,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edge_at: crate::Vec3,
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1037,7 +1045,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1052,7 +1060,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
-    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<EdgeTaper>>), BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
         None
     }
 
@@ -1774,4 +1782,28 @@ pub struct Imported {
     pub faces: Vec<u64>,
     /// Per record edge index, the kernel's id of that edge.
     pub edges: Vec<u64>,
+}
+
+/// Where the record of held bodies was read, and how often.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordReads {
+    /// Records made from held bodies: one for each body whose record was read.
+    pub conversions: u64,
+    /// Reads of a held body's record, a body's first included.
+    pub reads: u64,
+    /// By the line that read, by file and line.
+    pub sites: Vec<RecordReadSite>,
+}
+
+/// One line that read the record of held bodies ([`RecordReads::sites`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordReadSite {
+    /// The file of the line.
+    pub file: &'static str,
+    /// The line.
+    pub line: u32,
+    /// The reads it made.
+    pub reads: u64,
+    /// The records its reads made.
+    pub conversions: u64,
 }
