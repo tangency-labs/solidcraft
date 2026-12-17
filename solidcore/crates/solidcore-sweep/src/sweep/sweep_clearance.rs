@@ -19,8 +19,8 @@ use crate::topology::{Brep, EdgeId, FaceId};
 use crate::Result;
 
 /// Whether an edge of one of the sweep's end sections (an edge of `b` lying in the plane of the
-/// profile `profile` placed by `start`, or by `end`) meets a face of `b` it shares no vertex with
-/// (not upstream). In a solid whose faces do not cross, an edge meets only faces it bounds or
+/// profile `profile` placed by `start`, or by `end`) meets a face of `b` it shares no vertex with,
+/// or any edge meets an end section's face it shares no vertex with (not upstream). In a solid whose faces do not cross, an edge meets only faces it bounds or
 /// shares a vertex with, at that vertex; a meeting with any other face is a face passing through
 /// the edge, so the faces cross (a disc swept leaning along a path that comes back behind its
 /// start, its start cap's rim through the returning tube, found by SCX's truth catalogue). Only
@@ -64,38 +64,56 @@ pub fn an_end_edge_pierces_a_face(
             }
         }
     }
-    for e in crate::topology::brep::p1::edges(b, None)? {
+    // the edges lying in an end section's plane
+    let edges = crate::topology::brep::p1::edges(b, None)?;
+    let mut in_end = Vec::new();
+    for &e in &edges {
         let Some(c) = crate::topology::edge::create_trimmed_nurbs_curve(k, b, e)? else {
+            in_end.push(false);
             continue;
         };
         let interval = c.natural_interval();
-        let samples = [0.0, 0.5, 1.0]
-            .map(|f| interval.min() + f * (interval.max() - interval.min()))
-            .map(|t| c.evaluate_point(k, t));
         let mut points = Vec::new();
-        for p in samples {
-            points.push(p?);
+        for f in [0.0, 0.5, 1.0] {
+            points
+                .push(c.evaluate_point(k, interval.min() + f * (interval.max() - interval.min()))?);
         }
-        let in_an_end = planes.iter().any(|(o, n)| {
+        in_end.push(planes.iter().any(|(o, n)| {
             let len = n.length();
             len > 0.0
                 && points
                     .iter()
                     .all(|p| ((*p - *o).dot(*n) / len).abs() <= near)
-        });
-        if !in_an_end {
-            continue;
+        }));
+    }
+    // the end sections' faces: every edge of them in an end section's plane
+    let mut cap = vec![true; boxes.len()];
+    for (&e, &end_edge) in edges.iter().zip(&in_end) {
+        if !end_edge {
+            for f in crate::topology::edge::faces(b, e, None)? {
+                if let Some(i) = boxes.iter().position(|(g, _, _)| *g == f) {
+                    if let Some(c) = cap.get_mut(i) {
+                        *c = false;
+                    }
+                }
+            }
         }
+    }
+    for (&e, &end_edge) in edges.iter().zip(&in_end) {
         let vs: Vec<_> = crate::topology::edge::vertices(b, e, None)?
             .into_iter()
             .flatten()
             .collect();
+        // an end section's edge against every face, any other edge against the end faces
         let others: Vec<(FaceId, Extent3d)> = boxes
             .iter()
-            .filter(|(_, _, fv)| !fv.iter().any(|v| vs.contains(v)))
-            .map(|(f, bx, _)| (*f, *bx))
+            .zip(&cap)
+            .filter(|((_, _, fv), &is_cap)| {
+                (end_edge || is_cap) && !fv.iter().any(|v| vs.contains(v))
+            })
+            .map(|((f, bx, _), _)| (*f, *bx))
             .collect();
-        if edge_pierces(k, b, e, &others, near)? {
+        if !others.is_empty() && edge_pierces(k, b, e, &others, near)? {
             return Ok(true);
         }
     }
