@@ -2430,26 +2430,36 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             ) = (&mut nf.kind, &f.kind)
             && !old_flips.is_empty()
         {
-            let same_body = new_body == old_body;
+            // Copies can share edge names, and an implicit pick can name the same body as an
+            // explicit one. Resolve both lists against the same pre-edit state.
+            let targets = |body: &Option<solidcraft_doc::BodyName>, edges: &[solidcraft_doc::Position]| {
+                if body.is_some() {
+                    return vec![solidcraft_doc::blend_target(&before, body, &[]).ok(); edges.len()];
+                }
+                edges.iter().map(|pt| solidcraft_doc::blend_target(&before, body, &[pt.0]).ok()).collect()
+            };
+            let old_targets = targets(old_body, old_edges);
             *new_flips = new_edges
                 .iter()
+                .zip(targets(new_body, new_edges))
                 .enumerate()
-                .map(|(i, pt)| {
+                .map(|(i, (pt, target))| {
+                    let Some(target) = target else { return *old_flip };
+                    let same_body = |j: usize| old_targets.get(j).copied().flatten() == Some(target);
                     let prev = nf
                         .edge_names
                         .get(i)
-                        .filter(|name| same_body && !name.is_empty())
-                        .and_then(|name| f.edge_names.iter().position(|old| old == name))
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| f.edge_names.iter().enumerate().position(|(j, old)| old == name && same_body(j)))
                         .or_else(|| {
-                            same_body.then(|| {
-                                old_edges.iter().enumerate().position(|(j, e)| {
-                                    e == pt
-                                        && match (nf.edge_refs.get(i), f.edge_refs.get(j)) {
-                                            (Some(nr), Some(or)) => nr.min == or.min && nr.max == or.max,
-                                            _ => true,
-                                        }
-                                })
-                            })?
+                            old_edges.iter().enumerate().position(|(j, e)| {
+                                e == pt
+                                    && same_body(j)
+                                    && match (nf.edge_refs.get(i), f.edge_refs.get(j)) {
+                                        (Some(nr), Some(or)) => nr.min == or.min && nr.max == or.max,
+                                        _ => true,
+                                    }
+                            })
                         });
                     prev.and_then(|j| old_flips.get(j).copied()).unwrap_or(*old_flip)
                 })
