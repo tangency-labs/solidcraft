@@ -45,6 +45,7 @@ pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;
 pub mod round_chain;
+pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
 pub mod seam_pieces;
