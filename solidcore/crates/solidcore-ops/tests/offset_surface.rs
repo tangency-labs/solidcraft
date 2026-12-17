@@ -851,7 +851,12 @@ fn issue_32413_offset_face_beside_tangent_torus_groove() {
                 .unwrap();
             let (got, want) = (body.volume(1e-7).unwrap(), direct.volume(1e-7).unwrap());
             let valid = body.check(CheckLevel::All).unwrap().is_valid();
-            if dist > 0.0 || !valid || (got - want).abs() > 1e-6 * want {
+            if dist > 0.0
+                || !valid
+                || !got.is_finite()
+                || !want.is_finite()
+                || (got - want).abs() > 1e-6 * want
+            {
                 failures.push(format!(
                     "{label}: expected refusal or volume {want}, got {got} (valid {valid})"
                 ));
