@@ -2750,7 +2750,7 @@ mod tests {
     }
 
     /// A canvas on an angled face: a 45° chamfer across the top front edge of a block.
-    fn angled_canvas(h: &mut crate::scenario::Harness) -> u64 {
+    fn angled_canvas(h: &mut crate::scenario::Harness) -> ObjectId {
         h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 40, "corner": [0, 0, 0]})).unwrap();
         h.app.run("solid.chamfer", json!({"edges": [[50, 0, 40]], "distance": 30})).unwrap();
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
@@ -2758,12 +2758,12 @@ mod tests {
         png.extend(200u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": {"face": [50, 15, 25]}, "width": 30})).unwrap()["canvas"]).unwrap()
     }
 
     /// Opens Edit Canvas on `id` and returns the view, the canvas plane and a press point on the
     /// image away from every grip, with the point a drag from it ends at.
-    fn open_edit(h: &mut crate::scenario::Harness, id: u64) -> (crate::viewport::Proj, solidcraft_kernel::api::Plane, egui::Pos2, egui::Pos2) {
+    fn open_edit(h: &mut crate::scenario::Harness, id: ObjectId) -> (crate::viewport::Proj, solidcraft_kernel::api::Plane, egui::Pos2, egui::Pos2) {
         h.app.home.open = false;
         // Look at the canvas from close by, so its image is large on screen.
         let c = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().clone();
@@ -2795,7 +2795,7 @@ mod tests {
         (proj, plane, a, a + egui::vec2(40.0, -25.0))
     }
 
-    fn center(h: &crate::scenario::Harness, id: u64) -> super::Vec2 {
+    fn center(h: &crate::scenario::Harness, id: ObjectId) -> super::Vec2 {
         h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().center
     }
 
