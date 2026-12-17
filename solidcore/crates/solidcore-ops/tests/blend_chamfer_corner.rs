@@ -1731,3 +1731,80 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
 }
+
+/// tangency-labs/solidcraft#33620: a round of radius `r = 1` run along a straight edge into an
+/// existing perpendicular round of the same radius `r = 1` must meet it in the spherical corner
+/// ball (taking `28(1 - pi/4) + pi/3 = 7.056048976` across the two 16 mm bottom tunnel edges
+/// and four equal-radius corner meets) rather than a sharp Steinmetz groin
+/// (`24(1 - pi/4) + 4/3 = 6.483777412`).
+#[test]
+fn issue_33620_equal_radius_round_into_round_builds_corner_ball() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
+
+    all_fixes();
+
+    let outer = make_box([-10.0, 0.0, 0.0], [36.0, 16.0, 20.0]).unwrap();
+    let cutout = make_box([0.0, -1.0, -1.0], [16.0, 18.0, 7.0]).unwrap();
+    let b = boolean(outer, cutout, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    // Step 1: round the two concave arch top edges x = 0 and x = 16 at z = 6 by r = 2.5.
+    let arch_edges = [edge_at(&b, [0.0, 8.0, 6.0]), edge_at(&b, [16.0, 8.0, 6.0])];
+    blend(
+        &b,
+        Blend::Round,
+        &arch_edges,
+        &[2.5, 2.5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Step 2: round the 10 tunnel outline edges at y = 0 and y = 16 by r = 1.0.
+    let d = 2.5 * (1.0 - FRAC_1_SQRT_2);
+    let mut outline_edges = Vec::with_capacity(10);
+    for y in [0.0_f64, 16.0] {
+        for p in [
+            [0.0, y, 1.75],
+            [d, y, 6.0 - d],
+            [8.0, y, 6.0],
+            [16.0 - d, y, 6.0 - d],
+            [16.0, y, 1.75],
+        ] {
+            outline_edges.push(edge_at(&b, p));
+        }
+    }
+    let ones = vec![1.0; outline_edges.len()];
+    blend(&b, Blend::Round, &outline_edges, &ones, &[], Corners::Filled).unwrap();
+
+    // Step 3: round the two bottom tunnel edges at (0, 8, 0) and (16, 8, 0) by the same r = 1.0.
+    // Each 16 mm edge has 14 mm of straight cylinder strip of cross-section (1 - pi/4) between
+    // the two r = 1 end zones, plus four [0, 1]^3 corner transitions where replacing the existing
+    // vertical quarter-cylinder (volume pi/4) with the corner ball (eighth-sphere, volume pi/6)
+    // removes an additional (pi/4 - pi/6) = pi/12 per corner -> 28(1 - pi/4) + pi/3.
+    let before = common::volume(&b);
+    let bottom_edges = [edge_at(&b, [0.0, 8.0, 0.0]), edge_at(&b, [16.0, 8.0, 0.0])];
+    blend(
+        &b,
+        Blend::Round,
+        &bottom_edges,
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "invalid body:\n{}", report.text);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let taken = before - common::volume(&b);
+    let want = 28.0 * (1.0 - FRAC_PI_4) + PI / 3.0;
+    assert!(
+        (taken - want).abs() < 1e-5,
+        "taken={taken:.9} want={want:.9} diff={:.9}",
+        taken - want
+    );
+}
