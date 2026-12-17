@@ -1071,6 +1071,18 @@ fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
             }
         }
     }
+    // A depth equal to the 5 mm plate ends on the exit face: still a through hole, so a longer
+    // thread is not a lasting warning. A 5 mm blind hole in a thicker block still is.
+    for modeled in [false, true] {
+        let mut through = Session::default();
+        run(&mut through, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5,"body_name":"Part"}));
+        let made = run(&mut through, "solid.hole", json!({"position":[20,20,5],"thread":"M8","depth":5,"thread_depth":12,"modeled":modeled}));
+        assert!(made["warning"].is_null(), "exact through, modeled {modeled}: {made}");
+        let mut blind = Session::default();
+        run(&mut blind, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":20,"body_name":"Part"}));
+        let made = run(&mut blind, "solid.hole", json!({"position":[20,20,20],"thread":"M8","depth":5,"thread_depth":12,"modeled":modeled}));
+        assert!(made["warning"].as_str().is_some_and(|w| w.contains("threaded along the whole wall")), "blind, modeled {modeled}: {made}");
+    }
 }
 
 #[cfg(feature = "solidcore")]

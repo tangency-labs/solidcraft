@@ -6914,6 +6914,15 @@ fn a_mirror_of_a_through_tapped_hole_does_not_keep_a_thread_warning() {
     assert!(r["error"].is_null(), "{r}");
     assert!(!r.to_string().contains("threaded along the whole wall"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the hole and its mirror");
+    // A depth equal to the plate ends on the exit face. The hole and its mirror stay quiet.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 3, "body_name": "Plate"}));
+    let hole =
+        run(&mut s, "solid.hole", json!({"position": [10, 15, 3], "thread": "M4", "depth": 3, "thread_depth": 8, "modeled": false, "name": "Hole1"}));
+    assert!(hole["error"].is_null() && !hole.to_string().contains("threaded along the whole wall"), "{hole}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(r["error"].is_null() && !r.to_string().contains("threaded along the whole wall"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the exact-depth hole and its mirror");
 }
 
 /// #27215: a tapped hole drilled over a bore that is already there removes nothing, and says so.
