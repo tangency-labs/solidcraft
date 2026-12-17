@@ -1194,7 +1194,9 @@ fn list_items(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &
                             PartFace::Folder { count: &parts }
                         } else {
                             let key = e.path.to_string_lossy().to_string();
-                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge }
+                            // main draws the picture again when the file is written anew (its stamp),
+                            // and this branch shows the sizes a family comes in; a single file shows none.
+                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge, sizes: None }
                         };
                         let dragging = dragging.as_ref() == Some(&e.path);
                         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(&e.path));

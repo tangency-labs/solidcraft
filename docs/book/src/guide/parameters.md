@@ -24,6 +24,42 @@ Add and edit user parameters through the existing **Change Parameters** command.
 **3** Model parameters, grouped by the sketch or feature they belong to · **4** An expression ·
 **5** The value it works out to
 
+## Organize user parameters with groups
+
+In **Named**, choose **New Parameter Group** and enter a group name. Use
+**Add parameter** inside a group to create and assign a parameter in one undo
+step, or use a numeric or text user parameter's row menu to assign it to a
+group or remove its assignment. A favorite appears in **Favorites** and keeps
+its assignment.
+
+Click a group heading to collapse or expand it. Right-click a custom group's
+heading to create a subgroup, move the group, rename it or delete it. Move
+child groups first. Deleting an ordinary group keeps its parameters and returns
+them to **User Parameters** or **Favorites**. Empty groups are saved with the
+design. Expressions continue to refer to parameters by name across groups.
+
+## Use a group name in expressions
+
+Choose **New Parameter Group**, enter `servo` and select **Use group name in
+expressions**. Add `width` and `clearance` inside it. Type `servo.` in a value
+box to see its contents. Use arrows and Enter or Tab to choose a name, or
+click a suggestion. Escape dismisses the list. Try
+`servo.width + 2 * servo.clearance`. A subgroup inherits this setting, so
+`servo.mounting.width` and `servo.width` can have different values.
+
+Names are case-sensitive. Use letters, digits and underscores, starting with
+a letter or underscore. Reserve unit, function and constant names, and keep
+`.x` and `.y` for sketch coordinates. A full parameter name fits in 64 UTF-8
+bytes with up to eight groups. Existing groups keep ordinary names such as
+`servo_width`. To convert a parameter, rename it to its full name in an
+existing namespace or choose that name from the row menu. Moving or renaming
+a namespace updates references in the design. Move its parameters out before
+deleting it. Update any external scripts separately.
+
+Save the design to keep the hierarchy. Parameter CSV and JSON carry the full
+names. Create the corresponding namespaces before importing into another
+design. Older versions cannot evaluate these names.
+
 ## Naming a value as you type it
 
 Any value input can name its value: type `width = 40` (or `#width = 40`) for a dimension, a
@@ -157,6 +193,10 @@ Use this report for inspection. For import, use the default export or keep only 
 `source` is `user`. `parameters.import` ignores the `source` column and processes every row.
 A matching feature parameter name can change an existing input, and a read-only driven dimension
 can cause the entire import to fail.
+
+Without `include_model`, the reply counts the feature inputs and sketch dimensions it left out
+(`not_exported`), and when it wrote no parameter at all it says why (`note`), which the
+Parameters window shows.
 
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
