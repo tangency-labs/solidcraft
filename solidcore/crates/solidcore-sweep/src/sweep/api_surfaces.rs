@@ -387,7 +387,7 @@ fn skin_primitive(
     let mut brep = brep;
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut brep, &side_faces)?;
     for &face in &side_faces {
-        solidcore_kernel::offset::construction::sheets::check_skin_face_unfolded(k, &brep, face)?;
+        crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &brep, face)?;
     }
     Ok(SkinPrimitive {
         brep,
