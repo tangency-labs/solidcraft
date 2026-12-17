@@ -1341,7 +1341,6 @@ fn projected_emboss_keeps_a_tilted_profile_that_already_fit() {
 /// clear of the elbow, and the Emboss is refused rather than leave a separate plate.
 #[test]
 fn emboss_on_a_pipe_elbow_raises_only_the_picked_side() {
-    use solidcore_record::Vec3;
     use solidcraft_kernel::PointClass;
 
     let elbow = |w: f64, h: f64| {
