@@ -34,6 +34,7 @@
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
 use crate::math::det;
+use cad_geom::interval::{round_down, round_up, Interval};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
@@ -908,8 +909,8 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             .sum::<f64>();
         if depth.is_finite() && round.is_finite() {
             return Ok((
-                cad_geom::interval::round_down(depth - round).max(0.0),
-                cad_geom::interval::round_up(depth + round),
+                round_down(depth - round).max(0.0),
+                round_up(depth + round),
             ));
         }
     }
@@ -934,7 +935,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
         ) else {
             continue;
         };
-        let overlap = cad_geom::interval::round_up((a1 - b0).min(b1 - a0)).max(0.0);
+        let overlap = round_up((a1 - b0).min(b1 - a0)).max(0.0);
         ceiling = ceiling.min(overlap);
         if ceiling <= tol {
             return Ok((0.0, ceiling));
@@ -943,7 +944,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     let (mut cylinders_a, mut cylinders_b) = (Vec::new(), Vec::new());
     if let Some(scale) = box_union_scale(body_box(k, &a)?, body_box(k, &b)?) {
         for cyl in candidate_separating_cylinders(k, &a, &b, scale)? {
-            let overlap = cad_geom::interval::round_up(2.0 * cyl.eps);
+            let overlap = round_up(2.0 * cyl.eps);
             if body_inside_cylinder(k, &mut a, &pa, &cyl, None)? {
                 if overlap <= tol && body_outside_cylinder(k, &mut b, &pb, &cyl)? {
                     return Ok((0.0, overlap));
@@ -1081,6 +1082,115 @@ fn cylindrical_depth(face: &FacePieces, cylinders: &[CylSpec]) -> f64 {
     upper.max(0.0)
 }
 
+/// A pair of enclosing and enclosed slab intersections. Every boundary face
+/// lies beyond at least one plane of the inner intersection. An interior
+/// witness therefore certifies the whole connected open intersection.
+struct DepthSlab {
+    direction: [f64; 3],
+    norm: Interval,
+    outer: [f64; 2],
+    inner: [f64; 2],
+}
+
+fn slab_point_depth(slabs: &[DepthSlab], point: Point3) -> (f64, f64) {
+    let mut lower = f64::INFINITY;
+    let mut upper = f64::INFINITY;
+    for slab in slabs {
+        let projection = point
+            .to_array()
+            .into_iter()
+            .zip(slab.direction)
+            .fold(Interval::ZERO, |sum, (p, n)| {
+                sum.add(Interval::point(p).scale(n))
+            });
+        let [lo, hi] = slab.inner.map(Interval::point);
+        lower = lower.min(projection.sub(lo).div(slab.norm).lo);
+        lower = lower.min(hi.sub(projection).div(slab.norm).lo);
+        let [lo, hi] = slab.outer.map(Interval::point);
+        upper = upper.min(projection.sub(lo).div(slab.norm).hi);
+        upper = upper.min(hi.sub(projection).div(slab.norm).hi);
+    }
+    (lower, upper)
+}
+
+/// Build the inner enclosure only where every face is proved to occupy a thin
+/// strip at the outside of an enclosing slab. An internal wall or void blocks
+/// this shortcut unless it too lies entirely outside the proposed core.
+fn depth_slabs(
+    k: &Kernel,
+    target: &mut Brep,
+    prepared: &Prepared,
+    query: &BrepQuery<'_>,
+    outer: &[(Vec3, f64, f64)],
+    class_tol: f64,
+    strip: f64,
+) -> Result<Option<Vec<DepthSlab>>> {
+    if outer.is_empty()
+        || prepared.faces.len() > 16
+        || prepared.faces.iter().any(|face| face.pieces.len() != 1)
+    {
+        return Ok(None);
+    }
+    let mut slabs = outer
+        .iter()
+        .map(|&(n, lo, hi)| {
+            let direction = n.to_array();
+            let norm = direction
+                .into_iter()
+                .fold(Interval::ZERO, |s, x| s.add(Interval::point(x).square()));
+            DepthSlab {
+                direction,
+                norm: norm.sqrt(),
+                outer: [lo, hi],
+                inner: [lo, hi],
+            }
+        })
+        .collect::<Vec<_>>();
+    for face in &prepared.faces {
+        k.check_cancelled("query::contact::penetration")?;
+        let mut covered = false;
+        for slab in &mut slabs {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for piece in &face.pieces {
+                let (p0, p1) = piece.extent_along(slab.direction)?;
+                lo = lo.min(round_down(p0 - face.slack));
+                hi = hi.max(round_up(p1 + face.slack));
+            }
+            if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+                continue;
+            }
+            if hi <= slab.outer[0] + strip {
+                slab.inner[0] = slab.inner[0].max(hi);
+                covered = true;
+                break;
+            }
+            if lo >= slab.outer[1] - strip {
+                slab.inner[1] = slab.inner[1].min(lo);
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return Ok(None);
+        }
+    }
+    let (a, b) = body_box(k, target)?;
+    let point = Point3::new(a.x.midpoint(b.x), a.y.midpoint(b.y), a.z.midpoint(b.z));
+    // Depth patches in this query are made about the translated zero origin.
+    if slab_point_depth(&slabs, point).0 <= class_tol {
+        return Ok(None);
+    }
+    let class = query.point_3d_classify(k, target, point, class_tol, true)?;
+    if let (PointClassType::Region, Some(EntityRef::Region(region))) =
+        (class.point_class(), class.object())
+    {
+        if region_material(target, region)? {
+            return Ok(Some(slabs));
+        }
+    }
+    Ok(None)
+}
+
 /// The distance of two points rounded up, including error in their coordinates.
 fn depth_distance_up(p: Point3, q: Point3) -> f64 {
     let distance = p.distance(q);
@@ -1197,7 +1307,7 @@ fn signed_depth_at(
     let near_depth = (upper - width).max(0.0);
     let target_depth = if interior {
         if upper > tol {
-            near_depth.max(cad_geom::interval::round_up(tol))
+            near_depth.max(round_up(tol))
         } else {
             return Ok((0.0, upper));
         }
@@ -1247,6 +1357,7 @@ fn directed_penetration(
             slabs.push((normal, lo, hi));
         }
     }
+    let inner = depth_slabs(k, target, to, &query, &slabs, class_tol, width * 0.25)?;
     let mut heap = BinaryHeap::new();
     for (face, fp) in from.faces.iter().enumerate() {
         let cylinder = cylindrical_depth(fp, cylinders);
@@ -1290,18 +1401,26 @@ fn directed_penetration(
             .map(|x| gamma(12) * x.abs())
             .sum::<f64>();
         let reach = radius * (1.0 + gamma(8)) + fp.slack + coord_slack;
-        let (lower, centre_upper) = signed_depth_at(
-            k,
-            target,
-            to,
-            &query,
-            point,
-            class_tol,
-            radius + tol,
-            width * 0.5,
-            tol,
-            &mut tested,
-        )?;
+        let (lower, centre_upper) = if let Some(inner) = &inner {
+            let (lo, hi) = slab_point_depth(inner, point);
+            // Inside the core, its largest inscribed ball gives the lower
+            // bound. Elsewhere only the enclosing slabs bound the signed depth.
+            let lo = round_down(lo - fp.slack - coord_slack);
+            (if lo > 0.0 { lo } else { f64::NEG_INFINITY }, hi)
+        } else {
+            signed_depth_at(
+                k,
+                target,
+                to,
+                &query,
+                point,
+                class_tol,
+                radius + tol,
+                width * 0.5,
+                tol,
+                &mut tested,
+            )?
+        };
         if on_trim == Some(true) {
             best = best.max(lower);
         }
@@ -1530,8 +1649,8 @@ fn depth_extent_along(
             if !d.is_finite() || !pad.is_finite() {
                 return prepared_extent_along(Some(k), prep, n);
             }
-            lo = lo.min(cad_geom::interval::round_down(d - pad));
-            hi = hi.max(cad_geom::interval::round_up(d + pad));
+            lo = lo.min(round_down(d - pad));
+            hi = hi.max(round_up(d + pad));
         }
     }
     Ok((lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
@@ -2200,7 +2319,7 @@ fn cylindrical_overlap_bound(
         let eps = cyl.eps + gamma(32) * (relative.length() + origin.length());
         for (axis, at, edge) in [(cyl.axis, coordinate, lo), (-cyl.axis, -coordinate, -hi)] {
             let overlap =
-                cad_geom::interval::round_up(at - edge + eps + gamma(4) * (at.abs() + edge.abs()))
+                round_up(at - edge + eps + gamma(4) * (at.abs() + edge.abs()))
                     .max(0.0);
             if overlap <= tol
                 && body_inside_cylinder(k, shaft, ps, &inner, Some((origin, axis, eps)))?
@@ -2318,7 +2437,7 @@ fn planar_trim_certifies(
             RadialSide::Inside => cyl.radius + cyl.eps - hi,
             RadialSide::Outside => lo - (cyl.radius - cyl.eps),
         };
-        cad_geom::interval::round_down(slack)
+        round_down(slack)
     };
     if let CurveKind::Line(line) = trim.kind() {
         let Some(ends) = line.segment_over(&trim.natural_interval()) else {
@@ -2513,6 +2632,38 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn slab_depth_witness_cannot_skip_an_off_centre_void() {
+        use crate::boolean::api_brep::boolean_difference;
+
+        let mut k = Kernel::default();
+        let mut solid = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let outer = [
+            (Vec3::X, 0.0, 10.0),
+            (Vec3::Y, 0.0, 10.0),
+            (Vec3::Z, 0.0, 10.0),
+        ];
+        let prepared = Prepared::for_depth(&k, &solid, Point3::ZERO).unwrap();
+        let query = BrepQuery::of_brep(&solid);
+        let slabs = depth_slabs(&k, &mut solid, &prepared, &query, &outer, 1e-5, 1e-4)
+            .unwrap()
+            .unwrap();
+        let (lo, hi) = slab_point_depth(&slabs, Point3::new(1.0, 5.0, 5.0));
+        assert!(lo <= 1.0 && hi >= 1.0 && hi - lo < 1e-6, "[{lo}, {hi}]");
+        let (_, outside) = slab_point_depth(&slabs, Point3::new(-1.0, 5.0, 5.0));
+        assert!((-1.0..-0.999999).contains(&outside), "{outside}");
+
+        let void = create_box(&mut k, Point3::new(1.0, 1.0, 1.0), 2.0, 2.0, 2.0).unwrap();
+        let mut hollow = boolean_difference(&mut k, solid, void).unwrap();
+        let prepared = Prepared::for_depth(&k, &hollow, Point3::ZERO).unwrap();
+        let query = BrepQuery::of_brep(&hollow);
+        assert!(
+            depth_slabs(&k, &mut hollow, &prepared, &query, &outer, 1e-5, 1e-4)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn a_shallow_taper_does_not_have_a_constant_radial_depth() {
