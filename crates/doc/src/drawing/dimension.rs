@@ -346,6 +346,14 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
+    /// How its dimension lines end at the first thing it measures from, over its sheet's end style
+    /// ([`super::Drawing::dimension_ends`]): whichever end the view shows on the left. A radius has
+    /// this end only, and a diameter's is the rim nearest its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_end: Option<solidcraft_geom::paper::annotate::EndStyle>,
+    /// How its dimension lines end at the other end, over its sheet's end style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_end: Option<solidcraft_geom::paper::annotate::EndStyle>,
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
