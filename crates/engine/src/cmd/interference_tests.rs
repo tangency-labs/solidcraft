@@ -1791,11 +1791,12 @@ fn old(s: &mut Session, p: &Value) -> Value {
 }
 
 /// The reply without what timing decides (how long things took and the threads the checks ran
-/// on), as text, so numbers compare to the bit.
+/// on), as text, so numbers compare to the bit. `note` goes too: the reference handler is kept
+/// as it was before the note, which the handler under test adds when no pair is left to check.
 fn answer(v: &Value) -> String {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
-        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads"] {
+        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads", "note"] {
             o.remove(k);
         }
     }
