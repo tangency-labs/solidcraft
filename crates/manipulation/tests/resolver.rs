@@ -138,3 +138,444 @@ fn orientation_respects_upper_only_and_symmetric_bounds_at_rest() {
         assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start));
     }
 }
+
+mod conformance {
+    use super::{X, Y, Z, id, ray};
+    use solidcraft_manipulation::coverage::{Reason, Route, report};
+    use solidcraft_manipulation::{Resolver, Sample, Snap};
+    use solidcraft_ui_intent::manipulation::{
+        Binding, Candidate, Capture, Datum, Edit, EditSession, ManipulationSet, Motion, Operation, PairEdit, TurnDomain, VERSION,
+    };
+    use solidcraft_ui_intent::*;
+    use std::collections::BTreeSet;
+    use std::f64::consts::FRAC_PI_2;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Arguments {
+        depth: f64,
+        angle: f64,
+        offsets: [f64; 2],
+    }
+
+    const START: Arguments = Arguments { depth: 12.0, angle: 0.0, offsets: [2.0, -1.0] };
+    const END: Arguments = Arguments { depth: 18.0, angle: FRAC_PI_2, offsets: [-3.0, 4.0] };
+
+    fn node(key: &str, kind: NodeKind) -> Node {
+        Node { id: id(key), kind, hints: Hints::default() }
+    }
+
+    fn action(key: &str) -> Node {
+        node(
+            key,
+            NodeKind::Action(Action {
+                label: Text::User(key.into()),
+                icon: None,
+                action: ActionRef::Command { id: key.into(), params: None },
+                availability: Availability::Enabled,
+                checked: None,
+                pressed: false,
+                busy: false,
+                help: None,
+                shortcut: None,
+            }),
+        )
+    }
+
+    fn pair(args: Arguments) -> PairEdit {
+        PairEdit { operation: id("fixture/plane"), accept: id("fixture/accept_pair"), cancel: id("fixture/cancel_pair"), current: args.offsets }
+    }
+
+    fn canvas(args: Arguments, revision: u64, attempt: u64) -> Node {
+        let [accept, cancel] = pair(args).actions(attempt).unwrap();
+        let field = |key: &str, ty, value| {
+            node(
+                key,
+                NodeKind::Value(ValueNode {
+                    label: Some(Text::User(key.into())),
+                    ty,
+                    value,
+                    revision,
+                    availability: Availability::Enabled,
+                    commit: CommitPolicy::OnRelease,
+                    help: None,
+                }),
+            )
+        };
+        let children = vec![
+            field("fixture/depth", ValueType::Length, ValueData::Length(args.depth)),
+            field("fixture/angle", ValueType::Angle, ValueData::Angle(args.angle)),
+            field("fixture/x", ValueType::Length, ValueData::Length(args.offsets[0])),
+            field("fixture/y", ValueType::Length, ValueData::Length(args.offsets[1])),
+            Node { id: accept, ..action("fixture/accept_pair") },
+            Node { id: cancel, ..action("fixture/cancel_pair") },
+        ];
+        let group = node("fixture/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: None, children });
+        let operation = |key, motion| Operation {
+            id: id(key),
+            datum: Datum { reference: id("fixture/base"), frame: manipulation::Frame::World, origin_mm: [0.0; 3] },
+            motion,
+        };
+        let set = ManipulationSet::new(
+            vec![
+                Binding::length(id("fixture/depth")),
+                Binding::angle(id("fixture/angle")),
+                Binding::length(id("fixture/x")),
+                Binding::length(id("fixture/y")),
+            ],
+            vec![
+                operation("fixture/span", Motion::Span { length: id("fixture/depth"), direction: X }),
+                operation("fixture/turn", Motion::Turn { angle: id("fixture/angle"), axis: Z, domain: TurnDomain::Sweep }),
+                operation("fixture/plane", Motion::Translate { offsets: [id("fixture/x"), id("fixture/y")], directions: [X, Y] }),
+            ],
+        );
+        node("fixture/view", set.canvas(group).unwrap())
+    }
+
+    fn decode(view: &Node) -> ManipulationSet {
+        let NodeKind::Canvas { data, fallback, .. } = &view.kind else { panic!("expected direct input") };
+        ManipulationSet::decode(data, fallback).unwrap()
+    }
+
+    fn epoch() -> InstanceEpoch {
+        InstanceEpoch { module: "fixture".into(), instance: 1 }
+    }
+
+    fn intent(key: &str, act: Act, phase: Phase) -> Intent {
+        Intent { node: id(key), instance: epoch(), act, phase }
+    }
+
+    fn edit(event: Edit) -> Intent {
+        event.intent(epoch(), id("fixture/view")).unwrap()
+    }
+
+    fn reduce(args: &mut Arguments, values: &[(NodeId, ValueData)]) -> Result<(), String> {
+        match values {
+            [(field, ValueData::Length(n))] if field == &id("fixture/depth") => args.depth = *n,
+            [(field, ValueData::Angle(n))] if field == &id("fixture/angle") => args.angle = *n,
+            [(field, ValueData::Length(n))] if field == &id("fixture/x") => args.offsets[0] = *n,
+            [(field, ValueData::Length(n))] if field == &id("fixture/y") => args.offsets[1] = *n,
+            [(x, ValueData::Length(u)), (y, ValueData::Length(v))] if x == &id("fixture/x") && y == &id("fixture/y") => args.offsets = [*u, *v],
+            _ => return Err("unrecognised edit".into()),
+        }
+        Ok(())
+    }
+
+    // Only the document boundary is synthetic. The host cannot mutate the
+    // draft, apply a command, or manufacture a preview without dispatch.
+    struct Tool {
+        session: EditSession<Arguments>,
+        commands: Vec<Arguments>,
+        history: Vec<Arguments>,
+        model: Arguments,
+    }
+
+    struct Panel(ModuleId);
+
+    impl Module<Tool> for Panel {
+        fn id(&self) -> &ModuleId {
+            &self.0
+        }
+
+        fn role(&self) -> Role {
+            Role::ToolPanel
+        }
+
+        fn instance(&self) -> InstanceEpoch {
+            epoch()
+        }
+
+        fn describe(&self, cx: &Tool) -> Node {
+            let view = canvas(*cx.session.draft(), cx.session.revision(), cx.session.attempt_revision());
+            node("fixture", NodeKind::FocusScope { children: vec![view, action("fixture/apply")] })
+        }
+
+        fn handle(&mut self, _: &mut Tool, _: Intent) -> Outcome {
+            panic!("expected a host-stamped event")
+        }
+
+        fn handle_from(&mut self, cx: &mut Tool, host: HostInstance, input: Intent) -> Result<Outcome, Rejection> {
+            match (input.node.as_str(), input.phase, &input.act) {
+                ("fixture/apply", Phase::Commit, Act::Activate) if cx.session.can_apply() => {
+                    cx.history.push(cx.model);
+                    cx.model = *cx.session.draft();
+                    cx.commands.push(cx.model);
+                    Ok(Outcome { undo: UndoClass::Document, effects: vec![Effect::Close] })
+                }
+                ("fixture/x" | "fixture/y", _, _) | (_, _, Act::Activate) => {
+                    let pair = pair(*cx.session.draft());
+                    cx.session.handle_pair(host, input, pair, reduce)
+                }
+                _ => cx.session.handle(host, input, reduce),
+            }
+        }
+    }
+
+    fn caps(source: InputSource) -> HostCaps {
+        use InputSource::*;
+        let (screen, dimensions, pointer_precision, hover, text_entry) = match source {
+            Mouse | Pen => (Screen::Desktop, Dimensions::Flat, PointerPrecision::Fine, true, TextEntry::Cheap),
+            Finger => (Screen::Tablet, Dimensions::Flat, PointerPrecision::Coarse, false, TextEntry::Costly),
+            Ray | Hands => (Screen::Room, Dimensions::Spatial, PointerPrecision::Coarse, false, TextEntry::None),
+            Keyboard | Agent => (Screen::Desktop, Dimensions::Flat, PointerPrecision::Fine, false, TextEntry::Cheap),
+        };
+        let mut producible = BTreeSet::from([ActKind::Activate, ActKind::Set]);
+        if !matches!(source, Keyboard | Agent) {
+            producible.insert(ActKind::Canvas);
+        }
+        HostCaps { inputs: BTreeSet::from([source]), hover, pointer_precision, text_entry, producible, dimensions, screen }
+    }
+
+    struct Profile {
+        source: InputSource,
+        version: Option<u16>,
+        view: Option<Node>,
+        pending: Vec<Intent>,
+        effects: Vec<Effect>,
+    }
+
+    impl Host for Profile {
+        fn caps(&self) -> HostCaps {
+            caps(self.source)
+        }
+
+        fn present(&mut self, frame: &Frame, sink: &IntentSink) {
+            let projected = frame.modules[0].root.for_manipulation_version(self.version);
+            let NodeKind::FocusScope { children } = &projected.kind else { panic!("expected panel") };
+            if self.version.is_none() {
+                assert!(matches!(children[0].kind, NodeKind::Group { .. }));
+            }
+            self.view = Some(children[0].clone());
+            let caps = self.caps();
+            for input in self.pending.drain(..) {
+                assert!(caps.producible.contains(&input.act.kind()));
+                if self.version.is_none() {
+                    assert!(!matches!(input.act, Act::Canvas(_)));
+                }
+                sink.post(input).unwrap();
+            }
+        }
+
+        fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
+            self.effects.extend(effects.iter().map(|(_, effect)| effect.clone()));
+        }
+    }
+
+    fn fallback_children(view: &Node) -> &[Node] {
+        let fields = match &view.kind {
+            NodeKind::Canvas { fallback, .. } => fallback.as_ref(),
+            NodeKind::Group { children, .. } => {
+                let [fields] = children.as_slice() else { panic!("expected one projected group") };
+                assert_eq!(fields.id, id("fixture/fields"));
+                fields
+            }
+            _ => panic!("missing manipulation or projected group"),
+        };
+        let NodeKind::Group { children, .. } = &fields.kind else { panic!("missing semantic route") };
+        children
+    }
+
+    fn field<'a>(view: &'a Node, key: &str) -> &'a ValueNode {
+        let field = fallback_children(view).iter().find(|f| f.id == id(key)).unwrap();
+        let NodeKind::Value(value) = &field.kind else { panic!("missing field") };
+        assert_eq!(value.availability, Availability::Enabled);
+        value
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Study {
+        Depth,
+        Angle,
+        Pair,
+    }
+
+    impl Study {
+        fn direct(self, view: &Node, source: InputSource, dense: bool) -> (Vec<Intent>, Edit) {
+            let set = decode(view);
+            let quantity = |key| match field(view, key).value {
+                ValueData::Length(n) | ValueData::Angle(n) => n,
+                _ => panic!("missing quantity"),
+            };
+            let (operation, initial, grab, mid, end, snap) = match self {
+                Self::Depth => ("fixture/span", Candidate::Span(quantity("fixture/depth")), [13.0, 1.0], [16.0, 1.0], [19.0, 1.0], Snap::Free),
+                Self::Angle => {
+                    ("fixture/turn", Candidate::Turn(quantity("fixture/angle")), [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], Snap::Step(FRAC_PI_2 / 2.0))
+                }
+                Self::Pair => (
+                    "fixture/plane",
+                    Candidate::Translate([quantity("fixture/x"), quantity("fixture/y")]),
+                    [3.0, 1.0],
+                    [1.0, 3.0],
+                    [-2.0, 6.0],
+                    Snap::Free,
+                ),
+            };
+            let sample = |[x, y]: [f64; 2]| match source {
+                InputSource::Hands => Sample::Point([x, y, 0.0]),
+                InputSource::Mouse | InputSource::Pen | InputSource::Finger | InputSource::Ray => ray(x, y),
+                InputSource::Keyboard | InputSource::Agent => panic!("no spatial sample"),
+            };
+            let capture = Capture { id: 2, revision: field(view, "fixture/depth").revision };
+            let mut resolver = Resolver::begin(&set, &id(operation), initial, sample(grab)).unwrap();
+            let mut inputs = vec![edit(Edit::Begin { operation: id(operation), capture })];
+            if dense {
+                let value = resolver.resolve(sample(mid), snap).unwrap();
+                inputs.push(edit(Edit::Update { capture, sequence: 1, value }));
+            }
+            let value = resolver.resolve(sample(end), snap).unwrap();
+            inputs.push(edit(Edit::Update { capture, sequence: 2, value }));
+            (inputs, Edit::Commit { capture, sequence: 3, value })
+        }
+
+        fn script(self, host: &Profile, route: Route, dense: bool, cancel: bool) -> (Vec<Intent>, Intent) {
+            let view = host.view.as_ref().unwrap();
+            match route {
+                Route::Direct => {
+                    let (inputs, commit) = self.direct(view, host.source, dense);
+                    let Edit::Commit { capture, .. } = commit else { panic!("missing final candidate") };
+                    (inputs, edit(if cancel { Edit::Cancel { capture } } else { commit }))
+                }
+                Route::ExactOnly(_) => {
+                    let live = |key, value| {
+                        let _ = field(view, key);
+                        intent(key, Act::Set(value), Phase::Live)
+                    };
+                    let phase = if cancel { Phase::Cancel } else { Phase::Commit };
+                    match self {
+                        Self::Depth | Self::Angle => {
+                            let mut entry = match self {
+                                Self::Depth => live("fixture/depth", ValueData::Length(END.depth)),
+                                Self::Angle => live("fixture/angle", ValueData::Angle(END.angle)),
+                                Self::Pair => unreachable!(),
+                            };
+                            let inputs = vec![entry.clone()];
+                            entry.phase = phase;
+                            (inputs, entry)
+                        }
+                        Self::Pair => {
+                            let inputs =
+                                vec![live("fixture/x", ValueData::Length(END.offsets[0])), live("fixture/y", ValueData::Length(END.offsets[1]))];
+                            let action = if cancel { "fixture/cancel_pair" } else { "fixture/accept_pair" };
+                            let button = fallback_children(view).iter().find(|child| {
+                                matches!(&child.kind, NodeKind::Action(Action { action: ActionRef::Command { id, .. }, .. }) if id == action)
+                            }).unwrap();
+                            (inputs, intent(button.id.as_str(), Act::Activate, Phase::Commit))
+                        }
+                    }
+                }
+                Route::Unsupported(reason) => panic!("unsupported fixture route: {reason:?}"),
+            }
+        }
+    }
+
+    fn dispatch(rt: &mut Runtime<Tool>, cx: &mut Tool, host: &mut Profile, inputs: Vec<Intent>, apply: bool) {
+        let count = inputs.len();
+        host.pending = inputs;
+        let result = rt.frame(cx, host);
+        assert!(result.invalid.is_empty(), "{:?}", result.invalid);
+        assert_eq!(result.handled, count, "{:?}", result.outcomes);
+        assert_eq!(result.undo.len(), count);
+        let class = if apply { UndoClass::Document } else { UndoClass::None };
+        assert!(result.undo.iter().all(|(_, reported)| *reported == class));
+    }
+
+    fn exercise(source: InputSource, version: Option<u16>, dense: bool) {
+        let view = canvas(START, 1, 1);
+        let mut cx = Tool { session: EditSession::new(epoch(), &view, START).unwrap(), commands: vec![], history: vec![], model: START };
+        let mut runtime = Runtime::new();
+        let module = ModuleId::new("fixture").unwrap();
+        runtime.visible.insert(module.clone());
+        runtime.register(Box::new(Panel(module)));
+        let mut host = Profile { source, version, view: None, pending: vec![], effects: vec![] };
+        dispatch(&mut runtime, &mut cx, &mut host, vec![], false);
+        let set = decode(&view);
+        let coverage = report(&set, &host.caps(), version, |motion| match motion {
+            Motion::Span { .. } | Motion::Turn { .. } | Motion::Translate { .. } => true,
+        });
+        let spatial = version == Some(VERSION) && !matches!(source, InputSource::Keyboard | InputSource::Agent);
+        assert_eq!(coverage.all_direct(), spatial);
+        assert_eq!(coverage.operations.len(), 3);
+        if !dense {
+            println!("simulated {source:?}, version {version:?}: {:?}", coverage.operations);
+        }
+        let mut expected = START;
+        for (study, (_, route)) in [Study::Depth, Study::Angle, Study::Pair].into_iter().zip(coverage.operations) {
+            let before = expected;
+            match study {
+                Study::Depth => expected.depth = END.depth,
+                Study::Angle => expected.angle = END.angle,
+                Study::Pair => expected.offsets = END.offsets,
+            }
+            for cancel in [true, false] {
+                let (events, finish) = study.script(&host, route, dense, cancel);
+                if dense {
+                    for event in events {
+                        dispatch(&mut runtime, &mut cx, &mut host, vec![event], false);
+                    }
+                } else {
+                    dispatch(&mut runtime, &mut cx, &mut host, events, false);
+                }
+                let preview = cx.session.preview().unwrap().clone();
+                assert_eq!(*cx.session.draft(), expected);
+                assert!(!cx.session.can_apply());
+                dispatch(&mut runtime, &mut cx, &mut host, vec![finish], false);
+                assert_eq!(*cx.session.draft(), if cancel { before } else { expected });
+                assert!(!cx.session.accepts_preview(&preview));
+                assert!(cx.session.can_apply());
+                assert_eq!(cx.model, START);
+                assert!(cx.history.is_empty() && cx.commands.is_empty());
+            }
+        }
+        assert!(host.effects.contains(&Effect::WakeAfter { ms: 0 }));
+        dispatch(&mut runtime, &mut cx, &mut host, vec![intent("fixture/apply", Act::Activate, Phase::Commit)], true);
+        assert_eq!(host.effects.last(), Some(&Effect::Close));
+        assert_eq!(cx.commands, [END]);
+        assert_eq!(cx.model, END);
+        cx.model = cx.history.pop().unwrap();
+        assert_eq!(cx.model, START);
+        assert!(cx.history.is_empty());
+    }
+
+    #[test]
+    fn seven_profiles_and_a_legacy_host_replay_the_same_tool() {
+        use InputSource::*;
+        for dense in [false, true] {
+            for source in [Mouse, Finger, Pen, Ray, Hands, Keyboard, Agent] {
+                exercise(source, Some(VERSION), dense);
+            }
+            exercise(Mouse, None, dense);
+        }
+    }
+
+    #[test]
+    fn unsupported_operations_and_fallbacks_never_count_as_full_spatial_support() {
+        let set = decode(&canvas(START, 1, 1));
+        let mut host = caps(InputSource::Finger);
+        assert!(!host.hover);
+        assert_eq!(host.pointer_precision, PointerPrecision::Coarse);
+        let partial = report(&set, &host, Some(VERSION), |motion| match motion {
+            Motion::Span { .. } | Motion::Turn { .. } => true,
+            Motion::Translate { .. } => false,
+        });
+        assert!(!partial.all_direct());
+        assert_eq!(partial.operations[2], (&id("fixture/plane"), Route::ExactOnly(Reason::MissingPresenter)));
+        for version in [None, Some(VERSION + 1)] {
+            let legacy = report(&set, &host, version, |_| true);
+            assert!(legacy.operations.iter().all(|(_, route)| *route == Route::ExactOnly(Reason::Version)));
+            assert!(!legacy.all_direct());
+        }
+        host.producible.remove(&ActKind::Canvas);
+        let fallback = report(&set, &host, Some(VERSION), |_| true);
+        assert!(fallback.operations.iter().all(|(_, route)| *route == Route::ExactOnly(Reason::NoCanvas)));
+        host.producible.remove(&ActKind::Set);
+        let missing = report(&set, &host, Some(VERSION), |_| true);
+        assert!(missing.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoSet)));
+        assert!(!missing.all_direct());
+        host.producible.insert(ActKind::Set);
+        host.producible.remove(&ActKind::Activate);
+        let no_actions = report(&set, &host, Some(VERSION), |_| true);
+        assert!(no_actions.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoActivation)));
+        host.inputs.clear();
+        let no_input = report(&set, &host, Some(VERSION), |_| true);
+        assert!(no_input.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoInput)));
+    }
+}
