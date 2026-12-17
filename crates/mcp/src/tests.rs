@@ -1208,6 +1208,10 @@ fn measure_summary_keeps_only_the_check_fields() {
     assert_eq!(r["results"][0], m, "{r}");
     assert_eq!(r["results"][1], full, "{r}");
     assert_eq!(raw_tool(&mut s, "measure", json!({"summary": "yes"}))["error"]["code"], -32602);
+
+    // A reply that says bodies are left out of its totals still says so (#34440).
+    let said = json!({"body_count": 0, "bodies": [], "total": {"volume_mm3": 0.0}, "warnings": ["left out"]});
+    assert_eq!(crate::tools::measure_summary(said.clone()), said);
 }
 
 #[test]
