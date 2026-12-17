@@ -216,4 +216,59 @@ mod tests {
         flip(&mut window, 8);
         assert_eq!(window.popped, Some(8), "the dialog open now moves out, not the one before");
     }
+
+    fn status(h: &crate::scenario::Harness) -> Option<&str> {
+        h.app.status.as_ref().map(|(text, _, _)| text.as_str())
+    }
+
+    /// With no dialog open, Pop Out Dialog says so on the status line and changes nothing.
+    #[test]
+    fn pop_out_without_a_dialog_says_so() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.start("ui.dialog_pop_out");
+        h.frames(1);
+        assert_eq!(status(&h), Some(crate::tr!(h.app, "ui.dialog_pop_out_none")));
+        assert_eq!(h.app.dialog_window.popped, None);
+    }
+
+    /// Where every window is drawn inside the main one (the web build, an embedded host), the
+    /// header offers no button, and the command leaves the dialog docked with the reason shown.
+    #[test]
+    fn a_dialog_stays_docked_where_no_native_window_can_open() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(true);
+        h.app.start("solid.box");
+        h.frames(2);
+        assert!(solidcraft_ui_registry::handle_at("dialog:window").is_none(), "no button where it cannot work");
+        h.app.start("ui.dialog_pop_out");
+        h.frames(2);
+        assert_eq!(status(&h), Some(crate::tr!(h.app, "ui.dialog_pop_out_unavailable")));
+        assert_eq!(h.app.dialog_window.popped, None);
+        assert!(h.app.dialog.is_some() && h.app.viewport.dialog_rect.is_some(), "still open, docked in the view");
+    }
+
+    /// The header's button moves the open dialog into its own window: the command goes on, and the
+    /// view no longer keeps clear of a card that is not there. The command docks it back.
+    #[test]
+    fn the_header_button_moves_the_dialog_out_and_the_command_docks_it_back() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.app.start("solid.box");
+        h.frames(2);
+        let opened = h.app.dialog.as_ref().map(|d| d.opened);
+        assert!(h.app.viewport.dialog_rect.is_some());
+        h.step(&serde_json::json!({"click": {"handle": "dialog:window"}})).expect("the header offers the button");
+        h.frames(2);
+        assert_eq!(h.app.dialog_window.popped, opened, "moved out");
+        assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened, "the same dialog goes on");
+        assert_eq!(h.app.viewport.dialog_rect, None, "the view has no card to keep clear of");
+        h.app.start("ui.dialog_pop_out");
+        h.frames(2);
+        assert_eq!(h.app.dialog_window.popped, None, "docked back");
+        assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened);
+        assert!(h.app.viewport.dialog_rect.is_some());
+    }
 }
