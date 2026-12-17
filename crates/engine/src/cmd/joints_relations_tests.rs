@@ -1403,17 +1403,17 @@ fn a_part_on_a_copy_of_a_sliding_part_stays_free_beside_a_long_stack() {
 /// The count was exact up to 64 loop values and not above: seven blocks with rules repeated.
 #[test]
 fn repeated_rules_past_the_exact_count_free_nothing() {
-    for extra in [("distance", "XY"), ("parallel", "XZ")] {
+    let distance = |a, b| ("distance", "XY", a, b);
+    let parallel = |a, b| ("parallel", "XZ", a, b);
+    for extra in [vec![distance("B1", "B2"), distance("B2", "B3")], vec![parallel("B2", "B3")], vec![distance("B1", "B2"), parallel("B2", "B3")]] {
         let mut s = block_stack(7);
         let mut r = Value::Null;
-        let pairs: &[(&str, &str)] = if extra.0 == "distance" { &[("B1", "B2"), ("B2", "B3")] } else { &[("B2", "B3")] };
-        for &(a, b) in pairs.iter().chain(&[("B0", "B6")]) {
-            let kind = if a == "B0" { ("parallel", "XZ") } else { extra };
+        for &(kind, plane, a, b) in extra.iter().chain(&[parallel("B0", "B6")]) {
             let mut p = json!({"flip": true});
-            if kind.0 == "distance" {
+            if kind == "distance" {
                 p["offset"] = json!(10);
             }
-            r = constrain(&mut s, kind.0, json!({"occurrence": a, "plane": kind.1}), json!({"occurrence": b, "plane": kind.1}), p);
+            r = constrain(&mut s, kind, json!({"occurrence": a, "plane": plane}), json!({"occurrence": b, "plane": plane}), p);
         }
         assert!(clean(&r), "{extra:?}: {r}");
         assert!(r["dof"].as_array().unwrap().iter().all(|d| d["dof"] == json!(0)), "{extra:?}: {r}");
