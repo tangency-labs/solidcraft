@@ -17,7 +17,7 @@
     "dialog.intended_reason_hint": "bere pistara soldatuta",
     "dialog.intended_session": "Saio honetarako soilik nahita bezala adierazita (inspect.interference exclude_pairs); ez da diseinuan gordetzen",
     "dialog.intended_unmark": "Desmarkatu",
-    "parameters.export.only_dimensions_many": "Ez dago esportatzeko erabiltzaile-parametrorik. Diseinu honek {count} kota-parametro ditu (eeragiketakoak edo bozetokoak), eta esportazioak ez ditu idazten; gehitu erabiltzaile-parametroak Parametroak leihoan esportatzeko.",
+    "parameters.export.only_dimensions_many": "Ez dago esportatzeko erabiltzaile-parametrorik. Diseinu honek {count} kota-parametro ditu (eragiketakoak edo bozetokoak), eta esportazioak ez ditu idazten; gehitu erabiltzaile-parametroak Parametroak leihoan esportatzeko.",
     "parameters.export.only_dimensions_one": "Ez dago esportatzeko erabiltzaile-parametrorik. Diseinu honek kota-parametro 1 du (eragiketakoa edo bozetokoa), eta esportazioak ez du idazten; gehitu erabiltzaile-parametroak Parametroak leihoan esportatzeko.",
     "parts.gallery.no_match": "Ez dago bilaketarekin bat datorren piezarik.",
     "parts.gallery.search": "Bilatu piezak, tamainak eta arauak",
