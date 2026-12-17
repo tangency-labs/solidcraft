@@ -119,9 +119,9 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub distance: f64,
 }
 
-/// Validate the inputs shared by [`extrude`], [`extrude_whole_sides`], and
-/// `ops::half_space_part`'s plane-side fast path so every box accepted by the fast path satisfies
-/// the same plane, finite-range, and non-zero extent checks as sweeping the half-space box.
+/// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
+/// their distance. Gives the offsets in order. `ops::half_space_part` asks the same before it
+/// leaves out a box it has no use for.
 pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<(f64, f64)> {
     if !frame_ok(plane) {
         return Err(KernelError::Invalid("extrude frame is not finite and orthonormal".into()));
@@ -133,9 +133,6 @@ pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f6
     }
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
-    }
-    for r in regions {
-        region_ok(r)?;
     }
     Ok((lo, hi))
 }
@@ -155,6 +152,7 @@ pub(crate) fn extrusion_plans<'a, T>(
     regions
         .iter()
         .map(|r| {
+            region_ok(r)?;
             let pieces = oriented(r)?;
             let plan = |pieces| ExtrusionPlan { pieces, region: r, from: lo, distance: hi - lo };
             let Some(one_curve) = one_curve else {

@@ -877,6 +877,7 @@ impl HalfBoxPlan {
         };
         let (lo, hi) = if positive { (0.0, reach) } else { (-reach, 0.0) };
         crate::build::check_extrude_inputs(&plane, std::slice::from_ref(&sq), lo, hi)?;
+        crate::build::region_ok(&sq)?;
         Ok(Self { plane, sq, lo, hi })
     }
 
