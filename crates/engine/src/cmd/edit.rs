@@ -268,7 +268,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
-         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
+         pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
          report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
@@ -1993,6 +1994,9 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    // A hole that follows parameters or a sketch point is drilled where they put it now; its
+    // stored `position` is the point it was made at.
+    let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -2001,6 +2005,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        position_now,
         pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,

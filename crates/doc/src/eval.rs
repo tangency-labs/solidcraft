@@ -5471,6 +5471,23 @@ impl Document {
         point(&self.evaluation_values(), p)
     }
 
+    /// Where a hole placed by length expressions (`at`, #1678) or at one sketch point (#2110) is
+    /// placed now, as its evaluation places it ([`single_hole_position`]): the expressions read
+    /// with the parameters, or the point where the sketch in `st` has it. It is in the frame of
+    /// the hole's `position`, which keeps the point the hole was given when it was made. None for
+    /// another feature, a hole at its given point or at several sketch points, or one whose place
+    /// can't be worked out now.
+    pub fn hole_position_now(&self, st: &ModelState, f: &Feature) -> Option<Vec3> {
+        let FeatureKind::Hole { position, at, points, .. } = &f.kind else { return None };
+        let i = self.feature_index(f.id)?;
+        let vals = evaluation_values_for_state(self, i, st, &self.param_defs(), &self.driven_params()).0;
+        match points {
+            Some(sp) if !sp.single => None,
+            None if at.is_none() => None,
+            _ => single_hole_position(self, &vals, st, position, at, points).ok(),
+        }
+    }
+
     /// An expression read with `vals` from [`Document::evaluation_values`], as the features read
     /// it: a bare number beside a parameter is in the design's length unit (#9015).
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
