@@ -143,9 +143,8 @@ fn with_left_out(mut set: GerberSet, left_out: &LeftOut) -> GerberSet {
         let more = if files.len() > 3 { ", ..." } else { "" };
         format!("{}{more}", shown.join(", "))
     };
-    let line = |files: &[String], what: String| {
-        (!files.is_empty()).then(|| format!("{} board file(s) {what} were left out: {}", files.len(), names(files)))
-    };
+    let line =
+        |files: &[String], what: String| (!files.is_empty()).then(|| format!("{} board file(s) {what} were left out: {}", files.len(), names(files)));
     set.warnings.extend(line(&left_out.too_large, format!("larger than {} MB", MAX_DRAWING_BYTES >> 20)));
     set.warnings.extend(line(&left_out.over_total, format!("that would take the set past {} MB", MAX_SET_BYTES >> 20)));
     set
