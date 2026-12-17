@@ -248,6 +248,20 @@ mod tests {
     use super::*;
     use crate::body::make_box;
 
+    #[test]
+    fn caller_cancellation_takes_precedence_over_the_depth_budget() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(matches!(
+            a.penetration(&b, 0.001, &mut 0),
+            Err(Error::OutOfFuel { .. })
+        ));
+        let caller = crate::cancel::CancelToken::new();
+        caller.cancel();
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
     #[test]
