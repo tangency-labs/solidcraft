@@ -1352,6 +1352,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             pattern_skip_group(app, d, host);
         }
         Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
+            let was_kind = *kind;
             let doc = &app.session.doc;
             let eval = |e: &str, k| doc.eval(e, k).ok();
             use crate::dialogs_hole::Choice;
@@ -1392,6 +1393,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 ),
             ]);
             render(host, fields);
+            // Counterbore and Countersink both size the recess by its top diameter: a switch
+            // between them keeps the one typed (owner, 2026-12-17). Depth and angle differ.
+            match (was_kind, *kind) {
+                (1, 2) => *cs_diameter = cb_diameter.clone(),
+                (2, 1) => *cb_diameter = cs_diameter.clone(),
+                _ => {}
+            }
             opts.all = extent == 2;
             d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
             opts.clearance = tap == 1;
