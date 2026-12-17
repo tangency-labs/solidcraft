@@ -10473,7 +10473,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let block_id = s.doc.find_feature("Block").unwrap().id;
         let round_id = s.doc.find_feature("Round").unwrap().id;
         let extra_id = s.doc.find_feature("Extra").unwrap().id;
-        // Taken from the file, which keeps no times (#33202): an evaluation here would have one.
+        // Taken from the file, which keeps no times here (#33202): an evaluation would have one.
         assert_eq!(reopened.model.result(block_id).unwrap().time_ms(), None);
         assert_eq!(reopened.model.result(extra_id).unwrap().time_ms(), None);
         assert_eq!(reopened.model.result(round_id).unwrap().error, s.model.result(round_id).unwrap().error);
@@ -10840,10 +10840,10 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A design file keeps no evaluation times, so that its bytes do not follow how fast the
-    /// features ran (#33202). A feature taken from it has no time, in the model and in the
-    /// replies, where a zero would claim a measurement nobody made, until it is evaluated again.
-    /// A suppressed feature took none, as in the session that saved it.
+    /// A design file whose model cache holds every state keeps no evaluation times, so that its
+    /// bytes do not follow how fast the features ran (#33202). A feature taken from it has no
+    /// time, in the model and in the replies, where a zero would claim a measurement nobody made,
+    /// until it is evaluated again. A suppressed feature took none, as in the session that saved it.
     #[test]
     fn a_reopened_design_has_no_feature_times_until_its_features_are_evaluated_again() {
         let mut s = Session::new(Document::new("Times"));

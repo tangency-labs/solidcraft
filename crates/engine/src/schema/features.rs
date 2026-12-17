@@ -2755,7 +2755,7 @@ pub struct FeatureResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// How long the feature took to evaluate, in milliseconds; `null` when that is not known (its
-    /// result was taken from a saved design, which keeps no times, and not evaluated since).
+    /// result was taken from a design file that keeps no times, and not evaluated since).
     pub ms: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

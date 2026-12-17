@@ -279,8 +279,8 @@ pub struct KernelFeatureTime {
     /// Its name in the timeline.
     pub name: String,
     /// How long its last build took (ms); `null` when that is not known: the feature has no result,
-    /// or the design was opened from a file, which keeps no times, and the feature was not built
-    /// since.
+    /// or the design was opened from a file that keeps no times (all but a model cache too large
+    /// to hold every state) and the feature was not built since.
     pub ms: Option<f64>,
 }
 
@@ -1017,7 +1017,8 @@ pub struct TimelineEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
-    /// from a file, which keeps no times, and the feature was not evaluated since.
+    /// from a file that keeps no times (all but a model cache too large to hold every state) and
+    /// the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 

@@ -3897,7 +3897,7 @@ pub struct FeatureResult {
     #[serde(skip)]
     pub lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
     /// How long evaluating it took (ms). Zero when it was not timed: a skipped feature, and one
-    /// taken from a design file, which keeps no times, until it is evaluated again
+    /// taken from a design file that keeps no times, until it is evaluated again
     /// ([`Self::time_ms`]).
     pub ms: f64,
     pub skipped: bool,
@@ -3947,9 +3947,10 @@ impl FeatureResult {
     }
 
     /// How long evaluating the feature took (ms), when that is known. `None` for a feature taken
-    /// from a design file and not evaluated since: the file keeps no times, so that its bytes do
-    /// not follow how fast the features ran (#33202), and the zero read from it is no
-    /// measurement. A skipped feature took none.
+    /// from a design file that keeps no times and not evaluated since: a file whose model cache
+    /// holds every state keeps none, so that its bytes do not follow how fast the features ran
+    /// (#33202), and the zero read from it is no measurement. A cache that left states out keeps
+    /// the times it chose them by. A skipped feature took none.
     pub fn time_ms(&self) -> Option<f64> {
         (self.skipped || self.ms > 0.0).then_some(self.ms)
     }

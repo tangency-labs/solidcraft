@@ -801,6 +801,11 @@ struct Manifest<'a> {
 /// Keep evaluation times available to SavedModel::thinned_without when choosing states.
 /// On disk the reader still expects a numeric time, but two runs of the same feature should
 /// write the same bytes (#33202). Only replace model.features[*].ms, without copying records.
+/// A cache that left states out (a feature without one that did not fail) keeps the times: which
+/// states it holds follows them already, and a design opened from it and saved again needs them
+/// to choose the same states. Without them the features evaluated while opening, the quick ones,
+/// outranked the ones taken from the file, and every other save dropped the slowest feature's
+/// state.
 fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::result::Result<S::Ok, S::Error> {
     use serde::ser::{Serialize, SerializeMap};
 
@@ -821,6 +826,10 @@ fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::r
     }
 
     let Some(fields) = records.as_object() else { return records.serialize(serializer) };
+    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
+        return records.serialize(serializer);
+    }
     let mut map = serializer.serialize_map(Some(fields.len()))?;
     for (key, value) in fields {
         if let ("features", Value::Array(features)) = (key.as_str(), value) {

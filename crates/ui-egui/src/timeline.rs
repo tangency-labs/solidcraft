@@ -919,7 +919,7 @@ pub(crate) fn feature_tooltip(
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
     }
-    // No time for a feature taken from a saved design: the file keeps none (#33202).
+    // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
@@ -2489,9 +2489,9 @@ mod tests {
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
 
-    /// A design file keeps no evaluation times, so that its bytes do not follow how fast the
-    /// features ran (#33202): a feature taken from it shows no time, not "0.0 ms", until it is
-    /// evaluated again.
+    /// A design file whose model cache holds every state keeps no evaluation times, so that its
+    /// bytes do not follow how fast the features ran (#33202): a feature taken from it shows no
+    /// time, not "0.0 ms", until it is evaluated again.
     #[test]
     fn a_feature_taken_from_a_saved_design_shows_no_time_until_it_is_evaluated_again() {
         use solidcraft_engine::Session;
