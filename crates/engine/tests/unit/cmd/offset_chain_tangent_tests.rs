@@ -133,6 +133,51 @@ fn separate_tiny_offsets_of_a_tangent_arc_and_line_keep_their_own_places() {
     assert!(saw, "the offset line is missing");
 }
 
+/// A sketch saved with that offset line 0.02 mm short of the arc. Opening it solves
+/// the sketch, and the line's end meets the arc.
+#[test]
+fn an_offset_line_saved_short_of_its_arc_meets_the_arc_on_open() {
+    let (mut s, arc, line) = arc_and_tangent_line();
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.offset", json!({"curves": [arc, line], "distance": 5.0, "chain": true}));
+    let mut doc = (*s.doc).clone();
+    let mut shortened = false;
+    for feature in &mut doc.features {
+        let solidcraft_doc::FeatureKind::Sketch { sketch: held, .. } = &mut feature.kind else { continue };
+        if feature.id != sketch {
+            continue;
+        }
+        for curve in &held.curves {
+            let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
+            let (pa, pb) = (held.points[a].pos, held.points[b].pos);
+            if (pa.x - 5.0).abs() > 1e-3 || (pb.x - 5.0).abs() > 1e-3 {
+                continue;
+            }
+            let end = if pa.y.abs() <= pb.y.abs() { a } else { b };
+            held.points[end].pos.y -= 0.02;
+            shortened = true;
+        }
+    }
+    assert!(shortened, "the offset line is missing from the saved sketch");
+    let opened = Session::opened(doc, None);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    let state = opened.model.state();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    let mut saw = false;
+    for curve in &sk.curves {
+        let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
+        let (pa, pb) = (sk.points[a].pos, sk.points[b].pos);
+        if (pa.x - 5.0).abs() > 1e-3 || (pb.x - 5.0).abs() > 1e-3 {
+            continue;
+        }
+        let (contact, far) = if pa.y.abs() <= pb.y.abs() { (pa, pb) } else { (pb, pa) };
+        assert!(contact.dist(cad_values::Vec2::new(5.0, 0.0)) < 1e-6, "the line stayed short of the arc: {contact:?}");
+        assert!((far.y + 40.0).abs() < 1e-4, "the far end moved: {far:?}");
+        saw = true;
+    }
+    assert!(saw, "the offset line is missing after open");
+}
+
 /// The arc decides the side. Positive 5 mm is to the arc's left, so the offset arc has
 /// radius 5 and the line, which would otherwise step the other way, stands at x = 5 with
 /// its contact on that arc. Flip keeps both on the grown side, radius 15 and x = 15.
