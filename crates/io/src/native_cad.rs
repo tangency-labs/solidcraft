@@ -579,6 +579,7 @@ pub use usd::{USD_EXTS, is_usd_path};
 
 mod cadir_out;
 mod cadir_physics;
+pub use cadir_physics::named_origin;
 mod export;
 
 /// What the design's view hides, for an export that writes it: bodies by their world name

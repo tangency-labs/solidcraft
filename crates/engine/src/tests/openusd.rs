@@ -1095,12 +1095,22 @@ fn physics_writes_a_link_about_its_base_frame() {
     };
     let (was, now) = (side(&plain), side(&moved));
     assert!(near(now, [was[0] - 0.005, was[1] - 0.005, was[2] - 0.012]), "{was:?} {now:?}");
-    // A name no origin has is refused.
-    let e = s
-        .execute("file.export", &json!({"path": dir.join("x.usda").to_string_lossy(), "physics": true, "base_frame": "Nothing"}))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("no joint origin"), "{e}");
+    // Refused: a name no origin has; a name two origins have in other letter cases; an origin on
+    // a part that holds parts of its own.
+    let refused = |s: &mut Session, name: &str| {
+        let p = json!({"path": dir.join("x.usda").to_string_lossy(), "physics": true, "base_frame": name});
+        s.execute("file.export", &p).unwrap_err().to_string()
+    };
+    assert!(refused(&mut s, "Nothing").contains("no joint origin"));
+    run(&mut s, "joint.origin", json!({"occurrence": "Base", "point": [5, 5, 0], "z": [0, 0, 1], "name": "imu"}));
+    assert!(refused(&mut s, "Imu").contains("several joint origins"));
+    // The exact name is the one taken.
+    run(&mut s, "file.export", json!({"path": dir.join("exact.usda").to_string_lossy(), "physics": true, "base_frame": "imu"}));
+    run(&mut s, "component.activate", json!({"component": "K1"}));
+    run(&mut s, "component.create", json!({"name": "Inner", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.origin", json!({"occurrence": "K1", "point": [25, 5, 5], "z": [0, 0, 1], "name": "OnK1"}));
+    assert!(refused(&mut s, "OnK1").contains("holds parts of its own"));
 }
 
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge

@@ -5150,16 +5150,18 @@ fn usd_choices(s: &Session, p: &Value, cmd: &str, format: Format, physics: bool)
     let base_frame = match p.get("base_frame") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => {
-            let origin = s
-                .doc
-                .assembly
-                .origins
-                .iter()
-                .find(|o| o.name.eq_ignore_ascii_case(name.trim()))
-                .ok_or_else(|| bad(cmd, format!("`base_frame`: no joint origin is named `{name}`")))?;
+            let origin = solidcraft_io::named_origin(&s.doc, name).map_err(|e| bad(cmd, format!("`base_frame`: {e}")))?;
             let placed = s.doc.occurrences.iter().find(|o| o.id == origin.origin.occurrence);
-            if !placed.is_some_and(|o| o.parent == 0) {
+            let Some(placed) = placed.filter(|o| o.parent == 0) else {
                 return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` is not on a part placed in the design itself")));
+            };
+            // Its link is written about the point with the part's own meshes inside it: a part with
+            // parts of its own would leave them where they are.
+            if s.doc.occurrences.iter().any(|o| o.parent == placed.component) {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` is on `{}`, which holds parts of its own", placed.name)));
+            }
+            if let Err(e) = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &origin.origin) {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` does not resolve: {e}")));
             }
             Some(origin.name.clone())
         }
