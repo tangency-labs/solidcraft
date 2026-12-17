@@ -344,3 +344,50 @@ fn a_hinge_sweep_bounds_the_pass_between_positions() {
     assert_eq!(f(&pair(&turn, "BB", "BA")["lower_bound_mm"]), 0.0, "{turn}");
     assert!(turn["warnings"][0].as_str().unwrap_or_default().contains("once round"), "{turn}");
 }
+
+/// Positions a pair is ruled out at by its boxes (it is far, and was measured nearer) are not
+/// measured, but the floor between positions goes on from the gap of the boxes: `BB` slid away
+/// from `BA` 5 mm at a time is measured at the first position only, and its floor is 10 mm.
+#[test]
+fn positions_ruled_out_by_their_boxes_still_bound_the_floor() {
+    let mut s = two_blocks();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 40, "step": 5}));
+    assert_eq!(r["measurements"], 1, "the others were ruled out by their boxes: {r}");
+    let floor = f(&pair(&r, "BB", "BA")["lower_bound_mm"]);
+    assert!((floor - 10.0).abs() < 1e-3, "{r}");
+    assert!(r["warnings"].is_null(), "{r}");
+}
+
+/// `BB` turns on `Hinge` and `BC`, below it, on `Spin`, which a motion link makes turn 100 times
+/// as far: 3.6 degrees of the hinge are a whole turn of `BC`, which stands as it did. The poses
+/// at the two positions of that sweep say `BC` did not move; it did, so no floor is told and the
+/// reply says the joints are coupled.
+fn geared() -> Session {
+    let mut s = two_blocks();
+    let a = occurrence(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, -14, 0], "body_name": "BC"}));
+    let at = |o: u64, x: f64, y: f64| json!({"occurrence": o, "point": [x, y, 0], "z": [0, 0, 1]});
+    let (b, c) = (occurrence(&s, "B"), occurrence(&s, "C"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a, 15.0, 5.0), "b": at(b, 15.0, 5.0), "name": "Hinge"}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a, 25.0, -9.0), "b": at(c, 25.0, -9.0), "name": "Spin"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Hinge", "b": "Spin", "ratio": 100}));
+    s
+}
+
+#[test]
+fn coupled_joints_give_no_floor_between_positions() {
+    let mut s = geared();
+    let b = occurrence(&s, "B");
+    // 4 mm between `BB` and `BC` at both positions (the hinge turns `BB` up, away from `BC`).
+    let call = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 3.6, "step": 3.6, "clearance": 3.9999999});
+    let r = run(&mut s, SWEEP, call);
+    let p = pair(&r, "BB", "BC");
+    assert!(p["first_contact"].is_null() && f(&p["min_clearance"]) > 3.9, "clear at both positions: {p}");
+    assert_eq!(f(&p["lower_bound_mm"]), 0.0, "{p}");
+    let text = r["warnings"][0].as_str().unwrap_or_default();
+    assert!(text.contains("`BB`") && text.contains("`BC`") && text.contains("coupled"), "{r}");
+}
