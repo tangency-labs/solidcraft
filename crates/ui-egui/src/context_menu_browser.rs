@@ -186,7 +186,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let bodies = bodies.to_vec();
             app.pick_save(&format!("{name}.step"), &formats, move |app, path| {
                 let Some(path) = path else { return };
-                let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
+                let mut params = json!({
+                    "bodies": bodies,
+                    "path": path,
+                    "hierarchy": app.preferences.glb_export_hierarchy,
+                    "instance_suffix": app.preferences.step_export_instance_suffix,
+                });
                 crate::toolbar::with_export_writer(app, &path, &mut params);
                 // Written on the file worker, as File › Export is.
                 crate::file_load::export(app, &path, params, false);
@@ -228,7 +233,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 replace_sketch_from_file(app, id, at);
             }
         }
-        "ui.editDimensions" => app.viewport.edit_dimensions = id_of(p, "sketch"),
+        "ui.editDimensions" => {
+            app.viewport.edit_dimensions = id_of(p, "sketch");
+            app.viewport.edit_feature = id_of(p, "feature");
+            crate::feature_dims::cancel();
+        }
         "ui.activate" => {
             if id_of(p, "component").is_some() {
                 let _ = app.run("component.activate", p.clone());
