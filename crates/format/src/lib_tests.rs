@@ -132,3 +132,21 @@ fn a_newer_file_is_told_by_its_number_or_an_unknown_change() {
     assert_eq!(FAMILY.newer(4, Some(&["old-c".to_string()])), Some(Newer { format: 4, reads_up_to: 6, unknown_changes: vec!["old-c".to_string()] }));
     assert_eq!(FAMILY.newer(2, Some(&["z".to_string()])), None, "a list beside a hand-written format means nothing");
 }
+
+/// `runs_change` says of each change exactly whether `upgrade` runs its step: for every format,
+/// with no list, an empty one, one naming a change and one naming it by its other spelling.
+#[test]
+fn runs_change_agrees_with_upgrade() {
+    let lists: [Option<Vec<String>>; 5] =
+        [None, Some(vec![]), Some(vec!["c".into()]), Some(vec!["old-c".into()]), Some(vec!["d".into(), "e".into()])];
+    for version in 1..=7 {
+        for list in &lists {
+            let applied = list.as_deref();
+            let ran = if version <= 6 { steps_run(version, applied) } else { Vec::new() };
+            for name in ["a", "b", "c", "d", "e", "z"] {
+                assert_eq!(FAMILY.runs_change(version, applied, name), ran.iter().any(|s| s == name), "{version} {list:?} {name}");
+            }
+        }
+    }
+    assert!(!FAMILY.runs_change(0, None, "a"), "format 0 runs nothing");
+}

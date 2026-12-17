@@ -695,9 +695,11 @@ fn add_resolves_legacy_seed_and_plane_names() {
 /// A script recorded before the point stored with a To construction point stopped naming a face
 /// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
 /// as opening a saved design does, so the From face keeps its own name; a step this build records
-/// replays unchanged. A script that says it is of a format before the change (84) gets the
-/// format's own step instead, and the name is taken out once; one of a later format that still
-/// runs other steps (86) has it taken out as a script of this build's has (#34235).
+/// replays unchanged. A script that says it is of a format before the change (84), or of the
+/// change's own format written while it was pending without it (85 with an empty
+/// `format_pending`), gets the format's own step instead, and the name is taken out once; one of
+/// that format that has the change, or of a later format that still runs other steps (86), has it
+/// taken out as a script of this build's has (#34235).
 #[test]
 fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     let mut s = Session::default();
@@ -716,18 +718,25 @@ fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
     let recorded = script(&mut s);
-    let (older, later) = (solidcraft_doc::format::format_string(84), solidcraft_doc::format::format_string(86));
+    use solidcraft_doc::format::format_string;
+    let (older, own, later) = (format_string(84), format_string(85), format_string(86));
+    let (without, with) = (json!([]), json!(["extrude-reference-points-name-no-face"]));
     let cases = [
-        (json!(["F2:x0", names[0]]), &names, None),
-        (json!(names), &names, None),
-        (json!(["F2:x0", names[0]]), &names, Some(&older)),
-        (json!(["F2:x0", names[0]]), &names, Some(&later)),
+        (json!(["F2:x0", names[0]]), &names, None, None),
+        (json!(names), &names, None, None),
+        (json!(["F2:x0", names[0]]), &names, Some(&older), None),
+        (json!(["F2:x0", names[0]]), &names, Some(&own), Some(&without)),
+        (json!(["F2:x0", names[0]]), &names, Some(&own), Some(&with)),
+        (json!(["F2:x0", names[0]]), &names, Some(&later), None),
     ];
-    for (old, kept, format) in cases {
+    for (old, kept, format, pending) in cases {
         let mut script = recorded.clone();
         if let Some(format) = format {
             script["about"]["format"] = json!(format);
             script["about"].as_object_mut().unwrap().remove("format_pending");
+        }
+        if let Some(pending) = pending {
+            script["about"]["format_pending"] = pending.clone();
         }
         let step = script["commands"]
             .as_array_mut()
@@ -738,7 +747,7 @@ fn add_takes_out_the_names_an_older_script_gave_reference_points() {
         step["params"]["feature"]["face_names"] = old;
         let t = replay(&script);
         let post = t.doc.find_feature("Post").unwrap();
-        assert_eq!(&post.face_names, kept);
+        assert_eq!(&post.face_names, kept, "{format:?} {pending:?}");
         assert!(t.model.result(post.id).is_some_and(|r| r.error.is_none()));
     }
 }
@@ -1632,12 +1641,16 @@ fn a_step_names_its_own_format() {
 /// A name an older format kept where this one keeps a feature id (a revolve's construction axis,
 /// before #28953) has no design to resolve against in a replayed step. The step is read as this
 /// build's format, as before #34235, rather than given an id another feature of the replayed
-/// design may have: this build refuses a revolve axis by name, at either format.
+/// design may have: this build refuses a revolve axis by name, at either format. The revolved
+/// circle (radius 2 about x = 10) lies wholly off the Y axis, so the revolve itself is valid.
 #[test]
 fn a_step_with_a_name_only_the_recorded_design_could_resolve_is_read_as_before() {
     use solidcraft_doc::format::{FORMAT, format_string};
     let (mut s, _) = g1_loft();
-    run(&mut s, "solid.revolve", json!({"sketch": "A", "axis": "Y", "angle": "90 deg", "body_name": "Turned", "name": "Turn"}));
+    run(&mut s, "sketch.create", json!({"name": "Ring", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Y", "angle": "90 deg", "body_name": "Turned", "name": "Turn"}));
     let mut turn = serde_json::to_value(s.doc.find_feature("Turn").unwrap()).unwrap();
     turn["axis"] = json!({"type": "construction", "name": "Spine"});
     turn["id"] = json!(0);

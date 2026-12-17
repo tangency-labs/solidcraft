@@ -124,9 +124,10 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document, format: 
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
-    // A step of a format before `v85/extrude-reference-points-name-no-face.rs` gets that step
-    // itself (`recorded_feature`); this stands in for it where it doesn't run.
-    if format.version >= REFERENCE_POINTS_NAME_NO_FACE {
+    // A step whose format gets `v85/extrude-reference-points-name-no-face.rs` as it is read
+    // (`recorded_feature`) has the names taken out there, once; this stands in for it where that
+    // step doesn't run, by the step's format and `format_pending` both.
+    if !format.runs(REFERENCE_POINTS_NAME_NO_FACE) {
         drop_legacy_reference_point_names(&mut raw);
     }
     raw
@@ -214,10 +215,10 @@ fn resolve_plane_refs(v: &mut Value, doc: &Document) {
     }
 }
 
-/// The format whose step takes the names of extrude reference points out
+/// The format change that takes the names of extrude reference points out
 /// (`format/v85/extrude-reference-points-name-no-face.rs`), which
 /// [`drop_legacy_reference_point_names`] does for a step that doesn't run it.
-const REFERENCE_POINTS_NAME_NO_FACE: u32 = 85;
+const REFERENCE_POINTS_NAME_NO_FACE: &str = "extrude-reference-points-name-no-face";
 
 /// The design format a `timeline.add` step's feature is written in (#34235): the header of the
 /// one-feature design [`recorded_feature`] reads it through.
@@ -228,13 +229,26 @@ struct RecordedFormat {
     upgrades: bool,
     /// The format number the header says, this build's when the step says none or a newer one.
     version: u32,
+    /// The changes of that format the step says it has (`format_pending`).
+    applied: Option<Vec<String>>,
 }
 
 impl RecordedFormat {
     /// This build's format: what a step that says none is read as.
     fn current() -> Self {
         use solidcraft_doc::format::{FORMAT, format_string};
-        RecordedFormat { header: Map::from_iter([("format".to_string(), json!(format_string(FORMAT)))]), upgrades: false, version: FORMAT }
+        RecordedFormat {
+            header: Map::from_iter([("format".to_string(), json!(format_string(FORMAT)))]),
+            upgrades: false,
+            version: FORMAT,
+            applied: None,
+        }
+    }
+
+    /// Whether reading a design with this header runs the step of the format change `name`
+    /// (`Family::runs_change`).
+    fn runs(&self, name: &str) -> bool {
+        solidcraft_doc::format::DESIGN.runs_change(self.version, self.applied.as_deref(), name)
     }
 }
 
@@ -266,7 +280,7 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
         return Ok(RecordedFormat::current());
     }
     let upgrades = DESIGN.needs_upgrade(version, applied.as_deref());
-    Ok(RecordedFormat { header, upgrades, version })
+    Ok(RecordedFormat { header, upgrades, version, applied })
 }
 
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
