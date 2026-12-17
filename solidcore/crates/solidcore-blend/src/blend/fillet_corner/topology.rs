@@ -327,7 +327,12 @@ pub(crate) fn cusp_side_edge(
 }
 
 /// The unit tangent of `edge` at `vertex`, pointing away from it.
-fn leaving_tangent(k: &Kernel, target: &Brep, e: EdgeId, vertex: VertexId) -> Result<Option<Vec3>> {
+pub(crate) fn leaving_tangent(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    vertex: VertexId,
+) -> Result<Option<Vec3>> {
     let Some(curve) = edge::curve(target, e)? else {
         return Ok(None);
     };
@@ -1112,17 +1117,22 @@ impl FilletCorner {
         // The fork's (WR-697, e647dac): SmBlendCorner::MakeCornerTopology builds a Swept
         // turn its own way (MakeSweptTopology); its other events are the two-blend
         // construction below
-        if self
-            .blend
-            .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)
+        let bridge = self.chamfer_bridge(k, target, [fil_solver1, fil_solver2])?;
+        if bridge
+            || self
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)
         {
-            return self.make_swept_topology(Nx2TopologyEnv {
-                k,
-                target,
-                pseudo,
-                corner,
-                solvers: [fil_solver1, fil_solver2],
-            });
+            return self.make_swept_topology(
+                Nx2TopologyEnv {
+                    k,
+                    target,
+                    pseudo,
+                    corner,
+                    solvers: [fil_solver1, fil_solver2],
+                },
+                bridge,
+            );
         }
         // The fork's (WR-697, 6fd0411): SmBlendCorner::MakeCornerTopology builds a Mixed
         // corner its own way (MakeMixedTopology)

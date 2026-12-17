@@ -9986,6 +9986,92 @@ fn slot_section(x: f64, z: f64) -> Vec<Curve> {
     ]
 }
 
+/// A ruled loft from a slot to a hexagon. The two halves of each straight
+/// side meet smoothly at the plate, but the faces above them have a crease.
+fn blend_at_slot_to_hexagon_foot(kind: Blend) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let arc = |x, start| Curve::Arc {
+        center: [x, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 6.0,
+        start,
+        end: start + PI,
+    };
+    let slot = vec![
+        arc(16.0, -PI / 2.0),
+        line([16.0, 6.0, 0.0], [0.0, 6.0, 0.0]),
+        line([0.0, 6.0, 0.0], [-16.0, 6.0, 0.0]),
+        arc(-16.0, PI / 2.0),
+        line([-16.0, -6.0, 0.0], [0.0, -6.0, 0.0]),
+        line([0.0, -6.0, 0.0], [16.0, -6.0, 0.0]),
+    ];
+    let hex = [
+        [10., -6., 20.],
+        [10., 6., 20.],
+        [0., 12., 20.],
+        [-10., 6., 20.],
+        [-10., -6., 20.],
+        [0., -12., 20.],
+    ];
+    let top = (0..6).map(|i| line(hex[i], hex[(i + 1) % 6])).collect();
+    let post = solidcore_ops::sweep::loft_leaving(
+        &[slot, top],
+        1,
+        true,
+        [solidcore_ops::sweep::LoftLeave::default(); 2],
+    )
+    .unwrap();
+    let plate = make_box([-40., -25., -10.], [80., 50., 10.]).unwrap();
+    let body = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+    let order = body.own_order();
+    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    let edges: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, points)| {
+            (!points.is_empty()
+                && points
+                    .iter()
+                    .all(|p| p[2].abs() < 1e-9 && p[0].abs() < 30.0 && p[1].abs() < 20.0))
+            .then_some(i)
+        })
+        .collect();
+    // The skin splits each semicircle in two.
+    assert_eq!(edges.len(), 8);
+    let before = volume(&body);
+    let result = blend(&body, kind, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    if matches!(kind, Blend::Chamfer) {
+        // At each straight side's midpoint the symmetric wall sections
+        // meet on the seam. The bridge joins their feet on the plate
+        // about 2 mm out from the straight side at y = +/-6.
+        let after = body
+            .edge_samples(&body.own_order(), &[0.0, 0.5, 1.0])
+            .unwrap();
+        for y in [-8.0, 8.0] {
+            assert!(after.iter().any(|edge| matches!(edge.as_slice(), [a,m,b]
+                if a[0]*b[0]<0.0 && m[0].abs()<1e-6 && (m[1]-y).abs()<0.01 && m[2].abs()<1e-7)));
+        }
+    }
+    assert_eq!(result.dropped, vec![false; edges.len()]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (_, brep) = kernel_copy(&body);
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap());
+    assert!(volume(&body) > before);
+}
+
+#[test]
+fn round_at_slot_to_hexagon_foot() {
+    blend_at_slot_to_hexagon_foot(Blend::Round);
+}
+
+#[test]
+fn chamfer_at_slot_to_hexagon_foot() {
+    blend_at_slot_to_hexagon_foot(Blend::Chamfer);
+}
+
 /// #12030: a round on the end arc of a leaning slot. The loft runs from a slot of width 9 at
 /// z = 0 to the same slot 98.67 along x at z = 40, so each end wall is an oblique cylinder whose
 /// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,

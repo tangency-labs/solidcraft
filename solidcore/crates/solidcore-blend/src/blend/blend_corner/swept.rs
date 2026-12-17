@@ -3,6 +3,10 @@
 //! sections, and the corner's face is the end section revolved about the side edge, an
 //! exact torus G1 to both rounds and to the common face.
 //!
+//! The same end sections and natural loop also close a chamfer bridge at a
+//! smooth rim. The sections are straight and have independent contacts on
+//! the seam. The face is bilinear, with a triangular limit at one contact.
+//!
 //! Upstream: none (pinned SMLib has no Swept turn). The fork's
 //! `source/SMLib/src/SmBlendCorner.cpp`, `source/SMLib/inc/SmBlendCorner.h`
 //! (tangency-labs/smlib e647dac and 1fcbdb7, unchanged to 5e8c9c1 but for the `FIT`
@@ -471,10 +475,7 @@ pub fn swept_corner_edge_geom(
         .ok_or_else(|| bad_input(OP_BUILD, CornerInput::EventNotSet, None))?;
     swept.delete_surface();
     let side_eu = swept.side_eu;
-    let &[s, a, b] = corner.vertices.as_slice() else {
-        return Err(bad_input(OP_BUILD, CornerInput::TopologyMismatch, None));
-    };
-    for v in [s, a, b] {
+    for &v in &corner.vertices {
         if !pseudo.fillet_vertex(v)?.is_processed() {
             return Err(bad_input(
                 OP_BUILD,
@@ -483,6 +484,52 @@ pub fn swept_corner_edge_geom(
             ));
         }
     }
+    if let &[s, t, a, b] = corner.vertices.as_slice() {
+        let [sp, tp, ap, bp] = [
+            pseudo.vertex_point(s)?,
+            pseudo.vertex_point(t)?,
+            pseudo.vertex_point(a)?,
+            pseudo.vertex_point(b)?,
+        ];
+        let (first, _) = corner.filleted_edgeuses()?;
+        let vertex = corner
+            .vertex
+            .ok_or_else(|| bad_input(OP_BUILD, CornerInput::TopologyMismatch, None))?;
+        let along = crate::blend::fillet_corner::topology::leaving_tangent(
+            k,
+            target,
+            edge_of(target, first, OP_BUILD)?,
+            vertex,
+        )?;
+        // A and B have to leave a gap in rim order. Connecting ends
+        // that have already crossed would overlap the two chamfers.
+        if along.is_none_or(|d| (ap - bp).dot(d) <= corner.approx_tol_3d) {
+            return Err(crate::error::SolidError::Unsupported {
+                operation: OP_BUILD,
+                reason: "the chamfer ends overlap on the common face",
+            });
+        }
+        // A symmetric pair ends at one point. Do not trim the seam
+        // down to a zero-length edge at the triangle's apex.
+        if sp.distance(tp) > EFF_ZERO {
+            let id = pseudo.fillet_vertex(s)?.fillet_corner();
+            let e = pseudo.make_fillet_edge(Some(t), Some(s), id)?;
+            let side = pseudo.fillet_edge_mut(e)?;
+            side.set_fillet_edge_type(crate::blend::fillet_geom::p1::FilletEdgeType::OnEdge);
+            side.set_original_edge(eu1::edge(target, side_eu)?);
+            side.set_original_face(eu1::face(target, side_eu)?);
+            corner.edges.push(e);
+        }
+        let surface = Surface::from(
+            crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+                sp, ap, tp, bp,
+            )?,
+        );
+        return store_turn_loop(k, pseudo, corner, surface);
+    }
+    let &[s, a, b] = corner.vertices.as_slice() else {
+        return Err(bad_input(OP_BUILD, CornerInput::TopologyMismatch, None));
+    };
     let tol = corner.approx_tol_3d;
     let s_pnt = pseudo.vertex_point(s)?;
 
@@ -663,15 +710,31 @@ pub fn swept_corner_edge_geom(
         minor,
         tol,
     )?;
+    store_turn_loop(k, pseudo, corner, surface)
+}
+
+/// Store the natural boundary and its common-face edge A-B. A chamfer
+/// bridge has four sides, or three where its seam contacts coincide.
+fn store_turn_loop(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: &mut FilletCorner,
+    surface: Surface,
+) -> Result<()> {
+    let tol = corner.approx_tol_3d;
     let natural = surface.natural_uv_domain_with_nurb(k)?;
     let trims = surface.create_natural_uv_trim_curves(k, &natural, SurfParamType::V, true)?;
-    if trims.curves_3d.len() != 3 || trims.uv_curves.len() != 3 || trims.orients.len() != 3 {
+    let n = trims.curves_3d.len();
+    if !(n == 3 || (corner.edges.len() == 4 && n == 4))
+        || trims.uv_curves.len() != n
+        || trims.orients.len() != n
+    {
         // the ends and the arc; the side at S a point
         return Err(unbuildable(OP_BUILD, CornerStep::SweptLoopNotThreeCurves));
     }
 
-    // the arc A-B is the torus's (its iso-curve at A's tube angle, from A to B)
-    let &[_, arc_edge, _] = corner.edges.as_slice() else {
+    // A-B is the arc on the torus or the straight side on the plate.
+    let &[_, arc_edge, _, ..] = corner.edges.as_slice() else {
         return Err(bad_input(OP_BUILD, CornerInput::TopologyMismatch, None));
     };
     let no_ends = || {
