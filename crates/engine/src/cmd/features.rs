@@ -3181,7 +3181,34 @@ fn prim_box_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A box placed by its centre keeps that centre, so a later length, width or height grows it on
     // both sides (#14487).
-    let (corner, centred) = match (point_param(s, p, "corner", cmd)?, point_param(s, p, "center", cmd)?) {
+    let (corner, centre) = (point_param(s, p, "corner", cmd)?, point_param(s, p, "center", cmd)?);
+    // Both given: the corner is used, so a centre that is not the middle of that box would be
+    // dropped without a word. Refused when the numbers can be read now.
+    if let (Some(c), Some(m)) = (&corner, &centre)
+        && let (Ok(c), Ok(m), Ok(l), Ok(w), Ok(h)) =
+            (s.doc.eval_point(c), s.doc.eval_point(m), built_length(s, &l), built_length(s, &w), built_length(s, &h))
+        && {
+            let off = c + Vec3::new(l, w, h) * 0.5 - m;
+            off.x.abs().max(off.y.abs()).max(off.z.abs()) > 1e-6 * l.abs().max(w.abs()).max(h.abs()).max(1e-9)
+        }
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`corner` [{}, {}, {}] and `center` [{}, {}, {}] mm place different boxes (the middle of the box at `corner` is [{}, {}, {}]): give `corner` or `center`",
+                c.x,
+                c.y,
+                c.z,
+                m.x,
+                m.y,
+                m.z,
+                c.x + l / 2.0,
+                c.y + w / 2.0,
+                c.z + h / 2.0
+            ),
+        ));
+    }
+    let (corner, centred) = match (corner, centre) {
         (Some(c), _) => (c, false),
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
@@ -9525,7 +9552,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
-    let factors = match p.get("factors").and_then(Value::as_array) {
+    let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
         Some(a) if a.len() == 3 => {
             let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
             for x in &e {
@@ -9542,6 +9569,20 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
+    // Both given: a `factor` beside `factors` was dropped without a word. A `factor` of 1 is the
+    // same as none, as a design saved with one reads back.
+    let unitless = |e: &Expr| s.doc.eval(e, Kind::Unitless);
+    if let (Some(fs), Some(f)) = (&factors, optional_expr(p, "factor", cmd)?)
+        && let (Ok(f), Ok(x), Ok(y), Ok(z)) = (unitless(&f), unitless(&fs[0]), unitless(&fs[1]), unitless(&fs[2]))
+        && (f - 1.0).abs() > 1e-9
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`factor` {f} and `factors` [{x}, {y}, {z}] both scale the bodies: give `factor` for the same scale on every axis, or `factors` for one per axis, not both"
+            ),
+        ));
+    }
     let origin = opt_vec3(cmd, p, "origin")?.unwrap_or(Vec3::ZERO);
     // What it scales about, found again each time the design updates: `"centre"` (the bodies'
     // centre) or a reference (a vertex, face, edge or sketch point), which follows the model. A
