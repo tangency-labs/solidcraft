@@ -1292,7 +1292,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
     }
 
     fn approx_tol_3d(&self) -> f64 {
-        self.merge.intersector.this_approx_tol_3d()
+        self.intersector.this_approx_tol_3d()
     }
 
     fn common_edges(&self, primary: &Brep, _other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)> {
