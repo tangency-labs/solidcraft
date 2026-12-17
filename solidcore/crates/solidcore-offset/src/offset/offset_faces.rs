@@ -171,6 +171,7 @@ use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 mod holes;
+pub mod lumps;
 mod pockets;
 
 pub use crate::error::offset::OffsetFacesRefusal;

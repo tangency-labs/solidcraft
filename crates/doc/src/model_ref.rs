@@ -104,15 +104,23 @@ pub struct ModelOutline {
     /// The way the line faces, a vector in the body's own frame (the frame its faces' surfaces are
     /// read in, before the placement of the occurrences it is in): the surface's outward normal
     /// square to its axis where the line was picked. Of the two lines the view shows, the one
-    /// facing nearer this is meant, so the choice follows the part when it is moved or turned and
-    /// the view when it is turned about; and when both face equally near, none is chosen.
+    /// facing nearer this is meant, so the choice follows the occurrences the body is placed through
+    /// when they are moved or turned, and the view when it is turned about; and when both face
+    /// equally near, none is chosen. A change inside the body (a move or rotate feature, a sketch
+    /// edit) is not followed: it can change which of the two lines is picked.
     #[serde(deserialize_with = "toward")]
     pub toward: [f64; 3],
+    /// The direction of the surface's axis in the body's own frame as it was when the line was
+    /// picked, a vector kept with its sign. When the axis is read in another direction (a move or
+    /// rotate feature, or a sketch edit, turned the shape inside its body) which line was picked
+    /// can't be told, and the dimension says so. A turn about the axis itself is not detected.
+    #[serde(deserialize_with = "axis")]
+    pub axis: [f64; 3],
 }
 
-/// An outline `toward` as the file has it: three numbers.
-fn toward<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
-    let shape = || D::Error::custom("an outline's `toward` is [x, y, z], three finite numbers");
+/// Three finite numbers as the file has them, a field `what` of an outline.
+fn three_numbers<'de, D: Deserializer<'de>>(d: D, what: &str) -> std::result::Result<[f64; 3], D::Error> {
+    let shape = || D::Error::custom(format!("an outline's `{what}` is [x, y, z], three finite numbers"));
     let v = serde_json::Value::deserialize(d)?;
     let list = v.as_array().filter(|list| list.len() == 3).ok_or_else(shape)?;
     let mut out = [0.0; 3];
@@ -122,7 +130,17 @@ fn toward<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::E
     Ok(out)
 }
 
-/// An outline as saved where a line or a point is named: `{"outline": {face, toward}}`.
+/// An outline's `toward` as the file has it.
+fn toward<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    three_numbers(d, "toward")
+}
+
+/// An outline's `axis` as the file has it.
+fn axis<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    three_numbers(d, "axis")
+}
+
+/// An outline as saved where a line is named: `{"outline": {face, toward, axis}}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutlineRef {
@@ -231,7 +249,8 @@ impl<'de> Deserialize<'de> for ModelPoint {
             Body(BodyPoint),
             Intersection(IntersectionPoint),
         }
-        Ok(match Saved::deserialize(v).map_err(D::Error::custom)? {
+        let saved = Saved::deserialize(v).map_err(|_| D::Error::custom("data did not match any variant of untagged enum ModelPoint"))?;
+        Ok(match saved {
             Saved::Body(point) => ModelPoint::Body(point),
             Saved::Intersection(point) => ModelPoint::Intersection(point),
         })

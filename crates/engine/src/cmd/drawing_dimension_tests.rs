@@ -2001,15 +2001,6 @@ fn outline_line(face: Value, side: &str) -> Value {
     json!({"outline": {"face": face, "side": side}})
 }
 
-/// The index of body `body`'s edge, one of a circle's or an arc's, whose every point is `radius`
-/// from `centre`.
-fn round_index_on(s: &Session, body: &str, centre: [f64; 3], radius: f64) -> usize {
-    let centre = Vec3::from(centre);
-    let state = s.model.state();
-    let mesh = state.body(body).unwrap().mesh();
-    mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - radius).abs() < 1e-6)).unwrap()
-}
-
 /// The ends of the straight edge of body `body`, as the model has it, that is `length` long and
 /// lies in the plane `y`.
 fn long_edge(s: &Session, body: &str, y: f64, length: f64) -> (Vec3, Vec3) {
@@ -2031,86 +2022,77 @@ fn slope_deg(p: Vec3, q: Vec3) -> f64 {
     (q.z - p.z).det_atan2(q.x - p.x).to_degrees()
 }
 
-/// A Ø12 rod along X from x = 0 to 100, a bar over it at z = 20 to 30 (100 long, 20 wide) with a Ø4
-/// hole through it at x = 30, z = 25, and the front view at 1:1. The rod's outline lines are at
-/// z = 6 (its `left` one) and z = -6 (its `right` one); the bar's lower front edge is at z = 20.
-fn rod_and_bar() -> (Session, u64) {
-    let mut s = Session::default();
-    let rod = json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "name": "RodFeature", "body_name": "Rod"});
-    run(&mut s, "solid.cylinder", rod);
-    run(&mut s, "solid.box", json!({"corner": [0, -10, 20], "length": 100, "width": 20, "height": 10, "operation": "new", "body_name": "Bar"}));
-    let hole = json!({"radius": 2, "height": 40, "base": [30, -20, 25], "axis": "Y", "operation": "cut", "targets": ["Bar"]});
-    run(&mut s, "solid.cylinder", hole);
-    drawn_from_the_front(s)
-}
-
-/// A point on the rod's face of [`rod_and_bar`].
-const ROD: [f64; 3] = [50.0, 6.0, 0.0];
-
-/// A cylinder's outline line and a straight edge parallel to it make a linear dimension, the
-/// distance across them, whichever is picked first and whichever of the cylinder's two outline
-/// lines it is: from the rod's upper line (z = 6) to the bar's lower edge (z = 20) 14, from its
-/// lower line (z = -6) 26. A hole's centre is read as a corner is: from the upper line to the
-/// centre (z = 25) 19, from the lower line 31. The saved reference names the face and which way the
-/// line faces on the model, a unit vector: up for `left` here, down for `right` (#33143).
-#[test]
-fn an_outline_and_a_parallel_edge_or_a_centre_read_the_distance_across_in_either_order() {
-    let (mut s, view) = rod_and_bar();
-    let centre = json!({"centre": {"body": "Bar", "index": round_index_on(&s, "Bar", [30.0, -10.0, 25.0], 2.0)}});
-    for (to, values) in [(json!([0, -10, 20]), [14.0, 26.0]), (centre, [19.0, 31.0])] {
-        for (side, value, facing) in [("left", values[0], 1.0), ("right", values[1], -1.0)] {
-            for outline_first in [true, false] {
-                let line = outline_line(json!(ROD), side);
-                let (a, b) = if outline_first { (line, to.clone()) } else { (to.clone(), line) };
-                let added = add(&mut s, view, json!({"linear": {"a": a, "b": b, "direction": "vertical"}}));
-                reads(&added, value, &format!("{value:.2}"));
-                let saved = &added["record"]["kind"]["linear"][if outline_first { "a" } else { "b" }]["outline"];
-                assert_eq!(saved["face"]["body"], "Rod", "{added}");
-                let toward: Vec<f64> = saved["toward"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
-                assert!(toward[0].abs() < 1e-9 && toward[1].abs() < 1e-9 && (toward[2] - facing).abs() < 1e-9, "{side}: {saved}");
-            }
-        }
-    }
-}
-
-/// A rod along X and a 40 x 10 bar turned 30° about Y through the origin, in the front view: the
-/// bar's long edge in the plane y = -5 and the view's horizontal are at its slope's angle (the
-/// turn's direction is not assumed: its two ends are read off the model). The rod's lines are at
-/// z = -18 and -30.
-fn rod_and_slant() -> (Session, u64, (Vec3, Vec3)) {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 100, "base": [-50, 40, -24], "axis": "X", "operation": "new", "body_name": "Rod"}));
+/// A bar 40 x 10 x 10 turned 30° about Y through the origin, added to `s`: the ends of its long edge
+/// in the plane y = -5 (the turn's direction is not assumed: the ends are read off the model) and a
+/// point on it, for picking it.
+fn add_a_slant(s: &mut Session) -> (Vec3, Vec3, Value) {
     let slant = json!({"corner": [-20, -5, -5], "length": 40, "width": 10, "height": 10, "operation": "new", "body_name": "Slant"});
-    run(&mut s, "solid.box", slant);
-    run(&mut s, "solid.move", json!({"bodies": ["Slant"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
-    let edge = long_edge(&s, "Slant", -5.0, 40.0);
+    run(s, "solid.box", slant);
+    run(s, "solid.move", json!({"bodies": ["Slant"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
+    let (p, q) = long_edge(s, "Slant", -5.0, 40.0);
+    let middle = (p + q) * 0.5;
+    (p, q, json!([middle.x, middle.y, middle.z]))
+}
+
+/// A Ø12 rod along X from x = -50 to 50 at (y 40, z -24), beside the turned bar of [`add_a_slant`], in
+/// the front view at 1:1: the rod's lines are horizontal, the bar's long edge 30° from them. The
+/// session, the view, the face point on the rod and the point on the bar's edge.
+fn rod_and_slant() -> (Session, u64, Value, Value) {
+    let mut s = Session::default();
+    let rod = json!({"radius": 6, "height": 100, "base": [-50, 40, -24], "axis": "X", "operation": "new", "name": "RodFeature", "body_name": "Rod"});
+    run(&mut s, "solid.cylinder", rod);
+    let (_, _, edge) = add_a_slant(&mut s);
     let (s, view) = drawn_from_the_front(s);
-    (s, view, edge)
+    (s, view, json!([0, 46, -24]), edge)
+}
+
+/// A cone from Ø12 to Ø6 over 100 along X from the origin, beside the turned bar of [`add_a_slant`], in
+/// the front view at 1:1. Its upper line runs down, and its lower line up, at the angle whose tangent
+/// is the change in radius over its height, so each makes a different angle with the bar's edge.
+/// The session, the view, the bar's two ends and a point on the cone's face and one on the bar's edge.
+fn cone_and_slant() -> (Session, u64, (Vec3, Vec3), Value, Value) {
+    let mut s = Session::default();
+    let cone = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "name": "ConeFeature", "body_name": "Cone"});
+    run(&mut s, "solid.cone", cone);
+    let (p, q, edge) = add_a_slant(&mut s);
+    let (s, view) = drawn_from_the_front(s);
+    (s, view, (p, q), json!([50, 4.5, 0]), edge)
+}
+
+/// What the angle reads between the bar's edge `(p, q)` and the cone's upper (`left`) or lower (`right`)
+/// line, the cone Ø`2 * radius` to Ø6 over `height`.
+fn cone_angle(radius: f64, height: f64, side: &str, (p, q): (Vec3, Vec3)) -> f64 {
+    let tilt = ((radius - 3.0) / height).det_atan().to_degrees();
+    between_lines(if side == "left" { -tilt } else { tilt }, slope_deg(p, q))
+}
+
+/// That `reply` reads ok and about `value`, the angle in degrees.
+fn reads_angle(reply: &Value, value: f64, what: &str) {
+    assert_eq!(reply["status"], "ok", "{what}: {reply}");
+    assert!((reply["value"].as_f64().unwrap() - value).abs() < 1e-6, "{what}: {reply}");
 }
 
 /// A cylinder's outline line and an edge at an angle to it make an angle dimension, in either
 /// order: the rod's line (horizontal) against the turned bar's long edge, 30° whichever line of the
-/// rod it is.
+/// rod it is. The reference saves the face, which way the line faces on the body, and the surface's axis.
 #[test]
 fn an_outline_and_an_angled_edge_read_the_angle_between_them_in_either_order() {
-    let (mut s, view, (p, q)) = rod_and_slant();
-    assert!((between_lines(0.0, slope_deg(p, q)) - 30.0).abs() < 1e-6, "the model's own slope: {p:?} {q:?}");
-    let middle = (p + q) * 0.5;
-    let edge = json!([middle.x, middle.y, middle.z]);
-    let rod = json!([0, 46, -24]);
+    let (mut s, view, rod, edge) = rod_and_slant();
     for side in ["left", "right"] {
         for outline_first in [true, false] {
             let line = outline_line(rod.clone(), side);
             let (a, b) = if outline_first { (line, edge.clone()) } else { (edge.clone(), line) };
             let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
-            assert_eq!(added["status"], "ok", "{added}");
-            assert!((added["value"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{side}, outline first {outline_first}: {added}");
-            let saved = &added["record"]["kind"]["angle"][if outline_first { "a" } else { "b" }];
-            assert!(saved["outline"]["face"]["body"] == "Rod" && saved["outline"]["toward"].is_array(), "{saved}");
-            assert!(
-                added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant",
-                "an edge is saved as it was: {added}"
-            );
+            reads_angle(&added, 30.0, &format!("{side}, outline first {outline_first}"));
+            let saved = &added["record"]["kind"]["angle"][if outline_first { "a" } else { "b" }]["outline"];
+            let vector = |key: &str| -> Vec<f64> { saved[key].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect() };
+            assert_eq!(saved["face"]["body"], "Rod", "{saved}");
+            let (toward, axis) = (vector("toward"), vector("axis"));
+            // The upper line (left) faces up the model, the lower down; the rod runs along X.
+            let up = if side == "left" { 1.0 } else { -1.0 };
+            assert!(toward[0].abs() < 1e-9 && toward[1].abs() < 1e-9 && (toward[2] - up).abs() < 1e-9, "{side}: {saved}");
+            assert!((axis[0].abs() - 1.0).abs() < 1e-9 && axis[1].abs() < 1e-9 && axis[2].abs() < 1e-9, "{side}: {saved}");
+            assert!(added["record"]["kind"]["angle"][if outline_first { "b" } else { "a" }]["body"] == "Slant", "an edge is saved as it was: {added}");
         }
     }
 }
@@ -2130,7 +2112,7 @@ fn two_outlines_at_an_angle_read_the_angle_between_them() {
             let (f, t) = (outline_line(flat.clone(), a_side), outline_line(tilted.clone(), b_side));
             let (a, b) = if flat_first { (f, t) } else { (t, f) };
             let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
-            assert!((added["value"].as_f64().unwrap() - 60.0).abs() < 1e-6, "{a_side} {b_side}, flat first {flat_first}: {added}");
+            reads_angle(&added, 60.0, &format!("{a_side} {b_side}, flat first {flat_first}"));
         }
     }
 }
@@ -2145,96 +2127,121 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
     let cone = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Cone"});
     run(&mut s, "solid.cone", cone);
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 100, "base": [0, 40, -30], "axis": "X", "operation": "new", "body_name": "Rod"}));
-    let slant = json!({"corner": [-20, -5, -5], "length": 40, "width": 10, "height": 10, "operation": "new", "body_name": "Slant"});
-    run(&mut s, "solid.box", slant);
-    run(&mut s, "solid.move", json!({"bodies": ["Slant"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
-    let (p, q) = long_edge(&s, "Slant", -5.0, 40.0);
+    let (p, q, edge) = add_a_slant(&mut s);
     let (mut s, view) = drawn_from_the_front(s);
+    let (ends, face) = ((p, q), json!([50, 4.5, 0]));
     let alpha = (0.03f64).det_atan().to_degrees();
-    let (face, rim) = (json!([50, 4.5, 0]), json!([0, 6.0 * 0.5f64.sqrt(), 6.0 * 0.5f64.sqrt()]));
-    let middle = (p + q) * 0.5;
-    let slant_edge = json!([middle.x, middle.y, middle.z]);
-    // Upper line at -alpha, lower at +alpha.
-    for (side, from_horizontal) in [("left", -alpha), ("right", alpha)] {
+    let rim = json!([0, 6.0 * 0.5f64.sqrt(), 6.0 * 0.5f64.sqrt()]);
+    for side in ["left", "right"] {
         let cases = [
             (rim.clone(), 90.0 - alpha, "its rim"),
-            (slant_edge.clone(), between_lines(from_horizontal, slope_deg(p, q)), "the turned bar's edge"),
-            (json!([50, 45, -30]), alpha, "the rod's outline"),
+            (edge.clone(), cone_angle(6.0, 100.0, side, ends), "the turned bar's edge"),
+            (outline_line(json!([50, 45, -30]), "left"), alpha, "the rod's outline"),
         ];
         for (other, value, what) in cases {
-            let other = if what == "the rod's outline" { outline_line(other, "left") } else { other };
             for cone_first in [true, false] {
                 let line = outline_line(face.clone(), side);
                 let (a, b) = if cone_first { (line, other.clone()) } else { (other.clone(), line) };
                 let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
-                assert_eq!(added["status"], "ok", "{side} against {what}: {added}");
-                assert!((added["value"].as_f64().unwrap() - value).abs() < 1e-6, "{side} against {what}, cone first {cone_first}: {added}");
+                reads_angle(&added, value, &format!("{side} against {what}, cone first {cone_first}"));
             }
         }
     }
 }
 
-/// What the rod and bar dimensions read after the model changes under them: the rod's radius from 6
-/// to 4 moves its lines to z = 4 and -4, so the `left` line is 16 from the bar's lower edge and the
-/// `right` one 24; the rod made again from the other end, pointing the other way (the same solid),
-/// reads as before.
+/// The cone's lines follow the cone as it changes: Ø12 to Ø16 at the large end (the upper line then
+/// runs down by atan(5/100)), then 120 long (atan(5/120)), each side keeping to its own line and
+/// reading what its slope gives; neither change turns the surface's axis, so nothing asks for the
+/// line to be picked again.
 #[test]
-fn an_outline_keeps_its_side_when_the_cylinder_is_resized_or_pointed_the_other_way() {
-    let (mut s, view) = rod_and_bar();
+fn an_outline_keeps_its_side_when_the_cone_is_resized() {
+    let (mut s, view, ends, face, edge) = cone_and_slant();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let to_edge = |side| json!({"linear": {"a": outline_line(json!(ROD), side), "b": [0, -10, 20], "direction": "vertical"}});
-    let (left, right) = (add(&mut s, view, to_edge("left"))["dimension"].clone(), add(&mut s, view, to_edge("right"))["dimension"].clone());
-    let read = |s: &mut Session, id: &Value| run(s, INSPECT, json!({"dimension": id}));
-    let edit_rod = |s: &mut Session, set: Value| {
+    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
+    let edit = |s: &mut Session, set: Value| {
+        run(s, "drawing.close", json!({}));
+        run(s, "timeline.edit", json!({"feature": "ConeFeature", "set": set}));
+        run(s, "drawing.open", json!({"drawing": drawing}));
+    };
+    for (set, radius, height) in [(json!({"radius": 8}), 8.0, 100.0), (json!({"height": 120}), 8.0, 120.0)] {
+        edit(&mut s, set);
+        for (id, side) in [(&left, "left"), (&right, "right")] {
+            reads_angle(&run(&mut s, INSPECT, json!({"dimension": id})), cone_angle(radius, height, side, ends), &format!("{side} at r{radius} h{height}"));
+        }
+    }
+}
+
+/// A cylinder's outline line is kept through the changes that leave its axis where it was: a
+/// smaller diameter, a longer rod, the design saved and opened again, a part moved and turned. None
+/// of them reads as anything but the angle, and none asks for the line to be picked again; the
+/// axis's sign is the model's, and it holds through each.
+#[test]
+fn an_outline_of_a_cylinder_is_not_asked_to_be_picked_again_by_an_ordinary_rebuild() {
+    let (mut s, view, rod, edge) = rod_and_slant();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(rod.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
+    let edit = |s: &mut Session, set: Value| {
         run(s, "drawing.close", json!({}));
         run(s, "timeline.edit", json!({"feature": "RodFeature", "set": set}));
         run(s, "drawing.open", json!({"drawing": drawing}));
     };
-    edit_rod(&mut s, json!({"radius": 4}));
-    reads(&read(&mut s, &left), 16.0, "16.00");
-    reads(&read(&mut s, &right), 24.0, "24.00");
-    edit_rod(&mut s, json!({"radius": 6, "axis": [-1, 0, 0], "base": [100, 0, 0]}));
-    reads(&read(&mut s, &left), 14.0, "14.00");
-    reads(&read(&mut s, &right), 26.0, "26.00");
+    for set in [json!({"radius": 4}), json!({"height": 120}), json!({"radius": 6, "height": 100})] {
+        edit(&mut s, set.clone());
+        for (id, side) in [(&left, "left"), (&right, "right")] {
+            reads_angle(&run(&mut s, INSPECT, json!({"dimension": id})), 30.0, &format!("{side} after {set}"));
+        }
+    }
+    let mut opened = reopened(&mut s, ids::decode(&drawing).unwrap(), "outline-rebuilt.json");
+    for (id, side) in [(&left, "left"), (&right, "right")] {
+        reads_angle(&run(&mut opened, INSPECT, json!({"dimension": id})), 30.0, &format!("{side} reopened"));
+    }
 }
 
-/// A part moved and turned, the rod and the bar in one component moved and turned half a turn about the view's
-/// way of looking, reads the same distance: the outline is the line on the side it faced on the part,
-/// which is now the other way up.
+/// A cone's outline follows a part that is moved and turned: the cone and the bar in one component,
+/// moved and turned half a turn about the view's way of looking, read the same angles: each outline is
+/// the line on the side it faced on the part, which is now the other way up.
 #[test]
 fn an_outline_follows_a_part_that_is_moved_and_turned() {
     let mut s = Session::default();
     let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].clone();
-    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"}));
-    run(&mut s, "solid.box", json!({"corner": [0, -10, 20], "length": 100, "width": 20, "height": 10, "operation": "new", "body_name": "Bar"}));
+    run(&mut s, "solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Cone"}));
+    let (p, q, _) = add_a_slant(&mut s);
     run(&mut s, "component.activate", json!({"component": 0}));
     let (mut s, view) = drawn_from_the_front(s);
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline_line(json!({"point": ROD, "path": [part]}), "left");
-    let added = add(&mut s, view, json!({"linear": {"a": line, "b": {"point": [0, -10, 20], "path": [part]}, "direction": "vertical"}}));
-    reads(&added, 14.0, "14.00");
-    assert_eq!(added["record"]["kind"]["linear"]["a"]["outline"]["face"]["path"], json!([part]), "{added}");
-    for (turn, shown) in [("0 deg", 14.0), ("180 deg", 14.0), ("180 deg", 14.0)] {
+    let middle = (p + q) * 0.5;
+    let (face, edge) = (json!({"point": [50, 4.5, 0], "path": [part]}), json!({"point": [middle.x, middle.y, middle.z], "path": [part]}));
+    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}));
+    let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
+    reads_angle(&left, cone_angle(6.0, 100.0, "left", (p, q)), "left");
+    reads_angle(&right, cone_angle(6.0, 100.0, "right", (p, q)), "right");
+    assert_eq!(left["record"]["kind"]["angle"]["a"]["outline"]["face"]["path"], json!([part]), "{left}");
+    for turn in ["0 deg", "180 deg", "180 deg"] {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "occurrence.ground", json!({"occurrence": part, "grounded": false}));
         let by = json!({"occurrence": part, "translate": [30, 0, 10], "axis": [0, 1, 0], "angle": turn, "origin": [0, 0, 0], "capture": true});
         run(&mut s, "occurrence.move", by);
         run(&mut s, "drawing.open", json!({"drawing": drawing}));
-        let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
-        assert_eq!(read["status"], "ok", "turned {turn}: {read}");
-        assert!((read["value"].as_f64().unwrap() - shown).abs() < 1e-6, "turned {turn}: {read}");
+        for (added, side) in [(&left, "left"), (&right, "right")] {
+            let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+            reads_angle(&read, cone_angle(6.0, 100.0, side, (p, q)), &format!("{side} turned {turn}"));
+        }
     }
 }
 
 /// The view's own turn on the sheet changes nothing a dimension reads off the model.
 #[test]
 fn an_outline_dimension_reads_the_same_on_a_view_turned_on_the_sheet() {
-    let (mut s, view) = rod_and_bar();
-    let line = outline_line(json!(ROD), "left");
-    let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
+    let (mut s, view, ends, face, edge) = cone_and_slant();
+    let on = |s: &mut Session, side: &str| add(s, view, json!({"angle": {"a": outline_line(face.clone(), side), "b": edge.clone()}}))["dimension"].clone();
+    let (left, right) = (on(&mut s, "left"), on(&mut s, "right"));
     for turn in [37.0, 90.0, 180.0] {
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turn}}));
-        reads(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), 14.0, "14.00");
+        for (id, side) in [(&left, "left"), (&right, "right")] {
+            reads_angle(&run(&mut s, INSPECT, json!({"dimension": id})), cone_angle(6.0, 100.0, side, ends), &format!("{side} on a view turned {turn}"));
+        }
     }
 }
 
@@ -2251,70 +2258,76 @@ fn aimed_from(s: &mut Session, named: NamedView) {
     run(s, "drawing.open", json!({"drawing": id}));
 }
 
-/// The view aimed from the opposite side sees the same line of the rod: 14 still (the view's own
-/// left and right swap, the model's up does not). Aimed from above, the two lines of the rod face
-/// square to what was picked, which says the view has turned a quarter and which line it was can't
-/// be told: the dimension reads unmeasurable, with the value it last read. Aimed along the rod's
-/// axis, it says the cylinder is seen end-on, again keeping the last value.
+/// The view aimed from the opposite side sees the same line of the cone: the angle is the same (the
+/// view's own left and right swap, the model's up does not). Aimed from above, the two lines of the
+/// cone face square to what was picked, which says the view has turned a quarter and which line it was
+/// can't be told: the dimension reads unmeasurable, says to pick it again, and keeps the angle it last
+/// read. Aimed along the cone's axis, it says the cone is seen end-on, again keeping the last value.
 #[test]
 fn an_outline_follows_the_view_aimed_from_the_other_side_and_says_why_when_it_cannot() {
-    let (mut s, view) = rod_and_bar();
-    let line = outline_line(json!(ROD), "left");
-    let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
+    let (mut s, view, ends, face, edge) = cone_and_slant();
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(face, "left"), "b": edge.clone()}}));
+    let value = cone_angle(6.0, 100.0, "left", ends);
+    reads_angle(&added, value, "from the front");
     let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": added["dimension"]}));
     aimed_from(&mut s, NamedView::Back);
-    reads(&read(&mut s), 14.0, "14.00");
+    reads_angle(&read(&mut s), value, "from the back");
     aimed_from(&mut s, NamedView::Top);
     let tie = read(&mut s);
     assert_eq!(tie["status"], "unmeasurable", "{tie}");
-    assert!(tie["why"].as_str().unwrap().contains("can't be told"), "{tie}");
-    assert_eq!(tie["last_good"], json!(14.0), "{tie}");
+    let why = tie["why"].as_str().unwrap();
+    assert!(why.contains("can't be told") && why.contains("pick the line again"), "{tie}");
+    assert!((tie["last_good"].as_f64().unwrap() - value).abs() < 1e-6, "{tie}");
     aimed_from(&mut s, NamedView::Right);
     let end_on = read(&mut s);
     assert_eq!(end_on["status"], "unmeasurable", "{end_on}");
     assert!(end_on["why"].as_str().unwrap().contains("seen end-on"), "{end_on}");
-    assert_eq!(end_on["last_good"], json!(14.0), "{end_on}");
+    assert!((end_on["last_good"].as_f64().unwrap() - value).abs() < 1e-6, "{end_on}");
 }
 
-/// A rod made to stand upright in the model itself (its feature's axis edited to Z), the line it faced
-/// toward now facing along its axis: its two lines are equally near what was picked, so it can't be
-/// told which was meant, and the dimension says so and keeps its value.
+/// A shape turned inside its body (a move feature turning the rod and the bar half a turn about Y, a
+/// move turning the rod alone a quarter turn) turns the surface's axis in the body's own frame, where
+/// the saved direction is not turned with it: which line was picked can't be told, so the dimension
+/// says so, says to pick it again and keeps the angle it last read, rather than read the other line.
 #[test]
-fn an_outline_of_a_cylinder_turned_to_stand_upright_is_unmeasurable_not_guessed() {
-    let (mut s, view) = rod_and_bar();
-    let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline_line(json!(ROD), "left");
-    let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
-    run(&mut s, "drawing.close", json!({}));
-    run(&mut s, "timeline.edit", json!({"feature": "RodFeature", "set": {"axis": [0, 0, 1]}}));
-    run(&mut s, "drawing.open", json!({"drawing": drawing}));
-    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
-    assert_eq!(read["status"], "unmeasurable", "{read}");
-    assert!(read["why"].as_str().unwrap().contains("can't be told"), "{read}");
-    assert_eq!(read["last_good"], json!(14.0), "{read}");
-    assert!(read.get("value").is_none(), "{read}");
+fn an_outline_of_a_shape_turned_inside_its_body_asks_to_be_picked_again_not_guessed() {
+    for (moved, angle) in [(json!(["Rod", "Slant"]), 180), (json!(["Rod"]), 90)] {
+        let (mut s, view, rod, edge) = rod_and_slant();
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        let added = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "left"), "b": edge.clone()}}));
+        reads_angle(&added, 30.0, "as picked");
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "solid.move", json!({"bodies": moved, "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": angle}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+        assert_eq!(read["status"], "unmeasurable", "turned {angle}: {read}");
+        let why = read["why"].as_str().unwrap();
+        assert!(why.contains("turned inside its body") && why.contains("pick the line again"), "turned {angle}: {read}");
+        assert_eq!(read["last_good"], json!(30.0), "turned {angle}: {read}");
+        assert!(read.get("value").is_none(), "turned {angle}: {read}");
+    }
 }
 
 /// A face that is gone leaves the dimension lost; repaired onto the face of another rod it reads
-/// again on the same side, the saved direction unchanged: `left` from the new rod's upper line
-/// (Ø10, z = 5) is 15 from the bar's edge.
+/// again on the same side, the saved direction unchanged and the axis the new face's.
 #[test]
 fn a_lost_outline_is_repaired_onto_another_face_and_keeps_its_side() {
-    let (mut s, view) = rod_and_bar();
+    let (mut s, view, rod, edge) = rod_and_slant();
     let drawing = ids::encode(s.drawing("test").unwrap().id);
-    let line = outline_line(json!(ROD), "left");
-    let added = add(&mut s, view, json!({"linear": {"a": line, "b": [0, -10, 20], "direction": "vertical"}}));
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "left"), "b": edge.clone()}}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "timeline.delete", json!({"feature": "RodFeature"}));
-    let new_rod = json!({"radius": 5, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "name": "NewRod", "body_name": "Rod"});
+    let new_rod = json!({"radius": 5, "height": 100, "base": [-50, 40, -24], "axis": "X", "operation": "new", "name": "NewRod", "body_name": "Rod"});
     run(&mut s, "solid.cylinder", new_rod);
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let lost = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
     assert_eq!(lost["status"], "lost", "{lost}");
-    let repaired = run(&mut s, REPAIR, json!({"dimension": added["dimension"], "slot": "a", "pick": {"face": [50, 5, 0]}}));
-    reads(&repaired, 15.0, "15.00");
-    assert_eq!(repaired["record"]["kind"]["linear"]["a"]["outline"]["toward"], added["record"]["kind"]["linear"]["a"]["outline"]["toward"]);
-    assert_ne!(repaired["record"]["kind"]["linear"]["a"]["outline"]["face"], added["record"]["kind"]["linear"]["a"]["outline"]["face"]);
+    let repaired = run(&mut s, REPAIR, json!({"dimension": added["dimension"], "slot": "a", "pick": {"face": [0, 45, -24]}}));
+    reads_angle(&repaired, 30.0, "repaired");
+    let (before, after) = (&added["record"]["kind"]["angle"]["a"]["outline"], &repaired["record"]["kind"]["angle"]["a"]["outline"]);
+    assert_eq!(after["toward"], before["toward"]);
+    assert_eq!(after["axis"], before["axis"]);
+    assert_ne!(after["face"], before["face"]);
 }
 
 /// An outline dimension saved and opened again reads as it did and is saved as it was, byte for
@@ -2322,13 +2335,12 @@ fn a_lost_outline_is_repaired_onto_another_face_and_keeps_its_side() {
 /// edge each, and the same bytes again after it is opened.
 #[test]
 fn outline_dimensions_save_and_reopen_and_edge_angles_save_as_before() {
-    let (mut s, view) = rod_and_bar();
+    let (mut s, view, rod, edge) = rod_and_slant();
     let drawing = s.drawing("test").unwrap().id;
-    let linear = json!({"linear": {"a": outline_line(json!(ROD), "right"), "b": [0, -10, 20], "direction": "vertical"}});
-    let on_view = add(&mut s, view, linear);
+    let on_view = add(&mut s, view, json!({"angle": {"a": outline_line(rod, "right"), "b": edge.clone()}}));
     let mut opened = reopened(&mut s, drawing, "outline.json");
     let read = run(&mut opened, INSPECT, json!({"dimension": on_view["dimension"]}));
-    reads(&read, 26.0, "26.00");
+    reads_angle(&read, 30.0, "reopened");
     assert_eq!(read["record"]["kind"], on_view["record"]["kind"]);
     let bytes = solidcraft_io::write_design(&opened.design()).unwrap();
     assert_eq!(solidcraft_io::write_design(&solidcraft_io::read_design(&bytes).unwrap()).unwrap(), bytes);
@@ -2345,40 +2357,100 @@ fn outline_dimensions_save_and_reopen_and_edge_angles_save_as_before() {
     assert_eq!(solidcraft_io::write_design(&solidcraft_io::read_design(&bytes).unwrap()).unwrap(), bytes);
 }
 
+/// A view posed by a joint measures its parts where it draws them, and so does an outline's side: a pin
+/// Ø6 along X in the hinge's leaf at (y 30, z 10), the hinge about y = 20, a top view with the leaf
+/// turned 180°. The pin's line that is upper on paper is the one that faced the plate's side
+/// (-Y) on the pin as designed: `left` saves toward -Y there, as it saves +Y on the view of the design as
+/// placed, and the angle to the leaf's edge along Y reads 90° on both.
+#[test]
+fn an_outline_in_a_posed_view_is_the_line_that_is_upper_on_paper_there() {
+    let (mut s, designed, _) = crate::drawing_scene::tests::hinge_pair();
+    run(&mut s, "component.activate", json!({"component": "Leaf"}));
+    let pin = json!({"radius": 3, "height": 30, "base": [5, 30, 10], "axis": "X", "operation": "new", "body_name": "Pin"});
+    run(&mut s, "solid.cylinder", pin);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let leaf = s.doc.occurrences.iter().find(|o| o.name.starts_with("Leaf")).map(|o| o.id).unwrap();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let pose = json!([{"joint": "Hinge", "values": [180]}]);
+    let p = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 250], "pose": pose});
+    let posed = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let kind = |side: &str| {
+        let line = outline_line(json!({"point": [20, 33, 10], "path": [leaf]}), side);
+        json!({"angle": {"a": line, "b": {"point": [0, 30, 0], "path": [leaf]}}})
+    };
+    let toward = |reply: &Value| -> Vec<f64> {
+        reply["record"]["kind"]["angle"]["a"]["outline"]["toward"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect()
+    };
+    let (on_designed, on_posed) = (add(&mut s, designed, kind("left")), add(&mut s, posed, kind("left")));
+    reads_about(&on_designed, 90.0);
+    reads_about(&on_posed, 90.0);
+    let (up, flipped) = (toward(&on_designed), toward(&on_posed));
+    assert!((up[1] - 1.0).abs() < 1e-6 && up[0].abs() < 1e-6 && up[2].abs() < 1e-6, "as placed: {on_designed}");
+    assert!((flipped[1] + 1.0).abs() < 1e-6 && flipped[0].abs() < 1e-6 && flipped[2].abs() < 1e-6, "posed: {on_posed}");
+}
+
+/// A Ø12 rod along X from x = 0 to 100, a bar over it at z = 20 to 30 (100 long, 20 wide) with a Ø4
+/// hole through it, and the front view at 1:1. The session and the view.
+fn rod_and_bar() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -10, 20], "length": 100, "width": 20, "height": 10, "operation": "new", "body_name": "Bar"}));
+    let hole = json!({"radius": 2, "height": 40, "base": [30, -20, 25], "axis": "Y", "operation": "cut", "targets": ["Bar"]});
+    run(&mut s, "solid.cylinder", hole);
+    drawn_from_the_front(s)
+}
+
+/// A point on the rod's face of [`rod_and_bar`].
+const ROD: [f64; 3] = [50.0, 6.0, 0.0];
+
 /// What an outline refuses, each with its reason and the drawing unchanged: a face that is not on a
-/// cylinder or a cone, a direction that is zero, has a missing or non-numeric part, or is given
-/// along with a side, a side that is neither left nor right, none given, and an outline as a
-/// corner of a chain.
+/// cylinder or a cone, a direction that is zero, too small, has a missing or non-numeric part, or is
+/// given along with a side, a side that is neither left nor right, none given; and an outline anywhere
+/// but an angle's line: a linear dimension's end, a chain's, baseline's or ordinate's point.
 #[test]
 fn a_bad_outline_is_refused_saying_why() {
     let (mut s, view) = rod_and_bar();
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let v = ids::encode(view);
-    let linear = |a: Value| json!({"view": v, "kind": {"linear": {"a": a, "b": [0, -10, 20], "direction": "vertical"}}});
     let angle = |a: Value| json!({"view": v, "kind": {"angle": {"a": a, "b": [0, -10, 20]}}});
     let face = |extra: Value| {
         let mut o = json!({"face": ROD});
         o.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         json!({"outline": o})
     };
+    let side = face(json!({"side": "left"}));
+    let only_angle = "only an angle's `a` and `b` take one";
     let cases = [
-        (linear(json!({"outline": {"face": [50, -10, 25], "side": "left"}})), "isn't on a cylinder or a cone"),
         (angle(json!({"outline": {"face": [50, -10, 25], "side": "left"}})), "isn't on a cylinder or a cone"),
-        (linear(face(json!({"toward": [0, 0, 0]}))), "`toward`"),
-        (linear(face(json!({"toward": [0, 0]}))), "`toward`"),
-        (linear(face(json!({"toward": [null, 0, 1]}))), "`toward`"),
-        (linear(face(json!({"toward": ["up", 0, 1]}))), "`toward`"),
-        (linear(face(json!({"side": "left", "toward": [0, 0, 1]}))), "`side` or `toward`"),
-        (linear(face(json!({}))), "`side` or `toward`"),
-        (linear(face(json!({"side": "up"}))), "`side` is left or right"),
-        (linear(face(json!({"side": "left", "extra": 1}))), "an outline is"),
-        (json!({"view": v, "kind": {"chain": {"points": [face(json!({"side": "left"})), [0, -10, 20], [100, -10, 20]]}}}), "a corner is"),
+        (angle(face(json!({"toward": [0, 0, 0]}))), "`toward`"),
+        (angle(face(json!({"toward": [1e-12, 0, 0]}))), "too small"),
+        (angle(face(json!({"toward": [0, 0]}))), "`toward`"),
+        (angle(face(json!({"toward": [null, 0, 1]}))), "`toward`"),
+        (angle(face(json!({"toward": ["up", 0, 1]}))), "`toward`"),
+        (angle(face(json!({"side": "left", "toward": [0, 0, 1]}))), "`side` or `toward`"),
+        (angle(face(json!({}))), "`side` or `toward`"),
+        (angle(face(json!({"side": "up"}))), "`side` is left or right"),
+        (angle(face(json!({"side": "left", "extra": 1}))), "an outline is"),
+        (json!({"view": v, "kind": {"linear": {"a": side, "b": [0, -10, 20], "direction": "vertical"}}}), "can't end on an outline yet"),
+        (json!({"view": v, "kind": {"linear": {"a": [0, -10, 20], "b": side, "direction": "vertical"}}}), only_angle),
+        (json!({"view": v, "kind": {"chain": {"points": [side, [0, -10, 20], [100, -10, 20]]}}}), only_angle),
+        (json!({"view": v, "kind": {"baseline": {"origin": [0, -10, 20], "targets": [side, [100, -10, 20]]}}}), only_angle),
+        (json!({"view": v, "kind": {"ordinate": {"origin": side, "targets": [[100, -10, 20]]}}}), only_angle),
     ];
     for (p, why) in cases {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(why), "{p}: {e}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A flat pattern view draws a flat, not a cylinder, so an outline line on it is refused saying so.
+#[test]
+fn an_outline_is_refused_on_a_flat_pattern_view() {
+    let (mut s, view, _) = flat_plate("1:1", 0);
+    let line = json!({"outline": {"face": [50, 0, 2], "side": "left"}});
+    let e = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": line, "b": [0, 0, 1]}}}));
+    assert!(e.contains("flat pattern view draws none"), "{e}");
 }
 
 /// A dimension whose edge is filleted away has no value, and gives the one it last read this
@@ -6434,6 +6506,313 @@ fn a_domes_tip_on_its_axis_is_a_corner() {
     let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 8.0, "8.00");
     assert_eq!(read["record"]["kind"], added["record"]["kind"]);
+}
+
+/// The flat pattern view's plate ([`crate::drawing_scene::tests::plate`]) with a Ø10 cut-out
+/// through its base at (30, 35), and a flat pattern view of it at `scale`, turned `turn` degrees: the
+/// session, the view's id and the flange's feature id.
+fn flat_plate(scale: &str, turn: u16) -> (Session, u64, Value) {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 35], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    let flange = run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": scale, "turn": turn, "position_mm": [200, 150]}));
+    (s, ids::decode(reply["view"].as_str().unwrap()).unwrap(), flange["feature"].clone())
+}
+
+/// What the flat of [`flat_plate`] measures, read from `sheet.flat_pattern`'s own reply (its
+/// outline points, its bend table and its cut-out's shape), not from what the dimension names: the
+/// bend line's y, the outline's lowest and highest y and lowest x, the free edge's y (the outline's
+/// extreme on the flange's side of the bend) and the cut-out's centre.
+struct FlatOracle {
+    bend_y: f64,
+    low: f64,
+    high: f64,
+    left: f64,
+    free: f64,
+    hole: [f64; 2],
+}
+
+fn flat_oracle(s: &mut Session) -> FlatOracle {
+    let flat = in_the_model(s, "sheet.flat_pattern", json!({}));
+    let points: Vec<[f64; 2]> = flat["outline"][0].as_array().unwrap().iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]).collect();
+    let low = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let high = points.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let left = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let bend = &flat["bends"][0];
+    let (start, end) = (bend["start"][1].as_f64().unwrap(), bend["end"][1].as_f64().unwrap());
+    assert!((start - end).abs() < 1e-9, "the bend runs along x: {bend}");
+    let free = if (low - start).abs() < (high - start).abs() { low } else { high };
+    let shape = &flat["cutout_shapes"][0];
+    let centre = &shape["circle"]["center"];
+    FlatOracle { bend_y: start, low, high, left, free, hole: [centre[0].as_f64().unwrap(), centre[1].as_f64().unwrap()] }
+}
+
+/// The dimension `kind` added on view `view`, as inspect answers for it.
+fn add_flat(s: &mut Session, view: u64, kind: Value) -> Value {
+    run(s, ADD, json!({"view": ids::encode(view), "kind": kind}))
+}
+
+fn value_of(reply: &Value) -> f64 {
+    reply["value"].as_f64().unwrap_or_else(|| panic!("no value: {reply}"))
+}
+
+/// The tips of a linear dimension's two arrows on paper, as inspect lays it out: where its line
+/// meets its extension lines.
+fn dimension_line(reply: &Value) -> [Vec2; 2] {
+    let arrows = reply["layout"]["arrows"].as_array().unwrap_or_else(|| panic!("no layout: {reply}"));
+    let tip = |a: &Value| Vec2::new(a["tip"][0].as_f64().unwrap(), a["tip"][1].as_f64().unwrap());
+    [tip(&arrows[0]), tip(&arrows[1])]
+}
+
+/// On a flat pattern view (#19754), at 1:1 and 1:2 and turned a quarter: the free edge of the
+/// flange to its bend line, the blank's length, the cut-out's diameter and its distance from the
+/// left edge read as `sheet.flat_pattern` reports the flat; each laid out at the view's scale, its
+/// extension lines starting where the view draws what it measures.
+#[test]
+fn a_flat_pattern_view_dimensions_its_flat() {
+    for (scale, factor, turn) in [("1:1", 1.0, 0), ("1:2", 0.5, 0), ("1:1", 1.0, 90)] {
+        let (mut s, view, _) = flat_plate(scale, turn);
+        let o = flat_oracle(&mut s);
+        let to_bend = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.free]}, "b": {"bend": 1}}}));
+        assert!((value_of(&to_bend) - (o.free - o.bend_y).abs()).abs() < 1e-9, "{scale} {turn}: {to_bend}");
+        let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
+        assert!((value_of(&blank) - (o.high - o.low)).abs() < 1e-9, "{scale} {turn}: {blank}");
+        let diameter = add_flat(&mut s, view, json!({"flat_radial": {"hole": {"hole": o.hole}}}));
+        assert!((value_of(&diameter) - 10.0).abs() < 1e-9, "{diameter}");
+        assert!(diameter["text"].as_str().unwrap().starts_with('Ø'), "{diameter}");
+        let from_left = add_flat(&mut s, view, json!({"flat_distance": {"a": {"hole": o.hole}, "b": {"edge": [o.left, o.hole[1]]}}}));
+        assert!((value_of(&from_left) - (o.hole[0] - o.left)).abs() < 1e-9 && (o.hole[0] - o.left - 30.0).abs() < 1e-9, "{from_left}");
+        for reply in [&to_bend, &blank, &from_left] {
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let [a, b] = dimension_line(reply);
+            assert!((a.dist(b) - value_of(reply) * factor).abs() < 1e-6, "{scale} {turn}: {} on paper for {}: {reply}", a.dist(b), value_of(reply));
+        }
+        // Each extension line of the blank starts on the outline edge it measures from, as the sheet draws it.
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        for line in blank["layout"]["extension_lines"].as_array().unwrap() {
+            let p = &line[0];
+            let at = json!({"sheet": ids::encode(sheet), "point_mm": [p[0], p[1]], "band_mm": GAP_MM + 0.1});
+            let found = s.execute("drawing.scene.line", &at).unwrap();
+            assert!(found["flat"]["place"].get("edge").is_some(), "{scale} {turn}: {found} at {p}");
+        }
+    }
+}
+
+/// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
+/// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
+/// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at
+/// 1:1 and 25 + 10 at 1:2, never across the flat.
+#[test]
+fn a_flat_dimension_goes_outside_the_flat() {
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let (mut s, view, _) = flat_plate(scale, 0);
+        let o = flat_oracle(&mut s);
+        let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
+        let offset = blank["record"]["offset_mm"].as_f64().unwrap_or_else(|| panic!("{blank}"));
+        assert!((offset.abs() - (50.0 * factor + 10.0)).abs() < 1e-6, "{scale}: {offset}");
+    }
+}
+
+/// A flat pattern dimension follows the flat: a taller flange moves the free edge, a smaller
+/// K-factor moves the bend line, and each reads what `sheet.flat_pattern` reports then; saved and
+/// opened again it reads the same. A second flange elsewhere leaves it on its own bend line;
+/// suppressing its flange then loses it, while the cut-out's, which names no bend, still reads.
+#[test]
+fn a_flat_pattern_dimension_follows_its_flat() {
+    let (mut s, view, flange) = flat_plate("1:1", 0);
+    let o = flat_oracle(&mut s);
+    let to_bend = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.free]}, "b": {"bend": 1}}}));
+    let to_bend = to_bend["dimension"].clone();
+    let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}))["dimension"].clone();
+    let hole = add_flat(&mut s, view, json!({"flat_distance": {"a": {"hole": o.hole}, "b": {"edge": [o.left, o.hole[1]]}}}))["dimension"].clone();
+    let read = |s: &mut Session, d: &Value| run(s, INSPECT, json!({"dimension": d}));
+    let before = value_of(&read(&mut s, &to_bend));
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 30}}));
+    let o = flat_oracle(&mut s);
+    let taller = value_of(&read(&mut s, &to_bend));
+    assert!((taller - (o.free - o.bend_y).abs()).abs() < 1e-9 && (taller - before - 10.0).abs() < 1e-6, "{before} → {taller}");
+    assert!((value_of(&read(&mut s, &blank)) - (o.high - o.low)).abs() < 1e-9);
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.3, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    in_the_model(&mut s, "sheet.manage_rules", rule);
+    let o = flat_oracle(&mut s);
+    let k = value_of(&read(&mut s, &to_bend));
+    assert!((k - (o.free - o.bend_y).abs()).abs() < 1e-9 && (k - taller).abs() > 1e-3, "{taller} → {k}");
+    assert!((value_of(&read(&mut s, &blank)) - (o.high - o.low)).abs() < 1e-9);
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "flat-dimensions.sc");
+    for d in [&to_bend, &blank, &hole] {
+        assert_eq!(read(&mut s, d)["value"], read(&mut opened, d)["value"], "{d}");
+    }
+    // A second flange, on the far edge, is another bend line and moves the blank's far edge: the
+    // dimension to the first bend line still reads it, the blank reads its new length.
+    in_the_model(&mut s, "sheet.flange", json!({"edges": [[50, 60, 2]], "height": 15}));
+    let o = flat_oracle(&mut s);
+    assert!((value_of(&read(&mut s, &to_bend)) - k).abs() < 1e-9, "{}", read(&mut s, &to_bend));
+    assert!((value_of(&read(&mut s, &blank)) - (o.high - o.low)).abs() < 1e-9, "{}", read(&mut s, &blank));
+    // Its own flange suppressed, the dimension to its bend line is lost: the other bend line is far
+    // from where it was, and is never taken for it.
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": flange, "suppressed": true}));
+    assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
+    assert_eq!(read(&mut s, &hole)["status"], "ok", "{}", read(&mut s, &hole));
+}
+
+/// A plate with a flange, and two Ø8 and Ø4 holes cut through its base 8 mm apart, each by its own
+/// cut (`solid.extrude` cutting a sketch circle): the session, the flat pattern view, and the two
+/// cuts' feature ids.
+fn cut_plate() -> (Session, u64, [Value; 2]) {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+    let mut cuts = Vec::new();
+    for (name, x, r) in [("Big", 70, 4), ("Small", 78, 2)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 35], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": name, "profiles": "all", "distance": "6 mm", "direction": "symmetric", "operation": "cut"}),
+        );
+        cuts.push(cut["feature"].clone());
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    (s, view, [cuts[0].clone(), cuts[1].clone()])
+}
+
+/// The centre of the round cut-out of `radius` on the flat, as `sheet.flat_pattern` reports it.
+fn cut_out_centre(s: &mut Session, radius: f64) -> [f64; 2] {
+    let flat = in_the_model(s, "sheet.flat_pattern", json!({}));
+    let shapes = flat["cutout_shapes"].as_array().unwrap();
+    let circle = shapes.iter().find(|c| (c["circle"]["radius"].as_f64().unwrap_or(0.0) - radius).abs() < 1e-9).unwrap();
+    [circle["circle"]["center"][0].as_f64().unwrap(), circle["circle"]["center"][1].as_f64().unwrap()]
+}
+
+/// A flat pattern diameter on a hole a cut made saves the cut that made it, and reads it saved and
+/// opened again and after a K-factor change. With its cut suppressed the dimension is lost, though
+/// the other cut's hole is 8 mm from where it was, inside the 10 mm reach: it is never measured
+/// instead. A dimension to a bend line saves the flange its bend makes.
+#[test]
+fn a_flat_dimension_on_a_cut_hole_follows_its_cut() {
+    let (mut s, view, [big, _]) = cut_plate();
+    let centre = cut_out_centre(&mut s, 4.0);
+    let diameter = add_flat(&mut s, view, json!({"flat_radial": {"hole": {"hole": centre}}}));
+    assert!((value_of(&diameter) - 8.0).abs() < 1e-9, "{diameter}");
+    let made = &diameter["record"]["kind"]["flat_radial"]["hole"]["hole"]["made"];
+    assert_eq!(made["Hole"]["feature"].as_u64(), big.as_u64(), "{}", diameter["record"]["kind"]);
+    let to_bend = add_flat(&mut s, view, json!({"flat_distance": {"a": {"hole": centre}, "b": {"bend": 1}}}));
+    assert!(to_bend["record"]["kind"]["flat_distance"]["b"]["bend"]["made"].is_string(), "{to_bend}");
+    let (diameter, to_bend) = (diameter["dimension"].clone(), to_bend["dimension"].clone());
+    let read = |s: &mut Session, d: &Value| run(s, INSPECT, json!({"dimension": d}));
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.3, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    in_the_model(&mut s, "sheet.manage_rules", rule);
+    assert!((value_of(&read(&mut s, &diameter)) - 8.0).abs() < 1e-9);
+    assert_eq!(read(&mut s, &to_bend)["status"], "ok", "{}", read(&mut s, &to_bend));
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "cut-hole-dimension.sc");
+    assert_eq!(read(&mut s, &diameter)["value"], read(&mut opened, &diameter)["value"]);
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": big, "suppressed": true}));
+    assert_eq!(read(&mut s, &diameter)["status"], "lost", "{}", read(&mut s, &diameter));
+    assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
+}
+
+/// A stepped plate, the review's case: an L-shaped 2 mm base, 100 wide to y = 40 and 50 wide to
+/// y = 60, with a flange of 20 on its y = 60 edge. On the flat two outline edges face +y: the
+/// flange's free edge (x 0 to 50) and the step at y = 40 (x 50 to 100). A dimension from the free
+/// edge to the bottom edge follows a flange grown by 4 mm, within the 10 mm reach (five
+/// thicknesses), and reads what `sheet.flat_pattern` reports. Grown by 25 mm the free edge is
+/// beyond the reach and the step is another edge facing +y, so the dimension is ambiguous: it never
+/// reads the step instead. Grown back, it reads the free edge again.
+#[test]
+fn a_flat_edge_moved_beyond_its_reach_beside_another_facing_its_way_is_ambiguous() {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [50, 40], [50, 60], [0, 60], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    let flange = run(&mut s, "sheet.flange", json!({"edges": [[25, 60, 2]], "height": 20}))["feature"].clone();
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    // The outline's highest y on the flange's side (x < 50) is its free edge; the lowest, its bottom.
+    let ys = |s: &mut Session| {
+        let flat = in_the_model(s, "sheet.flat_pattern", json!({}));
+        let points: Vec<[f64; 2]> = flat["outline"][0].as_array().unwrap().iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]).collect();
+        let free = points.iter().filter(|p| p[0] < 50.0 - 1e-6).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let low = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let step = points.iter().filter(|p| p[0] > 50.0 + 1e-6).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        (free, low, step)
+    };
+    let (free, low, step) = ys(&mut s);
+    assert!(free > 60.0 && (step - 40.0).abs() < 1e-9, "free edge {free}, step {step}");
+    let added = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [25, free]}, "b": {"edge": [50, low]}}}));
+    assert!((value_of(&added) - (free - low)).abs() < 1e-9, "{added}");
+    let d = added["dimension"].clone();
+    let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": d}));
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 24}}));
+    let (moved, low, _) = ys(&mut s);
+    assert!((moved - free - 4.0).abs() < 1e-6, "{free} → {moved}");
+    let near = read(&mut s);
+    assert_eq!(near["status"], "ok", "{near}");
+    assert!((value_of(&near) - (moved - low)).abs() < 1e-9, "{near}");
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 45}}));
+    let (far, _, _) = ys(&mut s);
+    assert!((far - free - 25.0).abs() < 1e-6, "{free} → {far}");
+    let beyond = read(&mut s);
+    assert_eq!(beyond["status"], "ambiguous", "{beyond}");
+    in_the_model(&mut s, "timeline.edit", json!({"feature": flange, "set": {"height": 20}}));
+    let back = read(&mut s);
+    assert_eq!(back["status"], "ok", "{back}");
+    assert!((value_of(&back) - (free - low)).abs() < 1e-9, "{back}");
+}
+
+/// A flat pattern dimension goes only on a flat pattern view, names places the flat has, and a
+/// saved one names finite places: each refused in words, nothing added.
+#[test]
+fn flat_pattern_dimensions_refuse_what_the_flat_has_not() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [80, 80]}));
+    let asks = [
+        (base["view"].clone(), json!({"flat_radial": {"hole": {"hole": [30, -35]}}}), "goes on a flat pattern view"),
+        (json!(ids::encode(flat)), json!({"flat_distance": {"a": {"bend": 0}, "b": {"edge": [0, 0]}}}), "has no bend 0"),
+        (json!(ids::encode(flat)), json!({"flat_distance": {"a": {"bend": 99}, "b": {"edge": [0, 0]}}}), "has no bend 99"),
+        (json!(ids::encode(flat)), json!({"flat_length": {"line": {"hole": [30, -35]}}}), "straight edge's or a bend line's"),
+        (json!(ids::encode(flat)), json!({"flat_radial": {"hole": {"edge": [0, 0]}}}), "isn't round"),
+        (json!(ids::encode(flat)), json!({"flat_distance": {"a": {"bend": 1}, "b": {"edge": [0, 30]}}}), "aren't parallel"),
+    ];
+    for (view, kind, why) in asks {
+        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+        let e = refused(&mut s, json!({"view": view, "kind": kind}));
+        assert!(e.contains(why), "{kind}: {e}");
+        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps), "{kind}");
+    }
+    // Points far off the flat name its nearest places all the same, saved where those lie.
+    let far = add_flat(&mut s, flat, json!({"flat_length": {"line": {"edge": [1e300, -1e300]}}}));
+    assert_eq!(far["status"], "ok", "{far}");
+    // A record saved by hand with a direction longer than a unit, or a place not finite, is refused.
+    use solidcraft_doc::drawing::flat_ref::FlatRef;
+    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [5.0, 0.0] }, FlatRef::Hole { apart: None, made: None, at: [f64::INFINITY, 0.0] }] {
+        let mut d = (**s.drawing("test").unwrap()).clone();
+        let at = d.dimensions.len() - 1;
+        Arc::make_mut(&mut d.dimensions[at]).kind =
+            DimensionKind::FlatLength { body: "Plate".into(), line: bad.clone(), direction: LinearDirection::Aligned };
+        assert!(d.validate().is_err(), "{bad:?}");
+    }
 }
 
 /// A linear dimension between two edge-on circular rims (a stepped shaft's end face and step)

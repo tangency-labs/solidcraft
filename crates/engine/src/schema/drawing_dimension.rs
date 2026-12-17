@@ -31,6 +31,8 @@ const CORNER: &str =
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const OUTLINE: &str =
     "an outline is {outline: {face: a cylinder's or a cone's face, and side: left or right, or toward: [x, y, z]}}, with path? in the face";
+const OUTLINE_NOT_A_CORNER: &str =
+    "an outline is a line of a view: only an angle's `a` and `b` take one (a linear dimension can't end on an outline yet; use an edge or a point)";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -57,18 +59,11 @@ pub struct FaceParam {
 }
 
 /// An outline line of a cylinder or a cone, which a view draws as a line: its face, and which of
-/// the face's two lines.
+/// the face's two lines. Only an angle's lines take one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutlineParam {
     pub face: FaceParam,
     pub facing: OutlineFacing,
-}
-
-/// An end of a linear dimension: a corner, or an outline line.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LinearEndParam {
-    Corner(CornerParam),
-    Outline(OutlineParam),
 }
 
 /// One of the lines of an angle: an edge, or an outline line.
@@ -185,6 +180,9 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
+    if is_outline(v) {
+        return Err(OUTLINE_NOT_A_CORNER.to_string());
+    }
     let o = keys(v, &["point", "edges", "centre", "intersection", "path"], CORNER)?;
     let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
@@ -297,16 +295,6 @@ impl<'de> Deserialize<'de> for CornerParam {
     }
 }
 
-impl<'de> Deserialize<'de> for LinearEndParam {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        if is_outline(&v) {
-            return outline_param(&v).map(LinearEndParam::Outline).map_err(D::Error::custom);
-        }
-        corner_param(&v).map(LinearEndParam::Corner).map_err(D::Error::custom)
-    }
-}
-
 impl<'de> Deserialize<'de> for AngleLineParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
@@ -356,18 +344,6 @@ impl JsonSchema for CornerParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
-            "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
-        })
-    }
-}
-
-impl JsonSchema for LinearEndParam {
-    fn schema_name() -> Cow<'static, str> {
-        "DrawingDimensionLinearEnd".into()
-    }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "description": "An end of a linear dimension: a corner as a chain's points are, or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame). Its distance is the distance across, to a line parallel to it.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -451,8 +427,8 @@ fn deserialize_path<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Erro
 pub enum KindParam {
     /// The distance between two corners.
     Linear {
-        a: LinearEndParam,
-        b: LinearEndParam,
+        a: CornerParam,
+        b: CornerParam,
         /// `aligned` (the default), `horizontal`, `vertical` or `{along: [x, y]}` on the view.
         // `skip_serializing_if` keeps schemars from writing `default: null`, which these fields' types refuse.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -584,6 +560,57 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
+    /// On a flat pattern view: the distance between two places of its body's flat, a corner or a
+    /// hole's centre to another, a point to a line square to it, or across two parallel lines.
+    FlatDistance {
+        a: FlatPlaceParam,
+        b: FlatPlaceParam,
+        /// As a linear dimension's; `aligned` (the default) is square to lines.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: the length of a straight edge or a bend line of its body's flat.
+    FlatLength {
+        /// An edge or a bend.
+        line: FlatPlaceParam,
+        /// As a linear dimension's.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: a round cut-out's diameter, or its radius.
+    FlatRadial {
+        /// A hole.
+        hole: FlatPlaceParam,
+        /// Its diameter (the default), or with `false` its radius.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        diameter: Option<bool>,
+    },
+}
+
+/// A place on a flat pattern view's flat, by a point in the flat's own millimetres (as
+/// `sheet.flat_pattern` reports them, before the view's turn): the nearest of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatPlaceParam {
+    /// A straight edge of the outline or of a cut-out that isn't round: a point on it.
+    Edge([f64; 2]),
+    /// A bend line: its number in the bend table, or a point on it.
+    Bend(BendParam),
+    /// Where two straight edges meet.
+    Corner([f64; 2]),
+    /// A round cut-out: its centre.
+    Hole([f64; 2]),
+}
+
+/// A bend line by its number in the bend table, or by a point on it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BendParam {
+    Number(usize),
+    At([f64; 2]),
 }
 
 /// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).
