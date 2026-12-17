@@ -185,7 +185,7 @@ impl<'a> ThreadIndex<'a> {
             let declared = |screw: &ThreadInfo| {
                 self.by_body.get(inner).is_some_and(|ts| ts.iter().any(|t| t.internal && axial_overlap(screw, t) > MIN_ENGAGEMENT_MM))
             };
-            screws.filter(|screw| !declared(*screw)).find_map(|screw| {
+            screws.filter(|screw| !declared(screw)).find_map(|screw| {
                 let thread = solidcraft_doc::thread_forms::read_thread(&screw.designation).ok()?;
                 let (minor, drill) = thread.drill_range(None).ok()?;
                 let (hole, length) = bore_on_axis(&body.body, screw, minor - SIZE_TOL, drill + DRILL_SLACK_MM)?;
