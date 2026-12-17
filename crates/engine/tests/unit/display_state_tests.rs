@@ -534,3 +534,23 @@ fn an_unnamed_state_gets_a_name_no_other_configuration_has() {
     assert_ne!(c["state"], a["state"]);
     assert_ne!(c["state"], b["state"]);
 }
+
+/// A design that differs only in its display states is a different design: the whole-design
+/// comparison the undo and "nothing changed" checks make must see saved states, the ones kept for
+/// a configuration, and the state a configuration shows.
+#[test]
+fn designs_that_differ_only_in_display_states_are_not_equal() {
+    let (mut s, _) = session();
+    let before = (*s.doc).clone();
+    s.execute("display.save", &json!({"name": "Plain"})).unwrap();
+    assert_ne!(before, *s.doc, "a saved state is a difference");
+
+    let with_state = (*s.doc).clone();
+    let mut other = with_state.clone();
+    other.config_display_state_choice.insert(1, "Plain".to_string());
+    assert_ne!(with_state, other, "the state a configuration shows is a difference");
+
+    let mut other = with_state.clone();
+    other.config_display_states.insert(1, vec![with_state.display_states[0].clone()]);
+    assert_ne!(with_state, other, "a state kept for one configuration is a difference");
+}

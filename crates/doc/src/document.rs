@@ -8151,6 +8151,9 @@ impl Document {
             plugin_data,
             plugin_data_omissions,
             markup_images,
+            display_states,
+            config_display_states,
+            config_display_state_choice,
         } = self;
         let leave = |part: DesignPart| apart.contains(&part);
         // A model edit keeps every drawing's and the render settings' `Arc`: the same pointer is the
@@ -8215,6 +8218,9 @@ impl Document {
             && *plugin_data == other.plugin_data
             && *plugin_data_omissions == other.plugin_data_omissions
             && *markup_images == other.markup_images
+            && *display_states == other.display_states
+            && *config_display_states == other.config_display_states
+            && *config_display_state_choice == other.config_display_state_choice
             && *params == other.params
             && *text_params == other.text_params
             && *assembly == other.assembly
