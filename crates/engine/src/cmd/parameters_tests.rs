@@ -2677,3 +2677,110 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// A turned part's profile in the XY plane, revolved about X: a wall of radius 12.5 up from the
+/// axis, a top line of length 100, a 0.5 chamfer at its end and an end face down to the axis.
+/// The chamfer line carries its own length; `by_angle` fixes its slope with a 45 degree angle to
+/// the top line, otherwise the end face's own length (12) places its lower end. With `by_param`
+/// the top line's length is the user parameter `len` (no point of it is held when `len` changes),
+/// else its own dimension (its first point is held). Returns the session, the sketch feature and
+/// the name of the parameter to change.
+fn chamfered_profile(by_param: bool, by_angle: bool) -> (Session, u64, String) {
+    let (r, c, l) = (12.5, 0.5, 100.0);
+    let mut s = Session::default();
+    if by_param {
+        run(&mut s, "parameters.add", json!({"name": "len", "expression": "100 mm"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    for (line, mode) in [("l1", "vertical"), ("l2", "horizontal"), ("l4", "vertical"), ("l5", "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": r}));
+    let top = if by_param { Value::from("len") } else { Value::from(l) };
+    let top = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": top}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": c * 2f64.sqrt()}));
+    if by_angle {
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l3"], "type": "angle", "value": "45 deg"}));
+    } else {
+        run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": r - c}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").map(|f| f.id).unwrap_or_default();
+    let changed = if by_param { "len".to_string() } else { top["param"].as_str().unwrap_or_default().to_string() };
+    (s, feature, changed)
+}
+
+/// The profile's points p1 to p5 as the evaluated sketch has them now.
+fn profile_points(s: &Session, feature: u64) -> Vec<[f64; 2]> {
+    let state = s.model.state();
+    let Some(solved) = state.sketch(feature) else { return Vec::new() };
+    let sk = &solved.sketch;
+    (1..=5).filter_map(|i| sk.resolve_point(&format!("p{i}")).and_then(|p| sk.point(p))).map(|p| [p.x, p.y]).collect()
+}
+
+/// Lengthen the profile's top line by `step` and report what happened (printed, for a run that
+/// shows every case): the corners of the chamfer must move by `step` along X and keep their
+/// shape, the sketch must say nothing, and the revolved volume must grow by that of the cylinder
+/// added. Returns what did not hold.
+fn lengthen_chamfered_profile(label: &str, by_param: bool, by_angle: bool, step: f64) -> Vec<String> {
+    let (mut s, feature, changed) = chamfered_profile(by_param, by_angle);
+    let revolved = s.execute("solid.revolve", &json!({"sketch": "Profile", "axis": "x", "body_name": "Turned"}));
+    let before = profile_points(&s, feature);
+    let volume_before = revolved.is_ok().then(|| volume(&mut s));
+    let reply = s.execute("parameters.change", &json!({"name": changed, "expression": format!("{} mm", 100.0 + step)}));
+    let after = profile_points(&s, feature);
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone());
+    let volume_after = revolved.is_ok().then(|| volume(&mut s));
+    println!("{label} (step {step}): revolve {:?}", revolved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    println!("{label} (step {step}): before {before:?}");
+    println!("{label} (step {step}): after  {after:?}");
+    println!("{label} (step {step}): warning {warning:?}, volume {volume_before:?} -> {volume_after:?}");
+    println!("{label} (step {step}): reply {reply:?}");
+    let mut failed = Vec::new();
+    match &reply {
+        Ok(v) if v["errors"].as_array().is_some_and(|e| e.is_empty()) => {}
+        other => failed.push(format!("{label} (step {step}): the change reported {other:?}")),
+    }
+    if warning.is_some() {
+        failed.push(format!("{label} (step {step}): the sketch warns: {warning:?}"));
+    }
+    if before.len() != 5 || after.len() != 5 {
+        failed.push(format!("{label} (step {step}): the profile's points were not found ({before:?}, {after:?})"));
+        return failed;
+    }
+    // The first two points stay; the others move by `step` along X and keep their heights.
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        let moves = if i < 2 { 0.0 } else { step };
+        if (a[0] - (b[0] + moves)).abs() > 1e-6 || (a[1] - b[1]).abs() > 1e-6 {
+            failed.push(format!("{label} (step {step}): p{} went from {b:?} to {a:?}, expected x + {moves}", i + 1));
+        }
+    }
+    if let (Some(v0), Some(v1)) = (volume_before, volume_after) {
+        let added = std::f64::consts::PI * 12.5 * 12.5 * step;
+        if (v1 - v0 - added).abs() > 1e-6 * added.abs().max(1.0) {
+            failed.push(format!("{label} (step {step}): the volume grew by {} instead of {added}", v1 - v0));
+        }
+    }
+    failed
+}
+
+/// Variants of the change that lengthens a revolved profile whose end is chamfered by a line with
+/// its own dimension: each prints its points before and after, and the test fails at the end if
+/// any case moved the chamfer other than with the line it ends (the corner turned over, or the
+/// profile changed shape), or the sketch warned.
+#[test]
+fn lengthening_a_profile_moves_its_dimensioned_chamfer_along_with_the_end() {
+    let mut failed = Vec::new();
+    for step in [1.0, 10.0, 50.0, -10.0] {
+        // The top line's own dimension (its first point is held): chamfer by length and angle,
+        // and by length and the end face's length.
+        failed.extend(lengthen_chamfered_profile("own dimension, length and angle", false, true, step));
+        failed.extend(lengthen_chamfered_profile("own dimension, length and end face", false, false, step));
+        // The length is the user parameter `len` (no point held).
+        failed.extend(lengthen_chamfered_profile("user parameter, length and angle", true, true, step));
+        failed.extend(lengthen_chamfered_profile("user parameter, length and end face", true, false, step));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
