@@ -25,6 +25,7 @@ mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod insert_image;
 pub(crate) mod note;
+mod note_format;
 mod panels;
 pub(crate) mod parts_list;
 pub(crate) mod placement;

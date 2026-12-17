@@ -513,12 +513,89 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     let linked = json!([{"text":"Sheet "},{"field":{"source":"sheet","key":"number"}}]);
     h.app.run("drawing.note.edit", json!({"note":made["note"],"set":{"content":linked,"align":"right"}})).unwrap();
     h.frames(3);
-    assert!(crate::scenario::rect_of("drawing:note:text").is_none(), "linked content is read-only");
+    assert!(crate::scenario::rect_of("drawing:note:text").is_some(), "linked content is edited with each field whole");
     click(&mut h, "dialog:button::OK");
     assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Right)));
     let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
     assert!(
         matches!(note.content.joined().0.as_slice(), [solidcraft_engine::geom::cell::Part::Text(prefix), solidcraft_engine::geom::cell::Part::Field { .. }] if prefix == "Sheet ")
+    );
+}
+
+/// The format bar (#27221): text selected in the note's box and made bold, underlined and lettered by
+/// clicks, saved with OK as one undo step that takes it all back; Cancel after a style keeps the note.
+#[test]
+fn the_format_bar_styles_a_notes_selection_in_one_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Deburr all edges"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    let note = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().content.rich().clone();
+    let plain = note(&h);
+    crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+    h.frames(4);
+    click(&mut h, "drawing:note:text");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.frames(2);
+    click(&mut h, "drawing:note:format:bold");
+    click(&mut h, "drawing:note:format:underline");
+    click(&mut h, "drawing:note:format:list:letter");
+    let steps = h.app.session.undo.len();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let styled = note(&h);
+    let p = &styled.paragraphs[0];
+    assert_eq!(p.list, solidcraft_engine::sketch::List::Letter);
+    assert!(p.runs.iter().all(|run| run.style.bold && run.style.underline), "{p:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(note(&h), plain, "undo takes it all back");
+    // Cancel after a style leaves the note as it was.
+    crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+    h.frames(4);
+    click(&mut h, "drawing:note:text");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.frames(2);
+    click(&mut h, "drawing:note:format:italic");
+    click(&mut h, "dialog:button::Cancel");
+    assert_eq!(note(&h), plain);
+}
+
+/// A field from the bar's Fields menu goes in at the caret by clicks, and the saved note reads it live.
+#[test]
+fn the_format_bar_inserts_a_live_field_at_the_caret() {
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Sheet "})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("no {name}")).center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+    h.frames(4);
+    click(&mut h, "drawing:note:text");
+    h.step(&json!({"key":"End","cmd":true})).unwrap();
+    h.frames(2);
+    click(&mut h, "drawing:note:format:fields");
+    click(&mut h, "drawing:note:format:field:sheet");
+    click(&mut h, "drawing:note:format:field:sheet:number");
+    click(&mut h, "dialog:button::OK");
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().content.rich().clone();
+    let parts: Vec<_> = note.paragraphs.iter().flat_map(|p| p.runs.iter().map(|run| run.content.clone())).collect();
+    assert_eq!(
+        parts,
+        [
+            solidcraft_engine::geom::cell::Part::Text("Sheet ".into()),
+            solidcraft_engine::geom::cell::Part::Field {
+                source: solidcraft_engine::geom::cell::Source::Sheet,
+                key: "number".into(),
+                format: Default::default()
+            }
+        ]
     );
 }
 

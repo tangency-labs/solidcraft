@@ -39,13 +39,13 @@ use super::Drawing;
 use crate::display_units::format_length;
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
-const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
+pub const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
 /// A component's sheet metal fields ([`SheetMetal`]).
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
 const SHEET_DECIMALS: u8 = 2;
-const DRAWING: [&str; 7] = ["name", "number", "organization", "author", "project", "language", "units"];
-const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
+pub const DRAWING: [&str; 7] = ["name", "number", "organization", "author", "project", "language", "units"];
+pub const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
 /// Before a property's name: the field reads that property.
 const PROPERTIES: &str = "properties.";
 
