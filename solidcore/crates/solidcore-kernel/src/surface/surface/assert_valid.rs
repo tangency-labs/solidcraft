@@ -1290,9 +1290,11 @@ pub fn has_internal_pole(_k: &Kernel, _s: &Surface, b: &BSplineSurface, tol: f64
 }
 
 /// `SmBSplineSurface::HasDegenerateControlPointRow`: some interior row (or column) of
-/// control points has a box whose largest absolute coordinate
-/// (`SmExtent3d::GetMaxDimension`) is within `tol` (`<= 0`: `SM_ZONE_TOL_3D`).
-/// `false` without NURB.
+/// control points has a box whose longest side is within `tol` (`<= 0`:
+/// `SM_ZONE_TOL_3D`). `false` without NURB.
+///
+/// The box's size, not [`Extent3d::max_dimension`] (its largest absolute coordinate),
+/// so the verdict does not depend on where the row sits (#33735 entry 128).
 ///
 /// # Errors
 ///
@@ -1321,7 +1323,7 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
         while jj <= i_m && degen {
             let next = pt(ii, jj)?;
             row_box.add_point(next);
-            if row_box.max_dimension() > tolerance {
+            if row_box.size().max_dimension() > tolerance {
                 degen = false;
             }
             jj += 1;
@@ -1342,7 +1344,7 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
         while ii <= i_n && degen {
             let next = pt(ii, jj)?;
             row_box.add_point(next);
-            if row_box.max_dimension() > tolerance {
+            if row_box.size().max_dimension() > tolerance {
                 degen = false;
             }
             ii += 1;
@@ -2883,6 +2885,58 @@ mod tests {
             .collect();
         let nurb = NlSurface::new(net, p, q, ku.to_vec(), kv.to_vec()).unwrap();
         Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The biquadratic Bezier patch with the 3 x 3 control points `pts` (row `i` = u).
+    fn biquadratic(pts: &[[f64; 3]; 9]) -> BSplineSurface {
+        let k = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        let c = pts[i * 3 + j];
+                        CPoint::new(c[0], c[1], c[2], NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, 2, 2, k.to_vec(), k.to_vec()).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// #33735 entry 128: whether an interior row of control points is degenerate
+    /// depends on the row's extent, not on where the row sits. A collapsed row far
+    /// from the origin is degenerate; a row spanning more than `tol` is not, even
+    /// when every coordinate in it is within `tol` of zero.
+    #[test]
+    fn degenerate_control_point_row_ignores_placement() {
+        let tol = 1e-3;
+
+        // Interior row (u index 1) collapsed onto one point at (1000, 1000, 1000).
+        let c = 1000.0;
+        let far = biquadratic(&[
+            [c - 10.0, c - 10.0, c],
+            [c - 10.0, c, c],
+            [c - 10.0, c + 10.0, c],
+            [c, c, c],
+            [c, c, c],
+            [c, c, c],
+            [c + 10.0, c - 10.0, c],
+            [c + 10.0, c, c],
+            [c + 10.0, c + 10.0, c],
+        ]);
+        assert!(has_degenerate_control_point_row(&far, tol).unwrap());
+
+        // A small net around the origin: the interior row and column each span
+        // 1.8 * tol, every coordinate is within 0.9 * tol of zero.
+        let d = 0.9 * tol;
+        let mut small = [[0.0; 3]; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                small[i * 3 + j] = [d * (j as f64 - 1.0), d * (i as f64 - 1.0), 0.0];
+            }
+        }
+        assert!(!has_degenerate_control_point_row(&biquadratic(&small), tol).unwrap());
     }
 
     use crate::curve::curve::Curve;
