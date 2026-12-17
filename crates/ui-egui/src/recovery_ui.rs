@@ -336,11 +336,8 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             saver.discard();
         } else if !session.is_dirty() {
             saver.discard_saved(session);
-        } else {
-            if let Err(e) = saver.save(session) {
-                lost(session, e.to_string());
-            }
-            saver.close(session);
+        } else if let Err(e) = saver.close_for_recovery(session) {
+            lost(session, e.to_string());
         }
     };
     for slot in app.docs.background_mut() {
