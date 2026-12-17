@@ -2489,6 +2489,7 @@ fn component_rows_inner(
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
+            exploded_view_rows(app, rows, d, acts);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -3205,6 +3206,133 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
             acts.menu = Some((p, Target::NamedSelection { name }));
         }
     }
+}
+
+/// Whether the Browser has the Exploded Views folder: the design has a view, or placements of a
+/// deleted one are still shown. The Exploded View dialog's own preview doesn't count.
+pub fn has_exploded_views_folder(app: &SolveApp) -> bool {
+    !app.session.doc.assembly.exploded.is_empty() || (!app.session.exploded.is_empty() && !motion_preview_open(app))
+}
+
+/// The Exploded Views folder (#26898): an Assembled row and a row per exploded view of the
+/// design, the one shown marked. A click on a row's mark, or a double-click on the row, shows that
+/// view (Assembled shows the design's own placements). A shown view stays until another row is
+/// picked. Drawn only while the design has an exploded view, or a deleted view's placements are
+/// still shown (so Assembled can put the parts back), so designs without any look as they did.
+fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if !has_exploded_views_folder(app) {
+        return;
+    }
+    let key = "explodedviews";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.exploded_views"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    if !open {
+        return;
+    }
+    // A dialog's preview is no view of the design's, even with the same placements.
+    let shown = solidcraft_engine::shown_exploded_view(&app.session).filter(|_| !motion_preview_open(app));
+    // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
+    // once the parts are back where the design places them.
+    let apart = !app.session.exploded.is_empty();
+    let hint = tr!("ui.exploded_views_show");
+    let r = node_row(
+        rows,
+        Spec { key: "explodedview:assembled", ..Default::default() },
+        Row {
+            depth: depth + 1,
+            icon: "component",
+            label: tr!("ui.exploded_views_assembled"),
+            radio: Some(!apart),
+            radio_hint: hint,
+            ..Default::default()
+        },
+    );
+    publish_radio(&r, "explodedview:assembled");
+    if (r.radio || r.double) && apart {
+        show_exploded_view(app, None);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    let views: Vec<(u64, String)> = app.session.doc.assembly.exploded.iter().map(|v| (v.id, v.name.clone())).collect();
+    for (id, name) in views {
+        let row_key = format!("explodedview:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "explode",
+                label: &name,
+                name: true,
+                radio: Some(shown == Some(id)),
+                radio_hint: hint,
+                ..Default::default()
+            },
+        );
+        publish_radio(&r, &row_key);
+        if (r.radio || r.double) && shown != Some(id) {
+            show_exploded_view(app, Some(id));
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::ExplodedView { id }));
+        }
+    }
+}
+
+/// The scenario handle of a row's radio, `activate:<key>`, as placements publish theirs.
+fn publish_radio(r: &Hit, key: &str) {
+    if let Some(at) = r.radio_at {
+        crate::scenario::publish_handle(&format!("activate:{key}"), at);
+    }
+}
+
+/// Whether a motion dialog (Exploded View or Motion Study) is open: it shows its own preview in
+/// place of the occurrences' placements and puts back what was shown when it is cancelled, so
+/// the Exploded Views folder shows no view meanwhile (#26898).
+fn motion_preview_open(app: &SolveApp) -> bool {
+    use crate::dialogs_motion::Mo;
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Motion(Mo::Explode { .. } | Mo::MotionStudy { .. })))
+}
+
+/// Show exploded view `id`, or the design's own placements (None), as Show Exploded View does.
+pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
+    if motion_preview_open(app) {
+        return;
+    }
+    if let Err(e) = app.run("explode.show", json!({ "view": id })) {
+        app.set_status(e, true);
+    }
+}
+
+/// The menu of the Exploded Views folder (and its Assembled row): a new view, and back to the
+/// design's own placements while a view is shown.
+pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
+    let apart = !app.session.exploded.is_empty();
+    vec![
+        crate::context_menu::cmd(app, "explode.create", "Exploded View"),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart && !motion_preview_open(app)),
+    ]
+}
+
+/// The menu of one exploded view in the Exploded Views folder.
+pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let shown = solidcraft_engine::shown_exploded_view(&app.session) == Some(id);
+    vec![
+        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown && !motion_preview_open(app)),
+        Item::sep(),
+        Item::action("explode.delete", "Delete", "delete").with(json!({ "view": id })),
+    ]
 }
 
 /// Select a named selection's items again (#18716).

@@ -113,6 +113,12 @@ impl KnotLine {
         }
     }
 
+    /// Fraction of a straight step before reaching a line between `from` and `to`.
+    pub(crate) fn fraction(&self, from: Point2, to: Point2) -> f64 {
+        let a = self.offset(from);
+        a / (a - self.offset(to))
+    }
+
     /// `uv` with its parameter in this line's direction put on the knot.
     #[must_use]
     pub fn put_on(&self, uv: Point2) -> Point2 {
@@ -181,9 +187,21 @@ impl KnotLines {
     ///
     /// Those of the surface's knots (a B-spline surface without its NURB).
     pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+        Self::of_with_kernel(None, surface, uv_domain)
+    }
+
+    pub(crate) fn for_crossing(
+        k: &Kernel,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+    ) -> Result<Self> {
+        Self::of_with_kernel(Some(k), surface, uv_domain)
+    }
+
+    fn of_with_kernel(k: Option<&Kernel>, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::BSpline(b) => Self::of_net(b, uv_domain),
-            SurfaceKind::ProceduralBlend(p) => Self::of_net(p.net(), uv_domain),
+            SurfaceKind::BSpline(b) => Self::of_net(k, b, uv_domain),
+            SurfaceKind::ProceduralBlend(p) => Self::of_net(k, p.net(), uv_domain),
             _ => Ok(Self::none()),
         }
     }
@@ -198,9 +216,9 @@ impl KnotLines {
     /// As [`KnotLines::of`], and those of making a revolution's base NURB.
     pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
-            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            SurfaceKind::SurfOfExtrusion(e) => Self::of_net(None, e.base(), uv_domain),
             SurfaceKind::SurfOfRevolution(r) => {
-                let mut lines = Self::of_net(surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                let mut lines = Self::of_net(None, surface.analytic_base_with_nurb(k)?, uv_domain)?;
                 // the sweep circle's arc ends are no lines of the surface: a line there,
                 // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
                 // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
@@ -216,30 +234,35 @@ impl KnotLines {
     }
 
     /// The lines of the B-spline surface `b` inside `uv_domain`.
-    fn of_net(b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+    fn of_net(k: Option<&Kernel>, b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
+        const OP: &str = "intersect::surface_drop_lib::knot_lines::KnotLines::of_net";
+        let poll = || k.map_or(Ok(()), |kernel| kernel.check_cancelled(OP));
         let mut lines = Self::none();
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
             (SurfParamType::V, uv_domain.v_interval()),
         ] {
+            poll()?;
             let (knots, multiplicities) = b.knots(direction, None)?;
             let degree = b.degree(direction);
             let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
                 continue;
             };
             let zero = EFF_ZERO_PARAM * (last - first);
-            let found = knots
-                .iter()
-                .zip(&multiplicities)
-                .filter(|&(&knot, &multiplicity)| {
-                    multiplicity >= degree
-                        && knot > first
-                        && knot < last
-                        && knot > inside.min() + zero
-                        && knot < inside.max() - zero
-                })
-                .map(|(&knot, _)| knot)
-                .collect();
+            let mut found = Vec::new();
+            for (i, (&knot, &multiplicity)) in knots.iter().zip(&multiplicities).enumerate() {
+                if i % 256 == 0 {
+                    poll()?;
+                }
+                if multiplicity >= degree
+                    && knot > first
+                    && knot < last
+                    && knot > inside.min() + zero
+                    && knot < inside.max() - zero
+                {
+                    found.push(knot);
+                }
+            }
             if direction == SurfParamType::U {
                 lines.u = found;
                 lines.zero[0] = zero;
@@ -328,23 +351,35 @@ impl KnotLines {
     /// on neither side of it).
     #[must_use]
     pub fn crossed(&self, a: Point2, b: Point2) -> Option<KnotLine> {
-        let mut first: Option<(f64, KnotLine)> = None;
-        for (direction, knots, from, to) in [
+        self.crossed_lines(a, b, false)
+            .min_by(|x, y| x.fraction(a, b).total_cmp(&y.fraction(a, b)))
+    }
+
+    /// Lines inside a UV step, optionally including a line at the arriving point. Search
+    /// the sorted knot lists so the work of a short step scales with the lines it reaches.
+    pub(crate) fn crossed_lines(
+        &self,
+        a: Point2,
+        b: Point2,
+        include_arrival: bool,
+    ) -> impl Iterator<Item = KnotLine> + '_ {
+        [
             (SurfParamType::U, &self.u, a.x, b.x),
             (SurfParamType::V, &self.v, a.y, b.y),
-        ] {
-            for &knot in knots {
-                let separates = (from < knot && knot < to) || (to < knot && knot < from);
-                if !separates {
-                    continue;
-                }
-                let fraction = (knot - from) / (to - from);
-                if first.is_none_or(|(least, _)| fraction < least) {
-                    first = Some((fraction, KnotLine { direction, knot }));
-                }
-            }
-        }
-        first.map(|(_, line)| line)
+        ]
+        .into_iter()
+        .flat_map(move |(direction, knots, from, to)| {
+            let include_lo = include_arrival && to < from;
+            let include_hi = include_arrival && from < to;
+            let (min, max) = (from.min(to), from.max(to));
+            let lo = knots.partition_point(|&x| x < min || (!include_lo && x == min));
+            let hi = knots.partition_point(|&x| x < max || (include_hi && x == max));
+            knots
+                .get(lo..hi)
+                .unwrap_or_default()
+                .iter()
+                .map(move |&knot| KnotLine { direction, knot })
+        })
     }
 
     /// The line within the parameter zero of `from` ([`KnotLines::is_within_zero`]) that a
@@ -491,6 +526,17 @@ mod tests {
         direction: SurfParamType::V,
         knot: 1.0,
     };
+
+    #[test]
+    fn knot_line_collection_polls_cancellation() {
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        assert!(matches!(
+            KnotLines::for_crossing(&k, &patch(0.0, true), &domain),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
 
     /// The lines are the interior knots of multiplicity at least the degree, inside the
     /// drop domain; a parameter within the parameter zero of one (1.2e-8 of the knot
