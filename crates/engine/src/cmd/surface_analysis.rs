@@ -481,8 +481,9 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         let map = if window && measurable(b) { s.thickness_kept(b) } else { Some(s.thickness_map_within(b, budget)) };
         match map {
             Some(m) => {
-                // The faces' names are worked out only when the places are asked for.
-                let names = if places > 0 { solidcraft_doc::naming::face_names(b) } else { Default::default() };
+                // The faces' names are worked out only when the places are asked for and a point is thin.
+                let thin = places > 0 && m.thickness.iter().any(|t| t.is_finite() && *t < min);
+                let names = if thin { solidcraft_doc::naming::face_names(b) } else { Default::default() };
                 bodies.push(body_thickness(&m, min, max, places, &names));
             }
             None => measuring.push(b.name.clone()),
