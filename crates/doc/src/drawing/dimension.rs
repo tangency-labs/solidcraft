@@ -666,7 +666,10 @@ impl DimensionKind {
             | DimensionKind::Cone { .. }
             | DimensionKind::Torus { .. }
             | DimensionKind::Silhouettes { .. }
-            | DimensionKind::Faces { .. } => Vec::new(),
+            | DimensionKind::Faces { .. }
+            | DimensionKind::FlatDistance { .. }
+            | DimensionKind::FlatLength { .. }
+            | DimensionKind::FlatRadial { .. } => Vec::new(),
         }
     }
 
