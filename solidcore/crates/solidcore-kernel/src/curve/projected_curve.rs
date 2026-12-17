@@ -685,7 +685,7 @@ impl ProjectedCurve {
                     .collect();
                 let g: Vec<f64> = d.iter().map(|&v| n.dot(v)).collect();
                 let g0 = g.first().copied().unwrap_or(f64::NAN);
-                let mut f: Vec<Vec3> = Vec::with_capacity(count);
+                let mut f: Vec<Vec3> = Vec::new();
                 let mut order = 0.0_f64;
                 for &dk in &d {
                     // f^(k) from the f^(k-j) already found (stored in order), C(k, j) built
