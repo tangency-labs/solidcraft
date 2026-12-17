@@ -348,7 +348,7 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
     dir.len() < 0.5
         || solidcraft_kernel::datum::edge_line(&b.body, i)
             .ok()
-            .is_some_and(|(_, along)| solidcraft_kernel::directions_parallel(along, dir, solidcraft_kernel::PARALLEL_ANGLE))
+            .is_some_and(|(_, along)| cad_geom::affine::directions_parallel(along.into(), dir.into(), cad_geom::affine::PARALLEL_ANGLE))
 }
 
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
@@ -1343,7 +1343,7 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
 /// a round meets a wall tangent (#775). The caller says the name moved.
 pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
-    let parallel = |a: Vec3, b: Vec3| solidcraft_kernel::directions_parallel(a, b, 1e-3);
+    let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
     if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
         return None;
     }
