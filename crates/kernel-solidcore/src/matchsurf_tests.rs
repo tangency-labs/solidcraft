@@ -7,7 +7,7 @@ use crate::bridge::{Continuity, Frame};
 use crate::build::SEAM_ANGLE;
 use crate::{cylinder, stitch};
 use cad_geom::det::DetMath;
-use solidcore_record::Vec3;
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// The radius of the cylinder a sheet is matched to, the radius the sheet starts at, its height,
 /// and how far round the cylinder the sheet runs.
@@ -217,4 +217,170 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     // The plain cylinder, whose two wall faces are the same surface, supplies G3.
     let (target, plain_picks) = cylinder_and_picks();
     assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
+}
+
+// ---- Holes (#34058) -------------------------------------------------------------------------
+
+/// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
+    Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])
+}
+
+/// A plane sheet in XY over `outer` with `holes`.
+fn plate(outer: Loop2, holes: Vec<Loop2>) -> Body {
+    crate::patch_region(&Plane::XY, &Region2 { outer, holes }).unwrap()
+}
+
+/// Points along each edge of each loop of `body`'s one face, `n` chords an edge, loop by loop.
+fn loop_points(body: &Body, n: usize) -> Vec<Vec<Vec<Vec3>>> {
+    let r = body.record();
+    assert_eq!(r.faces.len(), 1, "one face");
+    r.faces[0]
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            b::Loop::Edges { edges } => Some(edges),
+            _ => None,
+        })
+        .map(|edges| {
+            edges
+                .iter()
+                .map(|u| {
+                    let e = &r.edges[u.edge as usize];
+                    let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+                    let [t0, t1] = e.interval;
+                    (0..=n).map(|k| c.point(t0 + (t1 - t0) * k as f64 / n as f64).unwrap()).collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The length of a polyline.
+fn length(poly: &[Vec3]) -> f64 {
+    poly.windows(2).map(|w| w[0].dist(w[1])).sum()
+}
+
+/// The points of every hole of `body`'s face, each edge as its own polyline: every loop but the
+/// longest (a hole lies inside the outer boundary, so it is shorter).
+fn holes_of(body: &Body, n: usize) -> Vec<Vec<Vec3>> {
+    let mut loops = loop_points(body, n);
+    let total = |l: &Vec<Vec<Vec3>>| l.iter().map(|e| length(e)).sum::<f64>();
+    loops.sort_by(|a, b| total(b).total_cmp(&total(a)));
+    loops.into_iter().skip(1).flatten().collect()
+}
+
+/// How far a hole of `made` lies from where dropping `before`'s holes square onto `made`'s
+/// surface puts them: for each point p of an original hole, the foot q of p on the rebuilt
+/// surface is on the carried hole (within the drop's tolerance), and every point of the carried
+/// hole is on that surface, so the distance from p to the carried hole equals the distance from p
+/// to the surface, up to that tolerance and the chords' sag. The worst difference, in mm.
+fn drop_error(before: &Body, made: &Body, n: usize) -> f64 {
+    let patch = Patch::of(made.record(), 0).unwrap();
+    let carried = holes_of(made, n);
+    let mut worst = 0.0f64;
+    for p in holes_of(before, 64).into_iter().flatten() {
+        let to_surface = patch.normal_near(p).unwrap().1;
+        let to_hole = carried.iter().map(|e| chain_distance(e, p)).fold(f64::INFINITY, f64::min);
+        worst = worst.max((to_hole - to_surface).abs());
+    }
+    worst
+}
+
+/// The area of `body`.
+fn the_area(body: &Body) -> f64 {
+    crate::measure(body).unwrap().area
+}
+
+/// A 20 × 20 plate with a Ø6 hole at (10, 10) and a 4 × 4 square hole from (3, 3), its edge
+/// x = 20 matched G1 to the edge x = 25 of a coplanar plate. The rebuilt surface between two
+/// coplanar boundaries that both leave along the plane is that plane, over x ∈ [0, 25] (the
+/// plate without holes comes out 25 × 20), so the matched face is the 25 × 20 rectangle less the
+/// two holes where they were:
+/// - area 25·20 − π·3² − 4² (each cut line within the drop's tolerance `tol` of the true one, so
+///   within (2π·3 + 4·4)·tol of it);
+/// - edges 4 + 1 + 4 in three loops;
+/// - the edges 2·(25 + 20) + 4·4 + 2π·3 long (the circle sampled at 4096 chords falls short by
+///   2π·3·(π/4096)²/6, under 1e-5 mm).
+#[test]
+fn a_match_keeps_the_faces_holes_where_they_were() {
+    let target = plate(rect(25.0, 0.0, 35.0, 20.0), vec![]);
+    let picks = [Vec3::new(25.0, 10.0, 0.0)];
+    let pick = [Vec3::new(15.0, 15.0, 0.0)];
+    // Without holes the match is the 25 × 20 plane, as before.
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    assert!((the_area(&plain) - 500.0).abs() < 1e-9 * 500.0, "plain: {}", the_area(&plain));
+    assert_eq!(plain.edge_count(), 4);
+    let holed = plate(rect(0.0, 0.0, 20.0, 20.0), vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0), rect(3.0, 3.0, 7.0, 7.0)]);
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let tol = crate::smlib_sweeps::curve_tolerance(&plain);
+    let pi = std::f64::consts::PI;
+    let want = 500.0 - 9.0 * pi - 16.0;
+    let area = the_area(&made);
+    println!("holes kept: area {area} (want {want}), tolerance {tol:e}");
+    assert!((area - want).abs() <= (6.0 * pi + 16.0) * tol + 1e-9 * want, "area {area} vs {want}");
+    assert_eq!(made.edge_count(), 9, "four sides, the circle and the square's four");
+    assert_eq!(loop_points(&made, 1).len(), 3, "the outer loop and the two holes");
+    let total: f64 = loop_points(&made, 4096).iter().flatten().map(|e| length(e)).sum();
+    let want_len = 90.0 + 16.0 + 6.0 * pi;
+    println!("holes kept: edges {total} mm long (want {want_len})");
+    assert!((total - want_len).abs() < 1e-4, "edge length {total} vs {want_len}");
+    // Each hole is where it was: on the plane the drop moves nothing.
+    let off = drop_error(&holed, &made, 512);
+    assert!(off < 1e-4, "the holes moved {off:e} mm");
+}
+
+/// A cylindrical sheet (a B-spline face) with a Ø4 hole dropped onto it from its tangent plane
+/// at its middle, matched G2 to the stock cylinder. The hole changes nothing of the match: the
+/// rebuilt surface is the one the sheet without the hole gets, to round-off, and still meets the
+/// cylinder at G2. The hole is carried by the drop: each point of the original hole is as far
+/// from the carried one as from the rebuilt surface, to within the drop's tolerance (a millionth
+/// of the size) and the chords' sag (2·(1 − cos(π/512)) < 4e-5 mm), so 1e-4 mm. The face loses
+/// the hole's area once more: the rebuilt surface stays within the seam's 1 mm move of the
+/// original, where the curvature is 1/11 to 1/10 a millimetre, so the foot map scales areas by
+/// (1 ± 1·0.1)² at most: the area cut out is within 0.8 to 1.25 of the original hole's.
+#[test]
+fn a_match_keeps_a_hole_of_a_curved_face() {
+    let (target, picks) = cylinder_and_picks();
+    let (sheet, pick) = sheet_and_pick();
+    let mid = SEAM_ANGLE + SPAN * 0.5;
+    let plane = Plane { origin: at(mid, R_SHEET, HEIGHT * 0.5), x: circ(mid), y: Vec3::new(0.0, 0.0, 1.0) };
+    let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep: std::f64::consts::TAU }];
+    let far = at(SEAM_ANGLE + SPAN, R_SHEET, HEIGHT * 0.5);
+    let holed = crate::surface_trim::trim_dropped_keep(&sheet, &plane, &[circle], crate::TrimKeep::Side(far)).unwrap();
+    assert_eq!(loop_points(&holed, 1).len(), 2, "the sheet has its hole");
+    let plain = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G2).unwrap();
+    assert_eq!(loop_points(&made, 1).len(), 2, "the hole is kept");
+    assert_eq!(made.edge_count(), plain.edge_count() + holed.edge_count() - sheet.edge_count(), "the hole's edges come back");
+    let same = deviation(&Patch::of(made.record(), 0).unwrap(), &Patch::of(plain.record(), 0).unwrap()).unwrap();
+    assert!(same < 1e-9, "the hole changed the rebuilt surface by {same:e} mm");
+    let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
+    assert!(gap < 1e-6 && deg < 0.01 && order.conditions() >= Continuity::G2.conditions(), "{gap:e} {deg} {order:?}");
+    let off = drop_error(&holed, &made, 512);
+    println!("curved hole: carried within {off:e} mm of the drop");
+    assert!(off < 1e-4, "the hole is {off:e} mm off its drop");
+    let (cut_before, cut_after) = (the_area(&sheet) - the_area(&holed), the_area(&plain) - the_area(&made));
+    println!("curved hole: {cut_before} mm² before, {cut_after} mm² after");
+    assert!(cut_after > 0.8 * cut_before && cut_after < 1.25 * cut_before, "{cut_after} vs {cut_before}");
+}
+
+/// A hole the rebuilt face cannot hold is refused with the reason, never dropped: a 20 × 20 plate
+/// whose edge x = 20 is matched to a sheet that leaves x = 15 downwards, so the rebuilt face ends
+/// at x = 15. A Ø4 hole at (16, 10) (x from 14 to 18) would cross that boundary, a Ø2 one at
+/// (17.5, 10) lands past it; the same plate without a hole matches.
+#[test]
+fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let slope = Plane { origin: Vec3::new(15.0, 0.0, 0.0), x: Vec3::new(s, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
+    let target = crate::patch_region(&slope, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
+    let picks = [Vec3::new(15.0, 10.0, 0.0)];
+    let pick = [Vec3::new(2.0, 2.0, 0.0)];
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
+    for (c, r) in [(16.0, 2.0), (17.5, 1.0)] {
+        let holed = plate(rect(0.0, 0.0, 20.0, 20.0), vec![Loop2::circle(Vec2::new(c, 10.0), r)]);
+        let err = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
+        println!("hole at x = {c}: {err}");
+        assert!(err.contains("a hole of the face does not fit on the matched surface"), "{err}");
+    }
 }
