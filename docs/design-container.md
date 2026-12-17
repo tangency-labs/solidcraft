@@ -170,9 +170,15 @@ A component moved and not captured yet stops the save instead, naming it: captur
 over its budgets keeps fewer states (below) and is left out only when not even
 the final state fits.
 
-The writer uses feature evaluation times to choose which states fit. It writes zero
-in each cached feature's `ms` field so a timing difference alone does not change
-the file. Readers still accept the times written by older builds.
+The writer writes zero in each cached feature's `ms` field, so how long a feature
+happened to take does not change the file: a design whose cache keeps every state
+saves to the same bytes however fast it was evaluated (#33202). A cache over its
+budgets is the exception: the states it keeps are chosen by those times (below), so
+two saves of such a design can keep different states and differ. A design opened
+from its model has no time for the features it took from the file until they are
+evaluated again: the history tooltip and the `ms` of replies give none, and a later
+save of a cache over its budgets ranks their states after the timed ones, the later
+first. Readers still accept the times written by older builds, and show them.
 
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
