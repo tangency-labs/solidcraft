@@ -373,6 +373,22 @@ pub enum LaidError {
 /// or that sit on their neighbour, join one line. A corner it turns without rounding, or arcs
 /// that do not fit, are refused ([`LaidError`]).
 pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
+    laid_path(pose, corners, false).map(|(path, _)| path)
+}
+
+/// Where an anchor lies on a path [`laid_path`] split at its anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorPlace {
+    /// At the joint that starts this span (the path's span count: its end).
+    Joint(usize),
+    /// Rounded past along this arc span.
+    Arc(usize),
+}
+
+/// [`laid_arcs`], with `split` a joint at every anchor the route passes straight through, and
+/// where each anchor lies on the path (exact only with `split`; an anchor on its neighbour shares
+/// its joint).
+fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Vec<shape::PathSpan>, Vec<AnchorPlace>), LaidError> {
     if pose.len() < 2 || pose.iter().any(|p| !p.is_finite()) || (!corners.is_empty() && valid_corners(pose.len(), corners).is_none()) {
         return Err(LaidError::Invalid);
     }
@@ -382,6 +398,7 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     }
     built.resize_with(pose.len(), || None);
     let mut out = Vec::new();
+    let mut places = vec![AnchorPlace::Joint(0)];
     let mut from = pose[0];
     let line_to = |out: &mut Vec<shape::PathSpan>, a: Vec3, b: Vec3| {
         if (b - a).len() > 0.0 {
@@ -393,6 +410,7 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
             line_to(&mut out, from, arc.from);
             // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
             // the outgoing one.
+            places.push(AnchorPlace::Arc(out.len()));
             out.push(cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to));
             from = arc.to;
             continue;
@@ -402,12 +420,78 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
         if turn.is_some_and(|t| t > 1e-9) {
             return Err(LaidError::Sharp { corner: i });
         }
+        if split {
+            line_to(&mut out, from, pose[i]);
+            from = pose[i];
+        }
+        places.push(AnchorPlace::Joint(out.len()));
     }
     line_to(&mut out, from, pose[pose.len() - 1]);
+    places.push(AnchorPlace::Joint(out.len()));
     if out.is_empty() {
         return Err(LaidError::Invalid);
     }
-    Ok(out)
+    Ok((out, places))
+}
+
+/// Why a flat cable cannot be laid along a route's anchors ([`laid_ribbon`]).
+#[derive(Debug)]
+pub enum RibbonLaidError {
+    /// The route itself cannot be laid.
+    Laid(LaidError),
+    /// Nothing holds the ribbon's face: no anchor has a normal, and the route rounds no corner.
+    Unheld,
+    /// Anchor `anchor`'s normal runs along the route there.
+    AlongPath { anchor: usize },
+}
+
+/// A flat cable laid along the route through `pose` as [`laid_arcs`] lays it, split at every
+/// anchor: `normals` holds the ribbon's face normal at the anchors that have one, and each
+/// rounded corner holds its arc at one roll, flat on the bend where it has no normal
+/// ([`cad_geom::ribbon`]).
+pub fn laid_ribbon(pose: &[Vec3], corners: &[(usize, f64)], normals: &[Option<Vec3>]) -> Result<LaidRibbon, RibbonLaidError> {
+    use cad_geom::ribbon::{Hold, RibbonRefused, lay};
+    if normals.len() != pose.len() {
+        return Err(RibbonLaidError::Laid(LaidError::Invalid));
+    }
+    let (path, places) = laid_path(pose, corners, true).map_err(RibbonLaidError::Laid)?;
+    let mut holds = Vec::new();
+    let mut anchors = Vec::new();
+    for (i, (place, normal)) in places.iter().zip(normals).enumerate() {
+        let hold = match (*place, *normal) {
+            (AnchorPlace::Arc(span), normal) => Hold::Arc { span, normal },
+            (AnchorPlace::Joint(span), Some(normal)) => Hold::Joint { span, normal },
+            (AnchorPlace::Joint(_), None) => continue,
+        };
+        holds.push(hold);
+        anchors.push(i);
+    }
+    let lay = lay(&path, &holds).map_err(|e| match e {
+        RibbonRefused::Unheld => RibbonLaidError::Unheld,
+        RibbonRefused::AlongPath { hold } => RibbonLaidError::AlongPath { anchor: anchors.get(hold).copied().unwrap_or(0) },
+        RibbonRefused::Invalid => RibbonLaidError::Laid(LaidError::Invalid),
+    })?;
+    let arcs = places
+        .iter()
+        .enumerate()
+        .filter_map(|(i, place)| match *place {
+            AnchorPlace::Arc(span) => Some((span, i)),
+            AnchorPlace::Joint(_) => None,
+        })
+        .collect();
+    Ok(LaidRibbon { path, lay, holds: anchors, arcs })
+}
+
+/// A flat cable laid along a route's anchors ([`laid_ribbon`]).
+pub struct LaidRibbon {
+    /// The route's path, split at its anchors.
+    pub path: Vec<shape::PathSpan>,
+    /// The ribbon along it.
+    pub lay: cad_geom::ribbon::Lay,
+    /// The anchor of each hold, in the order the lay's twists name them.
+    pub holds: Vec<usize>,
+    /// Each arc's span and the corner's anchor.
+    pub arcs: Vec<(usize, usize)>,
 }
 /// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
 /// the arc tends to a circle, and its depth tends to the diameter.
