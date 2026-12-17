@@ -588,7 +588,17 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
             let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            let first = solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None);
+            // A corner of two lines solved already on its wrong side (a chamfer's, where the
+            // points were stored) is solved again from a start that carries what the dimension
+            // leaves behind. One that stays turned is not stored: the evaluation solves the
+            // sketch and says so, rather than keeping a result that turned it silently.
+            first.keeps_orientation() && {
+                let _ = solidcraft_sketch::solve_carried(&mut trial, stored, &hold.points, |t| {
+                    solve_with(t, &hold, Some(&reference), Analysis::StatusOnly, None)
+                });
+                solidcraft_sketch::corner_flips(&trial, stored).is_empty()
+            }
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
