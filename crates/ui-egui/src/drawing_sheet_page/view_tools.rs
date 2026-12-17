@@ -35,6 +35,9 @@ struct Drag {
     revision: u64,
 }
 
+/// Hit radius on screen (px) for grabbing a balloon's leader arrow tip.
+const BALLOON_TIP_HIT_PX: f32 = 8.0;
+
 /// The lines a table snaps to on `sheet` of `drawing`, placed or dragged (#32740): the drawing border's
 /// inside, the title block and every other table on it (all but `except`, the one moving), from the boxes
 /// the sheet drew. Placing and dragging both snap by these, so a table lands where a drag would put it.
@@ -66,12 +69,30 @@ pub(super) fn sole_selected_balloon(app: &SolveApp, drawing: &Drawing) -> Option
     drawing.balloons.by_id(first).map(|_| first)
 }
 
-/// Arrow tip of the sole-selected drawn balloon if `screen` is on it ([`super::balloon_tip::on_tip`]).
+/// Arrow tip of the sole-selected drawn balloon if within [`BALLOON_TIP_HIT_PX`] of `screen`.
 pub(super) fn balloon_tip_at(balloons: &[BalloonState], only: Option<u64>, screen: egui::Pos2, at: OnScreen) -> Option<(u64, Vec2)> {
     let target = only?;
     let b = balloons.iter().find(|b| b.drawn && b.balloon == target)?;
     let tip = b.tip_mm?;
-    super::balloon_tip::on_tip(tip, at, screen).then_some((b.balloon, tip))
+    let hit = Rect::from_center_size(at.screen(tip), egui::Vec2::splat(BALLOON_TIP_HIT_PX * 2.0));
+    hit.contains(screen).then_some((b.balloon, tip))
+}
+
+/// A sole-selected balloon's arrow tip a drag starts on: `(balloon_id, tip_mm_on_sheet, press_mm_on_sheet)`.
+fn balloon_tip_origin(
+    app: &SolveApp,
+    response: &egui::Response,
+    at: OnScreen,
+    drawing: &Drawing,
+    balloons: &[BalloonState],
+) -> Option<(u64, Vec2, Vec2)> {
+    let screen = response.ctx.input(|input| input.pointer.press_origin())?;
+    if crate::shell::covered(app, screen) {
+        return None;
+    }
+    let only = sole_selected_balloon(app, drawing);
+    let (id, tip) = balloon_tip_at(balloons, only, screen, at)?;
+    Some((id, tip, at.paper(screen)))
 }
 
 fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> Option<(u64, Vec2)> {
@@ -109,10 +130,13 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || (!tool && app.drawing_workspace.page.view_tools.grip.is_some())
-            || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, balloons, stale }))
+            || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, stale }))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
-                && ((!tool && (origin(app, response, at, objects).is_some() || selected_origin(app, response, at, objects).is_some()))
+                && ((!tool
+                    && (origin(app, response, at, objects).is_some()
+                        || selected_origin(app, response, at, objects).is_some()
+                        || balloon_tip_origin(app, response, at, drawing, balloons).is_some()))
                     || placed_origin(app, response, at, objects)
                         .is_some_and(|(hit, pointer)| !tool || in_tool(app, &hit, pointer, HOVER_BAND / at.scale)))))
 }
@@ -313,7 +337,7 @@ pub(super) struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn sheet(&self) -> Sheet<'_> {
-        Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, balloons: self.balloons, stale: self.stale }
+        Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, stale: self.stale }
     }
 
     /// When `object` is a table, snap the drag just begun from it onto the drawing border's inside,
@@ -363,14 +387,8 @@ impl Canvas<'_> {
             && let Some(live) = grips::start(app, self.response, self.at, self.sheet(), placed_under)
         {
             // A grip of what is selected alone (a section's cutting line, a detail's region, a
-            // balloon's arrow tip), or a section's cutting line, before what lies under it. A
-            // balloon's tip drags as a view does: shown where it goes, moved once on release.
-            match live.balloon_tip() {
-                Some((balloon, tip, press)) => {
-                    begin_sheet_drag(app, self.drawing, vec![(crate::dim_view::Dragged::BalloonTip(balloon), tip)], press);
-                }
-                None => state.grip = Some(live),
-            }
+            // placed symbol), or a section's cutting line, before what lies under it.
+            state.grip = Some(live);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -381,6 +399,16 @@ impl Canvas<'_> {
             // the detail's own label beside it.
             crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             state.grip = grips::start(app, self.response, self.at, self.sheet(), false);
+        } else if !navigating
+            && !tool
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some((balloon_id, tip_mm, pointer)) = balloon_tip_origin(app, self.response, self.at, self.drawing, self.balloons)
+            && let Some(balloon) = self.drawing.balloons.by_id(balloon_id)
+            && let Ok(view_centre) = self.drawing.view_centre(balloon.view)
+        {
+            // Dragging a sole-selected balloon's leader arrow tip repositions the tip
+            // independently of the balloon head, in mm from its view's centre, in one undo step.
+            begin_sheet_drag(app, self.drawing, vec![(crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre)], pointer);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -583,5 +611,15 @@ impl Canvas<'_> {
         let offset = after - drag.from;
         let text = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", offset.x), y = &format!("{:+.1}", offset.y));
         self.painter.text(destination + egui::vec2(t.space_8, t.space_8), Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), t.accent);
+    }
+}
+
+/// Sets the grab/grabbing cursor when hovering or dragging a sole-selected balloon's arrow tip,
+/// leaving the arrow tip itself unobstructed on the sheet.
+pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
+    if matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if hovering_tip {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }
