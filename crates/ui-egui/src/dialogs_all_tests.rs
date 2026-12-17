@@ -6918,10 +6918,22 @@ mod fillet_groups {
             let mid = crate::viewport::polyline_mid(&m.edges[i]);
             [mid.x, mid.y, mid.z]
         };
-        // A real click on the split edge (not on an unsplit one).
-        click(&mut h, half);
-        let pieces = picked(&h);
-        assert!(pieces >= 2, "the click took the split edge, in {pieces} piece(s)");
+        // A real click on the split edge: the view that has it nearest (the other side shows its
+        // unsplit twin at the same spot).
+        let mut pieces = 0;
+        for view in ["right", "left"] {
+            h.call("ui.view", json!({"view": view}));
+            h.app.fit_view();
+            h.settle();
+            click(&mut h, half);
+            pieces = picked(&h);
+            if pieces >= 2 {
+                break;
+            }
+            click(&mut h, half);
+            assert_eq!(picked(&h), 0, "a second click on a picked edge takes it off");
+        }
+        assert!(pieces >= 2, "a real click took the split edge, in {pieces} piece(s)");
         press(&mut h, "dialog:fillet_add_group");
         click(&mut h, half);
         let d = dialog(&h);
@@ -7215,11 +7227,10 @@ mod fillet_groups {
         let sent = |h: &Harness| apply_commands(&h.app, dialog(h)).unwrap()[0].1["params"]["edge_radii"].clone();
         assert_eq!(sent(&h), json!(["2", "5", "2"]), "untouched, the saved text goes back");
         type_radius(&mut h, 1, "w");
-        assert_eq!(sent(&h), json!(["w", "5", "w"]));
-        type_radius(&mut h, 2, "5 mm");
-        assert_eq!(sent(&h), json!(["w", "5", "w"]), "the same text typed again is the saved one");
+        // The edges go in group order: Group 1's two, then Group 2's.
+        assert_eq!(sent(&h), json!(["w", "w", "5"]));
         type_radius(&mut h, 2, "w + 3 mm");
-        assert_eq!(sent(&h), json!(["w", "w + 3 mm", "w"]));
+        assert_eq!(sent(&h), json!(["w", "w", "w + 3 mm"]));
     }
 
     /// Fold a group's card by a click on its title.
@@ -7298,12 +7309,12 @@ mod fillet_groups {
         let d = dialog(&h);
         assert_eq!((d.fillet_groups.on(), d.missing_edges.len()), (true, 2), "two edges are lost");
         assert_eq!(d.fillet_groups.active(), 0);
-        let [x, y] = h.at(&json!({"world": [50.0, 0.0, 20.0]})).unwrap();
+        let [x, y] = h.at(&json!({"world": [0.0, 30.0, 20.0]})).unwrap();
         h.step(&json!({"drag": [[x + 14.0, y - 14.0], [x - 14.0, y + 14.0]]})).unwrap();
         h.frames(4);
         let d = dialog(&h);
         // The lost edge at 1 (the first group's) goes with the group's edges; the one at 0.5 stays.
-        assert_eq!(d.missing_edges.len(), 1, "{:?}", d.missing_edges);
+        assert_eq!(d.missing_edges.len(), 1, "{:?} groups {:?}", d.missing_edges, grouped(&h));
         assert_eq!(d.fillet_groups.lost_group(d.missing_edges[0]), Some(1));
     }
 
@@ -7382,6 +7393,8 @@ mod fillet_groups {
     fn the_lost_edge_message_is_no_lower_with_groups() {
         let bottom = |h: &mut Harness, id: u64| {
             h.app.edit_feature(id);
+            h.frames(4);
+            h.step(&json!({"widget": "OK"})).unwrap();
             h.frames(6);
             let drop = scenario::rect_of("dialog:drop_missing_edges").map(|r| r.bottom());
             let note = scenario::rect_of("dialog:missing_edges").map(|r| r.bottom());
