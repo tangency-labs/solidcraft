@@ -474,6 +474,10 @@ parameters.delete                 parameter bookkeeping; a value change that reb
 parameters.export                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.favorite               parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.graph                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.group.assign           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.create           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.delete           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.rename           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
