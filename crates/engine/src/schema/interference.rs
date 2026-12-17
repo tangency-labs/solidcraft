@@ -64,11 +64,14 @@ pub struct InterferenceParams {
     #[serde(default, deserialize_with = "super::clearance::ignore_thread_engagement_key")]
     pub ignore_thread_engagement: Option<bool>,
     /// True reads a threaded part of the library in a plain hole of another body as a thread
-    /// engagement when the hole is, within 0.1 mm over, between the thread's minor diameter and
-    /// its tap drill and lies on the screw's axis: a tapped hole drawn as a drilled one, with no
-    /// thread declared. Such a pair is listed in `assumed_thread_engagements` (an assumption, to
-    /// be checked) instead of `interferences`. A hole smaller than the minor diameter stays an
-    /// interference. Default false: the reply is as without it.
+    /// engagement when a bore on the screw's axis, over its threaded stretch, is between the
+    /// thread's minor diameter and its tap drill (0.1 mm over), no thread is declared on that axis
+    /// in the body, and the volume the two share is no more than the thread's ring holds over the
+    /// length bore and thread overlap: a tapped hole drawn as a drilled one. Such a pair is listed
+    /// in `assumed_thread_engagements` (an assumption, to be checked) instead of `interferences`.
+    /// A hole smaller than the minor diameter, or any volume the ring does not explain (a head
+    /// sunk into the body, a hole too short), stays an interference. Default false: the reply is
+    /// as without it.
     #[serde(default, deserialize_with = "super::clearance::thread_from_drill_key")]
     pub thread_from_drill: Option<bool>,
     /// List only the largest this many overlaps in `interferences`, by volume, largest first (0: none

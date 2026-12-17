@@ -62,25 +62,23 @@ pub(super) fn from_drill_requested(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn norm(a: [f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
-/// The diameter of a bore of `body` (a cylindrical face with the material away from its axis) on
-/// the axis of `screw` and between `lo` and `hi` mm, the first found.
-fn bore_on_axis(body: &solidcraft_kernel::Body, screw: &ThreadInfo, lo: f64, hi: f64) -> Option<f64> {
-    let axis: [f64; 3] = screw.axis.vec().into();
-    let point: [f64; 3] = screw.axis_point.into();
-    (0..body.face_count()).filter_map(|face| solidcraft_kernel::exact_cylinder_face(body, face)).find_map(|c| {
-        let d = 2.0 * c.radius;
-        let off = [point[0] - c.axis_point[0], point[1] - c.axis_point[1], point[2] - c.axis_point[2]];
-        let on_axis = norm(cross(axis, c.axis)) <= AXIS_ANGLE_TOL && norm(cross(off, c.axis)) <= AXIS_DISTANCE_TOL;
-        (!c.material_toward_axis && on_axis && d >= lo && d <= hi).then_some(d)
-    })
+/// The bore of `body` (a cylindrical face that is a hole) on the axis of `screw` whose diameter is
+/// between `lo` and `hi` mm and whose extent overlaps the screw's threaded stretch the most: its
+/// diameter and how far the two overlap along the axis. `None` when no such bore overlaps it.
+fn bore_on_axis(body: &solidcraft_kernel::Body, screw: &ThreadInfo, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    (0..body.face_count())
+        .filter_map(|face| solidcraft_kernel::exact_cylinder_face(body, face))
+        .filter(|c| c.internal && (lo..=hi).contains(&(2.0 * c.radius)))
+        .filter_map(|c| {
+            let length = solidcraft_kernel::coaxial_overlap(
+                (screw.axis_point.into(), screw.axis.vec().into(), (screw.start, screw.end)),
+                (c.axis_point.into(), c.axis.vec().into(), (c.start, c.end)),
+                AXIS_DISTANCE_TOL,
+                AXIS_ANGLE_TOL,
+            );
+            (length > MIN_ENGAGEMENT_MM).then_some((2.0 * c.radius, length))
+        })
+        .max_by(|x, y| x.1.total_cmp(&y.1))
 }
 
 /// The threads of a world state, cosmetic and modelled, by the body they are on.
@@ -166,10 +164,11 @@ impl<'a> ThreadIndex<'a> {
     }
 
     /// `items` (pairs of two bodies and the volume they share, read by `names`) without the pairs
-    /// that are a threaded part of the library in a plain hole of the other body, a guess: the hole
-    /// has no thread declared, lies on the screw's axis and is between the thread's minor diameter
-    /// and its tap drill ([`DRILL_SLACK_MM`] over), as the thread service gives them. A hole under
-    /// the minor diameter, or a shared volume the thread's ring over its length cannot hold, stays.
+    /// that are a threaded part of the library in a plain hole of the other body, a guess: no thread
+    /// is declared on the screw's axis in the other body, a bore on it is between the thread's minor
+    /// diameter and its tap drill ([`DRILL_SLACK_MM`] over), as the thread service gives them, and
+    /// the volume shared is no more than the thread's ring holds over the length the bore and the
+    /// threaded stretch overlap. A hole under the minor diameter, or more volume than that, stays.
     /// Each pair left out is added to `found`.
     pub(super) fn assume_from_drill<T>(
         &self,
@@ -180,21 +179,28 @@ impl<'a> ThreadIndex<'a> {
     ) -> Vec<T> {
         let guess = |outer: &str, inner: &str, volume: f64| -> Option<AssumedThreadEngagement> {
             let body = st.body(inner)?;
-            if self.by_body.get(inner).is_some_and(|ts| ts.iter().any(|t| t.internal)) {
-                return None;
-            }
-            self.by_body.get(outer)?.iter().filter(|t| !t.internal).find_map(|screw| {
+            // A thread declared on the screw's own axis in the other body is no guess: its
+            // engagement is `thread_engagements`' to say. One elsewhere on the body does not matter.
+            let screws = self.by_body.get(outer)?.iter().filter(|t| !t.internal);
+            let declared = |screw: &ThreadInfo| {
+                self.by_body.get(inner).is_some_and(|ts| ts.iter().any(|t| t.internal && axial_overlap(screw, t) > MIN_ENGAGEMENT_MM))
+            };
+            screws.filter(|screw| !declared(*screw)).find_map(|screw| {
                 let thread = solidcraft_doc::thread_forms::read_thread(&screw.designation).ok()?;
                 let (minor, drill) = thread.drill_range(None).ok()?;
-                let hole = bore_on_axis(&body.body, screw, minor - SIZE_TOL, drill + DRILL_SLACK_MM)?;
-                let ring = std::f64::consts::FRAC_PI_4 * (screw.major_diameter.powi(2) - hole.powi(2)).max(0.0) * (screw.end - screw.start).abs();
-                (volume <= ring * 1.05 + 1e-3).then(|| AssumedThreadEngagement {
+                let (hole, length) = bore_on_axis(&body.body, screw, minor - SIZE_TOL, drill + DRILL_SLACK_MM)?;
+                // The most the thread's ring can share with the bore's wall over the length they
+                // overlap; more is something else colliding (a sunk head, a bore too short).
+                let ring = std::f64::consts::FRAC_PI_4 * (screw.major_diameter * screw.major_diameter - hole * hole).max(0.0) * length;
+                (volume <= ring * 1.01 + 0.01).then(|| AssumedThreadEngagement {
                     a: outer.to_string(),
                     b: inner.to_string(),
                     assumed_thread: screw.designation.clone(),
                     hole_diameter_mm: hole,
+                    engagement_length_mm: length,
+                    volume_mm3: volume,
                     assumption: format!(
-                        "assumed, not declared: {inner} has no thread here, only a plain hole of {hole:.3} mm, the tap drill of {}",
+                        "assumed, not declared: {inner} has no thread on this axis, only a plain hole of {hole:.3} mm, within the {minor:.3} to {drill:.3} mm drill range of {} (up to {DRILL_SLACK_MM} mm over)",
                         screw.designation
                     ),
                 })

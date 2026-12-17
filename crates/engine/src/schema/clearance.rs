@@ -323,7 +323,12 @@ pub struct AssumedThreadEngagement {
     pub assumed_thread: String,
     /// The diameter of the hole as read from its cylindrical face (mm).
     pub hole_diameter_mm: f64,
-    /// Always says this is an assumption: no thread is declared on `b`.
+    /// How far the bore and the screw's threaded stretch overlap along the axis (mm).
+    pub engagement_length_mm: f64,
+    /// The volume the two share (mm³): at most the thread's ring over `engagement_length_mm`.
+    pub volume_mm3: f64,
+    /// Says this is an assumption: no thread is declared on `b` here, and gives the hole read and
+    /// the range of diameters the thread's drill allows.
     pub assumption: String,
 }
 
