@@ -14669,6 +14669,111 @@ fn resize_blend_refuses_what_is_no_round() {
     ));
 }
 
+/// The round end of a slot (a 20 x 10 x 5 block with a half cylinder of radius 5 on its end, the
+/// cylinder's seam inside the block so the end is one face) is
+/// a round of half a turn between two parallel walls: they never meet, so there is no sharp
+/// edge to put back. The removal refuses it as `TangentSurfacesDoNotMeet`, decided before the
+/// corner solve, where it used to stop as a corner the solve could not find (status 1001).
+#[test]
+fn delete_fillet_chain_refuses_a_slot_end_between_parallel_walls_as_supports_that_never_meet() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let end = make_cylinder([0.0, 0.0, 0.0], 5.0, 5.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(block, end, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let round: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. }
+            )
+        })
+        .collect();
+    assert_eq!(round.len(), 1, "{round:?}");
+    let e = blend::delete_fillet_chain(&b, &order, &round).unwrap_err();
+    assert!(e.to_string().contains("TangentSurfacesDoNotMeet"), "{e}");
+}
+
+/// A tapered slot's round end: the walls lean in by `taper` degrees each (1, 2 and 3), so they
+/// meet, far past the end but at a finite line, and taking the round off has a sharp corner to
+/// go to. The walls are `y = +-(5 - x tan(taper))`, the round's centre at x = 20 and its radius
+/// `(5 - 20 tan(taper)) cos(taper)`, tangent to both. The removal is not refused as walls that
+/// never meet: it goes on to the corner solve, and either builds (a valid body) or stops where
+/// it stops on main, the corner solve finding no corner (for these three it stops there).
+#[test]
+fn delete_fillet_chain_takes_a_tapered_slot_end_to_the_corner_solve() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    for taper in [1.0_f64, 2.0, 3.0] {
+        let (w, cx) = (5.0, 20.0);
+        let a = taper.to_radians();
+        let t = det::tan(a);
+        let r = (w - t * cx) * det::cos(a);
+        // the tangent points: the centre moved r along each wall's outward normal
+        let (nx, ny) = (det::sin(a), det::cos(a));
+        let up = [cx + r * nx, r * ny, 0.0];
+        let down = [cx + r * nx, -r * ny, 0.0];
+        let half = PI / 2.0 - a;
+        let profile = [
+            Curve::Line {
+                start: [0.0, -w, 0.0],
+                end: down,
+            },
+            Curve::Arc {
+                center: [cx, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: -half,
+                end: half,
+            },
+            Curve::Line {
+                start: up,
+                end: [0.0, w, 0.0],
+            },
+            Curve::Line {
+                start: [0.0, w, 0.0],
+                end: [0.0, -w, 0.0],
+            },
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            5.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("taper {taper}: {e}"));
+        let (record, order) = b.to_record().unwrap();
+        let round: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(round.len(), 1, "taper {taper}: {round:?}");
+        match blend::delete_fillet_chain(&b, &order, &round) {
+            Ok(Some(removed)) => {
+                let (back, _) = Body::from_record(&removed.record, true).unwrap();
+                let report = back.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "taper {taper}: {}", report.text);
+            }
+            Ok(None) => panic!("taper {taper}: no removable round"),
+            // as on main: the corner, past the end at the far meeting line, is not found
+            Err(e) => assert!(
+                e.to_string().contains("finds no new corner"),
+                "taper {taper}: {e}"
+            ),
+        }
+    }
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,

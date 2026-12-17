@@ -1,1 +1,0 @@
-offset: an edge whose section runs across a surface's seam no longer takes the section's other arc (a wrong body, or a lost solid); such a part, and a shell refused for a loop round half a turn or more of a pin's side, is tried again with that seam turned clear (#16449 DM-2.3a)
