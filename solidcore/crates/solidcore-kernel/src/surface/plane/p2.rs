@@ -1400,9 +1400,13 @@ impl Plane {
             if keep == 0 && prev_keep == Some(0) {
                 // Create a degenerate curve - at the curve point (statuses ignored)
                 let point = curve.evaluate_point(k, s_param)?;
-                let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
-                curves_3d.push(Curve::from(bsp));
-                touches.push(point);
+                // Not upstream (#33610): a graze kept from the stretch before may be this
+                // same point; one touch is made of it.
+                if !touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                    let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                    curves_3d.push(Curve::from(bsp));
+                    touches.push(point);
+                }
             }
             prev_keep = Some(keep);
 
@@ -2922,6 +2926,24 @@ mod tests {
                 assert!(p.distance(touch) < tolerance, "{centre:?}: {p:?}");
             }
         }
+        // tangent to a side at the domain's corner, crossing the other side there: one touch
+        let corner = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(-5.0, 4.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert_eq!(corner.len(), 1, "a touch at the corner, once");
+        let ivl = corner[0].natural_interval();
+        assert!(
+            corner[0]
+                .evaluate_point(&k, ivl.mid())
+                .unwrap()
+                .distance(Vec3::new(-5.0, 3.0, 0.0))
+                < tolerance
+        );
         // tangent to both long sides from inside: the whole circle
         let inside = rect()
             .trim_curve_to_plane_domain(&k, &dom(), &circle(Vec3::ZERO, 3.0), tolerance)
