@@ -1212,7 +1212,8 @@ fn build_to(
             for name in sketch.driven_dimension_params() {
                 if !parameters.contains_key(name) {
                     let is_taken = |cand: &str, used: &BTreeSet<String>| {
-                        scratch.doc.param(cand).is_some()
+                        scratch.doc.user_parameter_groups.groups().iter().any(|g| g.namespace && g.parent.is_none() && g.name == cand)
+                            || scratch.doc.param(cand).is_some()
                             || scratch.doc.text_param(cand).is_some()
                             || scratch.doc.features.iter().any(|x| x.param_names.iter().any(|y| y == cand))
                             || used.contains(cand)
@@ -1599,7 +1600,7 @@ fn build_to(
         })();
         match copy {
             Ok(mut copy) => {
-                copy.id = scratch.doc_mut().allocate_id()?;
+                copy.id = scratch.doc_mut().new_object_id()?;
                 copy.name = unique(&image.name, &mut used_images, origin.other_design);
                 scratch.doc_mut().canvases.push(copy);
             }
@@ -2263,18 +2264,10 @@ fn copy_user_parameters(
     if scratch.doc.params.len() + copied.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
-    let mut taken: BTreeSet<String> = scratch.doc.params.iter().map(|p| p.name.clone()).collect();
+    let mut taken = super::clipboard_foreign::copy_parameter_names(&scratch.doc);
+    taken.extend(parameters.values().cloned());
     for p in &copied {
-        let mut name = p.name.clone();
-        let mut n = 2;
-        while taken.contains(&name) || Document::param_name_problem(&name).is_some() {
-            name = format!("{}_{n}", p.name);
-            n += 1;
-            if n > 10_000 {
-                return Err(bad(CMD, format!("no free name for parameter {}", p.name)));
-            }
-        }
-        taken.insert(name.clone());
+        let name = super::clipboard_foreign::free_parameter_name(&p.name, &mut taken)?;
         parameters.insert(p.name.clone(), name);
     }
     for p in copied {

@@ -678,7 +678,17 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
             .as_ref()
             .and_then(|d| crate::dialogs::transform_face::triad(app, d))
             .is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
-        || app.dialog.as_ref().and_then(|d| sketch_move_triad(app, d, anchor(app, d)?.0)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app
+            .dialog
+            .as_ref()
+            .and_then(|d| {
+                if crate::sketch_move_ui::enabled(&d.extra) {
+                    crate::sketch_move_ui::triad(app, d)
+                } else {
+                    sketch_move_triad(app, d, anchor(app, d)?.0)
+                }
+            })
+            .is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
             .as_ref()
@@ -715,11 +725,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         d.path_plane_grip = None;
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
+    let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
     if app.applying.is_some() {
+        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
-    let Some(mut d) = app.dialog.take() else { return };
+    let Some(mut d) = app.dialog.take() else {
+        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        return;
+    };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
@@ -826,47 +841,90 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         crate::place_gizmo::show(app, ui, painter, proj);
         return;
     }
+    let spatial = crate::sketch_move_ui::enabled(&d.extra);
     if let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) = d.kind
-        && !app.preferences.sketch_move_classic
-        && let Some((pivot, _)) = anchor(app, &d)
+        && (spatial || !app.preferences.sketch_move_classic)
     {
-        // As Move's: only an arrow or a ring, dragged or let go or clicked, moves the keyboard.
-        let (mut dragged, mut released) = (false, false);
-        // Picking comes first: a click picks sketch geometry even under a handle of the triad.
-        let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
-        let unpicked = match &app.viewport.hover {
-            Some(crate::viewport::Hit::SketchCurve { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id)),
-            Some(crate::viewport::Hit::SketchPoint { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchPoint { id: p } if p == id)),
-            _ => false,
-        };
-        crate::gizmo::give_way(unpicked);
-        let triad_id = egui::Id::unique("sc_sketch_move_triad");
-        if let Some(t) = sketch_move_triad(app, &d, pivot) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
-                released = dragged && g.done;
-                sketch_move_drag(app, &mut d, &t, g);
-            } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
+        let pivot = (!spatial).then(|| anchor(app, &d).map(|(p, _)| p)).flatten();
+        if spatial || pivot.is_some() {
+            let mode = serde_json::json!([spatial, crate::sketch_move_ui::anchor_mode(&d.extra)]);
+            if d.extra.get("spatial_triad_mode") != Some(&mode) {
+                crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+                d.extra.remove("spatial_drag_start");
+                d.extra.remove("drag0");
+                d.extra.insert("spatial_triad_mode".into(), mode);
             }
+            let anchor_mode = spatial && crate::sketch_move_ui::anchor_mode(&d.extra);
+            let triad = |d: &Dialog| {
+                if spatial { crate::sketch_move_ui::triad(app, d) } else { sketch_move_triad(app, d, pivot?) }
+            };
+            let (mut dragged, mut released) = (false, false);
+            // An entity pick comes first, except when the anchor is being placed.
+            let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+            let unpicked = match &app.viewport.hover {
+                Some(crate::viewport::Hit::SketchCurve { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id)),
+                Some(crate::viewport::Hit::SketchPoint { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchPoint { id: p } if p == id)),
+                _ => false,
+            };
+            crate::gizmo::give_way(!anchor_mode && unpicked);
+            if let Some(t) = triad(&d) {
+                let drag = if spatial {
+                    let step = crate::sketch_move_ui::grid_step(app);
+                    crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
+                } else {
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height()))
+                };
+                if let Some(g) = drag {
+                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);
+                    released = dragged && g.done;
+                    if spatial {
+                        let pos = ui.input(|input| {
+                            g.done
+                                .then(|| {
+                                    input.events.iter().find_map(|e| match e {
+                                        egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+                                        _ => None,
+                                    })
+                                })
+                                .flatten()
+                                .or_else(|| input.pointer.interact_pos())
+                        });
+                        crate::sketch_move_ui::drag(app, &mut d, proj, pos, g);
+                    } else {
+                        sketch_move_drag(app, &mut d, &t, g);
+                    }
+                } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
+                    released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                }
+            }
+            crate::gizmo::give_way(false);
+            let handled = dragged || released;
+            box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
+            let triad = triad(&d);
+            let at = triad.as_ref().map(|t| t.center).or(pivot);
+            let mut place = box_place(app, proj);
+            place.handles = triad.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t));
+            if !anchor_mode && let Some(bs) = at.and_then(|at| proj.to_screen(at)) {
+                move_box_tab(ui, &mut d);
+                let focus = std::mem::take(&mut d.focus);
+                let box_at = bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0);
+                if spatial {
+                    let field = crate::dialogs_move::value_field(&d);
+                    let (label, mut value) = crate::sketch_move_ui::canvas_field(&d.extra, field);
+                    let before = value.clone();
+                    value_box_with(ui, label, &mut value, box_at, focus || handled, true, place);
+                    if value != before {
+                        crate::sketch_move_ui::write_canvas_field(&mut d.extra, field, value);
+                    }
+                } else if let Some((label, _, value)) = d.primary() {
+                    value_box_with(ui, label, value, box_at, focus || handled, true, place);
+                }
+            }
+            app.dialog = Some(d);
+            return;
         }
-        crate::gizmo::give_way(false);
-        let handled = dragged || released;
-        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
-        let triad = sketch_move_triad(app, &d, pivot);
-        let at = triad.as_ref().map_or(pivot, |t| t.center);
-        let mut place = box_place(app, proj);
-        place.handles = triad.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t));
-        move_box_tab(ui, &mut d);
-        let focus = std::mem::take(&mut d.focus);
-        if let Some(bs) = proj.to_screen(at)
-            && let Some((label, _, value)) = d.primary()
-        {
-            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || handled, true, place);
-        }
-        app.dialog = Some(d);
-        return;
     }
+    crate::gizmo::cancel(ui.ctx(), sketch_move_id);
     // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
@@ -1057,7 +1115,6 @@ pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bo
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
 fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
-    crate::dialogs_move::show_handle_value(d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);
@@ -2015,6 +2072,10 @@ pub(crate) struct BoxPlace<'a> {
     pub handles: Option<egui::Rect>,
     /// Separate actual hit regions, so space between independent arrows remains available.
     pub handle_obstacles: &'a [egui::Rect],
+    /// The open part of the drawing area: the view less the ribbon, the panels and bars over it
+    /// and its own controls ([`open_area`]). A box that would sit on any of them moves clear of
+    /// them (#32697).
+    pub open: Option<&'a crate::panel_runtime::HostUsableRegion>,
 }
 
 /// The place the value boxes of a command may take: clear of the command window, inside the
@@ -2050,6 +2111,21 @@ fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
 thread_local! {
     /// Whether the window being drawn shows the open command (always, with one window).
     static TOOL_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The open part of the view being drawn ([`open_area`]), while [`ToolWindow`] lives.
+    static OPEN_AREA: std::cell::RefCell<Option<crate::panel_runtime::HostUsableRegion>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The view being drawn less what a value box must not sit on: the ribbon, the panels and bars
+/// over the view, and its own controls (the navigation bar, the axis view, OK and Cancel). A box
+/// there was out of reach or hidden (#32697). Floating windows are left out: a box that would
+/// cover the command window already moves out of it, by the shortest slide (#6608, #25902).
+/// None without the panel layout's region.
+fn open_area(app: &SolveApp) -> Option<crate::panel_runtime::HostUsableRegion> {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    let usable = app.viewport.layout.as_ref()?.usable.as_ref()?;
+    let windows: Vec<_> = app.viewport.host_windows.iter().flatten().map(|r| logical_rect(*r)).collect();
+    let obstacles: Vec<_> = usable.obstacles.iter().copied().filter(|o| !windows.contains(o)).collect();
+    resolve_usable_region(usable.domain, &obstacles).ok()
 }
 
 /// While it lives, value boxes are drawn only if the window being drawn shows the open command,
@@ -2062,6 +2138,7 @@ struct ToolWindow;
 impl ToolWindow {
     fn enter(app: &SolveApp) -> ToolWindow {
         TOOL_WINDOW.set(crate::view_windows::shows_tool(app) && !app.viewport.card);
+        OPEN_AREA.set(open_area(app));
         ToolWindow
     }
 }
@@ -2069,6 +2146,7 @@ impl ToolWindow {
 impl Drop for ToolWindow {
     fn drop(&mut self) {
         TOOL_WINDOW.set(true);
+        OPEN_AREA.set(None);
     }
 }
 
@@ -2429,16 +2507,21 @@ const DIALOG_GAP: f32 = 4.0;
 
 /// Where a value box goes so it does not cover the command window nor the manipulator's
 /// handles: whole, beside what it would cover (leaving a gap of `DIALOG_GAP`), and inside the
-/// drawing area (`view`), like a box kept in view (#6608). Of the one-axis slides that leave
-/// the box clear of every obstacle, the shortest one wins, so a box that only overlaps a
-/// nearby handle stays next to that handle. Sliding it to the command window's far side
+/// drawing area (`view`) clear of what covers it (`open`), like a box kept in view (#6608). Of
+/// the one-axis slides that leave the box clear of every obstacle, the shortest one wins, so a
+/// box that only overlaps a nearby handle stays next to that handle. Sliding it to the command window's far side
 /// first flung it across the view (#25902). A box that misses them keeps its place (inside
 /// the drawing area). If no one-axis slide clears them, gaps requiring both axes are tried
 /// before the handle-priority fallback: a box over a handle takes the press the user meant
 /// for the handle.
 fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
-    // A box beyond the drawing area comes back inside it before anything else (#18722).
-    let rect = keep_in_view(rect, place.view);
+    // Every placement of a box knows the open part of the view, the one with the command
+    // window too: a box placed without it and then moved into it could land under the window.
+    let open = OPEN_AREA.with_borrow(Clone::clone);
+    let place = BoxPlace { open: place.open.or(open.as_ref()), ..place };
+    // A box beyond the drawing area comes back inside it before anything else (#18722), clear
+    // of the ribbon, panels and controls over it (#32697).
+    let rect = keep_in_open(rect, place);
     let mut obstacles: Vec<egui::Rect> = Vec::new();
     if let Some(dialog) = place.dialog {
         obstacles.push(dialog);
@@ -2468,7 +2551,7 @@ fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
             egui::vec2(0.0, o.bottom() + DIALOG_GAP - rect.top()),
         ];
         for d in sides {
-            let moved = keep_in_view(rect.translate(d), place.view);
+            let moved = keep_in_open(rect.translate(d), place);
             let distance = shift(moved);
             if obstacles.iter().all(|o| !moved.intersects(*o)) {
                 if best.as_ref().is_none_or(|(old, _)| distance < *old) {
@@ -2488,7 +2571,13 @@ fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
     if let Some((_, moved)) = best {
         return moved;
     }
-    clear_in_two_axes(rect, &obstacles, place.view).or_else(|| free.map(|(_, moved)| moved)).unwrap_or(rect)
+    // The search in both axes keeps off what covers the view too: its short move up could
+    // otherwise land on the ribbon (#32697).
+    let mut around = obstacles;
+    if let Some(open) = place.open {
+        around.extend(open.obstacles.iter().map(|o| crate::panel_runtime::egui_rect(*o)));
+    }
+    clear_in_two_axes(rect, &around, place.view).or_else(|| free.map(|(_, moved)| moved)).unwrap_or(rect)
 }
 
 /// A field may need to move both ways: above a window and beside another arrow. Keep the
@@ -2561,6 +2650,23 @@ fn clear_in_two_axes(rect: egui::Rect, obstacles: &[egui::Rect], view: Option<eg
         gap(x, low, bottom);
     }
     best.map(|(_, candidate)| candidate).filter(|candidate| obstacles.iter().all(|o| !candidate.intersects(*o)))
+}
+
+/// [`keep_in_view`], then clear of what covers the view ([`BoxPlace::open`]): a box that would
+/// sit on the ribbon, a panel or bar, or one of the view's controls moves to the nearest place
+/// clear of them all, `DIALOG_GAP` from each (#32697). Where there is none (a view too small for
+/// the box), it stays where the view keeps it.
+fn keep_in_open(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
+    use crate::panel_runtime::{egui_rect, logical_rect};
+    use solidcraft_engine::panels::{Point, Size};
+    let kept = keep_in_view(rect, place.view);
+    let Some(open) = place.open else { return kept };
+    if !kept.is_finite() || !kept.is_positive() || open.contains_rect(logical_rect(kept)) {
+        return kept;
+    }
+    let centre = kept.center();
+    open.place_footprint(Size { width: kept.width(), height: kept.height() }, Point { x: centre.x, y: centre.y }, DIALOG_GAP)
+        .map_or(kept, |moved| keep_in_view(egui_rect(moved), place.view))
 }
 
 /// A rectangle kept inside the drawing area: one that would leave it moves back to its edge.
@@ -4829,6 +4935,39 @@ mod tests {
         }
         let inside = egui::Rect::from_min_size(egui::pos2(300.0, 300.0), size);
         assert_eq!(clear_of_dialog(inside, place), inside, "a box inside stays where it is");
+    }
+
+    /// #32697: a value box hung from an edge out of view, or one that would sit on the ribbon, a
+    /// panel or the History bar, comes back into the open part of the view, clear of them all,
+    /// instead of to the window's edge under them, where it was out of reach. One in the open
+    /// stays where it is.
+    #[test]
+    fn a_value_box_keeps_clear_of_the_ribbon_and_panels() {
+        use crate::panel_runtime::{logical_rect, resolve_usable_region};
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let ribbon = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 160.0));
+        let browser = egui::Rect::from_min_max(egui::pos2(8.0, 165.0), egui::pos2(256.0, 382.0));
+        let history = egui::Rect::from_min_max(egui::pos2(8.0, 670.0), egui::pos2(1000.0, 712.0));
+        let covers = [ribbon, browser, history];
+        let open = resolve_usable_region(logical_rect(view), &covers.map(logical_rect)).expect("the open part of the view");
+        let place = BoxPlace { view: Some(view), open: Some(&open), ..Default::default() };
+        let size = egui::vec2(120.0, 26.0);
+        // Over the ribbon, off the bottom left and the right of the window, on the Browser, on
+        // the History bar.
+        for at in [egui::pos2(180.0, 70.0), egui::pos2(-1500.0, 800.0), egui::pos2(1500.0, 300.0), egui::pos2(100.0, 300.0), egui::pos2(400.0, 690.0)]
+        {
+            let kept = clear_of_dialog(egui::Rect::from_min_size(at, size), place);
+            assert!(view.contains_rect(kept), "the box at {at:?} stayed at {kept:?}, outside {view:?}");
+            for cover in covers {
+                assert!(!kept.intersects(cover), "the box at {at:?} went to {kept:?}, on {cover:?}");
+            }
+            assert_eq!(kept.size(), size, "the box keeps its size");
+        }
+        // Moved no further than it must: off the ribbon, just below it.
+        let kept = clear_of_dialog(egui::Rect::from_min_size(egui::pos2(500.0, 140.0), size), place);
+        assert_eq!(kept.min, egui::pos2(500.0, 160.0 + DIALOG_GAP), "the box went to {kept:?}");
+        let open_box = egui::Rect::from_min_size(egui::pos2(500.0, 300.0), size);
+        assert_eq!(clear_of_dialog(open_box, place), open_box, "a box in the open stays where it is");
     }
 
     /// Clearing a window next to an arrow must not clamp the field back onto that arrow,

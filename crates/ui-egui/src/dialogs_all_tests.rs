@@ -1121,6 +1121,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
     Some(match label {
         "Type" if matches!(command, "sheet.flange" | "sheet.hem" | "solid.revolve" | "solid.emboss" | "solid.scale") => return None,
         "Direction" | "pattern.start_point" => return None, // segmented buttons, labelled by each choice
+        "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere") => return None, // Diameter | Radius
@@ -1134,6 +1135,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
+        "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
@@ -1158,6 +1160,66 @@ form_case!(revolve, "solid.revolve", ["Angle", "Direction", "Type"]);
 form_case!(shell, "solid.shell", ["Thickness", "Direction"]);
 form_case!(draft, "solid.draft", ["Angle"]);
 form_case!(dogbone, "solid.dogbone", ["Bit diameter", "Style", "Largest angle"]);
+form_case!(
+    living_hinge,
+    "solid.living_hinge",
+    [
+        "ui.living_hinge.bend_axis",
+        "ui.living_hinge.slot_length",
+        "ui.living_hinge.bridge",
+        "ui.living_hinge.row_spacing",
+        "ui.living_hinge.slot_width",
+        "ui.living_hinge.clip",
+        "ui.living_hinge.margin"
+    ]
+);
+
+/// A remembered Living Hinge brings its sizes back; the Plate pre-fill and the Bend axis preset
+/// belonged to that dialog's area, so the next dialog does both again for its own.
+#[test]
+fn living_hinge_recall_presets_the_plate_and_axis_for_its_own_area() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut hinge = Dialog::for_command(&h.app, "solid.living_hinge").unwrap();
+    let Kind::LivingHinge(l) = &mut hinge.kind else { panic!("living hinge") };
+    assert!(!l.plate_filled && !l.axis_set, "a new dialog has done neither");
+    l.bridge = "7 mm".into();
+    (l.plate_filled, l.axis_set) = (true, true);
+    remember(&mut h.app, &hinge);
+    let recalled = Dialog::for_command(&h.app, "solid.living_hinge").unwrap();
+    let Kind::LivingHinge(l) = &recalled.kind else { panic!("living hinge") };
+    assert_eq!(l.bridge, "7 mm", "the sizes come back");
+    assert!(!l.plate_filled && !l.axis_set, "{l:?}");
+}
+
+/// Clearing the Anchor of an edited Living Hinge drops the stored anchor: the command no longer
+/// carries it. Untouched, the edit keeps it.
+#[test]
+fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [80, 80]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let feature = h
+        .app
+        .run(
+            "solid.living_hinge",
+            json!({"sketch": "HingeArea", "slot_length": "20 mm", "bridge": "3 mm", "row_spacing": "1.5 mm", "targets": ["Wall"],
+                "anchor": [60, 40, 3], "name": "Hinge"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let mut d = for_feature(&h.app, feature, None).unwrap();
+    let args = |app: &SolveApp, d: &Dialog| {
+        let Kind::LivingHinge(l) = &d.kind else { panic!("living hinge") };
+        crate::dialogs_living_hinge::commands(app, l, &d.inputs, &d.extra).unwrap()[0].1.clone()
+    };
+    assert!(args(&h.app, &d).get("anchor").is_some(), "untouched: the stored anchor stays");
+    crate::dialogs::clear_input(&mut d, 2);
+    assert!(args(&h.app, &d).get("anchor").is_none(), "{:?}", d.extra);
+}
 form_case!(mirror, "solid.mirror", ["Operation"]);
 form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
@@ -1764,6 +1826,20 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
 
+/// Living Hinge cuts one sketch's area: a box over two sketches keeps the last sketch's profiles,
+/// as Cell Grid and Extrude do, so the dialog never shows an area the command would drop.
+#[test]
+fn living_hinge_takes_the_profiles_of_one_sketch() {
+    let (mut h, first, _) = repeated_profile_fixture();
+    let second = h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[2,2]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let picks = vec![Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: second, index: 0 }];
+    let mut d = Dialog::for_command(&h.app, "solid.living_hinge").unwrap();
+    d.take_box(&h.app.session, picks, false);
+    assert_eq!(d.inputs[0].items, [Sel::Profile { sketch: second, index: 0 }]);
+}
+
 /// A cell grid, sweep or sheet made from every profile of its sketch (a command with no
 /// `profiles`) stays so through Edit Feature and an unchanged OK, as an extrude does: an area
 /// drawn in the sketch afterwards is used too, as it is when the feature was never edited.
@@ -2047,7 +2123,11 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert!((b2.min.x - 10.0).abs() < 1e-5 && (b2.max.x - 70.0).abs() < 1e-5, "{b2:?}");
 }
 form_case!(remove, "solid.remove", []);
-form_case!(path_pattern, "solid.pattern.path", ["Type", "Object Type", "Quantity", "Spacing", "pattern.start_point", "Orientation"]);
+form_case!(
+    path_pattern,
+    "solid.pattern.path",
+    ["Type", "Object Type", "Quantity", "ui.pattern_distance_type", "Spacing", "pattern.start_point", "Orientation"]
+);
 form_case!(pipe, "solid.pipe", ["Diameter", "Type", "Wall", "Operation"]);
 
 #[test]
@@ -3647,6 +3727,37 @@ fn editing_a_coil_in_a_moved_component_uses_the_picked_world_plane() {
         assert!((apply_vector(&frame, local_axis) - Vec3::Z).len() < 1e-9, "the applied axis follows world XY, turned={turned}");
         assert_eq!(h.app.session.world_state().unwrap().bodies[0].mesh().bounds(), bounds, "OK matches the actual world preview");
     }
+}
+
+/// Total length is a solid pattern choice and keeps its value when reopened.
+#[test]
+fn rectangular_pattern_total_length_sends_and_reopens() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    if let Kind::PatternRect { count, extent, .. } = &mut d.kind {
+        *count = "3".into();
+        *extent = "59.74 mm".into();
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (id, p) = &commands[0];
+    assert_eq!(p["distance1"], "count_total");
+    assert_eq!(p["extent1"], "59.74 mm");
+    assert!(p.get("spacing1").is_none());
+    h.app.dialog = Some(d);
+    h.settle();
+    assert!(scenario::rect_of("dialog:extent1").is_some());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.app.run(id, p.clone()).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.call("ui.editFeature", json!({"feature": name}));
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("distance1"), Some(&json!("count_total")));
+    assert!(matches!(&d.kind, Kind::PatternRect { count, extent, .. } if count == "3" && extent == "59.74 mm"));
 }
 
 /// Each direction's Distance Type (#8523): the dialog shows the rows that type takes and sends
@@ -6406,4 +6517,32 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     apex.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:origin") });
     apex.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
     assert_eq!(apply_commands(&h.app, &apex).unwrap()[0].1["sections"][0], json!({"sketch":sketch,"point":"origin"}));
+}
+
+/// #32840: Edit Feature on a Plane at Angle about a construction axis shows that axis.
+#[test]
+fn edit_feature_shows_a_plane_at_angles_construction_axis() {
+    let mut h = Harness::new();
+    h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})).unwrap();
+    h.app.run("construct.plane.at_angle", json!({"base": "XY", "axis": "Axis1", "angle": "30 deg"})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { .. }]), "{:?}", d.inputs[1].items);
+}
+
+#[test]
+fn rectangular_pattern_total_length_fields_have_distinct_ids() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    d.extra.insert("distance2".into(), json!("count_total"));
+    h.app.dialog = Some(d);
+    h.settle();
+    let first = scenario::rect_of("dialog:extent1").unwrap();
+    let second = scenario::rect_of("dialog:extent2").unwrap();
+    assert_ne!(first, second);
 }
