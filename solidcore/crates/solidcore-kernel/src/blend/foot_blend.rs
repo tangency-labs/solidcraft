@@ -7535,12 +7535,20 @@ mod tests {
     }
 }
 
-/// The most times [`FootBlend::prove_work`] halves a piece to prove a foot over it.
-const PROOF_HALVINGS: usize = 4;
+/// The most times [`FootBlend::prove_work`] halves a piece to prove a foot over it: five take a
+/// piece of [`PIECE_OF_LEG`] to a 128th of the leg, the finest piece proved before pieces
+/// started at a quarter of a leg (an eighth, halved four times).
+const PROOF_HALVINGS: usize = 5;
 
 /// The longest piece [`FootBlend::side_work`] cuts for a foot's proof, as a share of
-/// the smaller leg (the root's travel over it).
-const PIECE_OF_LEG: f64 = 0.125;
+/// the smaller leg (the root's travel over it). A piece that is not proved is halved
+/// ([`PROOF_HALVINGS`]), so a longer first piece proves no less, only in fewer boxes where the
+/// toe runs along the joint as smoothly as the root does: a bead round a 30 mm rod proved its
+/// feet in 512 chains from pieces of an eighth of the leg and in 264 from a quarter. Half a
+/// leg proved fewer still, but a station's foot solved from so long a piece's path near the end
+/// of its face no longer converged at a leg the search names as fitting (a rod's bead at the
+/// rod's height), so a quarter it is.
+const PIECE_OF_LEG: f64 = 0.25;
 
 /// The least share of the weld's legs a shaped end's zone is proved at
 /// ([`LegLaw::proved`]): nearer the tip the feet close on the root, and the pieces (a share
@@ -7557,7 +7565,7 @@ const MAX_PIECES: f64 = 1024.0;
 const RISE_HALVINGS: usize = 10;
 
 /// The first of [`FootBlend::prove_chain`]'s steps up the leg ends at this share of it: one
-/// eighth, as a piece is of the leg along the joint ([`PIECE_OF_LEG`]).
+/// eighth of the leg.
 const CHAIN_FIRST: f64 = 0.125;
 
 /// Each of [`FootBlend::prove_chain`]'s further steps ends this many times as far from the
@@ -7569,9 +7577,10 @@ const CHAIN_GROWTH: f64 = 1.25;
 
 /// The most times [`FootBlend::prove_chain`] halves one of its steps up the leg where its
 /// test fails (the first step toward the root, or a box of the climb, each its own count):
-/// as many as [`PROOF_HALVINGS`] halves a piece along the joint. Near the root a step's box
+/// four, as a piece along the joint was halved before its first pieces were half a leg. Near
+/// the root a step's box
 /// spans a fair part of a small tube's turn, which a test over the whole step can fail on.
-const CHAIN_HALVINGS: usize = PROOF_HALVINGS;
+const CHAIN_HALVINGS: usize = 4;
 
 /// How far from the root [`FootBlend::prove_chain`] starts, in bounds on the gap between the
 /// support's point on the root's path and the root: there the gap moves the branch's direction
