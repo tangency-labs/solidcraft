@@ -14352,6 +14352,60 @@ fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
     }
 }
 
+/// `sheet-slot-under-bend-0.66.0.sc` is the slot above, saved with its model by the 0.66.0
+/// release, before a hole drawn where a bend runs was cut on through it: 16470.478 mm³, the bend
+/// whole under the slot. Cut on, the bend loses the 6 mm wide wedge between radii 2 and 4 short of
+/// the ray atan(3/4), 6 · atan(3/4)/2 · (4² − 2²) = 23.166 mm³. A window shows the saved model at
+/// once and rebuilds it beside the window, keeping each feature's saved result while its kernel
+/// result numbers are this build's and its fingerprint matches. 0.66.0's numbers are older, so its
+/// sheet is rebuilt; the same file with its results numbered as this build numbers them (a build
+/// after 0.66.0 and before the slot was cut on) is rebuilt only by the sheet kinds'
+/// `"sheet-cut-under-bend-20684"` salt. Either way the body came out differently, so the saved one
+/// is kept and said; Undo shows the cut bend.
+#[test]
+fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-under-bend.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-under-bend-0.66.0.sc")).unwrap();
+    // The same file with each feature's result tag at this build's numbers.
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let saved = 16470.478;
+    let cut = 6.0 * 0.75f64.det_atan() / 2.0 * (4.0 * 4.0 - 2.0 * 2.0);
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - (saved - cut)).abs() < 0.01, "{file:?} rebuilt, the bend cut under the slot: {}", volume(&mut s));
+    }
+}
+
 /// `sheet.flat_pattern` reports the blank's own length × width (`blank_size_mm`), the
 /// counter-clockwise turn (`blank_angle_deg`, kept to 0.01°) that brings its length horizontal,
 /// and how its axes were chosen (`blank_axes`: `"bends"` or `"min_area"`), while keeping
