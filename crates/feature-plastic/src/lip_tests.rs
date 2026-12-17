@@ -267,3 +267,167 @@ fn raise_band_refuses_a_band_whose_far_edge_crosses_itself_at_a_neck() {
     let text = raise_band(&plate, at, 3.0, 2.0, true).unwrap_err().to_string();
     assert!(text.contains("crosses itself"), "{text}");
 }
+
+/// A lip on a body a kernel holds that raises bands itself (a kernel with no solidcore form of
+/// the body, not the loopback) is that kernel's band, asked with the lip's numbers and adopted,
+/// and no record of the body is made. A kernel that does not raise bands, or fails, has the band
+/// built from solidcore's form of the body: solidcore's lip, record for record.
+#[test]
+fn a_kernel_holding_the_body_raises_its_band_itself() {
+    use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldKernel, HeldMesh};
+    use std::sync::{Arc, Mutex};
+    #[derive(Debug)]
+    struct Held(Body);
+    impl HeldBody for Held {
+        fn backend(&self) -> BackendId {
+            BackendId("bands")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Ok(Exported { record: self.0.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            Some((self.0.face_count(), self.0.edge_count()))
+        }
+        // Drawn as solidcore draws the same body: what picking its face asks when solidcore
+        // builds the band instead.
+        fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+            let m = match self.0.mesh(&MeshTolerance { chord, angle }) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(BackendError::Invalid(e.to_string()))),
+            };
+            let p = |v: Vec3| [v.x, v.y, v.z];
+            Some(Ok(HeldMesh {
+                positions: m.positions.iter().copied().map(p).collect(),
+                normals: m.normals.iter().copied().map(p).collect(),
+                triangles: m.triangles.clone(),
+                tri_face: m.tri_face.iter().copied().map(u64::from).collect(),
+                edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
+                edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(u64::from).collect()).collect(),
+                edge_ids: Vec::new(),
+                seams: m.seams.clone(),
+                smooth: m.smooth_edges.clone(),
+                sharp: m.sharp_edges.clone(),
+            }))
+        }
+    }
+    #[derive(Debug)]
+    enum Answer {
+        Band(Box<Body>),
+        Open(Box<Body>),
+        Declines,
+        Fails,
+    }
+    #[derive(Debug)]
+    struct Bands {
+        answer: Answer,
+        asked: Mutex<Vec<(Vec3, f64, f64, bool)>>,
+    }
+    impl HeldKernel for Bands {
+        fn backend(&self) -> BackendId {
+            BackendId("bands")
+        }
+        fn raise_band(
+            &self,
+            body: &dyn HeldBody,
+            at: Vec3,
+            width: f64,
+            height: f64,
+            outside: bool,
+        ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+            assert_eq!(body.backend(), BackendId("bands"), "asked of its own body");
+            self.asked.lock().unwrap().push((at, width, height, outside));
+            match &self.answer {
+                Answer::Band(made) | Answer::Open(made) => Some(Ok(Arc::new(Held((**made).clone())))),
+                Answer::Declines => None,
+                Answer::Fails => Some(Err(BackendError::Invalid("no band".into()))),
+            }
+        }
+    }
+    let b = box_solid(Vec3::new(-40.0, -30.0, 0.0), Vec3::new(40.0, 30.0, 30.0)).unwrap();
+    let sh = shell(&b, &[Vec3::new(0.0, 0.0, 30.0)], 2.0).unwrap();
+    let at = Vec3::new(0.0, 29.0, 30.0);
+    let want = raise_band(&sh, at, 1.0, 1.5, false).unwrap();
+    for answer in [Answer::Band(Box::new(want.clone())), Answer::Declines, Answer::Fails] {
+        let raises = matches!(answer, Answer::Band(_));
+        let kernel = Arc::new(Bands { answer, asked: Mutex::new(Vec::new()) });
+        let held = Body::held(Arc::new(Held(sh.clone())));
+        let lip = api::asked::with(kernel.clone(), || raise_band(&held, at, 1.0, 1.5, false)).unwrap();
+        assert_eq!(*kernel.asked.lock().unwrap(), [(at, 1.0, 1.5, false)], "raises: {raises}");
+        assert_eq!(lip.held_body().map(|h| h.backend()), raises.then_some(BackendId("bands")), "the kernel's band, held by it");
+        assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !raises, "the body taken apart only when solidcore builds the band");
+        assert_eq!(lip.record(), want.record(), "raises: {raises}");
+    }
+    // A band that is not a closed solid (its bottom face taken away) is refused as solidcore
+    // refuses its own, never taken as the lip.
+    let (_, open) = unstitch(&want, &[Vec3::new(0.0, 0.0, 0.0)]).unwrap();
+    let open = open.expect("the faces left");
+    assert!(!open.validity().is_empty(), "an open band");
+    let kernel = Arc::new(Bands { answer: Answer::Open(Box::new(open)), asked: Mutex::new(Vec::new()) });
+    let held = Body::held(Arc::new(Held(sh.clone())));
+    let refused = api::asked::with(kernel, || raise_band(&held, at, 1.0, 1.5, false)).expect_err("an open band is refused");
+    assert!(refused.to_string().contains("raising a band: shell 0 is open"), "{refused}");
+}
+
+/// The circular rim extends beyond the display mesh's straight boundary chords.
+#[test]
+fn raise_band_on_exact_rim_beyond_display_chord() {
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::ZERO, 18.0)] };
+    let body = extrude(&Plane::XY, &[ring], 0.0, 10.0).unwrap().pop().unwrap();
+    // Use the old picker's chord tolerance to locate a gap between its polygon and the circle.
+    let mesh = body.mesh(&MeshTolerance::chord((body.size() * 1e-3).max(1e-3))).unwrap();
+    let midpoint = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter(|(a, b)| [a, b].iter().all(|p| (p.z - 10.0).abs() < 1e-8 && (p.x * p.x + p.y * p.y - 400.0).abs() < 1e-6))
+        .map(|(a, b)| (a + b) * 0.5)
+        .min_by(|a, b| (a.x * a.x + a.y * a.y).total_cmp(&(b.x * b.x + b.y * b.y)))
+        .unwrap();
+    let radius = (midpoint.x * midpoint.x + midpoint.y * midpoint.y).sqrt();
+    assert!(radius < 19.999, "the display chord must leave a gap");
+    let pick_radius = (20.0 + radius) * 0.5;
+    let at = Vec3::new(midpoint.x * pick_radius / radius, midpoint.y * pick_radius / radius, 10.0);
+    let lip = raise_band(&body, at, 0.5, 2.0, true).unwrap();
+    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
+    // Base: pi*(20²-18²)*10 = 760*pi. Outside band:
+    // pi*(20²-19.5²)*2 = 39.5*pi. Total = 799.5*pi.
+    let want = 799.5 * PI;
+    let volume = measure(&lip).unwrap().volume;
+    assert!(rel(volume, want) < 1e-5, "{volume} vs {want}");
+}
+
+/// Rounded picks and picks in an inner display chord gap retain the old reach.
+#[test]
+fn raise_band_within_legacy_rim_reach() {
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::ZERO, 18.0)] };
+    let body = extrude(&Plane::XY, &[ring], 0.0, 10.0).unwrap().pop().unwrap();
+    let reach = (body.size() * 1e-3).max(1e-3);
+    let mesh = body.mesh(&MeshTolerance::chord(reach)).unwrap();
+    let midpoint = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter(|(a, b)| [a, b].iter().all(|p| (p.z - 10.0).abs() < 1e-8 && (p.x * p.x + p.y * p.y - 324.0).abs() < 1e-6))
+        .map(|(a, b)| (a + b) * 0.5)
+        .min_by(|a, b| (a.x * a.x + a.y * a.y).total_cmp(&(b.x * b.x + b.y * b.y)))
+        .unwrap();
+    let radius = (midpoint.x * midpoint.x + midpoint.y * midpoint.y).sqrt();
+    assert!(radius < 17.999, "the inner display chord must leave a gap");
+    let pick_radius = (18.0 + radius) * 0.5;
+    assert!(18.0 - pick_radius < reach, "the chord gap must be within the old reach");
+    let hole_gap = Vec3::new(midpoint.x * pick_radius / radius, midpoint.y * pick_radius / radius, 10.0);
+    for at in [Vec3::new(19.0, 0.0, 10.0 + 0.5 * reach), hole_gap] {
+        let lip = raise_band(&body, at, 0.5, 2.0, true).unwrap();
+        assert!(lip.validity().is_empty(), "{:?}", lip.validity());
+        // Base: pi*(20²-18²)*10 = 760*pi. Outside band:
+        // pi*(20²-19.5²)*2 = 39.5*pi. Total = 799.5*pi.
+        let want = 799.5 * PI;
+        let volume = measure(&lip).unwrap().volume;
+        assert!(rel(volume, want) < 1e-5, "pick {at:?}: {volume} vs {want}");
+    }
+}

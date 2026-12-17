@@ -1504,6 +1504,29 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
     dropdown_indexed(ui, id, selected, options, true)
 }
 
+/// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
+/// `trigger` must be to show the widest of `options` in full, `lead` being what it draws before
+/// the text. The largest of the card's dropdowns is published under
+/// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
+/// Tokens: the dropdown's.
+fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
+    // A pass that egui draws again hides what follows the request, but lays it out at its real
+    // width: the second pass needs the note as much as the next frame does (#32575).
+    if ui.is_sizing_pass() || !(ui.is_visible() || ui.ctx().will_discard()) {
+        return;
+    }
+    let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
+        return;
+    };
+    let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
+    let shortfall = super::ContentWidth::dropdown(ui, &options) + lead - trigger.rect.width();
+    let key = super::Panel::choice_shortfall_key(key);
+    ui.ctx().data_mut(|d| {
+        let noted = d.get_temp::<f32>(key).map_or(shortfall, |other| other.max(shortfall));
+        d.insert_temp(key, noted);
+    });
+}
+
 fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
     let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
@@ -1520,6 +1543,7 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
             }
         }
     });
+    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1546,6 +1570,8 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
             }
         }
     });
+    let t = Tokens::get();
+    note_choice_width(ui, &trigger, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1603,13 +1629,16 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut picked = false;
-    dropdown_menu(ui, id, text, |ui| {
+    let trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             picked |= response.clicked();
             solidcraft_ui_registry::publish_handle(&format!("dialog:{row}:{option}"), response.rect.center());
         }
     });
+    // The row is a handle as every dropdown's is, so a scenario or the control channel opens it
+    // and picks an option, the same value included.
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), trigger.rect.center());
     picked
 }
 
@@ -2268,7 +2297,10 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
     let mut open = focused && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let width = dimension(ui.available_width());
     let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, height));
-    if open && !ui.is_rect_visible(anchor) {
+    // A pass being thrown away (a form's label column grew, #32529) shows nothing, so nothing
+    // in it is visible: that is no scroll out of view, and the editor stays open for the rerun.
+    let discarding = ui.ctx().will_discard();
+    if open && !discarding && !ui.is_rect_visible(anchor) {
         ui.memory_mut(|m| m.surrender_focus(id));
         open = false;
     }
@@ -2352,7 +2384,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         }
         solidcraft_ui_registry::publish_target(&format!("{handle}:popup"), response.rect.intersect(shown.response.rect));
         open = opening || ctx.memory(|m| m.has_focus(id));
-    } else {
+    } else if !(open && discarding) {
         open = opening;
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));

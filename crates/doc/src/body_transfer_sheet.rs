@@ -50,8 +50,8 @@ pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transf
         })
         .collect::<Result<_>>()?;
     for sk in moved {
-        if let Some(slot) = st.surface_sheets.iter_mut().find(|s| s.body == sk.body) {
-            *slot = sk;
+        if let Some(i) = st.surface_sheets.iter().position(|s| s.body == sk.body) {
+            st.surface_sheets.set(i, sk);
         }
     }
     for (id, a, b, markers) in moved_folds {

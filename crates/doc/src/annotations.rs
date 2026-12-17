@@ -399,7 +399,7 @@ impl Document {
             }
             PlaneSource::Plane { plane: at } => {
                 let st = model.state();
-                match self.resolve_plane_in(&self.param_values().0, at, 0, plane.component, Some(&st)) {
+                match self.resolve_plane_in(&self.evaluation_values(), at, 0, plane.component, Some(&st)) {
                     Ok(_) => Status::Ok,
                     Err(e) => Status::lost(e.to_string()),
                 }
