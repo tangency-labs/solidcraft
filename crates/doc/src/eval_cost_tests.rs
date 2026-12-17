@@ -19314,7 +19314,8 @@ fn probe_33792_many_screws_in_plates() {
     }
 }
 
-/// Run by hand: what a fully cached drive costs as the design grows.
+/// Run by hand: what a fully cached drive costs as the design grows, and what the neighbour search
+/// of a modelled thread costs on its own.
 #[test]
 #[ignore]
 fn probe_33792_neighbour_cost() {
@@ -19323,7 +19324,28 @@ fn probe_33792_neighbour_cost() {
         let mut doc = doc;
         let mut model = Model::new();
         assert!(model.evaluate_shared(&doc));
-        let bodies = model.state().bodies.len();
+        let st = model.state();
+        let thread = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Thread { .. })).unwrap();
+        let FeatureKind::Thread { target_bodies, designation, .. } = &thread.kind else { unreachable!() };
+        let time = |label: &str, reps: u32, mut f: Box<dyn FnMut()>| {
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            eprintln!("PROBE n={n} bodies={} {label}: {:.4} ms each", st.bodies.len(), t.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
+        };
+        {
+            let (st, thread, targets) = (st.clone(), thread.clone(), target_bodies.clone());
+            time("thread_neighbours", 200, Box::new(move || {
+                std::hint::black_box(thread_neighbours(&st, &thread, &targets));
+            }));
+        }
+        {
+            let d = designation.clone().unwrap();
+            time("read_thread+span", 200, Box::new(move || {
+                std::hint::black_box(crate::read_thread(&d).ok().and_then(|t| t.span(false).ok()));
+            }));
+        }
         for deg in [20.0, 45.0, 0.0] {
             assert!(turn_joint(&mut doc, &mut model, deg));
         }
@@ -19332,7 +19354,7 @@ fn probe_33792_neighbour_cost() {
                 let t = std::time::Instant::now();
                 let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
                 eprintln!(
-                    "PROBE n={n} bodies={bodies} round {round} deg {deg}: {:.1} ms, tight boxes {}, thread cuts {}, recomputed {}",
+                    "PROBE n={n} round {round} deg {deg}: {:.1} ms, tight boxes {}, thread cuts {}, recomputed {}",
                     t.elapsed().as_secs_f64() * 1e3,
                     work.tight_boxes,
                     work.thread_cuts,
