@@ -835,7 +835,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
     let (mut d, _, id) = front();
     assert!(file(&d)["views"][0].get("centre_marks").is_none());
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     let saved = d.to_json().unwrap();
     let reopened = Drawing::from_json(&saved).unwrap();
     assert_eq!(reopened.view(id).unwrap().centre_marks.as_ref().unwrap().exclude, vec![edge]);
@@ -852,7 +852,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
 fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     let (mut d, _, id) = front();
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     assert!(d.validate().is_ok());
     let mut other = edge.clone();
     other.path = vec![8];
@@ -2254,4 +2254,66 @@ fn broken_views_refuse_overlays_on_validation_and_reading() {
     assert!(why.contains("overlays on a broken view"), "{why}");
     view_mut(&mut drawing, base).settings.overlays = Some(Arc::from([]));
     drawing.validate().unwrap();
+}
+
+#[test]
+fn grid_lines_run_through_the_rows_and_columns_of_full_hole_grids() {
+    use crate::drawing::auto_marks::{GridLine, MarkCandidate, grid_lines};
+    use crate::drawing::dimension::ModelEdge;
+    use cad_values::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
+    let mark = |body: &str, x: f64, y: f64, radius: f64| MarkCandidate {
+        center: Vec2::new(x, y),
+        radius,
+        sources: vec![edge(body, format!("hole {x} {y} {radius}"))],
+        exact: true,
+    };
+    // Six holes in `body`: rows of three 20 apart along x, two rows 12 apart.
+    let grid = |body: &str, radius: f64| -> Vec<MarkCandidate> {
+        [0.0, 12.0].iter().flat_map(|y| [0.0, 20.0, 40.0].map(|x| mark(body, x, *y, radius))).collect()
+    };
+    let sizes = |lines: &[GridLine]| {
+        let mut sizes: Vec<usize> = lines.iter().map(|line| line.holes.len()).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+
+    // Two rows of three and three columns of two, each from its first hole's centre to its last.
+    let lines = grid_lines(&grid("Plate", 3.0), &top);
+    assert_eq!(sizes(&lines), vec![2, 2, 2, 3, 3], "{lines:?}");
+    for line in &lines {
+        let span = line.ends[0].dist(line.ends[1]);
+        let along = if line.holes.len() == 3 { 40.0 } else { 12.0 };
+        assert!((span - along).abs() < 1e-9, "{line:?}");
+        assert_eq!(line.radii, [3.0, 3.0]);
+    }
+
+    // Two plates bolted together through the same grid: each line once, through both plates' marks.
+    let stacked: Vec<_> = grid("Upper", 3.0).into_iter().chain(grid("Lower", 3.0)).collect();
+    assert_eq!(sizes(&grid_lines(&stacked, &top)), vec![4, 4, 4, 6, 6]);
+
+    // A Ø20 bore among them: the seven centres make no grid, so the six of one size are read alone.
+    let mut bored = grid("Plate", 3.0);
+    bored.push(mark("Plate", 20.0, 6.0, 10.0));
+    assert_eq!(sizes(&grid_lines(&bored, &top)), vec![2, 2, 2, 3, 3]);
+
+    // A counterbore's Ø10 rim folds onto its Ø6 hole's centre: the grid keeps it, and the line's
+    // end is drawn from the hole's radius.
+    let mut counterbored = grid("Plate", 3.0);
+    counterbored.push(mark("Plate", 0.0, 0.0, 5.0));
+    let lines = grid_lines(&counterbored, &top);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines.iter().all(|line| line.radii == [3.0, 3.0]), "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.holes.contains(&6)).count(), 2, "a row and a column through it");
+
+    // A place missing, a stagger, two holes, nothing and hostile values make none.
+    assert!(grid_lines(&grid("Plate", 3.0)[1..], &top).is_empty());
+    let stagger = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (10.0, 12.0), (30.0, 12.0)].map(|(x, y)| mark("Plate", x, y, 3.0));
+    assert!(grid_lines(&stagger, &top).is_empty());
+    assert!(grid_lines(&grid("Plate", 3.0)[..2], &top).is_empty());
+    assert!(grid_lines(&[], &top).is_empty());
+    let hostile = [mark("Plate", f64::NAN, 0.0, 3.0), mark("Plate", 1.0, f64::INFINITY, 3.0), mark("Plate", 0.0, 0.0, -3.0)];
+    assert!(grid_lines(&hostile, &top).is_empty());
 }

@@ -35,6 +35,15 @@
 //! - **Faces**: between two flat, parallel faces the view sees edge-on, which a fillet that takes
 //!   their corners leaves measured. An outside cylinder or sphere can bound it at its tangent
 //!   square to the direction measured: an overall size to a round extreme.
+//! - **Pitch**: a pitch circle's radius or diameter, its PCD (a centre circle of the drawing, by id).
+//! - **Centres**: between two ends ([`CentreEnd`]), each a centre mark's centre, a centre line or
+//!   one of its ends, a pitch circle's centre (each of the drawing's, by id), a model point or a
+//!   straight model edge. Between points it reads as a linear one does; to a line, square to it, as
+//!   the view shows it; between two lines, only when they are parallel. A centre annotation deleted
+//!   since leaves it lost, as a pitch dimension is, until an undo brings the annotation back.
+//! - **CentreAngle**: between two lines ([`AngleLine`]), each a centre line (by id), a straight model edge
+//!   or a pitch circle's radius through one of its holes: as **Angle** between lines; between two radii of
+//!   one pitch circle, the angle at its centre from one hole to the other.
 //!
 //! A reference names its body, the feature that made the body (so a suppressed feature can be told
 //! from a deleted one) and its occurrence path (so a part placed twice has a dimension on each copy).
@@ -71,11 +80,14 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
+use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+use super::line_maths::LineCoords;
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere, Torus};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -103,7 +115,7 @@ use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_s
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
+    BodyPoint, Candidate, CentrePoint, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -390,6 +402,15 @@ pub enum DimensionKind {
         #[serde(default, skip_serializing_if = "is_false")]
         diameter: bool,
     },
+    /// A pitch circle's radius, or with `diameter` its diameter: the drawing's centre circle
+    /// `circle` on the same view, by its id, so it follows the holes the circle goes through. Lost
+    /// while the circle is deleted; an undo that brings the circle back finds it again.
+    Pitch {
+        #[serde(with = "crate::ids")]
+        circle: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        diameter: bool,
+    },
     /// The distances from each point to the next, in order along one line as the view shows them.
     Chain { points: Vec<ModelPoint>, direction: LinearDirection },
     /// The distances from `origin` to each of `targets`, in any order, along one line as the view
@@ -415,6 +436,153 @@ pub enum DimensionKind {
     /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
     /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
+    /// The distance between ends `a` and `b`, where either may be a centre annotation of the
+    /// drawing on the same view ([`CentreEnd`]): as `Linear` between two points; square to a line,
+    /// `aligned` and `projected`, when either is one ([`check_centres`]).
+    Centres { a: CentreEnd, b: CentreEnd, direction: LinearDirection, reading: Reading },
+    /// The angle between lines `a` and `b`, where either may be a centre line or a pitch circle's
+    /// radius through one of its holes ([`AngleLine`]): as `Angle` between lines, the smaller one
+    /// or with `other_side` π minus it; between two radii of one pitch circle, the angle at its
+    /// centre from one hole to the other, up to π, or with `other_side` the reflex angle round the
+    /// other side of the centre, 2π minus it.
+    CentreAngle {
+        a: AngleLine,
+        b: AngleLine,
+        reading: Reading,
+        #[serde(default, skip_serializing_if = "is_false")]
+        other_side: bool,
+    },
+}
+
+/// One line of an angle between centre lines ([`DimensionKind::CentreAngle`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AngleLine {
+    /// A centre line, by its id.
+    Line(#[serde(with = "crate::ids")] u64),
+    /// A straight model edge as the line it lies on.
+    Edge(ModelEdge),
+    /// A pitch circle's radius through hole `hole`, one of the holes it goes through: the ray from
+    /// the circle's centre out to the hole's.
+    Radius {
+        #[serde(with = "crate::ids")]
+        circle: u64,
+        hole: ModelEdge,
+    },
+}
+
+impl AngleLine {
+    /// Its model reference: an edge's, or a radius's hole.
+    fn reference(&self) -> Option<Reference<'_>> {
+        match self {
+            AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } => Some(Reference::Edge(edge)),
+            AngleLine::Line(_) => None,
+        }
+    }
+    /// The centre annotation it lies on, by id: a centre line, or a radius's pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            AngleLine::Line(id) | AngleLine::Radius { circle: id, .. } => Some(*id),
+            AngleLine::Edge(_) => None,
+        }
+    }
+}
+
+/// Whether an angle between `a` and `b` is at a pitch circle's centre, between two of its radii,
+/// which reads from one hole to the other rather than the smaller angle between two lines.
+pub fn at_pitch_centre(a: &AngleLine, b: &AngleLine) -> bool {
+    matches!((a, b), (AngleLine::Radius { .. }, AngleLine::Radius { .. }))
+}
+
+/// One end of a dimension between centres ([`DimensionKind::Centres`]): a centre annotation of the
+/// drawing by its id, found again through its own model references each time, or a model point or
+/// straight edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentreEnd {
+    /// A centre mark's centre.
+    Mark(#[serde(with = "crate::ids")] u64),
+    /// One of a centre line's own ends, `end` 0 for `a` and 1 for `b`: its point, not where its
+    /// overshoot ends.
+    LineEnd {
+        #[serde(with = "crate::ids")]
+        line: u64,
+        end: u8,
+    },
+    /// A centre line, measured square to it.
+    Line(#[serde(with = "crate::ids")] u64),
+    /// A pitch circle's centre.
+    Circle(#[serde(with = "crate::ids")] u64),
+    /// A model point, as a linear dimension's corner.
+    Point(ModelPoint),
+    /// A straight model edge as the line it lies on, measured square to it.
+    Edge(ModelEdge),
+}
+
+impl CentreEnd {
+    /// Whether it is a line, which a distance is measured square to.
+    pub fn is_line(&self) -> bool {
+        matches!(self, CentreEnd::Line(_) | CentreEnd::Edge(_))
+    }
+
+    /// Its model references: a model point's or edge's. A centre annotation's are the annotation's.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        match self {
+            CentreEnd::Point(point) => point.references(),
+            CentreEnd::Edge(edge) => vec![Reference::Edge(edge)],
+            CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => Vec::new(),
+        }
+    }
+    /// The point of a chain or a set it is ([`CentrePoint`]): a mark's centre, a line's own end or a
+    /// pitch circle's centre; none for a line or a model reference.
+    pub fn point(&self) -> Option<CentrePoint> {
+        match *self {
+            CentreEnd::Mark(id) => Some(CentrePoint::Mark(id)),
+            CentreEnd::LineEnd { line, end } => Some(CentrePoint::LineEnd { line, end }),
+            CentreEnd::Circle(id) => Some(CentrePoint::Circle(id)),
+            CentreEnd::Line(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+
+    /// The centre annotation it is, by id: a mark, a line (or one of its ends) or a pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            CentreEnd::Mark(id) | CentreEnd::LineEnd { line: id, .. } | CentreEnd::Line(id) | CentreEnd::Circle(id) => Some(*id),
+            CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+}
+
+impl From<&CentrePoint> for CentreEnd {
+    /// A chain's or a set's centre point as the same end of a distance between centres.
+    fn from(point: &CentrePoint) -> CentreEnd {
+        match *point {
+            CentrePoint::Mark(id) => CentreEnd::Mark(id),
+            CentrePoint::LineEnd { line, end } => CentreEnd::LineEnd { line, end },
+            CentrePoint::Circle(id) => CentreEnd::Circle(id),
+        }
+    }
+}
+
+/// The rule of a dimension between centres beyond a linear one's: two ends, and to a line it is
+/// measured square to it as the view shows it, so `aligned` and `projected`.
+pub fn check_centres(a: &CentreEnd, b: &CentreEnd, direction: LinearDirection, reading: Reading) -> Result<()> {
+    require(a != b, || "it names one end twice".into())?;
+    let square = direction == LinearDirection::Aligned && reading == Reading::Projected;
+    require(square || !(a.is_line() || b.is_line()), || {
+        "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`".into()
+    })
+}
+
+/// The rule of an angle at centre annotations beyond each line's own: two lines, and two radii only of
+/// one pitch circle. Checked before the angle is read, so naming one line twice says so rather than
+/// reading as parallel.
+pub fn check_centre_angle(a: &AngleLine, b: &AngleLine) -> Result<()> {
+    require(a != b, || "it names one line twice".into())?;
+    if let (AngleLine::Radius { circle: one, .. }, AngleLine::Radius { circle: other, .. }) = (a, b) {
+        require(one == other, || "an angle between radii is at the centre of one pitch circle".into())?;
+    }
+    Ok(())
 }
 
 impl DimensionKind {
@@ -434,12 +602,38 @@ impl DimensionKind {
             }
             DimensionKind::Silhouettes { a, b, .. } => vec![Reference::Face(&a.face), Reference::Face(&b.face)],
             DimensionKind::Faces { a, b, .. } => vec![Reference::Face(a), Reference::Face(b)],
+            // It names a record of the drawing; the circle's holes are the circle's references.
+            DimensionKind::Pitch { .. } => Vec::new(),
+            DimensionKind::Centres { a, b, .. } => a.references().into_iter().chain(b.references()).collect(),
+            DimensionKind::CentreAngle { a, b, .. } => a.reference().into_iter().chain(b.reference()).collect(),
         }
     }
 
     /// The occurrence path of each model reference it measures, in its order.
     pub fn paths(&self) -> Vec<&[u64]> {
         self.references().into_iter().map(Reference::path).collect()
+    }
+    /// The drawing's centre annotations it measures, by id: what its lines and text never break.
+    pub fn centre_annotations(&self) -> Vec<u64> {
+        match self {
+            DimensionKind::Pitch { circle, .. } => vec![*circle],
+            DimensionKind::Centres { a, b, .. } => [a, b].into_iter().filter_map(CentreEnd::annotation).collect(),
+            DimensionKind::CentreAngle { a, b, .. } => [a, b].into_iter().filter_map(AngleLine::annotation).collect(),
+            DimensionKind::Chain { points, .. } => points.iter().filter_map(ModelPoint::annotation).collect(),
+            DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
+                std::iter::once(origin).chain(targets).filter_map(ModelPoint::annotation).collect()
+            }
+            DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Angle { .. }
+            | DimensionKind::Radial { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Sphere { .. }
+            | DimensionKind::Cone { .. }
+            | DimensionKind::Torus { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Faces { .. } => Vec::new(),
+        }
     }
 
     /// Whether it reads an angle, as its label says: between two edges, or a cone's.
@@ -528,9 +722,25 @@ impl Drawing {
                 check_edge(b)?;
             }
             DimensionKind::Radial { edge, .. } => check_edge(edge)?,
+            // A circle deleted since is no fault: the dimension is lost until an undo brings it back.
+            DimensionKind::Pitch { circle, .. } => {
+                let elsewhere = self.centre_circle(*circle).is_some_and(|c| c.view != d.view);
+                require(!elsewhere, || format!("pitch circle {} is on another view", ids::encode(*circle)))?;
+            }
+            DimensionKind::Centres { a, b, direction, reading } => {
+                self.check_centre_end(a, d.view)?;
+                self.check_centre_end(b, d.view)?;
+                check_direction(*direction, *reading)?;
+                check_centres(a, b, *direction, *reading)?;
+            }
+            DimensionKind::CentreAngle { a, b, .. } => {
+                self.check_angle_line(a, d.view)?;
+                self.check_angle_line(b, d.view)?;
+                check_centre_angle(a, b)?;
+            }
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
-                points.iter().try_for_each(check_point)?;
+                points.iter().try_for_each(|point| self.check_set_point(point, d.view))?;
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
@@ -538,7 +748,7 @@ impl Drawing {
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
-                std::iter::once(origin).chain(targets).try_for_each(check_point)?;
+                std::iter::once(origin).chain(targets).try_for_each(|point| self.check_set_point(point, d.view))?;
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
@@ -583,15 +793,56 @@ impl Drawing {
             tolerance.validate(d.kind.is_angle()).map_err(DocError::Invalid)?;
         }
         match &d.override_text {
-            Some(text) => {
-                require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
-                    format!("the text shown instead of its number is 1 to {MAX_TEXT_BYTES} bytes")
-                })?;
-                text_pieces(text).map(|_| ()).map_err(|why| DocError::Invalid(format!("its text: {why}")))
-            }
+            Some(text) => check_text(text, "the text shown instead of its number"),
             None => Ok(()),
         }
     }
+
+    /// A dimension's end on view `view`, or a leader's ([`super::note::Anchor::Centre`]): a model
+    /// reference by its rules, a centre annotation on the same view. One deleted since is no fault, as
+    /// a pitch circle isn't ([`DimensionKind::Pitch`]).
+    pub(super) fn check_centre_end(&self, end: &CentreEnd, view: u64) -> Result<()> {
+        let (on, named, id) = match end {
+            CentreEnd::Point(point) => return check_point(point),
+            CentreEnd::Edge(edge) => return check_edge(edge),
+            CentreEnd::Mark(id) => (self.centre_mark(*id).map(|m| m.view), "centre mark", id),
+            CentreEnd::LineEnd { line, end } => {
+                require(usize::from(*end) < super::centre_line::ENDS.len(), || "a centre line's end is 0 (`a`) or 1 (`b`)".into())?;
+                (self.centre_line(*line).map(|l| l.view), "centre line", line)
+            }
+            CentreEnd::Line(id) => (self.centre_line(*id).map(|l| l.view), "centre line", id),
+            CentreEnd::Circle(id) => (self.centre_circle(*id).map(|c| c.view), "pitch circle", id),
+        };
+        require(on.is_none_or(|on| on == view), || format!("{named} {} is on another view", ids::encode(*id)))
+    }
+
+    /// A chain's point or a set's origin or target on view `view`: a model point by its rules, or a
+    /// centre annotation's point as [`Drawing::check_centre_end`] checks a dimension's end.
+    fn check_set_point(&self, point: &ModelPoint, view: u64) -> Result<()> {
+        match point {
+            ModelPoint::Centre(centre) => self.check_centre_end(&CentreEnd::from(centre), view),
+            ModelPoint::Body(_) | ModelPoint::Intersection(_) => check_point(point),
+        }
+    }
+
+    /// A line of an angle on view `view`, as [`Drawing::check_centre_end`] checks an end.
+    fn check_angle_line(&self, line: &AngleLine, view: u64) -> Result<()> {
+        match line {
+            AngleLine::Line(id) => self.check_centre_end(&CentreEnd::Line(*id), view),
+            AngleLine::Edge(edge) => check_edge(edge),
+            AngleLine::Radius { circle, hole } => {
+                check_edge(hole)?;
+                self.check_centre_end(&CentreEnd::Circle(*circle), view)
+            }
+        }
+    }
+}
+
+/// A dimension's own text, or the drawing's text for new ones (`named` says which): 1 to
+/// [`MAX_TEXT_BYTES`] bytes, readable as a template ([`text_pieces`]).
+pub(super) fn check_text(text: &str, named: &str) -> Result<()> {
+    require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || format!("{named} is 1 to {MAX_TEXT_BYTES} bytes"))?;
+    text_pieces(text).map(|_| ()).map_err(|why| DocError::Invalid(format!("{named}: {why}")))
 }
 
 /// A chain's number of points: 3 (2 make a linear dimension) to [`MAX_CHAIN_POINTS`].
@@ -669,6 +920,10 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
         ModelPoint::Intersection(point) => {
             check_line(&point.intersection.a)?;
             check_line(&point.intersection.b)
+        }
+        // A chain or a set checks its own ([`Drawing::check_set_point`]).
+        ModelPoint::Centre(_) => {
+            Err(DocError::Invalid("a centre annotation is a point of a chain or a set only: between two centres, use a `centres` dimension".into()))
         }
     }
 }
@@ -764,7 +1019,9 @@ pub struct Resolved {
     pub points: Vec<Vec3>,
     /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
     /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
-    /// extension lines then start a gap past the rim instead of from the centre inside the part.
+    /// extension lines then start a gap past the rim instead of from the centre inside the part. A
+    /// dimension between centres has one where an end's centre annotation is drawn along its
+    /// extension line (`Lookup::centre_reach`): the extension line then starts past it.
     /// `[None, None]` for all other dimensions.
     pub reach: [Option<[Vec3; 2]>; 2],
 }
@@ -820,6 +1077,18 @@ impl Document {
         let (body, edge) = picker.edge(pick)?;
         let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
+    }
+
+    /// How a command picks edge `edge` on `model` (this design's) now, by its body and index, the
+    /// way back from [`Document::edge_reference`]: what a tool that holds an edge only by its name
+    /// sends, such as the rim of an automatic centre mark (#32487). None while it isn't found as one
+    /// edge.
+    pub fn edge_pick(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePick> {
+        let mut lookup = Lookup::new(self, model);
+        let found = lookup.edges(edge).ok().filter(|found| found.whole)?;
+        let (index, _) = found.pieces.first()?;
+        let body = lookup.state.bodies.get(found.body)?.name.clone();
+        Some(EdgePick::Index { body, index: *index })
     }
 
     /// How far along `edge` (found on `model`, this design's) the point nearest `at` lies, as a
@@ -1197,7 +1466,7 @@ impl Document {
         let mut lookup = Lookup::new(self, model);
         let mut at = |p: &ModelPoint| match p {
             ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
-            ModelPoint::Intersection(_) => None,
+            ModelPoint::Intersection(_) | ModelPoint::Centre(_) => None,
         };
         let (from, to) = (at(&a)?, at(&b)?);
         let measured = measure::linear(basis, from, to, direction, Reading::Projected).ok()?;
@@ -1502,7 +1771,7 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                Ok(lookup.resolve(drawing, d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }
@@ -1859,13 +2128,56 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     results().find_map(|r| r.error.clone()).map_or(Status::lost(lost), Status::Failed)
 }
 
+/// One end of a dimension between centres as the model has it now ([`Lookup::centre_end`]).
+enum Ended {
+    /// A point, whether it is the model's own (not met only on paper), and whether exact history
+    /// found it.
+    At { at: Vec3, in_3d: bool, exact: bool },
+    /// A line through two points, and whether exact history found it.
+    Along { line: [Vec3; 2], exact: bool },
+}
+
+impl Ended {
+    fn exact(&self) -> bool {
+        match self {
+            Ended::At { exact, .. } | Ended::Along { exact, .. } => *exact,
+        }
+    }
+}
+
+/// A dimension's status while the centre annotation `named` `id` it names is deleted: lost, until
+/// an undo brings it back.
+fn no_longer(named: &str, id: u64) -> Status {
+    Status::lost(format!("{named} `{}` no longer exists", ids::encode(id)))
+}
+
+/// Why a distance square to a line can't be read, as a dimension's status.
+fn no_foot(why: NoFoot) -> Status {
+    Status::Unmeasurable(
+        match why {
+            NoFoot::NotFinite => "the ends lie too far out to measure between",
+            NoFoot::EndOn(_) => "a line is seen end on",
+            NoFoot::NotParallel => "the lines aren't parallel: dimension the angle between them",
+        }
+        .into(),
+    )
+}
+
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
-        let (status, found) = match self.measure(d, view) {
+    fn resolve(
+        &mut self,
+        drawing: &Drawing,
+        d: &Dimension,
+        view: &ResolvedView,
+        units: &str,
+        format: LengthFormat,
+        number: NumberFormat,
+    ) -> Resolved {
+        let (status, found) = match self.measure(drawing, d, view) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
             Ok(found) => {
@@ -1894,8 +2206,8 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// `d` found and measured on `view`, else the status that says why not.
-    fn measure(&mut self, d: &Dimension, view: &ResolvedView) -> std::result::Result<Found, Status> {
+    /// `d` of `drawing` found and measured on `view`, else the status that says why not.
+    fn measure(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView) -> std::result::Result<Found, Status> {
         let basis = &view.basis;
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
         match &d.kind {
@@ -1949,8 +2261,60 @@ impl<'a> Lookup<'a> {
                 let measured = Measured { value, foreshortened: false };
                 Ok(Found::new(measured, points.to_vec(), exact))
             }
+            DimensionKind::Pitch { circle, diameter } => {
+                let named = drawing.centre_circle(*circle);
+                let circle = named.ok_or_else(|| no_longer("pitch circle", *circle))?;
+                let (radius, points, exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                let value = if *diameter { 2.0 * radius } else { radius };
+                Ok(Found::new(Measured { value, foreshortened: false }, points.to_vec(), exact))
+            }
+            DimensionKind::Centres { a: end_a, b: end_b, direction, reading } => {
+                let (a, b) = (self.centre_end(drawing, end_a, basis)?, self.centre_end(drawing, end_b, basis)?);
+                let exact = a.exact() && b.exact();
+                let flat = |line: [Vec3; 2]| line.map(|p| basis.to_local(p));
+                // To a line: its point square to the other end, kept at the line's depth.
+                let on = |line: [Vec3; 2], t: f64| line[0] + (line[1] - line[0]) * t;
+                let tol = solidcraft_geom::LINEAR_TOL;
+                let square = |at: Vec3, line: [Vec3; 2]| foot(basis.to_local(at), flat(line), tol).map(|t| on(line, t)).map_err(no_foot);
+                // Two points, and whether both are the model's own, not met only on paper.
+                let ([from, to], in_3d) = match (a, b) {
+                    (Ended::At { at: p, in_3d: p_3d, .. }, Ended::At { at: q, in_3d: q_3d, .. }) => ([p, q], Some(p_3d && q_3d)),
+                    (Ended::At { at, .. }, Ended::Along { line, .. }) => ([at, square(at, line)?], None),
+                    (Ended::Along { line, .. }, Ended::At { at, .. }) => ([square(at, line)?, at], None),
+                    (Ended::Along { line: first, .. }, Ended::Along { line: second, .. }) => {
+                        let t = parallel_foot(flat(first), flat(second), tol).map_err(no_foot)?;
+                        ([on(first, 0.5), on(second, t)], None)
+                    }
+                };
+                if *reading == Reading::True && in_3d != Some(true) {
+                    return Err(Status::Unmeasurable("a true length needs two 3D points".into()));
+                }
+                let mut measured = measure::linear(basis, from, to, *direction, *reading).map_err(unmeasurable)?;
+                // Square to a line is read as the view shows it, never as a longer true length.
+                let out_of_plane = measured.foreshortened;
+                measured.foreshortened = in_3d.is_some_and(|in_3d| out_of_plane || !in_3d);
+                // An annotation's own stroke along an extension line serves as it (ISO 129-1): the
+                // extension line starts past it, as past a hole's rim.
+                let across = LineCoords::forward(*direction, basis.to_local(to) - basis.to_local(from)).map(|coords| coords.unit.perp());
+                let reach = [(end_a, from), (end_b, to)].map(|(end, at)| self.centre_reach(drawing, d.view, end, at, across, basis));
+                Ok(Found { reach, ..Found::new(measured, vec![from, to], exact) })
+            }
+            DimensionKind::CentreAngle { a, b, reading, other_side } => {
+                let rays = at_pitch_centre(a, b);
+                let (a, exact_a) = self.angle_line(drawing, a, basis)?;
+                let (b, exact_b) = self.angle_line(drawing, b, basis)?;
+                let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
+                // Two radii run out from the centre: the angle from one hole to the other, unfolded,
+                // or round the other side of the centre, the rest of the turn.
+                let value = match (rays, *other_side) {
+                    (true, false) => between.value,
+                    (true, true) => std::f64::consts::TAU - between.value,
+                    (false, _) => between_lines(between.value, *other_side),
+                };
+                Ok(Found::new(Measured { value, ..between }, vec![a[0], a[1], b[0], b[1]], exact_a && exact_b))
+            }
             DimensionKind::Chain { points, direction } => {
-                let found = points.iter().map(|p| self.point(p, Some(basis))).collect::<std::result::Result<Vec<_>, _>>()?;
+                let found = points.iter().map(|p| self.set_point(drawing, p, basis)).collect::<std::result::Result<Vec<_>, _>>()?;
                 let exact = found.iter().all(|p| p.exact);
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
@@ -1966,7 +2330,8 @@ impl<'a> Lookup<'a> {
                 Ok(Found { members: chain.members, ..Found::new(chain.overall, points, exact) })
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
-                let found = std::iter::once(origin).chain(targets).map(|p| self.point(p, Some(basis))).collect::<std::result::Result<Vec<_>, _>>()?;
+                let found =
+                    std::iter::once(origin).chain(targets).map(|p| self.set_point(drawing, p, basis)).collect::<std::result::Result<Vec<_>, _>>()?;
                 let exact = found.iter().all(|p| p.exact);
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
@@ -1996,6 +2361,110 @@ impl<'a> Lookup<'a> {
             DimensionKind::Cone { face } => self.cone(face, basis),
             DimensionKind::Silhouettes { a, b, direction } => self.silhouettes(a, b, *direction, basis),
             DimensionKind::Faces { a, b, direction } => self.faces(a, b, *direction, basis),
+        }
+    }
+
+    /// End `end` of a dimension of `drawing` on the view through `basis`: a centre annotation read
+    /// through its own references, as the sheet draws it, or a model point or edge, as `Linear` and
+    /// `Angle` read them. An annotation deleted since is lost, by its id.
+    fn centre_end(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<Ended, Status> {
+        Ok(match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id).ok_or_else(|| no_longer("centre mark", *id))?;
+                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
+                Ended::At { at: centre, in_3d: true, exact }
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                let (ends, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
+                let at = ends.get(usize::from(*end)).copied().ok_or_else(|| Status::Unmeasurable("a centre line has two ends".into()))?;
+                // A line between edges lies in the view's plane: its ends are met only on paper.
+                Ended::At { at, in_3d: matches!(line.runs, super::centre_line::LineEnds::Points { .. }), exact }
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                let (line, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
+                Ended::Along { line, exact }
+            }
+            CentreEnd::Circle(id) => {
+                let circle = drawing.centre_circle(*id).ok_or_else(|| no_longer("pitch circle", *id))?;
+                let (_, [centre, ..], exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                Ended::At { at: centre, in_3d: true, exact }
+            }
+            CentreEnd::Point(point) => {
+                let found = self.point(point, Some(basis))?;
+                Ended::At { at: found.at, in_3d: found.in_3d, exact: found.exact }
+            }
+            CentreEnd::Edge(edge) => {
+                let (line, exact) = self.line(edge, basis)?;
+                Ended::Along { line, exact }
+            }
+        })
+    }
+
+    /// How far end `end` of a dimension between centres on view `view`, measured at `at`, is drawn along
+    /// its extension line, square to the measuring direction (`across`, on the view's axes): a mark's
+    /// arm there (its circle's radius and the arm's overshoots), a centre line's overshoot past its own
+    /// end, or a centre line's whole drawn length. None for a model point or edge, a pitch circle,
+    /// and a mark whose arms are off the view's axes (along an edge, or on a turned view). Overshoots
+    /// are paper millimetres, read in model millimetres through the view's scale.
+    fn centre_reach(&mut self, drawing: &Drawing, view: u64, end: &CentreEnd, at: Vec3, across: Option<Vec2>, basis: &Plane) -> Option<[Vec3; 2]> {
+        let factor = drawing.resolve_view(view).ok()?.scale.value.factor();
+        let model = |paper: f64| (factor > 0.0).then(|| paper / factor);
+        match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id)?;
+                let turned = drawing.view(view).is_some_and(|v| v.rotation != 0.0);
+                let across = across?;
+                if mark.along.is_some() || turned {
+                    return None;
+                }
+                let [plus_x, plus_y, minus_x, minus_y] = mark.ends();
+                let (axis, plus, minus) = match (across.x.abs() <= 1e-5, across.y.abs() <= 1e-5) {
+                    (true, false) => (basis.y, plus_y, minus_y),
+                    (false, true) => (basis.x, plus_x, minus_x),
+                    _ => return None,
+                };
+                let (radius, _, _) = self.whole_arc(&mark.edge, basis).ok()?;
+                Some([at - axis * (radius + model(minus)?), at + axis * (radius + model(plus)?)])
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id)?;
+                let (ends, _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let other = ends.get(1 - usize::from(*end).min(1))?;
+                let past = model(*line.ends().get(usize::from(*end))?)?;
+                Some([at, circle_points::moved_along_3d(*other, at, past)?])
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id)?;
+                let ([first, last], _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let [past_first, past_last] = line.ends();
+                let (before, after) = (model(past_first)?, model(past_last)?);
+                Some([circle_points::moved_along_3d(last, first, before)?, circle_points::moved_along_3d(first, last, after)?])
+            }
+            CentreEnd::Circle(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+
+    /// Line `line` of an angle of `drawing` on the view through `basis`, as two points, and whether
+    /// exact history found it: a centre line's ends, an edge's (as `Angle` reads it), or a radius
+    /// from its pitch circle's centre out to the hole's.
+    fn angle_line(&mut self, drawing: &Drawing, line: &AngleLine, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        match line {
+            AngleLine::Line(id) => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                super::centre_line::ends_in_view(self, &line.runs, basis)
+            }
+            AngleLine::Edge(edge) => self.line(edge, basis),
+            AngleLine::Radius { circle: id, hole } => {
+                let circle = drawing.centre_circle(*id).ok_or_else(|| no_longer("pitch circle", *id))?;
+                if !circle.holes.contains(hole) {
+                    return Err(Status::lost(format!("pitch circle `{}` no longer goes through hole `{}`", ids::encode(*id), hole.name)));
+                }
+                let (_, [centre, ..], circle_exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                let (_, [at, ..], hole_exact) = self.whole_arc(hole, basis)?;
+                Ok(([centre, at], circle_exact && hole_exact))
+            }
         }
     }
 
@@ -2156,7 +2625,7 @@ impl<'a> Lookup<'a> {
     /// The straight line `edge` names, from end to end, in the design's frame: a straight edge
     /// (or the pieces of a split one that lie on one line), or the line the view through `basis`
     /// draws for a round edge it sees edge-on ([`Lookup::edge_on`]).
-    fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+    pub(super) fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
         let found = self.edges(edge)?;
         let not_straight = || Status::Unmeasurable(format!("edge `{}` isn't straight", edge.name));
         if let Some((_, along)) = found.pieces.first().and_then(|(_, line)| as_line(line)) {
@@ -2248,6 +2717,31 @@ impl<'a> Lookup<'a> {
         match point {
             ModelPoint::Body(body_point) => self.corner(body_point).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
+            // Read with its drawing, by a chain or a set ([`Lookup::set_point`]).
+            ModelPoint::Centre(_) => Err(Status::Unmeasurable("a centre annotation is a point of a chain or a set only".into())),
+        }
+    }
+
+    /// A chain's point or a set's origin or target of `drawing` on the view through `basis`: a centre
+    /// annotation's point as a distance between centres reads the same end, else as [`Lookup::point`].
+    fn set_point(&mut self, drawing: &Drawing, point: &ModelPoint, basis: &Plane) -> std::result::Result<ResolvedPoint, Status> {
+        let ModelPoint::Centre(centre) = point else { return self.point(point, Some(basis)) };
+        match self.centre_end(drawing, &CentreEnd::from(centre), basis)? {
+            Ended::At { at, in_3d, exact } => Ok(ResolvedPoint { at, exact, in_3d }),
+            Ended::Along { .. } => Err(Status::Unmeasurable("a chain's or a set's point is a point, not a line".into())),
+        }
+    }
+
+    /// Where a leader on centre annotation `end` of `drawing` ends on the view through `basis`, and
+    /// whether exact history found it (#32487): a point as a distance between centres reads the same
+    /// end, and a centre line on its middle, between its own two ends, as an edge's leader ends on the
+    /// edge's middle ([`Lookup::along`]). An annotation deleted since is lost, by its id.
+    pub(super) fn centre_tip(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
+        match self.centre_end(drawing, end, basis)? {
+            Ended::At { at, exact, .. } => Ok((at, exact)),
+            Ended::Along { line, exact } => solidcraft_kernel::polyline_point_at(&line, 0.5)
+                .map(|middle| (middle, exact))
+                .ok_or_else(|| Status::Unmeasurable(super::centre_line::COINCIDE.into())),
         }
     }
 
@@ -2873,13 +3367,19 @@ fn ray_on(
 /// members', and for a sphere, whose measure says (SØ or SR).
 fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
     match kind {
-        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => Some(LabelKind::Angle),
-        DimensionKind::Radial { diameter: false, .. } | DimensionKind::Torus { .. } => Some(LabelKind::Radius),
-        DimensionKind::Radial { diameter: true, .. } | DimensionKind::Cylinder { .. } => Some(LabelKind::Diameter),
-        DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
-        DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
-            Some(LabelKind::Length)
+        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } | DimensionKind::CentreAngle { .. } => Some(LabelKind::Angle),
+        DimensionKind::Radial { diameter: false, .. } | DimensionKind::Pitch { diameter: false, .. } | DimensionKind::Torus { .. } => {
+            Some(LabelKind::Radius)
         }
+        DimensionKind::Radial { diameter: true, .. } | DimensionKind::Pitch { diameter: true, .. } | DimensionKind::Cylinder { .. } => {
+            Some(LabelKind::Diameter)
+        }
+        DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
+        DimensionKind::Linear { .. }
+        | DimensionKind::Length { .. }
+        | DimensionKind::Silhouettes { .. }
+        | DimensionKind::Faces { .. }
+        | DimensionKind::Centres { .. } => Some(LabelKind::Length),
     }
 }
 

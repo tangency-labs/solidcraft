@@ -6,7 +6,7 @@ use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
-    doc::drawing::dimension::{EdgePick, RoundFace},
+    doc::drawing::dimension::{EdgePick, ModelEdge, RoundFace},
     drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
@@ -30,6 +30,13 @@ pub(super) struct Hover {
     drawn: u64,
     at: Vec2,
     hit: Option<(u64, Picked)>,
+}
+
+impl Hover {
+    /// Whether a line is under the pointer, for the Dimension tool's Tab ([super::dimension::cycle_pick]).
+    pub(super) fn has_line(&self) -> bool {
+        self.hit.is_some()
+    }
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -147,6 +154,13 @@ impl Picked {
     pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+    }
+
+    /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
+    /// as one edge.
+    pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
     }
 
     /// Its shape on the view's own axes, before the view's turn on the sheet: what

@@ -8,6 +8,7 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -15,7 +16,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace, at_pitch_centre};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
@@ -204,6 +205,9 @@ pub struct Layout {
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
     pub text_boxes: Vec<[Vec2; 4]>,
+    /// The drawing's centre annotations the dimension measures, by id: its painted lines and text
+    /// boxes never break them ([`DimensionKind::centre_annotations`]).
+    pub measures: Vec<u64>,
 }
 
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
@@ -267,7 +271,8 @@ pub struct OnPaper {
     pub why: Option<String>,
     /// Whether its text isn't there only until the search for a font to fall back to answers.
     pub pending: bool,
-    /// Where its parts sit ([`Layout`]): a balloon's is empty.
+    /// Where its parts sit ([`Layout`]): a balloon's are its leader and, as its text box, the square
+    /// round its circle.
     pub layout: Layout,
 }
 
@@ -318,6 +323,7 @@ pub fn paper_group(
     for (tip, dir) in &arrows {
         lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
     }
+    laid.measures = dimension.kind.centre_annotations();
     // Keep an angle's complete arc for inspection and dragging. Break only the printed
     // strokes, including a run-on beyond either arrow, at the final, turned text box.
     let angular_text = match dimension.kind {
@@ -490,11 +496,12 @@ fn pieces(
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+        // A hole's rim, or a centre annotation's own stroke, reaches along the extension line.
+        (DimensionKind::Linear { direction, .. } | DimensionKind::Centres { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            // Only reach along a rim projected square to the measurement direction, so each
+            // Only reach along a stroke projected square to the measurement direction, so each
             // extension line stays colinear with the measured point and starts a gap past the outer
-            // rim.
+            // end.
             let reach = reach.map(|seg| {
                 seg.filter(|&(r0, r1)| {
                     let len = r0.dist(r1);
@@ -508,12 +515,18 @@ fn pieces(
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
         (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
+        (DimensionKind::CentreAngle { a, b, other_side, .. }, &[a0, a1, b0, b1]) if at_pitch_centre(a, b) => {
+            Some(vec![at_centre([a0, a1], [b0, b1], *other_side, offset, place, text())?])
+        }
+        (DimensionKind::CentreAngle { other_side, .. }, &[a0, a1, b0, b1]) => {
+            Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?])
+        }
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
         // larger side when they are more than a right angle apart.
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
             Some(vec![angular([a0, a1], [b0, b1], (a1 - a0).dot(b1 - b0) < 0.0, offset, place, text())?])
         }
-        (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
+        (DimensionKind::Radial { diameter, .. } | DimensionKind::Pitch { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
         (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, set),
@@ -604,7 +617,11 @@ pub(crate) fn dragged(
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
+        (
+            DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. } | DimensionKind::Centres { direction, .. },
+            &[a, b],
+            _,
+        ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
             linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
@@ -624,7 +641,7 @@ pub(crate) fn dragged(
             Ok((encode_text(&DimFrame::Linear { p0: *first, p1: *last, dir: coords.unit }, p).y, place))
         }
         // Its arc is the offset's size round the vertex, its text towards its place.
-        (DimensionKind::Angle { .. } | DimensionKind::Cone { .. }, &[a0, a1, b0, b1], _) => {
+        (DimensionKind::Angle { .. } | DimensionKind::Cone { .. } | DimensionKind::CentreAngle { .. }, &[a0, a1, b0, b1], _) => {
             let vertex = meet([a0, a1], [b0, b1]).ok_or(NotDragged::NoPlace)?;
             Ok(match drag {
                 Drag::Text(p) => (p.dist(vertex).copysign(offset), TextPlace::At([p.x, p.y])),
@@ -632,7 +649,11 @@ pub(crate) fn dragged(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. }, &[centre, start, _, _], _) => Ok(match drag {
+        (
+            DimensionKind::Radial { .. } | DimensionKind::Pitch { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. },
+            &[centre, start, _, _],
+            _,
+        ) => Ok(match drag {
             Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
             Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
         }),
@@ -1084,6 +1105,22 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
     Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], text })
+}
+
+/// The angle at a pitch circle's centre between two of its radii (each from one end to the other):
+/// the side the holes are on, as a cone's, or with `reflex` the rest of the turn round the centre,
+/// from the other hole's ray on.
+fn at_centre(a: [Vec2; 2], b: [Vec2; 2], reflex: bool, offset: f64, place: &TextPlace, text: Text) -> Option<Piece> {
+    let piece = angular(a, b, circle_points::run_apart(a, b), offset, place, text)?;
+    let DimFrame::Angular { vertex, d0, sweep } = piece.frame else { return Some(piece) };
+    if !reflex {
+        return Some(piece);
+    }
+    let ray = |radius: [Vec2; 2]| circle_points::ray_out(vertex, radius);
+    let (from_a, from_b) = (ray(a)?, ray(b)?);
+    // The holes' sweep starts on one ray and ends on the other: the reflex one starts where it ends.
+    let start = if d0.dist(from_a) <= d0.dist(from_b) { from_b } else { from_a };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0: start, sweep: TAU - sweep }, ..piece })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,

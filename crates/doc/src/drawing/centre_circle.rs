@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use cad_geom::circle_points::{first_off_circle, spread_three};
+use cad_geom::circle_points::{first_off_circle, line_ends, spread_three};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
@@ -12,7 +12,7 @@ use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_kernel::planar;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, ModelEdge, Status, check_edge, check_text};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -22,6 +22,9 @@ pub const MAX_CENTRE_CIRCLES: usize = 10_000;
 pub const MIN_CIRCLE_HOLES: usize = 3;
 /// The most holes one pitch circle goes through.
 pub const MAX_CIRCLE_HOLES: usize = 1024;
+/// The text a new pitch circle dimension starts with unless the drawing sets its own: the
+/// measured diameter (or radius), then PCD, the pitch circle diameter.
+pub const DEFAULT_PITCH_TEXT: &str = "{value} PCD";
 
 /// A centre line circle through the centres of `holes`, each a circular rim edge, in `view`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,14 +82,58 @@ impl Document {
     }
 }
 
-fn resolve(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(Circle, bool), Status> {
-    let (mut holes, mut exact, mut tol) = (Vec::with_capacity(circle.holes.len()), true, 0.0_f64);
-    for edge in &circle.holes {
-        let (radius, points, found_exactly) = lookup.whole_arc(edge, basis)?;
-        holes.push((points[0], radius));
-        exact &= found_exactly;
-        tol = tol.max(lookup.tolerance(edge)?);
+/// How the centres of holes lie in a view's plane, by the pitch circle's own test and tolerance
+/// ([`circle_through`]): what the Center Line tool makes of the holes picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoleFit {
+    /// On one line (two holes always are): a centre line between the two end holes, named by their
+    /// place in the list.
+    Line([usize; 2]),
+    /// On one circle, and off one line: a pitch circle through them all.
+    Circle,
+    /// On neither.
+    Neither,
+}
+
+impl Document {
+    /// How the centres of `holes`, each found face-on in `view` as a pitch circle finds them, lie
+    /// ([`HoleFit`]). `None` when the view or a hole isn't found so.
+    pub fn hole_centres_fit(&self, model: &Model, drawing: &Drawing, view: u64, holes: &[ModelEdge]) -> Option<HoleFit> {
+        let basis = drawing.resolve_view(view).ok()?.basis;
+        let found = find_holes(&mut Lookup::new(self, model), holes, &basis).ok()?;
+        let flat: Vec<Vec2> = found.holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
+        Some(match circle_through(&flat, found.tol) {
+            Ok(_) => HoleFit::Circle,
+            Err(Off::Line) => line_ends(&flat).map_or(HoleFit::Neither, HoleFit::Line),
+            Err(Off::Circle(..)) => HoleFit::Neither,
+        })
     }
+}
+
+/// Holes found face-on in a view's plane.
+struct Found {
+    /// Each hole's centre in the design frame and its radius.
+    holes: Vec<(Vec3, f64)>,
+    /// Whether every hole was found exactly.
+    exact: bool,
+    /// The largest of the holes' bodies' tolerances.
+    tol: f64,
+}
+
+/// Finds each of `holes` face-on in the plane `basis`, as a centre mark does.
+fn find_holes(lookup: &mut Lookup<'_>, holes: &[ModelEdge], basis: &Plane) -> std::result::Result<Found, Status> {
+    let mut found = Found { holes: Vec::with_capacity(holes.len()), exact: true, tol: 0.0 };
+    for edge in holes {
+        let (radius, points, found_exactly) = lookup.whole_arc(edge, basis)?;
+        found.holes.push((points[0], radius));
+        found.exact &= found_exactly;
+        found.tol = found.tol.max(lookup.tolerance(edge)?);
+    }
+    Ok(found)
+}
+
+fn resolve(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(Circle, bool), Status> {
+    let Found { holes, exact, tol } = find_holes(lookup, &circle.holes, basis)?;
     let flat: Vec<Vec2> = holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
     let (centre, radius_mm) = circle_through(&flat, tol).map_err(|off| match off {
         Off::Line => Status::Unmeasurable("the hole centres lie on one line, not a circle".into()),
@@ -96,6 +143,16 @@ fn resolve(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std
         )),
     })?;
     Ok((Circle { centre: basis.to_world(centre), radius_mm, holes }, exact))
+}
+
+/// The pitch circle as a radial dimension reads a whole circle ([`Lookup::whole_arc`]): its radius,
+/// its centre then its start, middle and end (the start and end meet, the middle is opposite them),
+/// and whether every hole was found exactly.
+pub(super) fn whole_circle(lookup: &mut Lookup<'_>, circle: &CentreCircle, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
+    let (found, exact) = resolve(lookup, circle, basis)?;
+    let (centre, radius) = (basis.to_local(found.centre), found.radius_mm);
+    let rim = |side: f64| basis.to_world(centre + Vec2::new(side * radius, 0.0));
+    Ok((radius, [found.centre, rim(1.0), rim(-1.0), rim(1.0)], exact))
 }
 
 /// Why points have no one circle through them.
@@ -138,6 +195,23 @@ impl Drawing {
 
     pub fn centre_circle_index(&self, id: u64) -> Option<usize> {
         self.centre_circles.index_of(id)
+    }
+
+    /// The text a new pitch circle dimension starts with: the drawing's own, else
+    /// [`DEFAULT_PITCH_TEXT`].
+    pub fn pitch_text(&self) -> &str {
+        self.pitch_text.as_deref().unwrap_or(DEFAULT_PITCH_TEXT)
+    }
+
+    /// Sets the text a new pitch circle dimension starts with; the default is saved as none, so
+    /// the drawing saves as one that never set it. Dimensions placed before keep their own text.
+    pub fn set_pitch_text(&mut self, text: &str) {
+        self.pitch_text = (text != DEFAULT_PITCH_TEXT).then(|| text.to_owned());
+    }
+
+    pub(super) fn check_pitch_text(&self) -> Result<()> {
+        let Some(text) = &self.pitch_text else { return Ok(()) };
+        check_text(text, "the text of a new pitch circle dimension")
     }
 
     pub(super) fn check_centre_circles(&self) -> Result<()> {

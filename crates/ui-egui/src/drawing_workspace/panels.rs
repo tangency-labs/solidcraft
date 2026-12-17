@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
@@ -301,9 +302,12 @@ pub(super) struct ViewEdit {
     /// The view's scale, visual style, tangent edges, assembly state and base orientation the
     /// fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String, Option<MarksRead>),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
+    /// Its automatic centre marks as their fields show them (#32487); none on a view whose marks
+    /// can't be read (another design or configuration, a flat pattern, a broken view).
+    marks: Option<MarksEdit>,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -412,6 +416,155 @@ fn exploded_choices(app: &SolveApp, has_parent: bool, current: Option<Exploded>)
     choices
 }
 
+/// A view's automatic centre marks as Edit View reads them (#32487): whether they are on, whether
+/// it sets kinds of its own, the kinds it draws, and those it would follow without its own.
+type MarksRead = (bool, bool, AutoKinds, AutoKinds);
+
+/// [`MarksRead`] of `view`; none when its marks can't be read: another design or configuration, a
+/// flat pattern, a broken view.
+fn marks_read(drawing: &Drawing, view: &solidcraft_engine::doc::drawing::view::View) -> Option<MarksRead> {
+    use solidcraft_engine::drawing_view::{no_model_edges, unsupported_centre_view};
+    let readable = view.breaks.is_none() && no_model_edges(view).is_none() && unsupported_centre_view(drawing, view.id).is_none();
+    let followed = view.kind.parent().map_or(drawing.auto_centres().kinds, |parent| drawing.auto_kinds(parent));
+    let own = view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some());
+    readable.then(|| (view.centre_marks.is_some(), own, drawing.auto_kinds(view.id), followed))
+}
+
+/// Edit View's automatic centre mark fields (#32487).
+#[derive(Clone, Debug, PartialEq)]
+struct MarksEdit {
+    on: bool,
+    holes: bool,
+    rounds: bool,
+    axes: bool,
+    bolt_circles: bool,
+    patterns: bool,
+    min_radius: String,
+    /// Empty: no upper limit.
+    max_radius: String,
+    min_arc: String,
+    /// The view sets kinds of its own, which the Follow button drops.
+    own: bool,
+    /// The Follow button was pressed: the view is to follow its parent's or the drawing's kinds.
+    inherit: bool,
+    /// The kinds it follows without its own, which the Follow button puts in the fields.
+    followed: AutoKinds,
+}
+
+impl MarksEdit {
+    fn of((on, own, kinds, followed): MarksRead) -> Self {
+        let mut fields = Self {
+            on,
+            holes: false,
+            rounds: false,
+            axes: false,
+            bolt_circles: false,
+            patterns: false,
+            min_radius: String::new(),
+            max_radius: String::new(),
+            min_arc: String::new(),
+            own,
+            inherit: false,
+            followed,
+        };
+        fields.show(&kinds);
+        fields
+    }
+
+    /// The fields set to `kinds`; no largest radius is an empty field.
+    fn show(&mut self, kinds: &AutoKinds) {
+        self.holes = kinds.holes;
+        self.rounds = kinds.rounds;
+        self.axes = kinds.axes;
+        self.bolt_circles = kinds.bolt_circles;
+        self.patterns = kinds.patterns;
+        self.min_radius = kinds.min_radius_mm.to_string();
+        self.max_radius = kinds.max_radius_mm.map(|max| max.to_string()).unwrap_or_default();
+        self.min_arc = kinds.min_arc_deg.to_string();
+    }
+
+    /// The kinds the fields give; none while a number doesn't read or a limit is out of range.
+    fn kinds(&self) -> Option<AutoKinds> {
+        let number = |text: &str| text.trim().parse::<f64>().ok();
+        let max_radius_mm = match self.max_radius.trim() {
+            "" => None,
+            text => Some(number(text)?),
+        };
+        let kinds = AutoKinds {
+            holes: self.holes,
+            rounds: self.rounds,
+            axes: self.axes,
+            bolt_circles: self.bolt_circles,
+            patterns: self.patterns,
+            min_radius_mm: number(&self.min_radius)?,
+            max_radius_mm,
+            min_arc_deg: number(&self.min_arc)?,
+        };
+        kinds.check().ok().map(|()| kinds)
+    }
+
+    /// The `drawing.auto_center_mark.set` that makes view `view`'s marks what the fields say, from
+    /// what they were (`was`); none when nothing changes. The kinds become the view's own only when
+    /// they differ from what it drew.
+    fn change(&self, view: u64, was: &MarksRead) -> Option<Value> {
+        let (on, _, kinds, _) = *was;
+        let view = ids::encode(view);
+        if !self.on {
+            return on.then(|| json!({"view": view, "enabled": false}));
+        }
+        let now = self.kinds()?;
+        if self.inherit && now == self.followed {
+            return Some(json!({"view": view, "enabled": true, "inherit": true}));
+        }
+        if now != kinds {
+            let given = json!({
+                "holes": now.holes,
+                "rounds": now.rounds,
+                "axes": now.axes,
+                "bolt_circles": now.bolt_circles,
+                "patterns": now.patterns,
+                "min_radius_mm": now.min_radius_mm,
+                "max_radius_mm": now.max_radius_mm.unwrap_or(0.0),
+                "min_arc_deg": now.min_arc_deg,
+            });
+            return Some(json!({"view": view, "enabled": true, "kinds": given}));
+        }
+        (!on).then(|| json!({"view": view, "enabled": true}))
+    }
+}
+
+/// Edit View's automatic centre mark rows (#32487): on or off, and while on, the kinds and limits,
+/// and whether they are the view's own or followed. Whether the fields read.
+fn marks_rows(ui: &mut egui::Ui, marks: &mut MarksEdit) -> bool {
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_marks"), &mut marks.on);
+    if !marks.on {
+        return true;
+    }
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_holes"), &mut marks.holes);
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_rounds"), &mut marks.rounds);
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_axes"), &mut marks.axes);
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_bolt_circles"), &mut marks.bolt_circles);
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_patterns"), &mut marks.patterns);
+    ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_min_radius"), &mut marks.min_radius, "0");
+    ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_max_radius"), &mut marks.max_radius, "");
+    ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_min_arc"), &mut marks.min_arc, "360");
+    let kinds = marks.kinds();
+    if kinds.is_none() {
+        ui_kit::text(ui, tr!("ui.drawing_panel.auto_limits_unread"), ui_kit::Text::Error("ui.drawing_panel.auto_limits_unread"));
+    }
+    if marks.own {
+        if ui_kit::button(ui, tr!("ui.drawing_panel.auto_follow"), Button::Normal).clicked() {
+            let followed = marks.followed;
+            marks.show(&followed);
+            marks.own = false;
+            marks.inherit = true;
+        }
+    } else if kinds == Some(marks.followed) {
+        ui_kit::text(ui, &format!("ⓘ {}", tr!("ui.drawing_panel.auto_follows")), ui_kit::Text::Note("ui.drawing_panel.auto_follows"));
+    }
+    kinds.is_some()
+}
+
 pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) -> bool {
     let sheet = active_sheet(app);
     let drawing = app.session.drawing("drawing.inspect").ok();
@@ -457,11 +610,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 own: view.settings.scale.is_some(),
                 sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
             };
-            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
+            let marks = marks_read(drawing, view);
+            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names, marks)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name), marks)) = resolved
+    else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -474,7 +629,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone());
+    let read = (scale, style, tangent, exploded, base_direction, name.clone(), marks);
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -483,6 +638,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ViewEdit {
             view,
             name: name.clone(),
+            marks: marks.map(MarksEdit::of),
             orientation,
             angle,
             scale: scale.text(),
@@ -535,6 +691,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let mut shown = edit.tangent == TangentEdges::Show;
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+        }
+        if let Some(marks) = edit.marks.as_mut() {
+            valid &= marks_rows(ui, marks);
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -685,11 +844,18 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             }
         }
     }
+    let marks_change = edit.marks.as_ref().zip(marks).and_then(|(fields, was)| fields.change(view, &was));
     app.drawing_workspace.view_edit = Some(edit);
-    if (!apply && !ok) || settings.is_empty() {
+    let mut steps = Vec::new();
+    if !settings.is_empty() {
+        steps.push(("drawing.view.edit", json!({"view": ids::encode(view), "set": settings})));
+    }
+    steps.extend(marks_change.map(|params| ("drawing.auto_center_mark.set", params)));
+    if (!apply && !ok) || steps.is_empty() {
         return ok;
     }
-    match app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": settings})) {
+    // The view's settings and its automatic marks change in one undo step.
+    match app.run_as_one(&steps) {
         // The view's list changed, so the next frame reads the rows again.
         Ok(_) => ok,
         Err(error) => {

@@ -2991,7 +2991,9 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Edge(e)) => Some(e.name.clone()),
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
+                Ok(Slot::Point(ModelPoint::Centre(_))) => Some("centre point".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
+                Ok(Slot::Centre(_)) => Some("centre annotation".into()),
                 Err(e) => {
                     assert!(e.to_string().contains("this dimension's slots are"), "{e}");
                     None
@@ -3001,6 +3003,45 @@ fn each_slot_reaches_its_own_reference() {
             assert_eq!(reached, expected, "{wanted:?} of {kind:?}");
         }
     }
+}
+/// A centre kind's slots (#32487): a pitch circle's dimension's `circle`, and `a` and `b` of a
+/// dimension between centres or of an angle between centre lines. A centre annotation there is a
+/// centre slot; a model point or edge among them is the model slot a linear or angle dimension has.
+#[test]
+fn each_centre_slot_reaches_its_own_reference() {
+    use solidcraft_doc::drawing::dimension::{AngleLine, CentreEnd};
+
+    let edge = ModelEdge { body: "Box".into(), origin_feature: 1, name: "edge e".into(), path: Vec::new() };
+    let point = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec!["corner p".into()],
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    });
+    let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);
+    let reached = |kind: &mut DimensionKind, wanted: SlotParam| match slot(kind, wanted) {
+        Ok(Slot::Centre(_)) => Some("centre annotation".to_string()),
+        Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
+        Ok(Slot::Edge(e)) => Some(e.name.clone()),
+        Ok(_) => Some("another slot".into()),
+        Err(e) => {
+            assert!(e.to_string().contains("this dimension's slots are"), "{e}");
+            None
+        }
+    };
+    let mut pitch = DimensionKind::Pitch { circle: 7, diameter: true };
+    assert_eq!(reached(&mut pitch, SlotParam::Circle).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut pitch, SlotParam::A), None);
+    let mut centres = DimensionKind::Centres { a: CentreEnd::Mark(7), b: CentreEnd::Point(point), direction, reading };
+    assert_eq!(reached(&mut centres, SlotParam::A).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut centres, SlotParam::B).as_deref(), Some("corner p"));
+    assert_eq!(reached(&mut centres, SlotParam::Circle), None);
+    let mut angle =
+        DimensionKind::CentreAngle { a: AngleLine::Edge(edge.clone()), b: AngleLine::Radius { circle: 7, hole: edge }, reading, other_side: false };
+    assert_eq!(reached(&mut angle, SlotParam::A).as_deref(), Some("edge e"));
+    assert_eq!(reached(&mut angle, SlotParam::B).as_deref(), Some("centre annotation"), "a radius is named by its circle");
 }
 
 /// A read changes nothing in the document: no undo step, nothing to save, the same document. Only

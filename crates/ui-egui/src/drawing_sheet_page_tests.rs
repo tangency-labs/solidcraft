@@ -2454,14 +2454,287 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     }
     assert_eq!(picked(&h.app), 4, "each click picks a hole");
     assert_eq!(result(&h.app).as_deref(), Some("4 holes: a pitch circle through them."));
-    assert_eq!(centre_records(&h), (0, 0, 0), "picking adds nothing yet");
+    assert_eq!(centre_records(&h), (0, 0, 1), "each click places at once: from the third hole, one pitch circle");
     apply(&mut h.app);
     h.frames(2);
     assert_eq!(centre_records(&h), (0, 0, 1), "OK adds one pitch circle");
     assert_eq!(picked(&h.app), 0, "and the tool starts again");
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
     h.app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "one undo step takes back the fourth hole");
+}
+
+/// With the Dimension tool in hand, a pitch circle under the pointer is shaded, and picked, before
+/// the holes' lines when it is nearer or as near: between the holes, and where it crosses a hole's
+/// rim. Nearer a rim than the circle, the rim is the edge. The circle is picked alone, and the next
+/// click places its PCD with the drawing's text for new ones (#32487).
+#[test]
+fn dimension_tool_picks_a_pitch_circle_over_the_holes_on_it() {
+    use crate::drawing_workspace::dimension::{hovered_pitch_circle, picked_pitch, picked_shapes};
+    use crate::drawing_workspace::edge_pick::{Shape, hovered_shape};
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    let circle = h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let hover = |h: &mut Harness, x: f32, y: f32| {
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        h.step(&json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]})).unwrap();
+        h.frames(2);
+        (hovered_pitch_circle(&h.app), hovered_shape(&h.app))
+    };
+    // On paper the circle is 3 mm about (140, 180); it crosses the first hole's rim (0.75 about
+    // (143, 180)) where cos θ = 1 - 0.75² / 18.
+    let crossing = (142.906_25, 180.744_12);
+    assert_eq!(hover(&mut h, 142.121_32, 182.121_32).0, Some(circle), "between the holes: the circle");
+    assert!(matches!(hover(&mut h, RIMS[0].0, RIMS[0].1), (None, Some(Shape::Round(_)))), "on a rim, off the circle: the rim");
+    assert_eq!(hover(&mut h, crossing.0, crossing.1).0, Some(circle), "where they cross, as near: the circle");
+
+    click_paper(&mut h, crossing.0, crossing.1);
+    assert_eq!(picked_pitch(&h.app), Some(circle), "the circle is picked");
+    assert!(picked_shapes(&h.app).is_empty(), "alone");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 150.0, 190.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["pitch"]["circle"], solidcraft_engine::doc::ids::encode(circle), "{added}");
+    assert_eq!(added["text"], "Ø12.00 PCD", "{added}");
+    assert_eq!(picked_pitch(&h.app), None, "placed: the tool starts again");
+}
+/// Tab takes the other of two overlapping picks (#32487). Where the pitch circle crosses a hole's rim
+/// the circle is shaded and a click picks it. After Tab the rim is shaded and picked instead. Tab
+/// again takes the circle back, and moving the pointer on forgets the choice.
+#[test]
+fn tab_picks_the_model_line_under_a_centre_annotation_and_back() {
+    use crate::drawing_workspace::dimension::{picked_pitch, picked_shapes};
+    use crate::drawing_workspace::edge_pick::Shape;
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    let circle = h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let to = |x: f32, y: f32| json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]});
+    let crossing = (142.906_25, 180.744_12);
+    let tab = |h: &mut Harness| {
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(2);
+    };
+    h.step(&to(crossing.0, crossing.1)).unwrap();
+    h.frames(2);
+
+    tab(&mut h);
+    click_paper(&mut h, crossing.0, crossing.1);
+    assert!(matches!(picked_shapes(&h.app).as_slice(), [Shape::Round(_)]), "after Tab the rim: {:?}", picked_shapes(&h.app));
+    assert_eq!(picked_pitch(&h.app), None);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    tab(&mut h);
+    click_paper(&mut h, crossing.0, crossing.1);
+    assert_eq!(picked_pitch(&h.app), Some(circle), "Tab again: the circle");
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    tab(&mut h);
+    h.step(&to(150.0, 190.0)).unwrap();
+    h.frames(2);
+    h.step(&to(crossing.0, crossing.1)).unwrap();
+    h.frames(2);
+    click_paper(&mut h, crossing.0, crossing.1);
+    assert_eq!(picked_pitch(&h.app), Some(circle), "moved on and back: the choice is forgotten");
+}
+
+/// The Dimension tool picks a centre mark and a centre line over the model lines under them, and
+/// places the distance between them, square to the line. A model line picked first takes a centre
+/// line as its second pick the same way (#32487).
+#[test]
+fn dimension_tool_measures_between_a_centre_mark_a_centre_line_and_an_edge() {
+    use crate::drawing_workspace::dimension::{picked_centres, picked_shapes};
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    // A centre line through the side holes' centres, (137, 180) to (143, 180) on paper.
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    // A centre mark on the top hole, its arms 2.75 mm about (140, 183).
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    click_paper(&mut h, 142.5, 183.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark))], "the mark's arm, over the hole");
+    click_paper(&mut h, 140.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Mark(mark)), Some(CentreObject::Line(line))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 150.0, 190.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centres"]["b"]["line"], solidcraft_engine::doc::ids::encode(line), "{added}");
+    assert_eq!(added["text"], "6.00", "3 mm on paper at 1:2, square to the line: {added}");
+    assert!(picked_centres(&h.app).is_empty(), "placed: the tool starts again");
+
+    click_paper(&mut h, 150.0, 185.0);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the plate's top edge");
+    click_paper(&mut h, 140.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![None, Some(CentreObject::Line(line))], "the edge, then the centre line");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 170.0, 182.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["text"], "10.00", "between the parallel edge and line: {added}");
+}
+/// On a centre line's own end, its point at a hole's centre and not where its overshoot ends, the
+/// Dimension tool picks that end, and the distance from it to a centre mark is placed from the line's
+/// end (#32487).
+#[test]
+fn dimension_tool_picks_a_centre_lines_own_end() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    // A centre line from the right hole's centre (143, 180), its end `a`, to the left one's (137, 180), `b`.
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let (mark, line) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    click_paper(&mut h, 137.0, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1))], "the line's end `b`, over the hole");
+    click_paper(&mut h, 142.5, 183.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::LineEnd(line, 1)), Some(CentreObject::Mark(mark))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 150.0, 190.0);
+    let added = added_dimension(&mut h, &before);
+    let ends = &added["record"]["kind"]["centres"];
+    assert_eq!(ends["a"]["line_end"], json!({"line": solidcraft_engine::doc::ids::encode(line), "end": 1}), "{added}");
+    assert_eq!(added["status"], "ok", "{added}");
+}
+
+/// A centre dimension the drawing refuses keeps the tool and its picks, and the status line says why
+/// (#32487). A centre mark on a hole and a centre line through that hole's centre are 0 apart, so
+/// `drawing.dimension.add` refuses the distance between them. Nothing is added, the tool stays in
+/// hand with both picks, and Esc then drops the picks, not the tool.
+#[test]
+fn a_refused_centre_dimension_keeps_the_tool_and_its_picks_and_says_why() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    // A centre line through the side holes' centres, (137, 180) to (143, 180) on paper, with a centre
+    // mark on each of the two holes: the right hole's mark is centred at (143, 180), on the line.
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let marks: Vec<u64> = drawing.centre_marks.iter().map(|mark| mark.id).collect();
+    let (line, dimensions) = (drawing.centre_lines[0].id, drawing.dimensions.len());
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+
+    // The right hole's mark by its upright arm, 2.5 mm above its centre, then the line between the holes.
+    click_paper(&mut h, 143.0, 182.5);
+    click_paper(&mut h, 140.0, 180.0);
+    let picks = picked_centres(&h.app);
+    assert!(
+        matches!(picks.as_slice(), [Some(CentreObject::Mark(mark)), Some(CentreObject::Line(picked))] if marks.contains(mark) && *picked == line),
+        "a mark of the set, then the line: {picks:?}"
+    );
+    click_paper(&mut h, 150.0, 190.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), dimensions, "nothing is added");
+    let why = status(&h).unwrap_or_default().to_owned();
+    assert!(why.contains("has no length"), "the status line gives the command's refusal: {why:?}");
+    assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool stays in hand");
+    assert_eq!(picked_centres(&h.app), picks, "with both picks");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(picked_centres(&h.app).is_empty(), "Esc drops the picks");
+    assert!(crate::drawing_workspace::placing_dimension(&h.app), "and keeps the tool");
+}
+
+/// With automatic centre marks on, the Dimension tool picks a mark's arm as the hole centre it marks,
+/// over the hole's own rim, and the distance between two such centres is placed between the holes'
+/// own centres, saved as model points (#32487): automatic marks have no records to name.
+#[test]
+fn dimension_tool_measures_between_two_automatic_centre_marks() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": solidcraft_engine::doc::ids::encode(top), "enabled": true})).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The middle hole's arm and the right one's, 1 mm off each rim: each circle is 1.5 mm round on
+    // paper and its arms run 2 mm past it.
+    click_paper(&mut h, (c.x + 2.5) as f32, c.y as f32);
+    click_paper(&mut h, (c.x + 12.5) as f32, c.y as f32);
+    let picked = picked_centres(&h.app);
+    assert!(matches!(picked.as_slice(), [Some(CentreObject::Automatic(..)), Some(CentreObject::Automatic(..))]), "{picked:?}");
+    assert_ne!(picked.first(), picked.get(1), "two marks");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, (c.x + 5.0) as f32, (c.y + 8.0) as f32);
+    let added = added_dimension(&mut h, &before);
+    let ends = &added["record"]["kind"]["centres"];
+    assert_eq!((ends["a"]["point"]["centre"].clone(), ends["b"]["point"]["centre"].clone()), (json!(true), json!(true)), "{added}");
+    assert_eq!(added["text"], "20.00", "the holes 20 mm apart: {added}");
+    assert_eq!(added["status"], "ok", "{added}");
+}
+
+/// The Dimension tool picks a pitch circle's radial line through a hole as that hole's radius, over
+/// the hole's rim and the plate's edge, and two radii give the angle at the circle's centre (#32487).
+#[test]
+fn dimension_tool_measures_the_angle_between_two_radii_of_a_pitch_circle() {
+    use crate::drawing_workspace::dimension::picked_centres;
+    use solidcraft_engine::drawing_scene::CentreObject;
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    let circle = h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // Each hole's radial line runs 2.75 mm either side of its centre: the right hole's along y = 180,
+    // the top hole's along x = 140, up past the plate's top edge at y = 185.
+    click_paper(&mut h, 145.5, 180.0);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Radius(circle, 0))], "the right hole's radius");
+    click_paper(&mut h, 140.0, 185.5);
+    assert_eq!(picked_centres(&h.app), vec![Some(CentreObject::Radius(circle, 0)), Some(CentreObject::Radius(circle, 1))]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 152.0, 188.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centre_angle"]["b"]["radius"]["circle"], solidcraft_engine::doc::ids::encode(circle), "{added}");
+    assert!((added["value"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{added}");
+}
+/// With two radii of a pitch circle picked, the pointer on the far side of the centre from the holes
+/// places the reflex angle round the other side, 270° for holes a quarter turn apart (#32487).
+#[test]
+fn dimension_tool_places_the_reflex_angle_at_a_pitch_circles_centre() {
+    let (mut h, _) = bolt_circle_plate();
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    crate::drawing_workspace::centre_line::apply(&mut h.app);
+    h.frames(2);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    click_paper(&mut h, 145.5, 180.0);
+    click_paper(&mut h, 140.0, 185.5);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 132.0, 172.0);
+    let added = added_dimension(&mut h, &before);
+    assert_eq!(added["record"]["kind"]["centre_angle"]["other_side"], true, "{added}");
+    assert!((added["value"].as_f64().unwrap() - 270.0).abs() < 1e-6, "{added}");
 }
 
 /// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
@@ -2483,8 +2756,8 @@ fn centre_line_tool_enter_on_the_sheet_is_ok() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
-    assert_eq!(centre_records(&h), (0, 0, 1), "Enter adds the pitch circle, as OK does");
-    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(centre_records(&h), (0, 0, 1), "Enter keeps the pitch circle, as OK does");
+    assert_eq!(h.app.session.undo.len(), undo, "the clicks placed it: Enter adds no undo step");
     assert_eq!(picked(&h.app), 0, "the tool starts again");
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
 }
@@ -2535,19 +2808,24 @@ fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
     h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
     h.app.run("edit.undo", json!({})).unwrap();
     apply(&mut h.app);
-    assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 0, 0)), "picks from before the undo make nothing");
+    assert_eq!((picked(&h.app), centre_records(&h)), (0, (2, 1, 0)), "picks from before the undo make nothing more");
 
     h.frames(30);
     click_paper(&mut h, RIMS[0].0, RIMS[0].1);
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
     set_overshoot(&mut h.app, "-1 mm");
-    apply(&mut h.app);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
     let refused = result(&h.app).unwrap_or_default();
-    assert_eq!((picked(&h.app), centre_records(&h)), (2, (0, 0, 0)), "a refusal keeps the picks: {refused}");
+    assert_eq!(
+        (picked(&h.app), centre_records(&h)),
+        (2, (4, 2, 0)),
+        "the card's overshoot goes to the next hole; a refusal keeps the set: {refused}"
+    );
     set_overshoot(&mut h.app, "2 mm");
-    apply(&mut h.app);
-    assert_eq!(centre_records(&h), (2, 1, 0));
-    assert_eq!(result(&h.app).as_deref(), Some("No holes picked yet."), "the old refusal is gone");
+    h.frames(30);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    assert_eq!(centre_records(&h), (2, 1, 1), "the third hole turns the line into a pitch circle");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes: a pitch circle through them."), "the old refusal is gone");
 }
 
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
@@ -2562,6 +2840,125 @@ fn centre_line_tool_escape_drops_picks_then_the_tool() {
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays on");
     h.step(&json!({"key": "Escape"})).unwrap();
     assert!(!crate::drawing_workspace::placing_centre_line(&h.app));
+}
+
+/// The plate's sheet with a window 20 x 10 mm cut through it right of its middle and a hole 6 across
+/// left of it, both seen face on in the front view: on paper (1:2, centred at 140, 180) the
+/// window's sides are x = 150 and 160, from y = 177.5 to 182.5, and the hole's rim a circle of
+/// radius 1.5 about (127.5, 180). The plate's top edge is y = 185 and its right side x = 165. The
+/// Center Line tool is on.
+fn windowed_plate() -> Harness {
+    let (mut h, _) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    let window = json!({"length": 20, "width": 82, "height": 10, "corner": [70, -1, 5], "operation": "cut", "targets": ["Plate"], "name": "Window"});
+    h.app.run("solid.box", window).unwrap();
+    let hole = json!({"radius": 3, "height": 100, "base": [25, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    h.app.run("solid.cylinder", hole).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    h
+}
+
+/// The x and z of the open drawing's one centre line's ends in the model, in order, as inspect reads
+/// them, and its saved record.
+fn only_centre_line(h: &mut Harness) -> (Vec<[f64; 2]>, Value) {
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
+    let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
+    assert_eq!(read["status"], "ok", "{read}");
+    let mut ends: Vec<[f64; 2]> = (0..2).map(|i| [read["points"][i][0].as_f64().unwrap(), read["points"][i][2].as_f64().unwrap()]).collect();
+    ends.sort_by(|p, q| p.partial_cmp(q).unwrap());
+    (ends, read["record"].clone())
+}
+
+/// Two straight edges clicked in one view make one centre line between them, in one undo step, and
+/// the set ends with the tool still in hand (#32487): the window's two sides give the line midway
+/// between them, and the plate's top edge and right side the 45 degree line out of their corner,
+/// as far as the shorter side reaches along it. A hole in a set of edges, or an edge in a set of
+/// holes, is refused, saying why, and the set stays as it was.
+#[test]
+fn center_line_between_two_clicked_edges_places_a_midline_and_a_bisector() {
+    use crate::drawing_workspace::centre_line::{picked, result};
+    let near = |got: &[[f64; 2]], want: [[f64; 2]; 2]| got.iter().zip(want).all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6);
+    let mut h = windowed_plate();
+    click_paper(&mut h, 150.0, 180.0);
+    assert_eq!(picked(&h.app), 1, "one edge waits for another");
+    assert_eq!(result(&h.app).as_deref(), Some("1 edge: pick another straight edge for a center line between them."));
+    assert_eq!(centre_records(&h), (0, 0, 0));
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 160.0, 180.0);
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 1, 0), undo + 1), "the second edge places the line in one undo step");
+    assert_eq!(picked(&h.app), 0, "and the set ends");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays in hand");
+    let (ends, record) = only_centre_line(&mut h);
+    assert!(near(&ends, [[80.0, 5.0], [80.0, 15.0]]), "midway between the window's sides: {ends:?}");
+    assert_eq!(record["between"].as_array().map(Vec::len), Some(2), "{record}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the line back");
+
+    click_paper(&mut h, 130.0, 185.0);
+    click_paper(&mut h, 165.0, 178.0);
+    assert_eq!(centre_records(&h), (0, 1, 0));
+    let (ends, _) = only_centre_line(&mut h);
+    assert!(near(&ends, [[90.0, 10.0], [100.0, 20.0]]), "out of the corner, as far as the right side reaches: {ends:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+
+    click_paper(&mut h, 129.0, 180.0);
+    click_paper(&mut h, 150.0, 180.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.mixed_holes")));
+    assert_eq!((picked(&h.app), centre_records(&h)), (1, (0, 0, 0)), "the hole stays picked, alone");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    // Wait out the double-click time: the window's side was the last click too.
+    h.frames(30);
+    click_paper(&mut h, 150.0, 180.0);
+    click_paper(&mut h, 129.0, 180.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.mixed_edges")));
+    assert_eq!((picked(&h.app), centre_records(&h)), (1, (0, 0, 0)), "the edge stays picked, alone");
+}
+
+/// One click on a cylinder's outline, seen from the side, places its axis (#32487): the centre line
+/// from one rim's centre to the other's, run past each by the tool's overshoot, in one undo step,
+/// with the tool still in hand. The Ø12 rod's rims are its ends at x = 0 and x = 100 on its axis.
+/// A rounded corner's outline (part of a cylinder) and a torus's are refused, saying why, and so is
+/// an outline clicked into a set already started.
+#[test]
+fn center_line_on_a_cylinder_outline_places_its_axis() {
+    let mut h = rod_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 1, 0), undo + 1), "one click, one line, one undo step ({:?})", status(&h));
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 0, "it starts no set");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays in hand");
+    let (ends, record) = only_centre_line(&mut h);
+    let on_axis = ends.iter().zip([[0.0, 0.0], [100.0, 0.0]]).all(|(got, want)| (got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6);
+    assert!(on_axis, "rim centre to rim centre, on the axis: {ends:?}");
+    assert_eq!(record["overshoot_mm"], 2.0, "{record}");
+    assert!(record["a"]["centre"] == true && record["b"]["centre"] == true, "each end is a rim's centre: {record}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(30);
+    // The rod's left end, a rim seen edge on, starts a set of edges: an outline then is refused.
+    click_paper(&mut h, 115.0, 180.0);
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 1);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.mixed_edges")));
+    assert_eq!(centre_records(&h), (0, 0, 0));
+
+    let (mut h, _, corner, ring_top) = block_and_torus();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    for (what, at) in [("a rounded corner", corner), ("a torus", ring_top)] {
+        h.app.status = None;
+        h.frames(30);
+        click_paper(&mut h, at.0, at.1);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.not_axis")), "{what}");
+        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{what}: nothing changes");
+    }
 }
 
 /// A plate 100 × 80 × 20 mm in component Part, placed once, seen face on in a 1:2 front view centred
@@ -2677,6 +3074,80 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
 }
 
+/// The Center Mark and Center Line tools start from the drawing's centre style (#32487). With none
+/// of its own, the Center Line card starts at today's 2 mm. With the style's extension set to 4 mm,
+/// a clicked hole's mark runs 4 mm past it, and the Center Line card starts at 4 mm.
+#[test]
+fn center_mark_and_center_line_tools_start_from_the_drawings_centre_style() {
+    let (mut h, _) = holed_plate_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::centre_line::overshoot(&h.app).as_deref(), Some("2 mm"));
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_line);
+
+    h.app.run("drawing.center_style.set", json!({"extension_mm": 4.0})).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, 143.0, 180.0);
+    let marks: Vec<f64> = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.iter().map(|m| m.overshoot_mm).collect();
+    assert_eq!(marks, [4.0], "the hole's mark runs the style's 4 mm past it");
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_mark);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::centre_line::overshoot(&h.app).as_deref(), Some("4 mm"));
+}
+
+/// Align to Edge (#32487) on the plate's sheet with the hole through its middle and its top right
+/// edge chamfered 10 along the top and 5 down the side: the front view (1:2) draws the chamfer's
+/// edge from (160, 185) to (165, 182.5) on paper. With the hole's mark selected, the sheet's menu
+/// offers Align to Edge, and no Align to Sheet while the mark lies on the sheet's axes. Align to
+/// Edge opens the Center Mark tool to pick the edge: a click on the round hole changes nothing and
+/// says what to pick; a click on the chamfer's edge aligns the mark to it in one undo step and puts
+/// the tool away. The menu then offers Align to Sheet, which puts the mark back in one step.
+#[test]
+fn align_marks_to_a_clicked_edge() {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    let cut = json!({"radius": 6, "height": 100, "base": [50, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    h.app.run("solid.cylinder", cut).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[100, 40, 20]], "distance": 10, "distance2": 5, "body": "Plate"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let added = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap();
+    let mark = solidcraft_engine::doc::ids::decode(added["mark"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let along = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_mark(mark).unwrap().along.clone();
+    let labels = |h: &Harness| -> Vec<String> {
+        let menu = crate::context_menu::describe(&h.app);
+        menu["items"].as_array().into_iter().flatten().filter_map(|item| item["label"].as_str().map(str::to_owned)).collect()
+    };
+
+    select_drawing_objects(&mut h, &[mark]);
+    right_click_paper(&mut h);
+    let rows = labels(&h);
+    assert!(rows.iter().any(|row| row == "Align to Edge") && !rows.iter().any(|row| row == "Align to Sheet"), "{rows:?}");
+    crate::context_menu::pick(&mut h.app, "Align to Edge").unwrap();
+    h.frames(4);
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the Center Mark tool picks the edge");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Center Mark");
+
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 143.0, 180.0);
+    assert_eq!((along(&h), status(&h)), (None, Some(tr!("ui.drawing_centre_mark_tool.align_pick"))), "a round edge");
+    assert_eq!(h.app.session.undo.len(), undo);
+    click_paper(&mut h, 162.5, 183.75);
+    let edge = along(&h).unwrap_or_else(|| panic!("not aligned: {:?}", status(&h)));
+    assert!(edge.body == "Plate" && !edge.name.is_empty(), "{edge:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "and the tool is put away");
+
+    select_drawing_objects(&mut h, &[mark]);
+    right_click_paper(&mut h);
+    crate::context_menu::pick(&mut h.app, "Align to Sheet").unwrap();
+    h.frames(2);
+    assert_eq!(along(&h), None, "back on the sheet's axes");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "in one undo step");
+}
+
 /// #25975's curve where two fillets meet is round as the front view draws it, but no circle in the
 /// model, so it has no centre to mark. Center Mark passes over it as it does a straight edge: the
 /// click says what to pick and marks nothing.
@@ -2690,6 +3161,231 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
     assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty());
     assert_eq!(status(&h), Some(tr!("ui.drawing_centre_mark_tool.not_round")));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with five Ø6 through holes
+/// along Z: one in the middle, at (50, 40), and four 20 mm round it, at (30, 40), (70, 40), (50, 20)
+/// and (50, 60). The 1:2 front view at (140, 180) shows no hole; the view projected above it shows
+/// each as a circle of radius 1.5 on paper: one at its centre, the others 10 mm left of, right of,
+/// below and above it, whichever side the drawing's projection shows there. In the Drawing
+/// workspace with no tool in hand. The harness, the projected view and its centre.
+fn flat_plate_with_through_holes() -> (Harness, u64, Vec2) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    for (i, (x, y)) in [(30, 40), (70, 40), (50, 20), (50, 60), (50, 40)].into_iter().enumerate() {
+        let cut = json!({"radius": 3, "height": 40, "base": [x, y, -10], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {i}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    let top = h.app.run("drawing.view.projected", json!({"parent": front, "side": "above"})).unwrap();
+    let top = solidcraft_engine::doc::ids::decode(top["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(top).unwrap();
+    (h, top, centre)
+}
+
+/// The right-hand point of a rim of [`flat_plate_with_through_holes`]'s projected view, on paper:
+/// the hole at its centre (`[0, 0]`), or the one 10 mm right of it (`[1, 0]`), left (`[-1, 0]`),
+/// above (`[0, 1]`) or below (`[0, -1]`).
+fn rim(centre: Vec2, [x, y]: [f64; 2]) -> (f32, f32) {
+    ((centre.x + 10.0 * x + 1.5) as f32, (centre.y + 10.0 * y) as f32)
+}
+
+/// Starts drawing tool `id` with a click on its ribbon button, as Cam did.
+fn from_the_ribbon(h: &mut Harness, id: &str) {
+    h.app.ui.tab = "DRAWING ANNOTATE".into();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": format!("button:{id}")}})).unwrap();
+    h.frames(4);
+}
+
+/// A right-click on empty paper, below the views.
+fn right_click_paper(h: &mut Harness) {
+    h.step(&json!({"click": on_screen(100.0, 120.0), "button": "right"})).unwrap();
+    h.frames(2);
+}
+
+/// Cam's case (v0.64.0): Center Mark from the ribbon, on a plate lying flat whose through holes are
+/// circles only in the view projected from the front view. Each click on a hole's rim marks it at
+/// once, each mark its own undo step as each placed balloon or note is, and the tool stays in hand.
+/// A right-click is Finish: it keeps the marks, puts the tool away and opens no menu.
+#[test]
+fn center_mark_from_the_ribbon_marks_each_hole_clicked_in_a_projected_view_at_once() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_mark");
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the ribbon's Center Mark is in hand");
+    let undo = h.app.session.undo.len();
+    for (n, side) in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+        h.frames(30);
+        let (x, y) = rim(c, side);
+        click_paper(&mut h, x, y);
+        let marks = &h.app.session.drawing("drawing.inspect").unwrap().centre_marks;
+        assert_eq!(marks.len(), n + 1, "click {n} marks its hole at once ({:?})", status(&h));
+        assert!(marks.iter().all(|mark| mark.view == top), "on the projected view");
+        assert_eq!(h.app.session.undo.len(), undo + n + 1, "one undo step for each mark");
+        assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the tool stays in hand");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (2, 0, 0), "an undo takes back the last mark only");
+
+    right_click_paper(&mut h);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "a right-click puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "and opens no menu: {:?}", menu_labels(&h));
+    assert_eq!(centre_records(&h), (2, 0, 0), "the marks made stay");
+}
+
+/// Clicks the rim of the flat plate's hole at `side` ([`rim`]), after the double-click time.
+fn click_hole(h: &mut Harness, centre: Vec2, side: [f64; 2]) {
+    h.frames(30);
+    let (x, y) = rim(centre, side);
+    click_paper(h, x, y);
+}
+
+/// Presses the tool card's Finish.
+fn press_finish(h: &mut Harness) {
+    let at = h.widget("Finish").expect("the card's Finish");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+}
+
+/// Center Line from the ribbon, in the flat plate's projected view (Cam, 14 Dec): the second hole
+/// makes a centre line at once, in one undo step. Finish, or a right-click, keeps the line and the
+/// tool in hand for the next one; with nothing started it puts the tool away, opening no menu.
+/// Escape drops a line being made, taking it off the sheet; with nothing started it puts the tool
+/// away.
+#[test]
+fn center_line_finish_keeps_each_line_and_the_tool_until_nothing_is_started() {
+    use crate::drawing_workspace::{centre_line::picked, placing_centre_line};
+    let (mut h, _, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    assert!(placing_centre_line(&h.app), "the ribbon's Center Line is in hand");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (0, 0, 0), "one hole makes nothing yet");
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    assert_eq!(centre_records(&h), (2, 1, 0), "the second hole makes a mark on each and a centre line at once ({:?})", status(&h));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+
+    right_click_paper(&mut h);
+    assert!(placing_centre_line(&h.app), "a right-click keeps the line and the tool");
+    assert!(menu_labels(&h).is_empty(), "and opens no menu: {:?}", menu_labels(&h));
+    assert_eq!((centre_records(&h), picked(&h.app)), ((2, 1, 0), 0), "the next hole starts a new line");
+    right_click_paper(&mut h);
+    assert!(!placing_centre_line(&h.app), "a second right-click, with nothing started, puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "with no menu: {:?}", menu_labels(&h));
+
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    click_hole(&mut h, c, [0.0, 1.0]);
+    click_hole(&mut h, c, [0.0, -1.0]);
+    press_finish(&mut h);
+    assert!(placing_centre_line(&h.app), "Finish keeps the line and the tool");
+    assert_eq!((centre_records(&h), picked(&h.app)), ((4, 2, 0), 0));
+    press_finish(&mut h);
+    assert!(!placing_centre_line(&h.app), "Finish with nothing started puts the tool away");
+    assert_eq!(centre_records(&h), (4, 2, 0));
+
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    click_hole(&mut h, c, [1.0, 0.0]);
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(centre_records(&h), (6, 3, 0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(placing_centre_line(&h.app), "Escape drops the line being made and keeps the tool");
+    assert_eq!((centre_records(&h), picked(&h.app)), ((4, 2, 0), 0), "taking it off the sheet");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!placing_centre_line(&h.app), "Escape with nothing started puts the tool away");
+    assert_eq!(centre_records(&h), (4, 2, 0), "and keeps the lines finished before");
+}
+
+/// The model length of the open drawing's first centre line: the distance between the
+/// hole centres it joins.
+fn first_line_length(h: &mut Harness) -> f64 {
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
+    let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
+    let [a, b]: [[f64; 3]; 2] = serde_json::from_value(read["points"].clone()).unwrap();
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
+}
+
+/// Cam's rule (14 Dec), with real clicks on the flat plate: a hole in line with a centre line's
+/// holes makes the line longer, through it; a third hole off the line turns the set into a pitch
+/// circle, which a fourth hole on it joins; a hole on neither is refused, saying why, and the set
+/// stays as it was. Each change is one undo step.
+#[test]
+fn center_line_grows_a_line_turns_three_holes_into_a_pitch_circle_and_refuses_a_hole_on_neither() {
+    use crate::drawing_workspace::centre_line::{picked, result};
+    let (mut h, _, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [0.0, 0.0]);
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (2, 1, 0), "two holes: a centre line ({:?})", status(&h));
+    assert!((first_line_length(&mut h) - 20.0).abs() < 1e-6, "between the middle hole and the right one");
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    assert_eq!(centre_records(&h), (3, 1, 0), "a hole in line: one longer line, a mark on each hole");
+    assert!((first_line_length(&mut h) - 40.0).abs() < 1e-6, "between the end holes, through the middle one");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes in line: a center mark on each and a center line through them."));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step for each change");
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.on_neither")), "a hole off a line of three is on no circle with them");
+    assert_eq!((centre_records(&h), picked(&h.app), h.app.session.undo.len()), ((3, 1, 0), 3, undo + 2), "the line stays as it was");
+
+    right_click_paper(&mut h);
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(centre_records(&h), (5, 2, 0), "a new set: a centre line");
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (3, 1, 1), "a third hole off the line: a pitch circle instead");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes: a pitch circle through them."));
+    click_hole(&mut h, c, [0.0, -1.0]);
+    let circles = &h.app.session.drawing("drawing.inspect").unwrap().centre_circles;
+    assert_eq!((circles.len(), circles[0].holes.len()), (1, 4), "a fourth hole on the circle joins it");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [0.0, 0.0]);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.on_neither")), "the middle hole is on neither");
+    assert_eq!((centre_records(&h), picked(&h.app), h.app.session.undo.len()), ((3, 1, 1), 4, undo), "the circle stays as it was");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "an undo takes back the fourth hole");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (5, 2, 0), "the next takes back the circle, leaving the line");
+}
+
+/// A click with Center Mark or Center Line that picks nothing says why on the status line and
+/// changes nothing: no hole's edge there (empty paper, or a view's lines out of reach), a view
+/// shaded with no edges, and the tool's own card, which takes a click meant for the sheet under it.
+#[test]
+fn centre_tools_say_why_a_click_picked_nothing() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    let view = solidcraft_engine::doc::ids::encode(top);
+    h.app.run("drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}})).unwrap();
+    settle(&mut h);
+    for tool in ["drawing.centre_mark", "drawing.centre_line"] {
+        from_the_ribbon(&mut h, tool);
+        let undo = h.app.session.undo.len();
+        let said = |h: &mut Harness, at: (f32, f32)| {
+            h.app.status = None;
+            h.frames(30);
+            click_paper(h, at.0, at.1);
+            status(h).map(str::to_owned)
+        };
+        assert_eq!(said(&mut h, rim(c, [1.0, 0.0])).as_deref(), Some(tr!("ui.drawing_hole_pick.shaded")), "{tool}: on the shaded view");
+        assert_eq!(said(&mut h, (140.0, 180.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: inside the front view");
+        assert_eq!(said(&mut h, (100.0, 120.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: on empty paper");
+        h.app.status = None;
+        h.step(&json!({"click": {"handle": "dialog:title"}})).unwrap();
+        h.frames(2);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_tool_card.covers_sheet")), "{tool}: on the tool's card");
+        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{tool}: nothing changes");
+        assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 0, "{tool}: nothing is picked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
 }
 
 /// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
@@ -7980,6 +8676,138 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         None,
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
+}
+
+/// Cam (#32422): "drag the ends of the centerline marks to extend the lines to where we want". A
+/// selected centre mark has a grip on each arm's end. A real drag of the +x grip 8 mm out lengthens
+/// that arm alone, in one undo step, and a drag back past the centre stops the arm at the rim. A
+/// Shift-drag sets every arm to the dragged length, saving no ends of their own. A centre line's end
+/// drags the same way.
+#[test]
+fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
+    let (mut h, front) = holed_plate_dimensioning();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_dimension(&h.app), "the Dimension tool is put away");
+    // The 12 mm hole at the plate's middle: on paper (1:2) a circle of radius 3 about (140, 180).
+    let mark = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap()["mark"].clone();
+    // The plate's bottom edge, on paper from (115, 175) to (165, 175).
+    let line =
+        h.app.run("drawing.center_line.add", json!({"view": front, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0})).unwrap()["line"].clone();
+    let decode = |id: &Value| solidcraft_engine::doc::ids::decode(id.as_str().unwrap()).unwrap();
+    let (mark_id, line_id) = (decode(&mark), decode(&line));
+    settle(&mut h);
+    let on_screen = |h: &Harness, p: Vec2| {
+        let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+        let p = at.screen(p);
+        [p.x, p.y]
+    };
+    let mark_ends = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let mark = drawing.centre_mark(mark_id).unwrap();
+        (mark.overshoot_mm, mark.end_overshoot_mm)
+    };
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let end_at = |h: &mut Harness, id: u64, key: &str| {
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let state = view.centres.iter().find(|state| state.object == id).unwrap_or_else(|| panic!("{id} drawn with its ends: {:?}", view.centres));
+        state.ends.iter().find(|end| end.key == key).unwrap().end_mm
+    };
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+
+    let plus_x = end_at(&mut h, mark_id, "+x");
+    assert!((plus_x - Vec2::new(145.0, 180.0)).len() < 1e-6, "{plus_x:?}");
+
+    // A real click on the mark selects it, and its grips show.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 180.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, plus_x + Vec2::new(8.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    let own = own.expect("the +x arm has its own length");
+    assert!(shared == 2.0 && (own[0] - 10.0).abs() < 0.5 && own[1..] == [2.0; 3], "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(mark_ends(&h), (2.0, None), "undo puts the arm back");
+    settle(&mut h);
+    // An undo clears the selection, as it does everywhere (edit.undo), so a click selects the mark
+    // again before each drag that follows one.
+    let select_mark = |h: &mut Harness| {
+        let at = on_screen(h, Vec2::new(140.0, 180.0));
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+        assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark again");
+    };
+    select_mark(&mut h);
+
+    // Back past the centre: the arm stops at the rim.
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, Vec2::new(130.0, 180.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(mark_ends(&h), (2.0, Some([0.0, 2.0, 2.0, 2.0])), "past the centre the +x arm ends on the rim");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    select_mark(&mut h);
+
+    // Shift: every arm runs as far as the dragged one, and the record keeps one shared length.
+    let plus_y = end_at(&mut h, mark_id, "+y");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+y"}, on_screen(&h, plus_y + Vec2::new(0.0, 4.0))], "shift": true, "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    assert!(own.is_none() && (shared - 6.0).abs() < 0.5, "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    settle(&mut h);
+
+    // A centre line's end: selected by a click on the line, its b end dragged 5 mm on.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 175.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![line_id], "a click selects the line");
+    let b = end_at(&mut h, line_id, "b");
+    assert!((b - Vec2::new(167.0, 175.0)).len() < 1e-6, "{b:?}");
+    h.step(&json!({"drag": [{"handle": "centre_end_b"}, on_screen(&h, b + Vec2::new(5.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let line = drawing.centre_line(line_id).unwrap();
+    let own = line.end_overshoot_mm.expect("b has its own length");
+    assert!(line.overshoot_mm == 2.0 && own[0] == 2.0 && (own[1] - 7.0).abs() < 0.5, "{line:?}");
+}
+
+/// A plain click on an automatic centre mark's arm picks that mark alone, with nothing selected
+/// (#32487). Escape lets it go; Delete hides it in one undo step and the view stays. A click on the
+/// view away from its marks selects the view, as before.
+#[test]
+fn a_click_picks_an_automatic_centre_mark_and_delete_hides_it() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    let view = solidcraft_engine::doc::ids::encode(top);
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    settle(&mut h);
+    let hidden = |h: &mut Harness| {
+        let rule = h.app.run("drawing.auto_center_mark.inspect", json!({"view": view})).unwrap();
+        rule["exclusions"].as_array().map_or(0, Vec::len)
+    };
+    // The middle hole's arm: its circle is 1.5 mm round on paper and the arm runs 2 mm past it.
+    let arm = ((c.x + 2.5) as f32, c.y as f32);
+    click_paper(&mut h, arm.0, arm.1);
+    assert!(h.app.drawing_workspace.auto_mark.is_some(), "the mark is picked");
+    assert!(crate::drawing_workspace::selected_objects(&h.app).is_empty(), "nothing else is selected");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.drawing_workspace.auto_mark.is_none(), "Escape lets it go");
+    click_paper(&mut h, arm.0, arm.1);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(2);
+    assert_eq!((hidden(&mut h), h.app.session.undo.len()), (1, undo + 1), "hidden in one undo step");
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().view(top).is_some(), "the view stays");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(hidden(&mut h), 0, "undo shows it again");
+    settle(&mut h);
+    click_paper(&mut h, (c.x + 5.0) as f32, (c.y + 5.0) as f32);
+    assert!(h.app.drawing_workspace.auto_mark.is_none());
+    assert_eq!(crate::drawing_workspace::selected_objects(&h.app), vec![top], "away from its marks, the view");
 }
 
 /// The ordinary [3,0.75] hidden pattern has a 4.5 px period at 1.2 physical px/mm.

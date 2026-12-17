@@ -29,7 +29,9 @@
 //! - **Images** on its sheets, each file kept once however many places it sits ([`image`]).
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
-//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
+//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]), drawn in the
+//!   drawing's centre style ([`centre_mark::CentreStyle`]); automatic ones in the kinds and sizes the
+//!   drawing's rule takes ([`auto_marks::AutoCentres`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
 //!
@@ -114,7 +116,7 @@ use balloon::Balloon;
 use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
-use centre_mark::CentreMark;
+use centre_mark::{CentreMark, CentreStyle};
 use dimension::Dimension;
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
@@ -214,6 +216,21 @@ pub struct Drawing {
     /// every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    /// How its centre marks and lines are drawn ([`Drawing::centre_style`]). None: the default,
+    /// today's look. Saved only when set, so a drawing with none saves as before, and a template can
+    /// carry a style into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_style: Option<CentreStyle>,
+    /// The text a new pitch circle dimension starts with ([`Drawing::pitch_text`]), copied into it so
+    /// each one's text stays its own. None: the default, `{value} PCD`. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_text: Option<String>,
+    /// Which automatic centre marks and lines its views draw, and whether new views start with them
+    /// ([`Drawing::auto_centres`]). None: the default, what every drawing drew before. Saved only when
+    /// set, so a drawing with none saves as before, and a template can carry a rule into every drawing
+    /// made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_centres: Option<auto_marks::AutoCentres>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -301,6 +318,9 @@ const RECORD_FIELDS: &[&str] = &[
     "line_group",
     "text_height",
     "tangent_edges",
+    "centre_style",
+    "pitch_text",
+    "auto_centres",
     "view_letters",
     "sheets",
     "views",
@@ -597,6 +617,9 @@ impl Drawing {
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
+            centre_style: None,
+            pitch_text: None,
+            auto_centres: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1110,6 +1133,9 @@ impl Drawing {
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
+        self.check_centre_style()?;
+        self.check_pitch_text()?;
+        self.check_auto_centres()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1403,6 +1429,11 @@ struct DrawingWire<'a> {
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
+    centre_style: Option<CentreStyle>,
+    #[serde(default)]
+    pitch_text: Option<String>,
+    auto_centres: Option<auto_marks::AutoCentres>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1470,6 +1501,9 @@ impl DrawingWire<'_> {
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
+            centre_style: self.centre_style,
+            pitch_text: self.pitch_text,
+            auto_centres: self.auto_centres,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1534,7 +1568,7 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
-        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
         fn name(body: &mut String, old: &str, new: &str) {
             if body == old {
@@ -1552,13 +1586,16 @@ impl Drawing {
                         }
                     }
                 }
+                // A centre annotation names no body: its own references are renamed with it.
+                ModelPoint::Centre(_) => {}
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {
             match a {
                 Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
                 Anchor::Corner { point: p, .. } => point(p, old, new),
-                Anchor::Sheet(_) | Anchor::View(_) => {}
+                // A centre annotation follows the rename with the annotation.
+                Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
         fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
@@ -1607,18 +1644,48 @@ impl Drawing {
                     name(&mut a.face.body, old, new);
                     name(&mut b.face.body, old, new);
                 }
+                // Its circle's holes follow the rename with the circle.
+                K::Pitch { .. } => {}
+                // A centre annotation end follows the rename with the annotation.
+                K::Centres { a, b, .. } => {
+                    for end in [a, b] {
+                        match end {
+                            CentreEnd::Point(p) => point(p, old, new),
+                            CentreEnd::Edge(edge) => name(&mut edge.body, old, new),
+                            _ => {}
+                        }
+                    }
+                }
+                K::CentreAngle { a, b, .. } => {
+                    for line in [a, b] {
+                        if let AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } = line {
+                            name(&mut edge.body, old, new);
+                        }
+                    }
+                }
             }
         }
         for b in self.balloons.iter_mut() {
             name(&mut Arc::make_mut(b).edge.body, old, new);
         }
         for m in self.centre_marks.iter_mut() {
-            name(&mut Arc::make_mut(m).edge.body, old, new);
+            let m = Arc::make_mut(m);
+            name(&mut m.edge.body, old, new);
+            if let Some(along) = &mut m.along {
+                name(&mut along.body, old, new);
+            }
         }
         for l in self.centre_lines.iter_mut() {
-            let l = Arc::make_mut(l);
-            point(&mut l.a, old, new);
-            point(&mut l.b, old, new);
+            match &mut Arc::make_mut(l).runs {
+                centre_line::LineEnds::Points { a, b } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                centre_line::LineEnds::Between { a, b } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+            }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
@@ -1627,6 +1694,7 @@ impl Drawing {
                 match b {
                     Branch::Edge(e) => name(&mut e.body, old, new),
                     Branch::Corner(p) => point(p, old, new),
+                    Branch::Centre(_) => {}
                 }
             }
         }

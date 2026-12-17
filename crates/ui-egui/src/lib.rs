@@ -2288,19 +2288,27 @@ impl SolveApp {
     /// they were, and one Undo takes the whole paste or fill back, however many steps it had: the
     /// undo history's length (`MAX_UNDO`) plays no part.
     pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
-        let [(first, params), rest @ ..] = steps else { return Ok(()) };
+        self.run_as_one_with_replies(steps).map(drop)
+    }
+
+    /// [`Self::run_as_one`], answering each step's reply in order: what a tool that keeps the ids
+    /// it made needs.
+    pub(crate) fn run_as_one_with_replies(&mut self, steps: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        let [(first, params), rest @ ..] = steps else { return Ok(Vec::new()) };
         if rest.is_empty() {
-            return self.run(first, params.clone()).map(|_| ());
+            return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
+        let mut replies = Vec::with_capacity(steps.len());
         for (id, reply) in self.session.accept_commands(prepared).map_err(|e| e.to_string())? {
-            self.command_completed(&id, Ok(reply))?;
+            self.command_completed(&id, Ok(reply.clone()))?;
+            replies.push(reply);
         }
-        Ok(())
+        Ok(replies)
     }
 
     #[cfg(target_arch = "wasm32")]

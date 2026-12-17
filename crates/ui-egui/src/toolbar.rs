@@ -3675,7 +3675,16 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
-        // Delete and Backspace delete the selection through the model's own path.
+        // Tab takes the model line under a centre annotation the Dimension tool shades, and back (#32487).
+        if drawing && k == Key::Tab && mods.is_none() && crate::drawing_workspace::dimension::cycle_pick(app) {
+            continue;
+        }
+        // Delete and Backspace hide the automatic centre mark a click picked (#32487), else delete the
+        // selection through the model's own path.
+        if drawing && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt && crate::drawing_workspace::hide_picked_auto_mark(app)
+        {
+            continue;
+        }
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
             continue;

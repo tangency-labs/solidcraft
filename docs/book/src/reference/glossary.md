@@ -98,6 +98,18 @@ The part of the 2D Timeline that lists a design's joints in order, with a row fo
 - **Elsewhere:** joint track.
 - **For translators:** not an assembly, which is a design with several components.
 
+### automatic centre marks
+
+Centre marks, centre lines and bolt circles a drawing view works out from the model each time it
+is drawn, when they are on for that view. Its kinds (holes, other round edges, axes seen from the
+side, bolt circles, lines through the rows and columns of hole grids) and sizes (a radius range,
+the least arc angle) are its own, else its parent view's, else the drawing's. A mark hidden on a view stays hidden when the rule is applied again.
+
+- **In SolidCraft:** `drawing.auto_center_mark.set`, `drawing.auto_center_mark.defaults`,
+  `drawing.auto_center_mark.hide`, a view's `centre_marks` and the drawing's `auto_centres`.
+- **Elsewhere:** automated centerlines.
+- **For translators:** not manual centre marks, which are placed one by one.
+
 ### base feature
 
 A timeline feature that holds bodies as fixed B-rep, with no steps that rebuild them.
@@ -233,9 +245,12 @@ Variation of refractive index with wavelength that can separate colours along re
 A patterned line that shows a feature's centre or axis in a drawing view.
 
 The initial command joins two named model points and extends beyond each end by a distance in
-paper millimetres. This selection and extent interface is proposed in issue #9419.
+paper millimetres. This selection and extent interface is proposed in issue #9419. A centre line
+can also run between two straight edges: midway between them when they are parallel, otherwise
+halving the angle between them, over the length both edges share.
 
-- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.inspect`, and the drawing's
+- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.between`,
+  `drawing.center_line.inspect`, and the drawing's
   `centre_lines` records.
 - **Don't use:** construction line (for this drawing annotation).
 - **Elsewhere:** centerline, centreline.
@@ -246,13 +261,27 @@ paper millimetres. This selection and extent interface is proposed in issue #941
 Two crossing patterned lines that show the centre of a circular feature in a drawing view.
 
 A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
-millimetres, so changing the view scale does not change that extension.
+millimetres, so changing the view scale does not change that extension. Its lines run along the
+sheet's axes, or along a straight edge it is aligned to, turning with that edge.
 
-- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`, and the drawing's
-  `centre_marks` records.
+- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`,
+  `drawing.center_mark.align`, and the drawing's `centre_marks` records.
 - **Don't use:** crosshair (for this saved drawing annotation).
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
+
+### centre style
+
+How a drawing draws its centre marks and centre lines, as lengths on paper: how far automatic marks
+and lines run past their circle or ends (where the Center Mark and Center Line tools start too), and
+the gap between a centre mark's small cross and its arms, with the small cross's size, and the break
+each side of a dimension that a centre mark or line crosses. It also says what breaks them: a
+dimension's lines and text (the default) or its text only, and whether every other annotation that
+carries text breaks them too (`break_at_text`: notes, balloons, GD&T, view labels, detail and section
+letters, symbols' text and revision tags). A drawing without a style of its own draws the default.
+
+- **In SolidCraft:** `drawing.center_style.set`, and the drawing's `centre_style`.
+- **Elsewhere:** center mark style, centerline style.
 
 ### component
 
@@ -925,6 +954,22 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Don't use:** preset, template, library rule.
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
+
+### pitch circle diameter (PCD)
+
+The diameter of a drawing's pitch circle: the circle through the centres of three or more holes,
+drawn as a centre line.
+
+A pitch circle dimension names its circle, not the holes, so it follows the holes as the model
+moves them, and is lost while the circle is deleted. Its text starts as the drawing's text for new
+ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own to edit after that.
+
+- **In SolidCraft:** `drawing.dimension.add` with `kind: {pitch: {circle}}`; the drawing's
+  `pitch_text`, set by `drawing.center_style.set`.
+- **Don't use:** bolt circle diameter, BCD (for the dimension itself).
+- **Elsewhere:** bolt circle, pitch circle diameter, PCD.
+- **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
+  view's tilt.
 
 ### pose (of a flexible occurrence)
 

@@ -173,6 +173,10 @@ pub struct AutoMarks {
     /// Persistent source edges excluded from this view. Lost references remain here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<ModelEdge>,
+    /// The kinds and sizes of marks it draws, its own; none: its parent's, then the drawing's
+    /// ([`Drawing::auto_kinds`]). Saved only when set, so a view without saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<super::auto_marks::AutoKinds>,
 }
 
 /// The most bytes a view's name has, as a sheet's name has.
@@ -925,6 +929,7 @@ impl Drawing {
                 check_edge(edge)?;
                 require(seen.insert((&edge.body, edge.origin_feature, &edge.path, &edge.name)), || "a centre mark exclusion is listed twice".into())?;
             }
+            rule.kinds.as_ref().map_or(Ok(()), super::auto_marks::AutoKinds::check)?;
         }
         let place = match view.place {
             ViewPlace::At([x, y]) => is_paper_coordinate(x) && is_paper_coordinate(y),

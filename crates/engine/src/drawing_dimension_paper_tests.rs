@@ -1523,3 +1523,26 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
 }
+/// A dimension between centres starts its extension lines `SIZES.gap` past a centre mark's arm that
+/// lies along them (#32487), as a linear one does past an edge-on rim; a reach along the measuring
+/// direction is ignored.
+#[test]
+fn centres_extension_lines_start_past_the_marks_arms() {
+    use solidcraft_doc::drawing::dimension::CentreEnd;
+    let kind =
+        DimensionKind::Centres { a: CentreEnd::Mark(1), b: CentreEnd::Mark(2), direction: LinearDirection::Horizontal, reading: Reading::Projected };
+    let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    // Each mark's vertical arms, its rim at 4 and 2 past it.
+    r.reach = [Some([Vec3::new(-20.0, 0.0, -6.0), Vec3::new(-20.0, 0.0, 6.0)]), Some([Vec3::new(0.0, 0.0, 6.0), Vec3::new(0.0, 0.0, -6.0)])];
+    let extensions = |resolved: &Resolved, offset: f64| {
+        let on = laid(&dimension(kind.clone(), offset, TextPlace::Centred), resolved, &view_at("1:1")).unwrap();
+        on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l[0]).collect::<Vec<Vec2>>()
+    };
+    for (offset, sign) in [(20.0, 1.0), (-20.0, -1.0)] {
+        let starts = extensions(&r, offset);
+        assert_eq!(starts.len(), 2, "two extension lines at offset {offset}");
+        assert!(starts.iter().all(|p| close(p.y, sign * (6.0 + SIZES.gap))), "past the arms: {starts:?}");
+    }
+    r.reach = [Some([Vec3::new(-26.0, 0.0, 0.0), Vec3::new(-14.0, 0.0, 0.0)]), None];
+    assert!(close(extensions(&r, 20.0)[0].y, SIZES.gap), "an arm along the distance is ignored");
+}

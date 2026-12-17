@@ -28,6 +28,7 @@
 
 use cad_geom::det::DetMath;
 
+mod centre_ends;
 mod detail_region;
 mod view_tools;
 
@@ -710,7 +711,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -855,13 +856,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_centre_mark && let Some(point) = on_paper {
         // One mark for a double-click, not one for each of its clicks.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, band, clicked);
     }
     let placing_centre_line = owns_tools && crate::drawing_workspace::placing_centre_line(app);
     if placing_centre_line && let Some(point) = on_paper {
         // One pick for a double-click, not a pick and a drop.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, band, clicked);
     }
     let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
     if placing_tag && let Some(point) = on_paper {
@@ -900,6 +901,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         objects: &view.objects,
         stale: &view.stale,
         balloons: &view.balloons,
+        centres: &view.centres,
         free: free_area(app, canvas),
     }
     .show(app, ui, placing);
@@ -913,15 +915,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
-    // A right-click, as in the model and a sketch: it finishes the tool in hand, or else opens the
-    // menu on what is under the pointer.
+    // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
+    // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools
         && response.secondary_clicked()
         && !crate::mouse_gesture::took_press(app)
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {
         if placing {
-            crate::drawing_workspace::close_panel(app);
+            crate::drawing_workspace::finish_tool(app);
         } else {
             let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|input| input.modifiers));
             crate::context_menu::open(app, point, held);
@@ -980,6 +982,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
+    }
+    // An automatic centre mark a click picked is lit too, though it is no object of the sheet's own (#32487).
+    if let Some(picked) = crate::drawing_workspace::picked_auto_mark(app)
+        && drawing.view(picked.hit.view).is_some_and(|picked_view| picked_view.sheet == sheet)
+    {
+        paint_strokes(&painter, &at, &picked.hit.strokes, Stroke::new(t.space_2 * 0.75, t.accent));
     }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
@@ -1158,6 +1166,17 @@ fn view_states(
 }
 
 /// A view's state in words on a chip above its box `r`, for every state alike.
+/// The straight strokes of `items` (paper millimetres) over the sheet in `stroke`: each piece from
+/// its start to its end, which is all of an automatic centre mark's or line's.
+fn paint_strokes(painter: &egui::Painter, at: &OnScreen, items: &[Item], stroke: Stroke) {
+    for item in items {
+        let Item::Stroke { path, .. } = item else { continue };
+        for seg in path {
+            painter.line_segment([at.screen(seg.start()), at.screen(seg.end())], stroke);
+        }
+    }
+}
+
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);

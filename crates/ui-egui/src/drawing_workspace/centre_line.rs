@@ -1,12 +1,26 @@
-//! The Drawing workspace's Center Line tool (#19942): pick the holes of one view, and OK adds, in
-//! one undo step, a centre line through the centres of two (`drawing.center_line.add`) or a pitch
-//! circle through the centres of three or more (`drawing.center_marks.from_holes`). One hole is the
-//! Center Mark tool's (#25430). A hole is a circle or an arc in the model seen face on, picked and
-//! shaded with the drawing tools' shared pick ([`edge_pick`]); a click on a picked hole drops it.
-//! Esc drops the picks, then leaves the tool, through the workspace's own Esc. The tool stays in
-//! hand after OK, for the next holes.
-use serde_json::json;
+//! The Drawing workspace's Center Line tool (#19942). Each click on a hole of one view adds it to
+//! the set being made, and the set is on the sheet at once, each change one undo step. Two holes
+//! make a centre mark on each and a centre line between them. More holes on that line make it
+//! longer, through all of them. A third hole off the line turns the set into a pitch circle, which
+//! more holes on it join. A hole on neither is refused, saying why ([`placing_for`]). Every record
+//! comes from `drawing.center_marks.from_holes`. A click on a hole of the set drops it from the set.
+//! Finish, on the card or as a right-click on the sheet, keeps the set and starts the next one, the
+//! tool still in hand; with no set started, Finish puts the tool away. Apply and Enter keep a set
+//! of two or more holes too. Esc drops the set being made and takes it off the sheet; with none, it
+//! puts the tool away. One hole is the Center Mark tool's (#25430). A hole is a circle or an arc in
+//! the model seen face on, picked and shaded with the drawing tools' shared pick ([`edge_pick`]).
+//!
+//! A set that starts with a straight edge is a centre line between two edges instead (#32487): the
+//! second straight edge places it at once, from `drawing.center_line.between`, and the next click
+//! starts a new set. A set takes one kind of pick: a hole in a set of edges, or an edge in a set of
+//! holes, is refused, saying why ([`placing_for`]).
+//!
+//! With no set started, a click on one outline of a whole cylinder seen from the side places its
+//! axis at once: the centre line from one rim's centre to the other's ([`place_axis`]).
+use serde_json::{Map, Value, json};
+use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
+use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_ui_text::tr;
 
@@ -19,58 +33,111 @@ use crate::{
 };
 
 const OVERSHOOT: &str = "ui.drawing_centre_line_tool.overshoot";
+const FROM_HOLES: &str = "drawing.center_marks.from_holes";
+const BETWEEN: &str = "drawing.center_line.between";
+const AXIS: &str = "drawing.center_line.add";
+const REMOVE_CIRCLE: &str = "drawing.center_circle.remove";
 
-/// The tool's overshoot, kept while it is in hand, and the holes picked so far.
+/// The tool's overshoot, kept while it is in hand, and the set being made.
 pub(super) struct Draft {
     overshoot: String,
     picks: Option<Picks>,
-    /// Why the last OK made nothing, shown until the picks change.
+    /// Why the last change to the set was refused, shown until the set changes.
     refused: Option<String>,
 }
 
-impl Default for Draft {
-    fn default() -> Self {
-        // A length on paper, so in millimetres whatever the design's unit: #16132's tests and
-        // ours draw the lines 2 mm past the rim.
-        Self { overshoot: "2 mm".into(), picks: None, refused: None }
+impl Draft {
+    /// A tool just taken up: its overshoot starts at the drawing's centre style's extension
+    /// ([`super::centre_mark::centre_style`]), 2 mm unless the drawing sets another. A length on
+    /// paper, so in millimetres whatever the design's unit.
+    fn new(app: &SolveApp) -> Self {
+        let overshoot = format!("{} mm", super::centre_mark::centre_style(app).extension_mm);
+        Self { overshoot, picks: None, refused: None }
     }
 }
 
-/// Holes picked on one view of one sheet, as of one revision of the design: their strokes are the
-/// view's as it was drawn then.
+/// The set being made: holes, or edges, picked on one view of one sheet, as of the revision of the
+/// design the tool last changed it at (their strokes are the view's as it was drawn then), and the
+/// records they are on the sheet as.
 struct Picks {
     sheet: u64,
     revision: u64,
     view: u64,
-    holes: Vec<Picked>,
+    kind: SetOf,
+    picked: Vec<Picked>,
+    /// The steps that take the set's records off the sheet again, one for each record.
+    removes: Vec<(&'static str, Value)>,
 }
 
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
+/// What a set is made of: its first pick decides, and every pick after it is of the same kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SetOf {
+    /// Holes: a centre mark on each and a centre line through them, or a pitch circle.
+    Holes,
+    /// Straight edges: the centre line between two of them.
+    Edges,
+}
+
+/// How a set goes on the sheet ([`placing_for`]).
+enum Placing {
+    /// A centre line between the holes at these places in the set, and a centre mark on each hole.
+    Line([usize; 2]),
+    /// All the holes to `drawing.center_marks.from_holes` at once: a pitch circle.
+    Circle,
+    /// The centre line between the set's two edges, from `drawing.center_line.between`.
+    Between,
+}
+
+/// One command's worth of a set ([`groups`]).
+enum Step<'a> {
+    /// Holes to `drawing.center_marks.from_holes`.
+    Holes(Vec<&'a Picked>),
+    /// Two straight edges to `drawing.center_line.between`.
+    Between([&'a Picked; 2]),
+}
+
+/// The tool at paper point `point` of sheet `sheet`, whose objects the page drew are `objects`: a
+/// click within `band` millimetres of a hole or a straight edge adds it to the set or drops it from
+/// the set, and a click that picks nothing says why ([`super::centre_mark::say_why_nothing`]).
+pub(crate) fn on_sheet(
+    app: &mut SolveApp,
+    painter: &egui::Painter,
+    at: OnScreen,
+    objects: &[SheetObject],
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    clicked: bool,
+) {
     let revision = app.session.revision;
-    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
+    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_else(|| Draft::new(app));
     if draft.picks.as_ref().is_some_and(|picks| !current(picks, sheet, revision)) {
         draft.picks = None;
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, hole))) if is_hole(app, &hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
-            Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
-            Ok(None) => {}
+            Ok(Some((view, pick))) if pick.is_outline() => place_axis(app, &mut draft, view, pick),
+            Ok(Some((view, pick))) => match kind_of(app, &pick) {
+                Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
+                None => app.set_status(tr!("ui.drawing_centre_line_tool.not_a_pick").to_owned(), true),
+            },
+            Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
-    // The hole a click would take is shaded before the click: a round edge of the picked view,
-    // not picked yet.
-    let view = draft.picks.as_ref().map(|picks| picks.view);
-    if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && is_hole(app, &hole)
-        && view.is_none_or(|view| view == on)
-        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
+    // What a click would take is shaded before the click: a hole or a straight edge of the set's
+    // view and kind, not in the set yet, or with no set started, an outline seen from the side.
+    if let Some((on, pick)) = edge_pick::hovered(app, at, sheet, point, band, true)
+        && match (kind_of(app, &pick), &draft.picks) {
+            (Some(kind), Some(picks)) => picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)),
+            (Some(_), None) => true,
+            (None, picks) => picks.is_none() && pick.is_outline() && matches!(pick.shape, Shape::Straight(_)),
+        }
     {
-        edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
+        edge_pick::paint_pick(painter, at, pick.shape, &pick.stroke);
     }
-    for hole in draft.picks.iter().flat_map(|picks| &picks.holes) {
-        edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
+    for picked in draft.picks.iter().flat_map(|picks| &picks.picked) {
+        edge_pick::paint_pick(painter, at, picked.shape, &picked.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
 }
@@ -82,27 +149,190 @@ fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
     matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
 }
 
-/// A click on a hole picks it, or drops it if it is picked. Every hole is on the first one's view.
-fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, u64, u64), hole: Picked) {
-    let picks = draft.picks.get_or_insert_with(|| Picks { sheet, revision, view, holes: Vec::new() });
-    if picks.view != view {
-        app.set_status(tr("ui.drawing_centre_line_tool.one_view"), true);
+/// What a set the pick can join is made of: a hole, or a straight edge (an edge-on rim draws as one
+/// too, and is read as the line it draws). `None` for anything else the sheet draws.
+fn kind_of(app: &SolveApp, pick: &Picked) -> Option<SetOf> {
+    if is_hole(app, pick) {
+        Some(SetOf::Holes)
+    } else if matches!(pick.shape, Shape::Straight(_)) && !pick.is_outline() {
+        Some(SetOf::Edges)
+    } else {
+        None
+    }
+}
+
+/// A click on a hole or straight edge (`kind`) of view `view` on sheet `sheet`: a pick of the set
+/// leaves it, any other joins it, and the set on the sheet changes to match ([`change_set`]). Every
+/// pick is on the set's view and of its kind: a new set starts after Finish.
+fn click_pick(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), kind: SetOf, pick: Picked) {
+    let mut picked = match &draft.picks {
+        Some(picks) if picks.view != view => {
+            app.set_status(tr!("ui.drawing_centre_line_tool.one_view").to_owned(), true);
+            return;
+        }
+        Some(picks) if picks.kind != kind => {
+            say_mixed(app, picks.kind);
+            return;
+        }
+        Some(picks) => picks.picked.clone(),
+        None => Vec::new(),
+    };
+    match picked.iter().position(|p| p.same(&pick)) {
+        Some(at) => {
+            picked.remove(at);
+        }
+        None => picked.push(pick),
+    }
+    change_set(app, draft, (sheet, view), kind, picked);
+}
+
+/// Says on the status line that a set of `kind` takes only picks of its own kind.
+fn say_mixed(app: &mut SolveApp, kind: SetOf) {
+    let why = match kind {
+        SetOf::Holes => tr!("ui.drawing_centre_line_tool.mixed_holes"),
+        SetOf::Edges => tr!("ui.drawing_centre_line_tool.mixed_edges"),
+    };
+    app.set_status(why.to_owned(), true);
+}
+
+/// A click on an outline (`pick`) of view `view`: with no set started, the centre line on the axis
+/// of the whole cylinder it outlines, from one rim's centre to the other's, in one undo step. It is
+/// refused, saying why, for the outline of part of a cylinder (a fillet's quarter round, which has
+/// no rim to rim length), of a face on no cylinder, or of one without two rims.
+fn place_axis(app: &mut SolveApp, draft: &mut Draft, view: u64, pick: Picked) {
+    if let Some(picks) = &draft.picks {
+        say_mixed(app, picks.kind);
         return;
     }
-    match picks.holes.iter().position(|picked| picked.same(&hole)) {
-        Some(at) => {
-            picks.holes.remove(at);
+    let pick = edge_pick::with_outline(app, view, pick);
+    let rims = pick.ends.filter(|_| pick.outline.is_some() && !pick.is_part_of_cylinder());
+    let Some([a, b]) = rims else {
+        app.set_status(tr!("ui.drawing_centre_line_tool.not_axis").to_owned(), true);
+        return;
+    };
+    let placed = overshoot_mm(&app.session.doc, &draft.overshoot).and_then(|overshoot_mm| {
+        let line = json!({"view": ids::encode(view), "a": pick.centre_of(a), "b": pick.centre_of(b), "overshoot_mm": overshoot_mm});
+        app.run(AXIS, line)
+    });
+    match placed {
+        Ok(_) => draft.refused = None,
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
         }
-        None => picks.holes.push(hole),
     }
-    if picks.holes.is_empty() {
-        draft.picks = None;
+}
+
+/// Changes the set being made to `picked`, of `kind`, on view `view` of sheet `sheet`, in one undo
+/// step: the set's records come off the sheet and what `picked` make goes on ([`place`]). A line
+/// between two edges is done once it is on the sheet, and the next click starts a new set. A
+/// refusal says why, on the status line and in the card, and leaves the set as it was.
+fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), kind: SetOf, picked: Vec<Picked>) {
+    let removes = draft.picks.as_ref().map(|picks| picks.removes.clone()).unwrap_or_default();
+    match place(app, &draft.overshoot, view, kind, &picked, removes) {
+        Ok(removes) => {
+            let revision = app.session.revision;
+            draft.refused = None;
+            let done = kind == SetOf::Edges && picked.len() == 2;
+            draft.picks = (!picked.is_empty() && !done).then_some(Picks { sheet, revision, view, kind, picked, removes });
+        }
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
+        }
     }
-    draft.refused = None;
+}
+
+/// Runs, as one undo step, `removes` (the steps that take the set's records off the sheet) and the
+/// steps that put on what `picked` (of `kind`) make in view `view` ([`groups`]). The steps that
+/// take the new records off again. One pick or none makes nothing.
+fn place(
+    app: &mut SolveApp,
+    overshoot: &str,
+    view: u64,
+    kind: SetOf,
+    picked: &[Picked],
+    removes: Vec<(&'static str, Value)>,
+) -> Result<Vec<(&'static str, Value)>, String> {
+    let groups = if picked.len() < 2 { Vec::new() } else { groups(app, view, kind, picked)? };
+    // Only what goes on the sheet reads the overshoot, so a drop is never refused for it.
+    let overshoot_mm = if groups.is_empty() { 0.0 } else { overshoot_mm(&app.session.doc, overshoot)? };
+    let view = ids::encode(view);
+    let made_from = removes.len();
+    let mut steps = removes;
+    steps.extend(groups.iter().map(|group| match group {
+        Step::Holes(holes) => {
+            let holes: Vec<Value> = holes.iter().map(|hole| hole.edge()).collect();
+            (FROM_HOLES, json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
+        }
+        Step::Between([a, b]) => (BETWEEN, json!({"view": view, "a": a.edge(), "b": b.edge(), "overshoot_mm": overshoot_mm})),
+    }));
+    let replies = app.run_as_one_with_replies(&steps)?;
+    Ok(replies.iter().skip(made_from).flat_map(removes_of).collect())
+}
+
+/// The steps a set of `kind` takes ([`placing_for`]): its two edges to one centre line between
+/// them; or holes to `drawing.center_marks.from_holes`, all of them at once, or a line's two end
+/// holes first and then each hole between them alone, for its centre mark.
+fn groups<'a>(app: &SolveApp, view: u64, kind: SetOf, picked: &'a [Picked]) -> Result<Vec<Step<'a>>, String> {
+    let fit = match kind {
+        SetOf::Holes => {
+            let drawing = app.session.drawing("drawing.inspect").map_err(|error| error.to_string())?;
+            let edges: Option<Vec<_>> = picked.iter().map(|hole| hole.reference(app)).collect();
+            edges.and_then(|edges| app.session.doc.hole_centres_fit(&app.session.model, drawing, view, &edges))
+        }
+        SetOf::Edges => None,
+    };
+    match placing_for(kind, fit) {
+        Some(Placing::Circle) => Ok(vec![Step::Holes(picked.iter().collect())]),
+        Some(Placing::Line(ends)) => {
+            let ends_first = Step::Holes(ends.iter().filter_map(|end| picked.get(*end)).collect());
+            let between = picked.iter().enumerate().filter(|(at, _)| !ends.contains(at)).map(|(_, hole)| Step::Holes(vec![hole]));
+            Ok(std::iter::once(ends_first).chain(between).collect())
+        }
+        Some(Placing::Between) => Ok(match picked {
+            [a, b] => vec![Step::Between([a, b])],
+            _ => Vec::new(),
+        }),
+        None => Err(tr!("ui.drawing_centre_line_tool.on_neither").to_owned()),
+    }
+}
+
+/// How a set of `kind` goes on the sheet. Two straight edges make the centre line between them.
+/// Holes go by how their centres lie (`fit`, by the pitch circle's own test and tolerance:
+/// [`Document::hole_centres_fit`]). Cam's rule (14 Dec): holes on one line, as two always are, make
+/// a centre line between the end holes; holes on one circle off that line, as a third hole off the
+/// line makes them, a pitch circle; a hole on neither is refused, because a new line or circle
+/// starts after Finish. Holes not found face on go to the engine as a circle, so that it says why.
+fn placing_for(kind: SetOf, fit: Option<HoleFit>) -> Option<Placing> {
+    match (kind, fit) {
+        (SetOf::Edges, _) => Some(Placing::Between),
+        (SetOf::Holes, Some(HoleFit::Line(ends))) => Some(Placing::Line(ends)),
+        (SetOf::Holes, Some(HoleFit::Circle) | None) => Some(Placing::Circle),
+        (SetOf::Holes, Some(HoleFit::Neither)) => None,
+    }
+}
+
+/// The steps that take off the records a `drawing.center_marks.from_holes` reply names.
+fn removes_of(reply: &Value) -> Vec<(&'static str, Value)> {
+    let kinds =
+        [("marks", "drawing.center_mark.remove", "mark"), ("lines", "drawing.center_line.remove", "line"), ("circles", REMOVE_CIRCLE, "circle")];
+    kinds
+        .into_iter()
+        .flat_map(|(list, remove, key)| {
+            reply
+                .get(list)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(move |id| (remove, Value::Object(Map::from_iter([(key.to_owned(), id.clone())]))))
+        })
+        .collect()
 }
 
 /// Whether picks still stand: made on `sheet` at this `revision` of the design. Picks from another
-/// sheet, or from before an edit or undo, name holes that may have moved.
+/// sheet, or from before an edit or undo, name holes that may have moved, and records that may be
+/// gone.
 fn current(picks: &Picks, sheet: u64, revision: u64) -> bool {
     picks.sheet == sheet && picks.revision == revision
 }
@@ -117,44 +347,35 @@ fn drop_stale(app: &mut SolveApp) {
     }
 }
 
-/// OK: adds what the picked holes make, in one step, and the tool starts again: a centre mark on
-/// each of two and a centre line between them, a pitch circle through three or more
-/// (`drawing.center_marks.from_holes`). A refusal stays in the panel, with the picks, so a hole can
-/// be dropped or the overshoot changed. One hole makes nothing; stale picks make nothing.
+/// OK (Apply or Enter): keeps a set of two or more holes, already on the sheet, and the next click
+/// starts a new set. One hole stays picked, waiting for another.
 pub(crate) fn apply(app: &mut SolveApp) {
     drop_stale(app);
-    let command = {
-        let Some(Draft { overshoot, picks: Some(picks), .. }) = &app.drawing_workspace.centre_line else { return };
-        let view = ids::encode(picks.view);
-        overshoot_mm(&app.session.doc, overshoot).map(|overshoot_mm| match picks.holes.as_slice() {
-            [] | [_] => None,
-            holes => {
-                let holes: Vec<_> = holes.iter().map(Picked::edge).collect();
-                Some(json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
-            }
-        })
-    };
-    let made = match command {
-        Ok(Some(params)) => app.run("drawing.center_marks.from_holes", params),
-        Ok(None) => return,
-        Err(why) => Err(why),
-    };
-    let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return };
-    match made {
-        Ok(_) => (draft.picks, draft.refused) = (None, None),
-        Err(why) => draft.refused = Some(why),
+    if let Some(draft) = app.drawing_workspace.centre_line.as_mut()
+        && draft.picks.as_ref().is_some_and(|picks| picks.picked.len() >= 2)
+    {
+        (draft.picks, draft.refused) = (None, None);
     }
 }
 
-/// Enter with the sheet, not a field, taking keys: OK, when OK is on (two or more holes picked, as
-/// of this revision). Whether the tool took the key; otherwise Enter is left to the rest of the app,
-/// as the Dimension tool's Enter is ([`super::dimension::place_preview`]).
+/// Finish's question for Center Line ([`super::finish_tool`]): with a set started, Finish keeps it
+/// and the tool stays in hand for the next one (true); with none, the tool may go (false).
+pub(super) fn finish_set(app: &mut SolveApp) -> bool {
+    drop_stale(app);
+    let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return false };
+    draft.refused = None;
+    draft.picks.take().is_some()
+}
+
+/// Enter with the sheet, not a field, taking keys: OK, when OK is on (two or more holes in the
+/// set, as of this revision). Whether the tool took the key; otherwise Enter is left to the rest of
+/// the app, as the Dimension tool's Enter is ([`super::dimension::place_preview`]).
 pub(crate) fn apply_by_enter(app: &mut SolveApp) -> bool {
     if !super::placing_centre_line(app) {
         return false;
     }
     drop_stale(app);
-    let ready = app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).is_some_and(|picks| picks.holes.len() >= 2);
+    let ready = app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).is_some_and(|picks| picks.picked.len() >= 2);
     if ready {
         apply(app);
     }
@@ -168,30 +389,38 @@ fn overshoot_mm(doc: &Document, text: &str) -> Result<f64, String> {
     doc.eval(text, Kind::Length).map_err(|error| format!("{label}: {error}"))
 }
 
-/// What OK will make from the holes picked, or why the last OK made nothing.
+/// What the set is on the sheet, or why its last change was refused.
 fn result_line(draft: &Draft) -> String {
     if let Some(why) = &draft.refused {
         return why.clone();
     }
-    match draft.picks.as_ref().map_or(0, |picks| picks.holes.len()) {
-        0 => tr("ui.drawing_centre_line_tool.none").to_owned(),
-        1 => tr("ui.drawing_centre_line_tool.one").to_owned(),
-        2 => tr("ui.drawing_centre_line_tool.line").to_owned(),
-        count => solidcraft_ui_text::format("ui.drawing_centre_line_tool.circle", &[("count", &count.to_string())]),
-    }
+    let Some(picks) = &draft.picks else { return tr!("ui.drawing_centre_line_tool.none").to_owned() };
+    let circle = picks.removes.iter().any(|(remove, _)| *remove == REMOVE_CIRCLE);
+    // A set of edges waits with its one edge: the second places the line and ends the set.
+    let key = match (picks.kind, circle, picks.picked.len()) {
+        (SetOf::Edges, ..) => "ui.drawing_centre_line_tool.one_edge",
+        (SetOf::Holes, true, _) => "ui.drawing_centre_line_tool.circle",
+        (SetOf::Holes, false, 0 | 1) => "ui.drawing_centre_line_tool.one",
+        (SetOf::Holes, false, 2) => "ui.drawing_centre_line_tool.line",
+        (SetOf::Holes, false, _) => "ui.drawing_centre_line_tool.long_line",
+    };
+    solidcraft_ui_text::format(key, &[("count", &picks.picked.len().to_string())])
 }
 
 /// The tool's card, drawn every frame while the tool is in hand ([`crate::drawing_center_line_tool_panel`]
-/// builds it). Apply adds what the picks make and keeps the tool; the Holes selector's × drops the
-/// picks; Escape drops them first, then, like Finish and the close button, puts the tool away.
+/// builds it). Apply keeps the set and starts the next; Finish does too, or puts the tool away with
+/// no set started; the Holes selector's × drops the set; Escape drops it first, then puts the tool
+/// away; the close button drops it and puts the tool away.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     drop_stale(app);
-    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
-    let holes = draft.picks.as_ref().map_or(0, |picks| picks.holes.len());
+    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_else(|| Draft::new(app));
+    let holes = draft.picks.as_ref().map_or(0, |picks| picks.picked.len());
+    let edges = draft.picks.as_ref().is_some_and(|picks| picks.kind == SetOf::Edges);
     let result = result_line(&draft);
     let mut clear = false;
     let rows = crate::drawing_center_line_tool_panel::Rows {
         holes,
+        edges,
         result: &result,
         refused: draft.refused.is_some(),
         overshoot: &mut draft.overshoot,
@@ -204,32 +433,48 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     }
     match answer {
         Some(ui_kit::Action::Apply) => apply(app),
-        // The first Escape only drops the picks; the next puts the tool away.
+        Some(ui_kit::Action::Ok) => {
+            super::finish_tool(app);
+        }
+        // The first Escape only drops the set; the next puts the tool away.
         Some(ui_kit::Action::Cancel) if app.esc_handled && clear_picks(app) => {}
         Some(ui_kit::Action::Cancel) => {
+            clear_picks(app);
             close_panel(app);
         }
         _ => {}
     }
 }
 
-/// Drops the tool's picks, keeping the tool: the first Esc. Whether there were any.
+/// Drops the set being made, keeping the tool: the first Esc, or the Holes selector's ×. Its
+/// records come off the sheet in one undo step. Whether there was a set.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
+    drop_stale(app);
     let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return false };
     draft.refused = None;
-    draft.picks.take().is_some()
+    let Some(picks) = draft.picks.take() else { return false };
+    if let Err(why) = app.run_as_one(&picks.removes) {
+        app.set_status(why, true);
+    }
+    true
 }
 
-/// How many holes are picked, for tests.
+/// How many holes, or edges, are in the set being made, for tests.
 #[cfg(test)]
 pub(crate) fn picked(app: &SolveApp) -> usize {
-    app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).map_or(0, |picks| picks.holes.len())
+    app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).map_or(0, |picks| picks.picked.len())
 }
 
 /// The panel's result line, for tests.
 #[cfg(test)]
 pub(crate) fn result(app: &SolveApp) -> Option<String> {
     app.drawing_workspace.centre_line.as_ref().map(result_line)
+}
+
+/// What the Overshoot field holds, for tests.
+#[cfg(test)]
+pub(crate) fn overshoot(app: &SolveApp) -> Option<String> {
+    app.drawing_workspace.centre_line.as_ref().map(|draft| draft.overshoot.clone())
 }
 
 /// Types `text` into the Overshoot field, for tests.

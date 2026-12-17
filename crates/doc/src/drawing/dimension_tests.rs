@@ -1560,3 +1560,285 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
+
+/// A pitch circle dimension saves its circle by id, and `diameter` only when true, and reads back as
+/// saved; a drawing without one saves byte for byte as before. Its circle deleted, it still reads
+/// (lost, not damaged); its circle on another view is refused. The drawing's text for new ones is
+/// saved only when it isn't the default `{value} PCD`, goes into a template, and keeps the rules of
+/// a dimension's own text; a dimension placed before keeps its own copy.
+#[test]
+fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
+    use crate::drawing::centre_circle::{CentreCircle, DEFAULT_PITCH_TEXT};
+    use crate::drawing::template;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("pitch"), "{before}");
+    assert_eq!(Drawing::from_json(&before).unwrap().to_json().unwrap(), before, "an older drawing saves as it was");
+
+    let mut id_source = IdSource::seeded(SEED + 2);
+    let view = d.views[0].id;
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front"].map(edge).to_vec();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind: DimensionKind::Pitch { circle, diameter: true },
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: Some(d.pitch_text().into()),
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, pitch_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &pitch_id)["kind"], json!({"pitch": {"circle": circle_id, "diameter": true}}));
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD");
+    assert_eq!(v.get("pitch_text"), None, "the default text is saved as nothing");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &pitch_id)["kind"]["pitch"].as_object_mut().unwrap().remove("diameter");
+    let radius = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&DimensionKind::Pitch { circle, diameter: false }));
+    assert_eq!(dim(&mut file(&radius), &pitch_id)["kind"]["pitch"].get("diameter"), None, "a radius, not written");
+
+    let mut deleted = d.clone();
+    deleted.centre_circles.retain(|c| c.id != circle);
+    deleted.validate().unwrap();
+    assert_eq!(Drawing::from_json(&deleted.to_json().unwrap()).unwrap(), deleted, "a deleted circle leaves it lost, not damaged");
+    let lost = Document::default().resolve_dimensions(&Model::default(), &deleted, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer exists")));
+    assert_eq!((lost[0].number.as_deref(), lost[0].label), (None, None), "nothing measured to show");
+
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    d.validate().unwrap();
+    let elsewhere = format!("damaged drawing: dimension {pitch_id}: pitch circle {circle_id} is on another view");
+    let circle_record = |v: &mut Value| v["centre_circles"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, circle_record), elsewhere);
+    assert!(refused(&d, |v| dim(v, &pitch_id)["kind"]["pitch"]["circle"] = json!("view")).starts_with("damaged drawing: "));
+
+    d.set_pitch_text("{value} B.C.");
+    let mut v = file(&d);
+    assert_eq!(v["pitch_text"], "{value} B.C.");
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD", "a dimension placed before keeps its own text");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().pitch_text(), "{value} B.C.");
+    assert_eq!(template::from_drawing(&d).unwrap().pitch_text(), "{value} B.C.", "the template keeps it");
+    let sized = "damaged drawing: the text of a new pitch circle dimension is 1 to 1024 bytes";
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("")), sized);
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("x".repeat(MAX_TEXT_BYTES + 1))), sized);
+    assert!(refused(&d, |v| v["pitch_text"] = json!("{count} PCD")).contains("`{count}` is not something a dimension's text can show"));
+    d.set_pitch_text(DEFAULT_PITCH_TEXT);
+    assert_eq!(d.pitch_text, None, "back to the default: saved as nothing");
+}
+
+/// A dimension between centres saves each end by what it is, centre annotations by id, and reads
+/// back as saved; an older drawing saves as before. An end deleted since leaves it lost, by the end's
+/// id; an end on another view, a line end that is neither `a` nor `b`, one end named twice, or a
+/// direction other than square to a line is refused.
+#[test]
+fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
+    use crate::drawing::centre_line::{CentreLine, LineEnds};
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("centres"), "{before}");
+
+    let mut id_source = IdSource::seeded(SEED + 3);
+    let view = d.views[0].id;
+    let mark = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_marks([Arc::new(CentreMark {
+        id: mark,
+        view,
+        edge: edge("F4:hole|F1:front"),
+        overshoot_mm: 2.0,
+        end_overshoot_mm: None,
+        along: None,
+    })]);
+    let line = d.allocate_id(&mut id_source).unwrap();
+    let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
+    let runs = LineEnds::Points { a: hole("F5:hole|F1:front"), b: hole("F6:hole|F1:front") };
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let kind = DimensionKind::Centres {
+        a: CentreEnd::Mark(mark),
+        b: CentreEnd::Line(line),
+        direction: LinearDirection::Aligned,
+        reading: Reading::Projected,
+    };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let (mark_id, line_id, centres_id) = (ids::encode(mark), ids::encode(line), ids::encode(id));
+    let mut v = file(&d);
+    let saved = json!({"centres": {"a": {"mark": mark_id}, "b": {"line": line_id}, "direction": "aligned", "reading": "projected"}});
+    assert_eq!(dim(&mut v, &centres_id)["kind"], saved);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &centres_id)["kind"]["centres"]["b"] = json!({"line_end": {"line": line_id, "end": 1}});
+    let to_end = Drawing::from_json(&v.to_string()).unwrap();
+    let DimensionKind::Centres { b, .. } = &to_end.dimension(id).unwrap().kind else { panic!("a dimension between centres") };
+    assert_eq!(b, &CentreEnd::LineEnd { line, end: 1 });
+    assert!(b.references().is_empty(), "an annotation's references are its own");
+    assert_eq!(CentreEnd::Point(hole("F5:hole|F1:front")).references().len(), 1);
+
+    let mut deleted = d.clone();
+    deleted.centre_marks.retain(|m| m.id != mark);
+    deleted.validate().unwrap();
+    let lost = Document::default().resolve_dimensions(&Model::default(), &deleted, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("centre mark `{mark_id}` no longer exists")));
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {centres_id}: {why}");
+    let slanted = "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`";
+    assert_eq!(refused(&d, |v| dim(v, &centres_id)["kind"]["centres"]["direction"] = json!("horizontal")), damaged(slanted));
+    assert_eq!(refused(&d, |v| dim(v, &centres_id)["kind"]["centres"]["reading"] = json!("true")), damaged(slanted));
+    let twice = |v: &mut Value| dim(v, &centres_id)["kind"]["centres"]["b"] = json!({"mark": mark_id});
+    assert_eq!(refused(&d, twice), damaged("it names one end twice"));
+    let third = |v: &mut Value| dim(v, &centres_id)["kind"]["centres"]["b"] = json!({"line_end": {"line": line_id, "end": 2}});
+    assert_eq!(refused(&d, third), damaged("a centre line's end is 0 (`a`) or 1 (`b`)"));
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    d.validate().unwrap();
+    let moved = |v: &mut Value| v["centre_marks"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
+    assert!(check_centres(&CentreEnd::Mark(mark), &CentreEnd::Circle(line), LinearDirection::Horizontal, Reading::Projected).is_ok());
+}
+/// A chain's point can be a centre annotation (#32487), saved by id as a distance between centres
+/// saves the same end, and read back as saved; the chain measures that annotation. As a linear
+/// dimension's corner, or with its mark on another view, the drawing refuses it.
+#[test]
+fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::model_ref::CentrePoint;
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let mark = d.allocate_id(&mut id_source).unwrap();
+    let edge = edge("F4:hole|F1:front");
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
+    let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
+    let points = vec![ModelPoint::Centre(CentrePoint::Mark(mark)), hole("F5:hole|F1:front"), hole("F6:hole|F1:front")];
+    let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
+    assert_eq!(kind.centre_annotations(), [mark], "the chain measures the mark");
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let record = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    };
+    d.add_dimensions([Arc::new(record)]);
+    d.validate().unwrap();
+    let (mark_id, chain_id) = (ids::encode(mark), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &chain_id)["kind"]["chain"]["points"].clone();
+    assert_eq!(saved[0], json!({"mark": mark_id}), "{saved}");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {chain_id}: {why}");
+    let linear = json!({"linear": {"a": {"mark": mark_id}, "b": saved[1], "direction": "aligned", "reading": "projected"}});
+    let as_corner = |v: &mut Value| dim(v, &chain_id)["kind"] = linear.clone();
+    let why = "a centre annotation is a point of a chain or a set only: between two centres, use a `centres` dimension";
+    assert_eq!(refused(&d, as_corner), damaged(why));
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    let moved = |v: &mut Value| v["centre_marks"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
+}
+
+/// An angle between centre lines saves each line by what it is, a radius by its circle's id and its
+/// hole, and reads back as saved. A radius whose circle no longer goes through its hole is lost,
+/// naming the hole. Round the other side of two radii it saves as the reflex angle; radii of two
+/// circles and one line twice are refused.
+#[test]
+fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
+    use crate::drawing::centre_circle::CentreCircle;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front", "F7:hole|F1:front"].map(edge).to_vec();
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let radius = |hole: usize| AngleLine::Radius { circle, hole: holes[hole].clone() };
+    let kind = DimensionKind::CentreAngle { a: radius(0), b: radius(1), reading: Reading::Projected, other_side: false };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 10.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, angle_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &angle_id)["kind"]["centre_angle"].clone();
+    assert_eq!(saved["a"]["radius"]["circle"], json!(circle_id), "{saved}");
+    assert_eq!(saved["b"]["radius"]["hole"], file(&d)["centre_circles"][0]["holes"][1], "{saved}");
+    assert_eq!(saved.get("other_side"), None, "written only when true");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    assert!(d.dimension(id).unwrap().kind.is_angle(), "it reads in degrees");
+    assert!(at_pitch_centre(&radius(0), &radius(1)) && !at_pitch_centre(&radius(0), &AngleLine::Edge(holes[2].clone())));
+
+    let mut fewer = d.clone();
+    let mut through = (*fewer.centre_circles[0]).clone();
+    through.holes.remove(0);
+    fewer.centre_circles.retain(|c| c.id != circle);
+    fewer.add_centre_circles([Arc::new(through)]);
+    fewer.validate().unwrap();
+    let lost = Document::default().resolve_dimensions(&Model::default(), &fewer, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer goes through hole `F4:hole|F1:front`")));
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {angle_id}: {why}");
+    let mut reflex = file(&d);
+    dim(&mut reflex, &angle_id)["kind"]["centre_angle"]["other_side"] = json!(true);
+    assert!(Drawing::from_json(&reflex.to_string()).is_ok(), "round the other side of the centre: the reflex angle");
+    let twice = |v: &mut Value| {
+        let a = dim(v, &angle_id)["kind"]["centre_angle"]["a"].clone();
+        dim(v, &angle_id)["kind"]["centre_angle"]["b"] = a;
+    };
+    assert_eq!(refused(&d, twice), damaged("it names one line twice"));
+    let second = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: second, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    d.validate().unwrap();
+    let apart = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["b"]["radius"]["circle"] = json!(ids::encode(second));
+    assert_eq!(refused(&d, apart), damaged("an angle between radii is at the centre of one pitch circle"));
+}

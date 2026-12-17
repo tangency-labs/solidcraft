@@ -3,8 +3,9 @@
 //! reference resolution and gaps against other annotations belong to the scene builder.
 
 use std::cell::Cell;
+use std::ops::Range;
 
-use cad_geom::circle_points::radial_through;
+use cad_geom::circle_points::{cross_turn, gapped_cross, radial_through, turned_about};
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -22,31 +23,91 @@ pub struct Invalid(pub &'static str);
 /// not to the overshoot. Each returned segment is a complete path for the paper scene's line
 /// style; no dashes or interruption gaps are baked into the geometry.
 pub fn strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: f64) -> Result<[Seg2; 2], Invalid> {
+    strokes_ends(centre_mm, radius_mm, [overshoot_mm; 4])
+}
+
+/// [`strokes`] with each arm its own overshoot past the circle, by +x, +y, -x and -y, as a drag on
+/// the sheet sets them. The first stroke runs from the -x end to the +x end, the second from the -y
+/// end to the +y end. With every overshoot the same, the strokes are [`strokes`]'s to the bit.
+pub fn strokes_ends(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4]) -> Result<[Seg2; 2], Invalid> {
     if !centre_mm.is_finite() {
         return Err(Invalid("the centre must be finite"));
     }
     if !radius_mm.is_finite() || radius_mm <= 0.0 {
         return Err(Invalid("the paper radius must be finite and above zero"));
     }
-    if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
+    if !overshoot_mm.iter().all(|o| o.is_finite() && (0.0..=MAX_SIDE_MM).contains(o)) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    crate::ops::paper_gaps::centre_cross([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
+    crate::ops::paper_gaps::centre_cross_ends([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
         .map(|strokes| strokes.map(|[a, b]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }))
         .ok_or(Invalid("the mark must have length and fit within the paper scene's coordinate limit"))
+}
+
+/// [`strokes_ends`] in a drawing's centre style. With no `gap_mm` it is the plain cross, the two
+/// strokes of [`strokes_ends`] to the bit. With a gap, the four arms come first, along +x, +y, -x
+/// and -y, each from its inner end out; then the small cross, `mark_mm` across, along x and then
+/// along y, unless `mark_mm` is 0 ([`gapped_cross`]). A circle too small for an arm to reach past the
+/// gap keeps the plain cross. Both lengths are paper millimetres, as the overshoot is.
+pub fn styled_strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4], gap_mm: f64, mark_mm: f64) -> Result<Vec<Seg2>, Invalid> {
+    let plain = strokes_ends(centre_mm, radius_mm, overshoot_mm)?;
+    if ![gap_mm, mark_mm].iter().all(|v| v.is_finite() && (0.0..=MAX_SIDE_MM).contains(v)) {
+        return Err(Invalid("the centre style's gap and mark size must be finite and between zero and the maximum sheet side"));
+    }
+    if gap_mm <= 0.0 {
+        return Ok(plain.to_vec());
+    }
+    let line = |[a, b]: [Vec2; 2]| Seg2::Line { a, b };
+    Ok(match gapped_cross(centre_mm, radius_mm, overshoot_mm, mark_mm, gap_mm) {
+        Some((arms, small)) => arms.into_iter().chain(small.into_iter().filter(|_| mark_mm > 0.0)).map(line).collect(),
+        None => plain.to_vec(),
+    })
+}
+
+/// [`styled_strokes`] turned about the centre to lie along a straight edge whose ends on paper are
+/// `along`: the +x arm along the edge's way nearest the sheet's +x, the others a quarter turn apart,
+/// in the same order ([`cross_turn`]). The caller has found the edge straight and not end on in
+/// its view; one with no length on paper leaves the mark on the sheet's axes.
+pub fn turned_strokes(
+    centre_mm: Vec2,
+    radius_mm: f64,
+    overshoot_mm: [f64; 4],
+    gap_mm: f64,
+    mark_mm: f64,
+    along: [Vec2; 2],
+) -> Result<Vec<Seg2>, Invalid> {
+    let strokes = styled_strokes(centre_mm, radius_mm, overshoot_mm, gap_mm, mark_mm)?;
+    let Some(x) = cross_turn(along, 0.0) else { return Ok(strokes) };
+    // Turned, an arm can reach past the scene's limit along an axis where it fitted before.
+    let turn = |p| Some(turned_about(centre_mm, x, p)).filter(|p: &Vec2| p.is_finite() && p.x.abs().max(p.y.abs()) <= MAX_COORDINATE_MM);
+    let unfit = || Invalid("the mark must fit within the paper scene's coordinate limit");
+    strokes
+        .into_iter()
+        .map(|stroke| match stroke {
+            Seg2::Line { a, b } => Ok(Seg2::Line { a: turn(a).ok_or_else(unfit)?, b: turn(b).ok_or_else(unfit)? }),
+            other => Ok(other),
+        })
+        .collect()
 }
 
 /// A centre line between two already projected paper points, extended by `overshoot_mm` at each
 /// end. Selection and associativity are the caller's responsibility; this does not choose what
 /// model references establish the endpoints.
 pub fn centre_line(a: Vec2, b: Vec2, overshoot_mm: f64) -> Result<Seg2, Invalid> {
+    centre_line_ends(a, b, [overshoot_mm; 2])
+}
+
+/// [`centre_line`] with its own overshoot past each end, past `a` and then past `b`, as a drag on the
+/// sheet sets them. With both the same, the line is [`centre_line`]'s to the bit.
+pub fn centre_line_ends(a: Vec2, b: Vec2, overshoot_mm: [f64; 2]) -> Result<Seg2, Invalid> {
     if !a.is_finite() || !b.is_finite() {
         return Err(Invalid("the endpoints must be finite"));
     }
-    if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
+    if !overshoot_mm.iter().all(|o| o.is_finite() && (0.0..=MAX_SIDE_MM).contains(o)) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    let (start, end) = crate::ops::paper_gaps::extend([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
+    let (start, end) =
+        crate::ops::paper_gaps::extend_ends([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
     let (start, end) = (Vec2::new(start[0], start[1]), Vec2::new(end[0], end[1]));
     if !start.is_finite() || !end.is_finite() || [start.x, start.y, end.x, end.y].iter().any(|v| v.abs() > MAX_COORDINATE_MM) {
         return Err(Invalid("the line must fit within the paper scene's coordinate limit"));
@@ -119,12 +180,27 @@ pub struct GapCutter<'a> {
     index: Result<(Bvh, Vec<Aabb3>), Invalid>,
     margin: f64,
     remaining: usize,
+    /// The obstacles [`Self::spare`] leaves out of the next strokes, by their places among the lines
+    /// then the boxes.
+    spared: Vec<Range<usize>>,
 }
 
 impl<'a> GapCutter<'a> {
     /// Prepare the paper bounds. Malformed obstacles are refused even if they lie far from a stroke.
     pub fn new(obstacles: &'a GapObstacles, margin: f64) -> Self {
-        Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK }
+        Self { obstacles, index: obstacle_index(obstacles, margin), margin, remaining: MAX_GAP_WORK, spared: Vec::new() }
+    }
+
+    /// Leave the obstacles at `spared`, each a range of lines and one of boxes by their places in
+    /// [`GapObstacles`], out of every stroke cut until the next call: a dimension never breaks the
+    /// centre annotation it measures.
+    pub fn spare(&mut self, spared: impl IntoIterator<Item = (Range<usize>, Range<usize>)>) {
+        let lines = self.obstacles.lines.len();
+        self.spared.clear();
+        for (line, boxes) in spared {
+            self.spared.push(line);
+            self.spared.push(boxes.start.saturating_add(lines)..boxes.end.saturating_add(lines));
+        }
     }
 
     /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
@@ -162,12 +238,14 @@ impl<'a> GapCutter<'a> {
             remaining.set(left);
             left.is_some()
         };
+        let spared = &self.spared;
         let mut nearby = Vec::new();
         tree.visit(
             |node| remaining.get().is_some() && node.meets(&stroke),
             |id| {
                 let id = id as usize;
-                if spend() && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
+                let kept = !spared.iter().any(|range| range.contains(&id));
+                if spend() && kept && bounds.get(id).is_some_and(|obstacle| obstacle.meets(&stroke)) {
                     nearby.push(id);
                 }
             },

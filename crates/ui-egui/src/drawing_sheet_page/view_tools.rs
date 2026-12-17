@@ -7,7 +7,7 @@ use serde_json::json;
 use solidcraft_engine::{
     Sel,
     doc::{drawing::Drawing, ids::encode},
-    drawing_scene::{self, BalloonState, SheetObject},
+    drawing_scene::{self, BalloonState, CentreState, SheetObject},
     geom::{Aabb2, paper::ObjectKind},
 };
 use solidcraft_theme::Tokens;
@@ -20,6 +20,8 @@ pub(super) struct State {
     drag: Option<Drag>,
     /// A selected detail's region being reshaped on its parent.
     region: Option<super::detail_region::Drag>,
+    /// An end of the selected centre mark or centre line being dragged along its line.
+    centre: Option<super::centre_ends::Drag>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -98,6 +100,7 @@ pub(super) fn owns_drag(
     objects: &[SheetObject],
     stale: &[u64],
     balloons: &[BalloonState],
+    centres: &[CentreState],
 ) -> bool {
     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
     // dimension text does; a view does not.
@@ -115,6 +118,8 @@ pub(super) fn owns_drag(
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || (!tool && app.drawing_workspace.page.view_tools.region.is_some())
             || (!tool && super::detail_region::owns(app, response, at, drawing, objects, stale))
+            || (!tool && app.drawing_workspace.page.view_tools.centre.is_some())
+            || (!tool && super::centre_ends::owns(app, response, at, drawing, centres, stale))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool
@@ -328,6 +333,8 @@ pub(super) struct Canvas<'a> {
     /// The views drawn out of date ([`drawing_scene::SheetView::stale`]).
     pub stale: &'a [u64],
     pub balloons: &'a [BalloonState],
+    /// The manual centre marks and lines drawn, with their ends ([`drawing_scene::SheetView::centres`]).
+    pub centres: &'a [CentreState],
     pub free: Rect,
 }
 
@@ -343,6 +350,7 @@ impl Canvas<'_> {
         if !self.interactive {
             app.drawing_workspace.page.view_tools.drag = None;
             app.drawing_workspace.page.view_tools.region = None;
+            app.drawing_workspace.page.view_tools.centre = None;
             return;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -355,6 +363,7 @@ impl Canvas<'_> {
         if navigating {
             state.drag = None;
             state.region = None;
+            state.centre = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
@@ -362,6 +371,14 @@ impl Canvas<'_> {
         if placing && !tool {
             state.drag = None;
             state.region = None;
+            state.centre = None;
+        } else if !navigating
+            && !tool
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some(end) = super::centre_ends::start(app, self.response, self.at, self.drawing, self.centres, self.stale)
+        {
+            // A drag on a grip of the selected centre mark or line sets how far that end runs.
+            state.centre = Some(end);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -436,15 +453,32 @@ impl Canvas<'_> {
                         .or_else(|| drawing_scene::hit(self.objects, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object))
                 })
                 .filter(|object| self.drawing.has_object(*object));
-            crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
+            // A plain click on an automatic centre mark or line of a view picks that one alone, so
+            // Delete hides it (#32487): it is the view's, not an object a selection can hold.
+            let band = (HOVER_BAND / self.at.scale).min(drawing_scene::MAX_AUTO_MARK_BAND_MM);
+            let automatic = hover
+                .zip(hit)
+                .filter(|(_, object)| !add && !toggle && self.drawing.view(*object).is_some_and(|view| view.centre_marks.is_some()))
+                .and_then(|(point, view)| {
+                    let at = self.at.paper(point);
+                    let found = drawing_scene::automatic_mark_at(&mut app.session, view, at, band).ok().flatten()?;
+                    Some(crate::drawing_workspace::PickedAutoMark { hit: found, at, band_mm: band, revision: app.session.revision })
+                });
+            let picked = automatic.is_some();
+            app.drawing_workspace.auto_mark = automatic;
+            crate::viewport::select(app, hit.filter(|_| !picked).map(|object| pick(self.drawing.id, object)), add, toggle);
         }
 
         if let Some(region) = state.region {
             state.region = super::detail_region::drag(app, ui, self.response, self.at, region);
         }
+        if let Some(end) = state.centre.take() {
+            state.centre = super::centre_ends::drag(app, ui, self.response, self.at, end);
+        }
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             super::detail_region::paint(app, ui, self.painter, self.at, self.drawing, self.objects, self.stale, state.region, hover);
+            super::centre_ends::paint(app, ui, self.painter, self.at, self.drawing, self.centres, self.stale, state.centre.as_ref(), hover);
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {

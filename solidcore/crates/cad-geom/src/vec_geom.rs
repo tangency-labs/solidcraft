@@ -388,9 +388,35 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// The middle of a label set out from `anchor` along the unit `out`, each axis of `out` scaled by
+/// the label's half size on that axis (`half`: half its width, half its height). Along an axis,
+/// the middle of its nearest side sits on `anchor`: a detail or section letter past its mark.
+#[must_use]
+pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
+    anchor + Vec2::new(out.x * half.x, out.y * half.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_sits_out_past_its_anchor() {
+        let half = Vec2::new(2.0, 1.0);
+        let anchor = Vec2::new(10.0, 10.0);
+        // Out to the right: the middle of its left side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(1.0, 0.0), half),
+            Vec2::new(12.0, 10.0)
+        );
+        // Down: the middle of its top side on the anchor.
+        assert_eq!(
+            label_beyond(anchor, Vec2::new(0.0, -1.0), half),
+            Vec2::new(10.0, 9.0)
+        );
+        // No way out: the label on the anchor.
+        assert_eq!(label_beyond(anchor, Vec2::ZERO, half), anchor);
+    }
 
     #[test]
     fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {

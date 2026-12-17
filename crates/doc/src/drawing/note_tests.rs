@@ -250,6 +250,73 @@ fn an_anchor_moves_to_a_view() {
     assert_eq!(Anchor::View(2).view(), Some(2));
 }
 
+/// A note's leader can end on a centre annotation of its view (#32487): its anchor and its branches
+/// save `centre` with the annotation by id and read back, the same bytes again. A mark or a line on
+/// another view, and a model point named as one, are refused on reading; one deleted since reads, as
+/// a dimension's end does. The note lists the annotations it ends on, a copy can name others, and the
+/// anchor moved to another view keeps what it names.
+#[test]
+fn a_note_points_at_a_centre_annotation_of_its_view() {
+    use crate::drawing::centre_line::{CentreLine, LineEnds};
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::drawing::dimension::BodyPoint;
+
+    let (mut d, [_, on_view, _]) = noted();
+    let view = d.views[0].id;
+    let mut id_source = IdSource::seeded(SEED + 2);
+    let [mark, line, other_view, elsewhere] = [(); 4].map(|()| d.allocate_id(&mut id_source).unwrap());
+    let second = View { id: other_view, ..(*d.views[0]).clone() };
+    d.add_views([Arc::new(second)]);
+    let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
+    let marked = |id: u64, view: u64| Arc::new(CentreMark { id, view, edge: edge.clone(), overshoot_mm: 2.0, end_overshoot_mm: None, along: None });
+    d.add_centre_marks([marked(mark, view), marked(elsewhere, other_view)]);
+    let centre = |name: &str| {
+        ModelPoint::Body(BodyPoint {
+            body: "Bolt".into(),
+            origin_feature: 4,
+            edges: vec![name.into()],
+            centre: true,
+            end_of_first: None,
+            path: vec![],
+        })
+    };
+    let runs = LineEnds::Points { a: centre("a"), b: centre("b") };
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    let at = d.notes.index_of(on_view).unwrap();
+    let pointed = Arc::make_mut(d.notes.get_mut(at).unwrap());
+    pointed.anchor = Anchor::Centre { view, on: CentreEnd::Mark(mark) };
+    pointed.branches = vec![Branch::Centre(CentreEnd::Line(line)), Branch::Centre(CentreEnd::LineEnd { line, end: 1 })];
+    d.validate().unwrap();
+
+    let [on_view, view_id, mark_id, line_id] = [on_view, view, mark, line].map(ids::encode);
+    let mut v = file(&d);
+    assert_eq!(note(&mut v, &on_view)["anchor"], json!({"centre": {"view": view_id, "on": {"mark": mark_id}}}));
+    assert_eq!(note(&mut v, &on_view)["branches"], json!([{"centre": {"line": line_id}}, {"centre": {"line_end": {"line": line_id, "end": 1}}}]));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!((&reopened, reopened.to_json().unwrap()), (&d, d.to_json().unwrap()));
+    let read = reopened.notes.by_id(ids::decode(&on_view).unwrap()).unwrap();
+    assert_eq!(read.centre_annotations(), [mark, line, line], "the anchor's, then each branch's");
+    assert_eq!(read.paths().count(), 0, "a centre annotation's references are its own");
+
+    let rule = |rule: String| format!("damaged drawing: note {on_view}: {rule}");
+    let another = rule(format!("centre mark {} is on another view", ids::encode(elsewhere)));
+    let mark_there = json!({"mark": ids::encode(elsewhere)});
+    assert_eq!(refused(&d, |v| note(v, &on_view)["anchor"]["centre"]["on"] = mark_there.clone()), another);
+    assert_eq!(refused(&d, |v| note(v, &on_view)["branches"][0]["centre"] = mark_there), another);
+    let point = json!({"point": {"body": "Bolt", "origin_feature": 4, "edges": ["a", "b"]}});
+    let model = "a leader on a centre annotation names a mark, a line, a line's end or a pitch circle: a model point is a corner, an edge an edge";
+    assert_eq!(refused(&d, |v| note(v, &on_view)["anchor"]["centre"]["on"] = point), rule(model.into()));
+    let mut deleted = d.clone();
+    let at = deleted.centre_marks.index_of(mark).unwrap();
+    deleted.centre_marks.remove(at);
+    deleted.validate().expect("a mark deleted since is no fault: the leader reads lost");
+
+    let mut copy = read.clone();
+    copy.centre_ends_mut().for_each(|end| *end = CentreEnd::Mark(elsewhere));
+    assert_eq!(copy.centre_annotations(), [elsewhere; 3]);
+    assert_eq!(copy.anchor.on_view(other_view), Anchor::Centre { view: other_view, on: CentreEnd::Mark(elsewhere) });
+}
+
 /// A note is on its own sheet, or on its view's; a view the drawing doesn't have is on none.
 #[test]
 fn a_note_is_on_its_sheet_or_its_views() {
