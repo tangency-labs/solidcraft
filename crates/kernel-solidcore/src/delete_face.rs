@@ -1428,6 +1428,21 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     Ok(None)
 }
 
+/// The refusal where face `fi` of `body` (of `n` faces), not in the selection `del`, would have no
+/// edge left once the selection goes (the top of a box whose four sides are selected, a cap of a
+/// cylinder whose side is, #34320): the face named by a point on it, as the open-gap refusal
+/// names faces, and what to do. Its number stands in where no point on it can be found.
+fn left_without_edges(body: &Body, n: usize, del: &BTreeSet<usize>, fi: usize) -> KernelError {
+    let face =
+        crate::surface_untrim::face_point(body, fi).map_or_else(|_| format!("face {fi}"), |p| format!("the face at {}", crate::text::point_text(p)));
+    let what = if del.len() + 1 >= n {
+        "To remove the body, select the body itself (not its faces) and delete it"
+    } else {
+        "Add it to the selection to delete it too, or, to remove the whole body, select the body itself (not its faces) and delete it"
+    };
+    fail(format!("{face}, which is not selected, would be left with no edges. {what}"))
+}
+
 /// The planar healer: the body rebuilt with the deleted faces gone and their neighbours closing
 /// the gap, over the neighbours [`Gap::new`] classified. The outer error is the healer's own
 /// refusal; the inner result is the rebuilt body's check ([`confirm_planar_heal`]).
@@ -1670,12 +1685,12 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                 }
             }
             if edges.is_empty() {
-                return Err(fail(format!("face {fi} would lose its boundary")));
+                return Err(left_without_edges(body, n, del, fi));
             }
             loops.push(edges);
         }
         if loops.is_empty() {
-            return Err(fail(format!("face {fi} would lose its boundary")));
+            return Err(left_without_edges(body, n, del, fi));
         }
         // A moving cylinder's straight edges (the closing ones included) stay rulings: Gap::new
         // took it only if they do.
@@ -3187,6 +3202,33 @@ mod tests {
         assert_eq!((grown.added, grown.growth), (other_side, Some(Growth::Stranded)));
         assert!((volume(&grown.body) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&grown.body));
         assert_eq!(grown.body.face_count(), 6);
+    }
+
+    /// #34320: deleting a box's four sides leaves its top and bottom with no edges, and deleting a
+    /// cylinder's side leaves its caps with none. The refusal names the face it found by a point
+    /// on it (main named it only by its number, "face 0 would lose its boundary") and says what
+    /// to do: add it to the selection, or delete the body itself. The grown entry, which the
+    /// command runs, keeps that refusal.
+    #[test]
+    fn a_face_left_with_no_edges_is_named_by_a_point_with_what_to_do() {
+        use super::delete_faces_grown;
+
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let sides =
+            picked_faces(&block, &[Vec3::new(0.0, 10.0, 10.0), Vec3::new(20.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 20.0, 10.0)]);
+        let ends = picked_faces(&block, &[Vec3::new(10.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)]);
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
+        let caps = picked_faces(&post, &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)]);
+        for (body, picked, left) in [(&block, sides, ends), (&post, cylinder_faces(&post), caps)] {
+            let points: Vec<String> = left.iter().map(|&f| crate::text::point_text(crate::surface_untrim::face_point(body, f).unwrap())).collect();
+            for msg in [delete_faces(body, &picked).unwrap_err().to_string(), delete_faces_grown(body, &picked).unwrap_err().to_string()] {
+                assert!(msg.contains("which is not selected, would be left with no edges"), "{msg}");
+                assert!(points.iter().any(|p| msg.contains(&format!("the face at {p}"))), "{points:?}: {msg}");
+                assert!(msg.contains("Add it to the selection"), "{msg}");
+                assert!(msg.contains("select the body itself (not its faces) and delete it"), "{msg}");
+                assert!(!msg.contains("lose its boundary"), "{msg}");
+            }
+        }
     }
 
     /// A plate 40 x 20 x 4 with its corner at (0, 20) rounded r5 (centre (5, 15)), and a pocket
