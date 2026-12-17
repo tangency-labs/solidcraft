@@ -7597,6 +7597,7 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
+ "solidcraft-manipulation",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",
@@ -7633,6 +7634,7 @@ name = "solidcraft-ui-kit"
 version = "0.67.1"
 dependencies = [
  "arboard",
+ "cad-geom",
  "egui",
  "egui-wgpu",
  "image",

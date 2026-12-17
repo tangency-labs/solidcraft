@@ -136,7 +136,7 @@ impl ManipulationSet {
     }
 
     /// Validate identities that only become available on the enclosing canvas.
-    pub(crate) fn decode_canvas(canvas: &NodeId, data: &serde_json::Value, fallback: &Node) -> Result<Self, String> {
+    pub fn decode_canvas(canvas: &NodeId, data: &serde_json::Value, fallback: &Node) -> Result<Self, String> {
         let set = Self::decode(data, fallback)?;
         if canvas == &fallback.id || fallback.children().any(|child| &child.id == canvas) || set.operations.iter().any(|op| &op.id == canvas) {
             return Err(format!("duplicate canvas ID {canvas}"));
