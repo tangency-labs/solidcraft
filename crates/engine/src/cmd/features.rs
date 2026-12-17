@@ -523,7 +523,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body? or face_bodies?: [one body name per face]; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
         ),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -6909,15 +6909,47 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
 
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_face";
-    let faces = face_points(s, p, cmd)?;
-    let picked = faces_body(s, p, &faces);
+    if p.get("face_bodies").filter(|v| !v.is_null()).is_some_and(|v| v.as_array().is_none_or(Vec::is_empty)) {
+        return Err(bad(cmd, "`face_bodies` must be a non-empty list of body names"));
+    }
+    let face_bodies = string_list(cmd, p, "face_bodies")?;
+    let (faces, picked) = if face_bodies.is_empty() {
+        let faces = face_points(s, p, cmd)?;
+        let picked = Some(faces_body(s, p, &faces));
+        (faces, picked)
+    } else {
+        if p.get("body").is_some_and(|body| !body.is_null()) {
+            return Err(bad(cmd, "give `body` or `face_bodies`, not both"));
+        }
+        let refs = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
+        if refs.len() != face_bodies.len() || refs.len() > 1000 {
+            return Err(bad(cmd, "`face_bodies` must name one body per face, up to 1000 faces"));
+        }
+        let faces = refs
+            .iter()
+            .zip(&face_bodies)
+            .map(|(value, body)| {
+                if value.get("body").and_then(Value::as_str).is_some_and(|embedded| embedded != body) {
+                    return Err(bad(cmd, "a face pick's body must match its entry in `face_bodies`"));
+                }
+                if s.model.state().body(body).is_none() {
+                    return Err(bad(cmd, format!("no body `{body}`")));
+                }
+                super::face::face_ref(s, value, Some(body), cmd)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (faces, None)
+    };
+    let body = picked.as_ref().and_then(|picked| picked.body.clone()).map(BodyName);
+    let face_bodies: Vec<_> = face_bodies.into_iter().map(BodyName).collect();
     let xy = || solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
     let kind = if let Some(t) = p.get("tool").filter(|t| !t.is_null()) {
         let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`tool.body` must name a body"))?.to_string();
         let point = t.get("point").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`tool.point` must be [x, y, z] on the tool face"))?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
             sketch: None,
@@ -6953,7 +6985,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         };
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: None,
             sketch: Some(SketchId(sketch)),
@@ -6966,7 +6999,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let plane = plane_param(s, p.get("plane"), cmd)?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane,
             tool: None,
             sketch: None,
@@ -6976,7 +7010,10 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
         }
     };
-    add_face_feature(&picked, s, p, kind)
+    match picked {
+        Some(picked) => add_face_feature(&picked, s, p, kind),
+        None => add_feature(s, p, kind),
+    }
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical

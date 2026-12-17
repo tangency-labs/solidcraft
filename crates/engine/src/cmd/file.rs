@@ -5007,9 +5007,28 @@ fn write_export_reply(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The folder `path` is written into, made when it is missing: an export to `out/new/part.step`
+/// makes `out/new` instead of failing with "No such file or directory" (#31724). It is
+/// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
+/// outside the folders an agent may use is refused, as a file there is.
+fn make_export_folder(path: &str) -> Result<()> {
+    let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let at = folder.to_string_lossy();
+    // Authorize the folder before asking the filesystem about it: on Windows a UNC path
+    // would connect to the host before the VFS refuses it.
+    solidcraft_io::vfs::check_new(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
+    if folder.is_dir() {
+        return Ok(());
+    }
+    solidcraft_io::vfs::create_new_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))
+}
+
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     refuse_cancelled_export()?;
+    make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
@@ -5655,6 +5674,7 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// each B-rep face, from the same mesh as the plain STL export. With `lay` each body with a print
 /// face is laid on it, as [`write_laid`] does.
 fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, lay: bool) -> Result<Value> {
+    make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
@@ -5731,6 +5751,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
     }
     targets.push((path.to_string(), files.obj.as_bytes()));
     for (t, _) in &targets {
+        make_export_folder(t)?;
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
     let mut written: Vec<String> = Vec::new();
@@ -6789,6 +6810,28 @@ mod tests {
         };
         assert!(has_thumbnail(&mut s, "part.3mf"));
         assert!(!has_thumbnail(&mut s, "part.stl"), "STL has no place for a picture");
+    }
+
+    /// #31724: an export to a folder that is not there makes the folder, by `file.export` and by
+    /// the STL and OBJ commands, and writes its file; a folder that is there is left as it is.
+    #[test]
+    fn an_export_makes_the_folder_it_writes_into() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Box"], "color": "#ff0000", "opacity": 1.0})).unwrap();
+        for (cmd, path) in
+            [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
+        {
+            let folder = std::path::Path::new(&path).parent().unwrap();
+            assert!(!folder.exists(), "{cmd}: the folder is not there yet");
+            let reply = s.execute(cmd, &json!({"path": path})).unwrap();
+            assert!(folder.is_dir() && std::path::Path::new(&path).is_file(), "{cmd} makes the folder and writes the file: {reply}");
+        }
+        assert!(std::path::Path::new(&at("five/six/part.mtl")).is_file(), "the OBJ's material library is beside it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// File > Revert to Saved without a dialog (#16629): the design is read again from its file,
