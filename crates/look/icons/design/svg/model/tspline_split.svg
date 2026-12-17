@@ -1,25 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Split T-spline squares in four</title>
-  <path d="M13 4L13 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M13 51L13 60" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M4 13L13 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M51 13L60 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M51 4L51 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M51 51L51 60" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M4 51L13 51" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M51 51L60 51" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M13 13L51 13L51 51L13 51Z" fill="#b9ddf8"/>
-  <path d="M13 13L51 13L51 51L13 51Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 13L32 51" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M13 32L51 32" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="32" cy="13" r="4.8" fill="#ffffff"/>
-  <circle cx="32" cy="13" r="3.4" fill="#236ead"/>
-  <circle cx="32" cy="51" r="4.8" fill="#ffffff"/>
-  <circle cx="32" cy="51" r="3.4" fill="#236ead"/>
-  <circle cx="13" cy="32" r="4.8" fill="#ffffff"/>
-  <circle cx="13" cy="32" r="3.4" fill="#236ead"/>
-  <circle cx="51" cy="32" r="4.8" fill="#ffffff"/>
-  <circle cx="51" cy="32" r="3.4" fill="#236ead"/>
-  <circle cx="32" cy="32" r="4.8" fill="#ffffff"/>
-  <circle cx="32" cy="32" r="3.4" fill="#236ead"/>
+  <path d="M5 5L26 5L26 26L5 26Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 5L59 5L59 26L38 26Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5 38L26 38L26 59L5 59Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 38L59 38L59 59L38 59Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5L32 59M5 32L59 32" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>
