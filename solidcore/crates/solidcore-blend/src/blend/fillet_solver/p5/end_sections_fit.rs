@@ -617,6 +617,26 @@ fn fold_factors_beyond(
     ]))
 }
 
+/// Whether a rail, classified against its face (`intervals`), leaves that face somewhere into the
+/// air: the middle of a run off the face lies outside the body's material.
+fn rail_leaves_face_into_air<O: crate::intersect::point_class::ClassObject>(
+    k: &Kernel,
+    target: &mut Brep,
+    curve: &Curve,
+    intervals: &[CurveInterval<O>],
+) -> Result<bool> {
+    for ivl in intervals {
+        if ivl.mid.point_class() != PointClassType::Unknown {
+            continue;
+        }
+        let at = curve.evaluate_point(k, 0.5 * (ivl.interval.min() + ivl.interval.max()))?;
+        if !crate::blend::fillet_overflow::in_material(k, target, at)?.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not the fork's (SolidCraft #27668): a rail of a convex blend that runs off its face past
 /// the far end of the face's side at an Nx1 end of mixed convexity
 /// ([`FilletSolver::mixed_end_runs_with_ops`]).
@@ -1064,6 +1084,19 @@ impl FilletSolver {
                                     rail_at_end_surface(k, target, g, &curve, v_point, approx_tol)?
                                 }
                             };
+                            // Not the fork's: a convex blend's rail that leaves its face into the
+                            // air before it meets the end face's surface at all (a chamfer
+                            // between two chamfered notches, its rail on the notch's wall
+                            // running out through the part's rim past the narrow tooth there)
+                            // has no end section for the End to cap: it overflows its face as a
+                            // run off it between the edge's ends does, and is built as a cliff
+                            // overflow, trimmed at its creases.
+                            if crossing.is_none()
+                                && !concave
+                                && rail_leaves_face_into_air(k, target, &curve, &intervals)?
+                            {
+                                fit = false;
+                            }
                             // the ball over the rail's face: its surface and the solver's
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;
