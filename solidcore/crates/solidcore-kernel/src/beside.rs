@@ -506,6 +506,22 @@ mod tests {
         assert!(threads.len() > 1, "{} threads", threads.len());
     }
 
+    /// The kept pool and the work-ahead batch stay within 32 threads even on many-core
+    /// machines, so short calls do not spin up a server-wide Rayon pool.
+    #[test]
+    fn the_pool_and_round_stay_within_32_threads() {
+        if cores() < 2 {
+            return;
+        }
+        let threads = pool().map(rayon::ThreadPool::current_num_threads);
+        assert!(
+            threads.is_some_and(|n| n <= 31),
+            "kept pool has {threads:?} workers, expected at most 31"
+        );
+        let round = one_round();
+        assert!(round <= 32, "one_round() is {round}, expected at most 32");
+    }
+
     /// The kept workers and the caller are every core: none left idle by a fixed cap.
     #[test]
     fn the_pool_keeps_a_worker_for_every_core_but_the_callers() {
