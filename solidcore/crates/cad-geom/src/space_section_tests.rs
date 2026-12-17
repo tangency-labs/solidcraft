@@ -580,6 +580,70 @@ fn a_sections_area_does_not_hang_on_its_spans_weights() {
     assert!(plane_normal(&frame).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
 }
 
+/// Nor on how far a conic's middle weight is from one (CodeRabbit on #33009): two rational
+/// quadratics (0,0) (5,5) (10,0) and back by (5,−5), each with weights 1, 1e20, 1, are their
+/// control polygons to rounding, so the loop encloses 50 and has its frame (Gauss–Legendre
+/// measured about 6e-16). With middle weights 1e-20 each arc is its chord: no area, no frame.
+/// Against closed forms and measures of its own: a 150° circular arc of radius 10 (w = cos 75°,
+/// an ellipse's share) closed by its chord encloses the circle's segment 100 (h − sin h cos h);
+/// hyperbolic arcs (w = 2.5 and 50) enclose what a polygon of 20000 of their points does.
+#[test]
+fn a_sections_area_does_not_hang_on_a_conics_middle_weight() {
+    let conic = |a: Vec3, m: Vec3, b: Vec3, w: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(a, 1.0),
+                HPoint::weighted(m, w),
+                HPoint::weighted(b, 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let about = Vec3::new(5.0, 0.0, 0.0);
+    let (o, top, right, bottom) = (
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(5.0, 5.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(5.0, -5.0, 0.0),
+    );
+    let lens = |w: f64| [conic(o, top, right, w), conic(right, bottom, o, w)];
+    let area = vector_area(&lens(1e20), about).unwrap();
+    assert!(area.dist(Vec3::new(0.0, 0.0, -50.0)) < 1e-9, "{area:?}");
+    assert!(section_frame(&lens(1e20)).is_some());
+    let area = vector_area(&lens(1e-20), about).unwrap();
+    assert!(area.len() < 1e-12, "{area:?}");
+    assert!(section_frame(&lens(1e-20)).is_none());
+    // a 150° arc of radius 10 about the origin, from −75° to 75°, and its chord
+    let h = 5.0 * PI / 12.0;
+    let (sin, cos) = crate::det::sin_cos(h);
+    let (from, to) = (
+        Vec3::new(10.0 * cos, -10.0 * sin, 0.0),
+        Vec3::new(10.0 * cos, 10.0 * sin, 0.0),
+    );
+    let segment = [
+        conic(from, Vec3::new(10.0 / cos, 0.0, 0.0), to, cos),
+        PathSpan::Line { a: to, b: from },
+    ];
+    let area = vector_area(&segment, Vec3::ZERO).unwrap();
+    assert!((area.z - 100.0 * (h - sin * cos)).abs() < 1e-9, "{area:?}");
+    // hyperbolic arcs and their chords, against a fine polygon of their points
+    for w in [2.5, 50.0] {
+        let arc = conic(o, top, right, w);
+        let n = 20_000;
+        let pts: Vec<Vec3> = (0..=n)
+            .map(|i| at(&arc, f64::from(i) / f64::from(n)))
+            .collect();
+        let polygon = pts.windows(2).fold(Vec3::ZERO, |sum, p| {
+            sum + (p[0] - about).cross(p[1] - about) * 0.5
+        }) + (right - about).cross(o - about) * 0.5;
+        let closed = vector_area(&[arc, PathSpan::Line { a: right, b: o }], about).unwrap();
+        assert!(
+            closed.dist(polygon) < 1e-6 * polygon.len(),
+            "{w}: {closed:?} {polygon:?}"
+        );
+    }
+}
+
 fn xy() -> Plane {
     Plane {
         origin: Vec3::ZERO,

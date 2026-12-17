@@ -126,11 +126,12 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
                     // In the form whose integral is exact or well conditioned: a span of two
                     // points is its line whatever its weights, one of even weights a
                     // polynomial (exact for Gauss–Legendre at these degrees), a rational
-                    // quadratic in standard form. Another rational span, which a section frame
-                    // refuses anyway, is integrated as it is.
+                    // quadratic in standard form ([`conic_vector_area`]). Another rational
+                    // span, which a section frame refuses anyway, is integrated as it is.
                     PathSpan::Bezier(b) => match standard(&b) {
                         Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
-                        Some(PathSpan::Bezier(even)) => even.vector_area(about)?,
+                        Some(PathSpan::Bezier(even)) => conic_vector_area(&even, about)
+                            .map_or_else(|| even.vector_area(about), Some)?,
                         _ => b.vector_area(about)?,
                     },
                     PathSpan::Curve { .. } => return None,
@@ -138,6 +139,52 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
         }
     }
     Some(sum)
+}
+
+/// The vector area ½∫ (r − `about`) × dr of `b` when it is a rational quadratic in standard form
+/// (end weights one) whose middle weight `w` lies outside [½, 2], in closed form: there the
+/// parameter crowds towards the middle or the ends and Gauss–Legendre misses the arc (with
+/// `w` = 1e20 the arc is its control polygon, and the rule measured almost none of it). In
+/// the triangle's own coordinates, r − p0 = α (p1 − p0) + β (p2 − p0) with α = 2w t(1 − t) / D,
+/// β = t² / D, D = 1 + 2(w − 1) t(1 − t), so α β′ − α′ β = 2w t² / D² and the arc sweeps
+/// ½ (p0 − `about`) × (p2 − p0) plus the share [`conic_share`] of ½ (p1 − p0) × (p2 − p0).
+/// `None` for any other span, or a point that is not finite: Gauss–Legendre is exact or well
+/// conditioned there.
+fn conic_vector_area(b: &SpaceBezier, about: Vec3) -> Option<Vec3> {
+    let [q0, q1, q2] = b.ctrl() else { return None };
+    #[allow(
+        clippy::float_cmp,
+        reason = "standard form sets the end weights to one exactly"
+    )]
+    let standard = q0.w == 1.0 && q2.w == 1.0;
+    if !standard || (0.5..=2.0).contains(&q1.w) {
+        return None;
+    }
+    let (p0, p1, p2) = (q0.project()?, q1.project()?, q2.project()?);
+    let share = conic_share(q1.w)?;
+    Some(((p0 - about).cross(p2 - p0) + (p1 - p0).cross(p2 - p0) * share) * 0.5)
+}
+
+/// The share ∫₀¹ 2w t² / D² dt, D = 1 + 2(w − 1) t(1 − t), of its control triangle's area that a
+/// conic arc in standard form with middle weight `w` encloses with its chord. Below one (an
+/// ellipse: a circular arc of half angle h has w = cos h) it is w (acos w − w s) / s³ with
+/// s = √(1 − w²), the circle's segment over its triangle; above one (a hyperbola) its
+/// continuation, r (r − acosh w / s²) with s = √(w² − 1) and r = w / s. Both are free of
+/// cancellation where [`conic_vector_area`] takes them (w outside [½, 2]): 0 as w goes to 0,
+/// 1 as w grows. `None` for a weight that is not finite and positive.
+fn conic_share(w: f64) -> Option<f64> {
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let share = if w < 1.0 {
+        let s = ((1.0 - w) * (1.0 + w)).sqrt();
+        w * (crate::det::acos(w) - w * s) / (s * s * s)
+    } else {
+        let s = (w - 1.0).sqrt() * (w + 1.0).sqrt();
+        let r = w / s;
+        r * (r - crate::det::acosh(w) / s / s)
+    };
+    share.is_finite().then_some(share)
 }
 
 /// The frame of a closed section: through the centroid of its spans' control points, square to
