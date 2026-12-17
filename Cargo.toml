@@ -67,6 +67,7 @@ solidcraft-io = { path = "crates/io", default-features = false }
 # Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
 # it on, and the app roots turn that on, so the kernel stub build can leave it out.
 solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
+solidcraft-cam = { path = "crates/cam" }
 solidcraft-exchange = { path = "crates/exchange", default-features = false }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }

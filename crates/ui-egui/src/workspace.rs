@@ -36,6 +36,15 @@ pub fn tab_name(tab: &str) -> String {
 
 pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
 
+/// The ribbon tab the Manufacturing workspace shows. It is not in [`TABS`]: the workspace switch
+/// (the app bar's button) is how it is entered, and its panel opens with it.
+pub const MANUFACTURING_TAB: &str = "MANUFACTURE";
+
+/// Whether the Manufacturing workspace is shown.
+pub fn manufacturing_active(app: &crate::SolveApp) -> bool {
+    app.ui.tab == MANUFACTURING_TAB
+}
+
 /// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
 pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
 
@@ -67,9 +76,10 @@ pub fn tab_label(tab: &str) -> &str {
 /// Workspace switching has one lifecycle for menus and automation.
 pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
+        leave_manufacturing(app);
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if !matches!(workspace, "design" | "render" | "drawing") {
+    if !matches!(workspace, "design" | "render" | "drawing" | "manufacturing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
@@ -77,10 +87,23 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if let Some(reason) = crate::plugin_workspaces::leave_best_effort(app) {
         app.messages.push(&reason, true, crate::now_ms());
     }
+    // Manufacturing is a workspace over the model view, not a view of its own.
+    if workspace == "manufacturing" {
+        return enter_legacy(app, workspace);
+    }
+    leave_manufacturing(app);
     if app.preferences.workspace_follows_view {
         return focus_workspace(app, workspace);
     }
     enter_legacy(app, workspace)
+}
+
+/// Closes the Manufacturing workspace's panel and puts back the ribbon tab it was entered from.
+fn leave_manufacturing(app: &mut crate::SolveApp) {
+    if manufacturing_active(app) {
+        app.ui.tab = app.manufacture.previous_tab.take().unwrap_or_else(|| "MODEL".into());
+        app.manufacture.open = false;
+    }
 }
 
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
@@ -96,7 +119,21 @@ fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String
             crate::drawing_workspace::enter(app, false)?;
             crate::render_workspace::enter(app, workspace == "render")
         }
-        _ => Err("workspace must be design, render or drawing".into()),
+        "manufacturing" => {
+            if crate::render_workspace::active(app) {
+                crate::render_workspace::enter(app, false)?;
+            }
+            if crate::drawing_workspace::active(app) {
+                crate::drawing_workspace::enter(app, false)?;
+            }
+            if !manufacturing_active(app) {
+                app.manufacture.previous_tab = Some(app.ui.tab.clone());
+                app.ui.tab = MANUFACTURING_TAB.into();
+            }
+            app.manufacture.open = true;
+            Ok(())
+        }
+        _ => Err("workspace must be design, render, drawing or manufacturing".into()),
     }
 }
 
@@ -983,6 +1020,16 @@ pub const SECTIONS: &[Section] = &[
     // Freehand marks on the model (owner 2026-12-07: the 3D Brush moves here from the sketch tabs).
     Section { tab: "ANNOTATE", panel: "MARKUP", promoted: 1, ids: &["sketch.brush_3d"] },
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
+    // Manufacturing: the machine's tool library and the setups, then the operations that cut.
+    Section { tab: "MANUFACTURE", panel: "SETUP", promoted: 2, ids: &["cam.setup.create", "cam.library.list"] },
+    Section {
+        tab: "MANUFACTURE",
+        panel: "MILLING",
+        promoted: 3,
+        ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve", "cam.op.engagement_driven"],
+    },
+    Section { tab: "MANUFACTURE", panel: "DRILLING", promoted: 2, ids: &["cam.op.drill"] },
+    Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post", "cam.engagement"] },
     Section {
         tab: "MANAGE",
         panel: "PARAMETERS",
@@ -1219,6 +1266,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
     ("assembly.drag_scope", "Drag"),
+    ("cam.list", "Mfg"),
+    ("cam.toolpath", "Toolpaths"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
@@ -1529,6 +1578,7 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "MODEL" => "extrude",
         "SURFACE" => "surface_extrude",
         "ASSEMBLE" => "joint",
+        "MANUFACTURE" => "cam_tool",
         "INSERT" => "import",
         "INSPECT" => "measure",
         "ANNOTATE" => "drawing_gdt",
@@ -1562,6 +1612,12 @@ pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
 
 /// Every design tab stays hidden until the person chooses to show it again.
 pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
+    if manufacturing_active(app) {
+        // The workspace has its own ribbon, with its one Manufacture tab: not part of the Design
+        // tab list or its show/hide order, which is how the design workspace's Manufacturing tab
+        // became the workspace the switcher enters.
+        return vec![MANUFACTURING_TAB];
+    }
     if crate::drawing_workspace::active(app) || sheet_scope(app) {
         let mut tabs = DRAWING_TABS.to_vec();
         if app.session.active_sheet_sketch.as_ref().is_some_and(|entry| entry.view == Some(app.docs.views.active().id)) {

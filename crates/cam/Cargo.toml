@@ -1,0 +1,19 @@
+[package]
+name = "solidcraft-cam"
+description = "SolidCraft manufacturing: cutting tools, toolpaths, milling and drilling operations, G-code and post processors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-geom = { workspace = true }
+cad-values = { workspace = true }
+solidcraft-geom = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

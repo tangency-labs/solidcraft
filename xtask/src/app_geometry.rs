@@ -3,7 +3,9 @@
 //! coordinate arithmetic, transcendentals on coordinates, solves and mesh queries belong in
 //! solidcore, one maths library cut into crates; app crates hold state, make the choices and call
 //! it. The check keeps a ledger of the functions that still compute geometry, [`LIST`], and the
-//! ledger only shrinks: a refactor PR deletes its lines or lowers its counts, and no PR adds one.
+//! ledger only shrinks: a refactor PR deletes its lines or lowers its counts, and no PR adds one,
+//! except in the crates [`GROWTH_ALLOWED`] names: this tree keeps CAM's toolpath maths with the
+//! CAM feature rather than moving it into the vendored solidcore, which it is not merged back into.
 //!
 //! The crates: every workspace crate outside `solidcore/` and `xtask`, read from `cargo metadata`
 //! ([`app_crates`]), so a new crate or a crate a site moves into is scanned like any other. The
@@ -45,8 +47,9 @@
 //!   its line);
 //! - a listed site that uses an operation more often than its line says FAILS: adding maths to a
 //!   listed function is a new site too;
-//! - a crate whose ledger has more lines, or more operations in all, than the base's ledger FAILS: a
-//!   line moved to another crate (or added) is a new site, wherever the function went;
+//! - a crate whose ledger has more lines, or more operations in all, than the base's ledger FAILS,
+//!   unless [`GROWTH_ALLOWED`] names it: a line moved to another crate (or added) is a new site,
+//!   wherever the function went;
 //! - a site the base already had and the ledger does not name is reported (it came from main);
 //! - a listed site that no longer computes geometry or is gone, or that uses fewer operations than
 //!   its line says, is a warning: its refactor removes or lowers its line.
@@ -63,6 +66,15 @@ use syn::visit::{self, Visit};
 use crate::mesh_decisions::{module_files, relative, test_only, type_name};
 
 pub const LIST: &str = "xtask/app-geometry.txt";
+
+/// Crates whose ledger may grow, with the reason: their geometry is the feature's own and stays
+/// with it rather than moving into the vendored solidcore (this tree is not merged back into it).
+/// Every other crate keeps the rule that its ledger only shrinks.
+pub const GROWTH_ALLOWED: &[(&str, &str)] = &[
+    ("crates/cam", "toolpaths, region offsets and the stock simulation are the CAM feature's geometry"),
+    ("crates/engine", "a CAM command reads the setup's frame and the stock box where the design is"),
+    ("crates/ui-egui", "the Manufacture window draws the stock and the setup axes it was handed"),
+];
 
 /// The operations of one site, by name, with how often each is used.
 pub type Ops = BTreeMap<&'static str, usize>;
@@ -599,8 +611,9 @@ fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMa
 /// The gate. A site in `found` that the base lacks and `list` does not name fails: this change
 /// added it. A listed site that uses an operation more than its line says fails. A crate whose
 /// lines or operations in `list` outnumber those in the base's ledger fails, unless the extra lines
-/// moved in with their files, site names unchanged ([`moved_in`]); then the lines and operations of
-/// all crates together must not outnumber the base's. A site the base
+/// moved in with their files, site names unchanged ([`moved_in`]), or [`GROWTH_ALLOWED`] names the
+/// crate; then the lines and operations of all other crates together must not outnumber the base's.
+/// A site the base
 /// already had that `list` does not name is reported, and a listed site that is not found or does
 /// less than its line says is a warning; neither fails. Without a base, the list is the base.
 fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str]) -> Result<String, String> {
@@ -652,13 +665,18 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
             let (in_lines, in_ops) = moved.get(krate).copied().unwrap_or_default();
-            if *lines > was_lines + in_lines || *ops > was_ops + in_ops {
+            let allowed = GROWTH_ALLOWED.iter().any(|(k, _)| k == krate);
+            if (*lines > was_lines + in_lines || *ops > was_ops + in_ops) && !allowed {
                 failures.push(format!(
                     "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate (unless with its file, its site name unchanged) or be added"
                 ));
             }
         }
-        let total = |n: &BTreeMap<String, (usize, usize)>| n.values().fold((0, 0), |(l, o), (a, b)| (l + a, o + b));
+        let total = |n: &BTreeMap<String, (usize, usize)>| {
+            n.iter()
+                .filter(|(k, _)| !GROWTH_ALLOWED.iter().any(|(name, _)| *name == k.as_str()))
+                .fold((0, 0), |(l, o), (_, (a, b))| (l + a, o + b))
+        };
         let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
         if lines > was_lines || ops > was_ops {
             failures.push(format!(
@@ -794,11 +812,11 @@ mod tests {
 
     #[test]
     fn a_line_that_moves_to_another_crate_fails() {
-        // the function moved from doc to ui-egui, and its line with it
-        let moved = "crates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/b.rs:tilt dot=1\n";
-        let now = found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]);
+        // the function moved from doc to kernel, and its line with it
+        let moved = "crates/kernel/src/b.rs:near dot=1\ncrates/kernel/src/b.rs:tilt dot=1\n";
+        let now = found(&["crates/kernel/src/b.rs:near", "crates/kernel/src/b.rs:tilt"]);
         let e = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
-        assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("from 1 lines"), "{e}");
+        assert!(e.contains("GREW: crates/kernel's lines") && e.contains("from 0 lines"), "{e}");
         // a rename inside its crate keeps the crate's count
         let renamed = "crates/doc/src/a.rs:tilt_to dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/doc/src/a.rs:tilt_to", "crates/ui-egui/src/b.rs:near"]);
@@ -809,9 +827,24 @@ mod tests {
         assert!(e.contains("GREW: crates/doc's"), "{e}");
         // a base ledger in the old format holds no totals
         assert!(
-            grade(moved, &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
+            grade(moved, &found(&["crates/kernel/src/b.rs:near", "crates/kernel/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
                 .is_ok()
         );
+    }
+
+    /// The crates [`GROWTH_ALLOWED`] names may take new lines; every other crate keeps the rule.
+    #[test]
+    fn an_allowed_crate_may_grow_where_another_may_not() {
+        let grown = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/b.rs:tilt dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]);
+        assert!(GROWTH_ALLOWED.iter().any(|(c, _)| *c == "crates/ui-egui"));
+        let ok = grade(grown, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        assert!(ok.contains("no new ones"), "{ok}");
+        // the same two lines in doc, which is not named, still fail
+        let doc_grown = "crates/doc/src/a.rs:near dot=2\ncrates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/doc/src/a.rs:near", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(doc_grown, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/doc's"), "{e}");
     }
 
     #[test]

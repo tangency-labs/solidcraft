@@ -6761,6 +6761,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-cam"
+version = "0.66.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "serde",
+ "serde_json",
+ "solidcraft-geom",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-cli"
 version = "0.67.0"
 dependencies = [
@@ -6841,6 +6853,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcraft-cam",
  "solidcraft-color",
  "solidcraft-derive",
  "solidcraft-feature-cam",
@@ -6907,6 +6920,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcraft-bookmarks",
+ "solidcraft-cam",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-derive",

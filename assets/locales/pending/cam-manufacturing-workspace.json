@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.workspace_manufacture_tabs": "Setup · Milling · Drilling · Actions"
+  },
+  "ar": {
+    "ui.workspace_manufacture_tabs": "الإعداد · التفريز · الحفر · الإجراءات"
+  },
+  "he": {
+    "ui.workspace_manufacture_tabs": "הגדרה · כרסום · קידוח · פעולות"
+  },
+  "ja": {
+    "ui.workspace_manufacture_tabs": "セットアップ · ミリング · ドリリング · アクション"
+  },
+  "vi": {
+    "ui.workspace_manufacture_tabs": "Thiết lập · Phay · Khoan · Hành động"
+  },
+  "zh": {
+    "ui.workspace_manufacture_tabs": "设置 · 铣削 · 钻孔 · 操作"
+  }
+}

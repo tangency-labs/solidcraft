@@ -285,6 +285,7 @@ mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]
 mod apply_off_thread_tests;
+pub mod cam_ui;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
@@ -1095,6 +1096,8 @@ pub struct SolveApp {
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
+    /// The Manufacture window and the toolpaths it shows.
+    pub manufacture: cam_ui::CamUi,
     /// Context menus, rename box and Properties window.
     pub menu: context_menu::MenuState,
     /// Mouse gestures: the ring of tools and its customization window.
@@ -1639,6 +1642,7 @@ impl SolveApp {
             design_report: None,
             bom: None,
             material_card_review: None,
+            manufacture: Default::default(),
             menu: context_menu::MenuState::default(),
             gesture: mouse_gesture::State::default(),
             tree,
@@ -4076,6 +4080,9 @@ impl SolveApp {
         }
         if id == "sketch.edit" {
             self.start_sketch_edit(opener);
+            return;
+        }
+        if cam_ui::start(self, id) {
             return;
         }
         if id == "sketch.finish" {
@@ -6608,6 +6615,7 @@ impl SolveApp {
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
+        cam_ui::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
         plugin_menu::show(self, ui.ctx());
