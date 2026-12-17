@@ -49,7 +49,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_kernel::error::offset::OffsetFailure;
-use solidcore_kernel::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+use solidcore_kernel::error::{EntityRef, Failure, Result, SolidError};
 use solidcore_kernel::geom::attribute::Behavior;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
@@ -67,13 +67,16 @@ use super::extract::{
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
     assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, MitreVertexId, OffsetSpec,
-    RawOffsetSurface, SheetId, SheetRole, SheetSide, VertexProvenance,
+    RawOffsetSurface, SheetId, SheetRole, SheetSide, VertexGraphCorner, VertexProvenance,
+    OP as MITRES_OP,
 };
 
 const OP: &str = "offset::construction::extract_sheet";
 
+/// `reason` as this module's failure, with the reason's own status (an unresolved distance's
+/// is `SM_ERR_INVALID_INPUT`, the joined sheet's own reasons' `SM_ERR`).
 fn failed(reason: OffsetFailure) -> SolidError {
-    Failure::new(OP, reason).with_status(SM_ERR).into_error()
+    Failure::new(OP, reason).into_error()
 }
 
 /// The edge of `brep` that three or more of its faces share, if any: which offsets would meet
@@ -81,9 +84,10 @@ fn failed(reason: OffsetFailure) -> SolidError {
 ///
 /// # Errors
 ///
-/// Kernel topology errors.
-fn non_manifold_edge(brep: &Brep) -> Result<Option<EdgeId>> {
+/// A cancellation (polled per edge); kernel topology errors.
+fn non_manifold_edge(k: &Kernel, brep: &Brep) -> Result<Option<EdgeId>> {
     for e in bp1::edges(brep, None)? {
+        k.check_cancelled(OP)?;
         if edge::faces(brep, e, None)?.len() > 2 {
             return Ok(Some(e));
         }
@@ -97,9 +101,10 @@ fn non_manifold_edge(brep: &Brep) -> Result<Option<EdgeId>> {
 ///
 /// # Errors
 ///
-/// Kernel topology errors.
-fn has_free_edge(brep: &Brep) -> Result<bool> {
+/// A cancellation (polled per edge); kernel topology errors.
+fn has_free_edge(k: &Kernel, brep: &Brep) -> Result<bool> {
     for e in bp1::edges(brep, None)? {
+        k.check_cancelled(OP)?;
         if eu1::edge_is_lamina(brep, e)? {
             return Ok(true);
         }
@@ -113,8 +118,8 @@ fn has_free_edge(brep: &Brep) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Kernel topology errors.
-fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
+/// A cancellation (polled per edge and per face); kernel topology errors.
+fn closed_beside_open(k: &Kernel, brep: &Brep) -> Result<Option<FaceId>> {
     fn root(parent: &[usize], mut i: usize) -> usize {
         while let Some(&p) = parent.get(i) {
             if p == i {
@@ -129,6 +134,7 @@ fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
     let mut parent: Vec<usize> = (0..faces.len()).collect();
     let mut open = BTreeSet::new();
     for e in bp1::edges(brep, None)? {
+        k.check_cancelled(OP)?;
         let on: Vec<usize> = edge::faces(brep, e, None)?
             .iter()
             .filter_map(|f| index.get(f).copied())
@@ -145,15 +151,21 @@ fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
             }
         }
     }
-    let open_roots: BTreeSet<usize> = open.iter().map(|&i| root(&parent, i)).collect();
+    let mut open_roots = BTreeSet::new();
+    for &i in &open {
+        k.check_cancelled(OP)?;
+        open_roots.insert(root(&parent, i));
+    }
     if open_roots.is_empty() {
         return Ok(None);
     }
-    Ok(faces
-        .iter()
-        .enumerate()
-        .find(|&(i, _)| !open_roots.contains(&root(&parent, i)))
-        .map(|(_, f)| *f))
+    for (i, f) in faces.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        if !open_roots.contains(&root(&parent, i)) {
+            return Ok(Some(*f));
+        }
+    }
+    Ok(None)
 }
 
 /// The faces of the sheet (or closed set of faces) `source` offset by `distance` along their
@@ -190,10 +202,10 @@ pub fn construct_offset_sheet(
             resolution,
         }));
     }
-    if let Some(edge) = non_manifold_edge(source)? {
+    if let Some(edge) = non_manifold_edge(k, source)? {
         return Err(failed(OffsetFailure::SheetNonManifold { edge }));
     }
-    if let Some(face) = closed_beside_open(source)? {
+    if let Some(face) = closed_beside_open(k, source)? {
         return Err(failed(OffsetFailure::SheetClosedBesideOpen { face }));
     }
     let spec = OffsetSpec::Thicken {
@@ -209,7 +221,6 @@ pub fn construct_offset_sheet(
             // The sheet's own reason and status (offset routines read no status), the
             // labelling's refusal kept as its cause.
             Failure::new(OP, OffsetFailure::SheetOffsetEmpty { distance })
-                .with_status(SM_ERR)
                 .caused_by(e)
                 .into_error()
         } else {
@@ -246,7 +257,7 @@ fn thicken_and_extract(
     // Where its neighbours' mitres meet past an edge of a face, its loop runs back over
     // itself there, which S3 cannot cut: the face trimmed away whole is refused naming it, as
     // (i) refuses it; an edge turned over in a face that keeps some of itself is not joined.
-    match turned_over(source, &raw, distance)
+    match turned_over(k, source, &raw, distance)
         .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?
     {
         Some(TurnedOver::Face(face)) => {
@@ -268,14 +279,7 @@ fn thicken_and_extract(
     // before it, whose free segment the convention exists to correct: not joined there, said
     // with the convention's cause, rather than a joined sheet whose corner went unchecked.
     if let Some(corner) = raw.vertex_graph_corners.first() {
-        return Err(failed(OffsetFailure::SheetNotJoined {
-            defect: LAMINA_CORNER_UNSOLVED,
-            stage: S2_BUILD,
-            cause: Some(corner.cause.kind()),
-            face: None,
-            edge: None,
-            unextended: None,
-        }));
+        return Err(corner_not_joined(corner));
     }
     let report = raw
         .verify_closed(k)
@@ -376,6 +380,31 @@ const EXTRACTION: &str = "the extraction";
 /// solve ([`super::mitres::VertexGraphCorner`]).
 const LAMINA_CORNER_UNSOLVED: &str = "a free corner the lamina convention could not solve";
 
+/// A lamina corner the convention could not solve ([`VertexGraphCorner`]) as
+/// [`OffsetFailure::SheetNotJoined`]: the convention's cause is kept as its cause (S2's own
+/// failure, so its class is the cause's: a missing part of the corner stays a defect), and the
+/// face it names (a rail missing that face's offset, or the first face where no mitre branch
+/// holds both crossings) is the face beside the corner.
+fn corner_not_joined(corner: &VertexGraphCorner) -> SolidError {
+    let face = match corner.cause.entity() {
+        Some(EntityRef::Face(f)) => Some(f),
+        _ => None,
+    };
+    Failure::new(
+        OP,
+        OffsetFailure::SheetNotJoined {
+            defect: LAMINA_CORNER_UNSOLVED,
+            stage: S2_BUILD,
+            cause: Some(corner.cause.kind()),
+            face,
+            edge: None,
+            unextended: None,
+        },
+    )
+    .caused_by(Failure::new(MITRES_OP, corner.cause).into_error())
+    .into_error()
+}
+
 /// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
 /// meet past it, the face keeping some of itself ([`turned_over`]).
 const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitres meet past it";
@@ -427,7 +456,6 @@ fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> Soli
             unextended: None,
         },
     )
-    .with_status(SM_ERR)
     .caused_by(e)
     .into_error()
 }
@@ -457,8 +485,14 @@ enum TurnedOver {
 ///
 /// # Errors
 ///
-/// Kernel topology errors (an input vertex not in `source`).
-fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<Option<TurnedOver>> {
+/// A cancellation (polled per sheet); kernel topology errors (an input vertex not in
+/// `source`).
+fn turned_over(
+    k: &Kernel,
+    source: &Brep,
+    raw: &RawOffsetSurface,
+    distance: f64,
+) -> Result<Option<TurnedOver>> {
     let input_vertex =
         |v: MitreVertexId| match raw.vertices.get(v.0).map(|m| (m.provenance, m.point)) {
             Some((VertexProvenance::InputVertex(of) | VertexProvenance::StepCorner(of), at)) => {
@@ -470,6 +504,7 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
     // some of itself (a ridge between two faces that both stay), whichever sheet comes first
     let mut edge_turned = None;
     for sheet in &raw.sheets {
+        k.check_cancelled(OP)?;
         let Some((face, _)) = d_side_source(raw, sheet.id, distance) else {
             continue;
         };
@@ -705,7 +740,13 @@ struct KeptPiece {
 /// The kept `d`-side pieces: each piece of `∂M` from an offset sheet at `distance` whose
 /// outward side agrees with its sheet's (by the arrangement face), with the source faces of
 /// the pieces that disagree (turned inside out).
+///
+/// # Errors
+///
+/// A cancellation (polled per piece); [`OffsetFailure::Defect`] for a labelled piece the
+/// arrangement does not hold.
 fn d_side_pieces(
+    k: &Kernel,
     raw: &RawOffsetSurface,
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
@@ -714,6 +755,7 @@ fn d_side_pieces(
     let mut kept = BTreeMap::new();
     let mut inverted = BTreeSet::new();
     for (pid, flip_normal) in labelled.material_boundary_pieces() {
+        k.check_cancelled(OP)?;
         let piece = arrangement.pieces.get(pid.0).ok_or_else(|| {
             failed(OffsetFailure::Defect {
                 why: "labelled piece id out of bounds for arrangement",
@@ -788,7 +830,7 @@ pub fn extract_sheet(
     options: &ExtractOptions,
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
-    let (kept, inverted) = d_side_pieces(raw, arrangement, labelled, distance)?;
+    let (kept, inverted) = d_side_pieces(k, raw, arrangement, labelled, distance)?;
     if kept.is_empty() {
         return Err(failed(OffsetFailure::SheetOffsetEmpty { distance }));
     }
@@ -832,7 +874,7 @@ pub fn extract_sheet(
     // A closed set's offset shell bounds the material between it and the regions' outside; an
     // open sheet's faces have both sides in the one region left (the infinite one, which
     // `remove_faces` keeps as it merges), which bounds nothing.
-    if has_free_edge(&brep)? {
+    if has_free_edge(k, &brep)? {
         for r in bp1::regions(&brep, None)? {
             brep.region_mut(r)?.is_void = 1;
         }
@@ -956,6 +998,135 @@ mod tests {
         k.set_cancel_token(CancelToken::after_polls(1));
         let error = turned_face(&k, &block, &raw, -1.0).unwrap_err();
         assert!(error.is_cancelled(), "{error}");
+    }
+
+    /// A finite distance shorter than the body's tolerance (half a block's) is refused as
+    /// [`OffsetFailure::DistanceUnresolved`] with that reason's own comparison status,
+    /// `SM_ERR_INVALID_INPUT` (its row in the kernel's status table), not the joined sheet's
+    /// `SM_ERR`.
+    #[test]
+    fn an_unresolved_distance_keeps_its_own_status() {
+        use solidcore_kernel::error::SM_ERR_INVALID_INPUT;
+
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let options = ConstructionOptions::default();
+        let distance = block.tolerance() / 2.0;
+        assert!(distance > 0.0);
+        let error = construct_offset_sheet(&mut k, &mut block, distance, &options).unwrap_err();
+        assert!(
+            matches!(
+                error.offset_failure(),
+                Some(OffsetFailure::DistanceUnresolved { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(error.sm_status(), Some(SM_ERR_INVALID_INPUT));
+    }
+
+    /// The scans of the input before S2 (an edge three faces share, a closed set beside an
+    /// open sheet) and of S2's sheets (an edge turned over) poll cancellation as they walk:
+    /// uncancelled, a block has neither and its plain sheet nothing turned over; with the
+    /// first poll cancelled, each stops on it.
+    #[test]
+    fn the_joined_sheets_scans_can_be_cancelled() {
+        use solidcore_kernel::geom::extent2d::Extent2d;
+        use solidcore_kernel::geom::vector2d::Vec2;
+        use solidcore_kernel::kernel::CancelToken;
+        use solidcore_kernel::surface::plane::Plane;
+        use solidcore_kernel::surface::surface::p2::Surface;
+
+        use super::super::mitres::TrimmedSheet;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&block, None).unwrap();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let raw = RawOffsetSurface {
+            tolerance: 1e-6,
+            sheets: vec![TrimmedSheet {
+                id: SheetId(0),
+                role: SheetRole::OffsetFace {
+                    source: faces[0],
+                    displacement: 1.0,
+                    class: SheetClass::Regular,
+                    side: SheetSide::Forward,
+                },
+                surface: Surface::from(plane),
+                uv_domain: domain,
+                tolerance: 0.0,
+                outward_reversed: false,
+                loops: Vec::new(),
+            }],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+            dropped_spines: Vec::new(),
+            vertex_graph_corners: Vec::new(),
+            unextended: Vec::new(),
+        };
+        assert_eq!(non_manifold_edge(&k, &block).unwrap(), None);
+        assert_eq!(closed_beside_open(&k, &block).unwrap(), None);
+        assert_eq!(turned_over(&k, &block, &raw, 1.0).unwrap(), None);
+        k.set_cancel_token(CancelToken::after_polls(1));
+        let error = non_manifold_edge(&k, &block).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+        let error = closed_beside_open(&k, &block).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+        let error = turned_over(&k, &block, &raw, 1.0).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
+
+    /// A lamina corner the convention could not solve is not joined naming the face its cause
+    /// names (a rail missing that face's offset: `FacesApart`), with that cause kept in the
+    /// error's chain; a corner whose parts are missing (`Defect`) names no face and stays a
+    /// defect through its cause.
+    #[test]
+    fn an_unsolved_lamina_corner_keeps_its_cause_and_face() {
+        let face = FaceId::from_index(3);
+        let apart = OffsetFailure::FacesApart { face };
+        let error = corner_not_joined(&VertexGraphCorner {
+            vertex: VertexId::from_index(0),
+            cause: apart,
+        });
+        assert_eq!(
+            error.offset_failure(),
+            Some(&OffsetFailure::SheetNotJoined {
+                defect: LAMINA_CORNER_UNSOLVED,
+                stage: S2_BUILD,
+                cause: Some(apart.kind()),
+                face: Some(face),
+                edge: None,
+                unextended: None,
+            })
+        );
+        assert_eq!(error.entity(), Some(EntityRef::Face(face)));
+        assert_eq!(
+            error.cause().and_then(SolidError::offset_failure),
+            Some(&apart)
+        );
+        let missing = OffsetFailure::Defect {
+            why: "a lamina corner's mitre has no curve",
+        };
+        let error = corner_not_joined(&VertexGraphCorner {
+            vertex: VertexId::from_index(0),
+            cause: missing,
+        });
+        assert_eq!(error.entity(), None);
+        assert!(error.is_defect(), "{error}");
+        assert_eq!(
+            error.cause().and_then(SolidError::offset_failure),
+            Some(&missing)
+        );
     }
 
     /// A gap the closedness check finds stays the gap where an unmoved sheet at it kept its

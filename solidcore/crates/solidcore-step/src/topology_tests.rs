@@ -9074,14 +9074,31 @@ fn a_spline_strip_above_4096_control_points_imports_with_every_point() {
     assert_eq!((points.len(), points[0].len()), (5001, 2));
 }
 
+/// A net of 520 × 520 points (270,400, past the evaluator's old cap of 2^18, which refused
+/// it) is a valid surface of 8.7 MB: it is taken whole, every point kept.
 #[test]
-fn a_spline_surface_of_520_by_520_control_points_is_refused() {
+fn a_spline_surface_of_520_by_520_control_points_is_taken_whole() {
     let n = 520;
     let knots = clamped_knots(n, 1);
     let net: Vec<Vec<[f64; 3]>> = (0..n).map(|i| (0..n).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
     match crate::assembly::spline_surface([1, 1], [knots.clone(), knots], &net, None) {
-        Err(err) => assert!(err.contains("520") && err.contains("control points"), "{err}"),
-        Ok(_) => panic!("a 520 by 520 net was accepted"),
+        Ok(BSurface::Spline { points, .. }) => {
+            assert_eq!((points.len(), points[0].len()), (n, n));
+            assert_eq!(points[n - 1][n - 1], [(n - 1) as f64, (n - 1) as f64, 0.0]);
+        }
+        other => panic!("a 520 by 520 net was not taken as a spline: {other:?}"),
+    }
+}
+
+/// A net past the STEP reader's own bound of `MAX_CTRL` points (1,000,000, which stays) is
+/// refused by name: 1001 × 1000 points.
+#[test]
+fn a_spline_surface_past_the_readers_point_bound_is_refused() {
+    let (nu, nv) = (1001, 1000);
+    let net: Vec<Vec<[f64; 3]>> = (0..nu).map(|i| (0..nv).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
+    match crate::assembly::spline_surface([1, 1], [clamped_knots(nu, 1), clamped_knots(nv, 1)], &net, None) {
+        Err(err) => assert!(err.contains("1001") && err.contains("control points"), "{err}"),
+        Ok(_) => panic!("a 1001 by 1000 net was accepted"),
     }
 }
 

@@ -179,7 +179,7 @@ mod tests {
     /// face closed on its seam, not a loop with a gap where the path's ends meet (#18117).
     #[test]
     fn a_wall_swept_round_a_closed_spline_keeps_its_seam() {
-        use crate::{PathPiece, PointPath, SweepControl};
+        use crate::{PointPath, PointPiece, SweepOptions};
         use solidcore_record::{Plane, Seg2, Vec2};
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
@@ -187,10 +187,10 @@ mod tests {
                 Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit, reversed: false }] };
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::X, y: Vec3::Y };
         let line = vec![Seg2::Line { a: Vec2::new(25.0, 0.0), b: Vec2::new(31.0, 0.0) }];
-        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepControl::default()).unwrap();
+        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepOptions::default()).unwrap();
         assert!(wall.face_count() == 1 && edges(&wall) == 3, "{} faces, {} edges", wall.face_count(), edges(&wall));
         let out = offset_surface(&wall, &[0], 1.0, 0.01).unwrap();
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());
@@ -382,14 +382,128 @@ mod tests {
         );
     }
 
-    /// Row 22: an L whose legs face different ways is refused as a thicken refuses it, naming
-    /// the faces; apart moves them.
+    /// Row 22 (#32959): an L whose legs face different ways cannot be joined (a thicken refuses
+    /// it), but each leg moved on its own is what 0.66.0 builds: extended gives apart's body,
+    /// the two 40 × 50 and 40 × 80 faces each moved 5 along its own normal (5200 mm², 8
+    /// edges), with one note naming the edge they share (either leg may be the turned one), and
+    /// no option the window lacks.
     #[test]
-    fn extended_corners_refuse_faces_facing_different_ways() {
+    fn extended_corners_keep_faces_facing_different_ways_apart_saying_so() {
         let l = l_sheet(90.0);
         let turned = crate::surfaces::reverse_faces(&l, &[Vec3::new(0.0, 25.0, 20.0)]).unwrap();
-        let e = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap_err().to_string();
-        assert!(e.contains("face different ways") && e.contains("Reverse Normal"), "{e}");
-        assert!(offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).is_ok());
+        let (out, notes) = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
+        assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8);
+        let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert_eq!((note.faces.as_slice(), note.defect.as_str()), (&[0, 1][..], OffsetKeptApart::FACING_APART), "{note}");
+        let shared = (0..turned.record().edges.len()).find(|&e| turned.record().edges[e].uses.len() == 2).expect("the corner edge");
+        assert_eq!((note.edge, note.face), (Some(shared), None), "{note}");
+        assert_eq!(
+            note.to_string(),
+            format!(
+                "faces 0, 1 kept apart: the faces either side of edge {shared} face different ways, so their offsets cannot be joined \
+                 there; Reverse Normal on one of them joins them"
+            )
+        );
+    }
+
+    /// The walls `walls`, each extruded from a line out of the origin (so each has an edge on the
+    /// z axis, run the same way), as one open sheet whose z-axis edge all of them use. Stitch
+    /// leaves a third face on an edge open, so the record is joined by hand: the walls' records
+    /// one after another, every z-axis edge and vertex made the first wall's, one shell,
+    /// then canonical order (which works each edge's uses out from the loops). A record read
+    /// from a file can hold such a sheet.
+    fn joined_on_the_z_axis(walls: &[&Body]) -> Body {
+        use solidcore_record::brep as b;
+        // the walls' records one after another (each wall's items numbered after the last's)
+        let empty = b::Brep {
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: Vec::new(),
+            ..walls[0].record().clone()
+        };
+        let mut r = empty;
+        let mut faces: Vec<b::OrientedFace> = Vec::new();
+        for w in walls {
+            let w = w.record();
+            let n = |len: usize| u32::try_from(len).unwrap();
+            let (f0, e0, v0) = (n(r.faces.len()), n(r.edges.len()), n(r.vertices.len()));
+            for shell in &w.shells {
+                if let b::Shell::Faces { faces: fs, .. } = shell {
+                    faces.extend(fs.iter().map(|f| b::OrientedFace { face: f.face + f0, forward: f.forward }));
+                }
+            }
+            r.faces.extend(w.faces.iter().cloned().map(|mut f| {
+                for l in &mut f.loops {
+                    match l {
+                        b::Loop::Edges { edges } => edges.iter_mut().for_each(|u| u.edge += e0),
+                        b::Loop::Vertex { vertex } => *vertex += v0,
+                    }
+                }
+                f
+            }));
+            r.edges.extend(w.edges.iter().cloned().map(|mut e| {
+                e.vertices = e.vertices.map(|v| v + v0);
+                e.uses.iter_mut().for_each(|u| u.face += f0);
+                e
+            }));
+            r.vertices.extend(w.vertices.iter().cloned());
+        }
+        let on_axis = |p: [f64; 3]| p[0].abs() < 1e-9 && p[1].abs() < 1e-9;
+        let spines: Vec<usize> = (0..r.edges.len()).filter(|&e| r.edges[e].vertices.iter().all(|&v| on_axis(r.vertices[v as usize].point))).collect();
+        assert_eq!(spines.len(), walls.len(), "one z-axis edge per wall");
+        let keep = spines[0];
+        for &e in &spines[1..] {
+            assert_eq!((&r.edges[e].curve, r.edges[e].interval), (&r.edges[keep].curve, r.edges[keep].interval), "the z-axis edges run the same way");
+        }
+        let kept_at = |r: &b::Brep, v: usize| {
+            let z = r.vertices[v].point[2];
+            r.edges[keep].vertices.into_iter().find(|&k| (r.vertices[k as usize].point[2] - z).abs() < 1e-9).expect("a kept vertex at that height")
+        };
+        let remap: Vec<u32> =
+            (0..r.vertices.len()).map(|v| if on_axis(r.vertices[v].point) { kept_at(&r, v) } else { u32::try_from(v).unwrap() }).collect();
+        for edge in &mut r.edges {
+            for v in &mut edge.vertices {
+                *v = remap[*v as usize];
+            }
+        }
+        for face in &mut r.faces {
+            for l in &mut face.loops {
+                match l {
+                    b::Loop::Edges { edges } => {
+                        for oe in edges.iter_mut().filter(|oe| spines.contains(&(oe.edge as usize))) {
+                            oe.edge = u32::try_from(keep).unwrap();
+                        }
+                    }
+                    b::Loop::Vertex { vertex } => *vertex = remap[*vertex as usize],
+                }
+            }
+        }
+        r.shells = vec![b::Shell::Faces { faces, wires: Vec::new() }];
+        r.regions = vec![b::Region { shells: vec![0], void: false }];
+        Body::from_record(r.canonical().unwrap().brep).unwrap()
+    }
+
+    /// Row 23 (#32959): a Y of three 40 high walls 10 long from one spine has no one way its
+    /// offsets meet across that edge, but each wall moved on its own is what 0.66.0 builds:
+    /// extended gives apart's body, three 10 × 40 faces (1200 mm²), with one note naming the
+    /// spine.
+    #[test]
+    fn extended_corners_keep_three_faces_on_one_edge_apart_saying_so() {
+        let wall = |x: f64, y: f64| extruded(&[vec![(0.0, 0.0), (x, y)]]);
+        let (a, b, c) = (wall(10.0, 0.0), wall(-5.0, 75f64.sqrt()), wall(-5.0, -(75f64.sqrt())));
+        let y = joined_on_the_z_axis(&[&a, &b, &c]);
+        let spine = (0..y.record().edges.len()).find(|&e| y.record().edges[e].uses.len() == 3).expect("the Y's spine");
+        let all: Vec<usize> = (0..y.face_count()).collect();
+        assert_eq!(all.len(), 3);
+        let (out, notes) = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
+        assert!(rel(measure(&out).unwrap().area, 1200.0) < 1e-9, "{:?}", measure(&out));
+        let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert_eq!((note.faces.as_slice(), note.defect.as_str(), note.edge), (all.as_slice(), OffsetKeptApart::EDGE_OF_THREE, Some(spine)), "{note}");
     }
 }

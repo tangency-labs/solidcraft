@@ -3,7 +3,8 @@
 //! Not upstream. Krawczyk's operator (Krawczyk 1969; Moore 1977) proves a displacement
 //! `d` with `Q_a(p + d) = Q_b(p + d) = 0` and `n.d = h`. On an edge, `p` and `n` are
 //! the old point and tangent over an entire parameter piece, and `h = 0`. At a corner
-//! they are the vertex and the third face's normal, with `h = n.(origin - p)`.
+//! they are the vertex and the third face's normal, with `h = n.(origin - p)`; where the
+//! third face is curved too, its equation `Q_c(p + d) = 0` takes the plane's place.
 //! Newton supplies only the centre: acceptance is strict interval inclusion, for every
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
@@ -643,12 +644,14 @@ pub(super) fn gradient_at(q: &Implicit, p: Vec3) -> Option<Dv> {
     evaluate(q, Dv::constant(p)).map(|(_, g, _)| g)
 }
 
-/// A plane through a displacement `d`, `normal.d = height`, based at `point`.
+/// A plane through a displacement `d`, `normal.d = height`, based at `point`; or, at a
+/// vertex of three curved surfaces, the third's equation in the plane's place.
 #[derive(Clone, Copy)]
 pub(super) struct Section {
     pub point: Dv,
     pub normal: Dv,
     pub height: Di,
+    third: Option<Implicit>,
 }
 
 impl Section {
@@ -658,6 +661,7 @@ impl Section {
             point,
             normal,
             height: Di::constant(0.0),
+            third: None,
         }
     }
 
@@ -669,6 +673,17 @@ impl Section {
             point,
             normal,
             height: Dv::constant(origin).sub(point).dot(normal),
+            third: None,
+        }
+    }
+
+    /// A vertex of three curved surfaces: the displacement lies on `third`, not on a plane.
+    pub fn surfaces(point: Vec3, third: Implicit) -> Self {
+        Self {
+            point: Dv::constant(point),
+            normal: Dv::constant(Vec3::new(0.0, 0.0, 0.0)),
+            height: Di::constant(0.0),
+            third: Some(third),
         }
     }
 
@@ -676,10 +691,14 @@ impl Section {
         let x = self.point.add(d);
         let (fa, ga, _) = evaluate_or_plane(a, x)?;
         let (fb, gb, _) = evaluate_or_plane(b, x)?;
-        Some((
-            [fa, fb, self.normal.dot(d) - self.height],
-            [ga, gb, self.normal],
-        ))
+        let (fc, gc) = match self.third {
+            Some(c) => {
+                let (f, g, _) = evaluate_or_plane(&c, x)?;
+                (f, g)
+            }
+            None => (self.normal.dot(d) - self.height, self.normal),
+        };
+        Some(([fa, fb, fc], [ga, gb, gc]))
     }
 }
 
@@ -693,6 +712,7 @@ pub(super) struct Meeting {
 /// section's root. `mid` and `dt` give mean-value enclosures of the equations at the box's
 /// centre; their rates hold the displacement fixed, as Krawczyk's value requires.
 /// Failed convergence or a nappe not proved positive returns no meeting, never separation.
+#[allow(clippy::large_types_passed_by_value)] // a section and its third surface
 pub(super) fn meet(
     k: &Kernel,
     a: &Implicit,
@@ -772,7 +792,15 @@ pub(super) fn meet(
     if !distance.is_finite() {
         return Ok(None);
     }
-    let det = ga.cross(gb).dot(over.normal);
+    // a third surface's own nappe, and its gradient in the plane's normal's place
+    let across = match over.third {
+        Some(c) => match evaluate_or_plane(&c, x) {
+            Some((_, gc, rc)) if rc.v.lo >= 0.0 => gc,
+            _ => return Ok(None),
+        },
+        None => over.normal,
+    };
+    let det = ga.cross(gb).dot(across);
     Ok(Some(Meeting {
         distance,
         transverse: det.excludes_zero(),
