@@ -27056,16 +27056,10 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
-/// T-7073: an equal chamfer on an open edge whose
-/// wedge varies holds its setback at every station, not one offset measured at the edge's middle.
-/// A 40 mm block, its top at z = 0, cut by a cylinder of radius 8 whose axis passes through (0, 20,
-/// 0) on the block's side face and leans 30 degrees about y: the top's rim is half an ellipse,
-/// open, from (-9.24, 20) to (9.24, 20) on the side face, and the wedge between the top and the
-/// cylinder's wall runs from 60 to 120 degrees along it. Chamfered 1, the contact lines on the top
-/// and on the cylinder lie 1 from the rim all along it, to within the cylinder's second-order bend
-/// in the section. With one offset for the edge, the setback ran with the wedge.
-#[test]
-fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
+/// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
+/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
+/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
+fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
 
@@ -27089,8 +27083,7 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
                 .unwrap()
         })
         .collect();
-    blend(&body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
-        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    chamfer(&body, rim);
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
     let (k, after) = kernel_copy(&body);
     let order = body.own_order();
@@ -27128,27 +27121,71 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
             })
             .fold(f64::INFINITY, f64::min)
     };
-    let (mut top_low, mut top_high) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut wall_low, mut wall_high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut top = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut wall = [f64::INFINITY, f64::NEG_INFINITY];
     for &p in &stations {
         let t = nearest(&on_top, p);
         let w = nearest(&on_wall, p);
-        top_low = top_low.min(t);
-        top_high = top_high.max(t);
-        wall_low = wall_low.min(w);
-        wall_high = wall_high.max(w);
+        top = [top[0].min(t), top[1].max(t)];
+        wall = [wall[0].min(w), wall[1].max(w)];
     }
+    (top, wall)
+}
+
+/// T-7073: an equal chamfer on an open edge whose wedge varies holds its setback at every
+/// station, not one offset measured at the edge's middle. A 40 mm block, its top at z = 0, cut
+/// by a cylinder of radius 8 whose axis passes through (0, 20, 0) on the block's side face and
+/// leans 30 degrees about y: the top's rim is half an ellipse, open, from (-9.24, 20) to (9.24,
+/// 20) on the side face, and the wedge between the top and the cylinder's wall runs from 60 to
+/// 120 degrees along it. Chamfered 1, the contact lines on the top and on the cylinder lie 1 from
+/// the rim all along it, to within the cylinder's second-order bend in the section. With one
+/// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
     // The station solve holds the setback in the faces' tangent planes at the feet; where the
     // cylinder bends in the section that is off the chord by second order, at most `d^2 / 2R` =
-    // 1/16 (the parked curved-section definition, `chamfer-stationwise-on-curves.md`). With one
-    // offset for the edge the setback ran from 0.58 to 1.72 on the top.
+    // 1/16.
     let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
+/// the chamfer by two distances, 1 on the top (the face facing up) and 0.5 on the cylinder: each
+/// contact line keeps its own setback all along the rim, to within the cylinder's second-order
+/// bend (`0.5^2 / (2 * 8)` on the cylinder; the top is flat).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        chamfer_sides_facing(
+            body,
+            &[rim],
+            1.0,
+            ChamferSecond::Distance(0.5),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    let bend = 0.5 * 0.5 / (2.0 * 8.0);
+    // the top's contact line is a line in the plane: its setback is exact to the tolerance
     assert!(
-        (top_low - 1.0).abs() < bend && (top_high - 1.0).abs() < bend,
-        "setback on the top {top_low} to {top_high}"
+        (top[0] - 1.0).abs() < 1e-6 && (top[1] - 1.0).abs() < 1e-6,
+        "setback on the top {} to {}",
+        top[0],
+        top[1]
     );
     assert!(
-        (wall_low - 1.0).abs() < bend && (wall_high - 1.0).abs() < bend,
-        "setback on the wall {wall_low} to {wall_high}"
+        (wall[0] - 0.5).abs() < bend && (wall[1] - 0.5).abs() < bend,
+        "setback on the wall {} to {}",
+        wall[0],
+        wall[1]
     );
 }

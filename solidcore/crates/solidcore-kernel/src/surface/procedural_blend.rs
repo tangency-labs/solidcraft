@@ -572,6 +572,10 @@ pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord>
             ChamferSizeRecord::Distances([a; 2]),
             ChamferKindRecord::Offsets,
         ),
+        7 => (
+            ChamferSizeRecord::Distances([a, b]),
+            ChamferKindRecord::Offsets,
+        ),
         4 => (
             ChamferSizeRecord::Distances([a, b]),
             ChamferKindRecord::Setbacks,
@@ -625,7 +629,7 @@ pub fn chamfer_record_to_db(c: &ChamferRecord) -> (i64, [f64; 3]) {
 /// local wedge at every station.
 fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
     let c = convert::chamfer_of(&chamfer_record_of_db(kind, sizes)?)?;
-    if kind == 3 {
+    if kind == 3 || kind == 7 {
         c.at_every_station()
     } else {
         Ok(c)
@@ -637,6 +641,9 @@ fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
 pub fn chamfer_to_db(c: &ChamferDefinition) -> (i64, [f64; 3]) {
     if let Some(d) = c.constant_setback() {
         return (3, [d, 0.0, c.wedge]);
+    }
+    if let Some([a, b]) = c.station_setbacks() {
+        return (7, [a, b, c.wedge]);
     }
     match c.size {
         ChamferSize::Distances([a, b]) => (0, [a, b, c.wedge]),

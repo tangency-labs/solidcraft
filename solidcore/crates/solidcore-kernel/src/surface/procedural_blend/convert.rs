@@ -88,7 +88,7 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
             .chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(ChamferDefinition::station_setbacks)
             .is_some() =>
         {
             RadiusRecord::EqualSetback
