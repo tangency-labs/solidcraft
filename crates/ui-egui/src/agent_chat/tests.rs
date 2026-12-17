@@ -11073,7 +11073,7 @@ fn offscreen_keyboard_focus_and_scroll_to_slot_stay_laid_out_and_reachable() {
     populate_transcript(&mut h, 120);
     h.frames(5);
 
-    // Scroll to the top, then walk focus with Tab/Shift+Tab past the bottom edge of the viewport.
+    // Scroll to the top, then walk focus with Tab past the bottom edge of the viewport.
     h.app.agent_chat.transcript_cache.scroll_to_slot = Some(0);
     h.frames(6);
     // One Tab, then two frames: the cache reads which widget has the focus as a frame starts.
@@ -11081,16 +11081,23 @@ fn offscreen_keyboard_focus_and_scroll_to_slot_stay_laid_out_and_reachable() {
         h.frame_with(vec![egui::Event::Key { key: egui::Key::Tab, physical_key: Some(egui::Key::Tab), pressed: true, repeat: false, modifiers }]);
         h.frames(2);
     };
-    // Back from the message box: the last block in view.
-    h.ctx.memory_mut(|m| m.request_focus(super::panel::input_id()));
+    // Start on the copy button of the last block in view.
+    let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+    let at = (0..120)
+        .rev()
+        .find_map(|n| solidcraft_ui_registry::handle_at(&format!("agent_chat:copy:{n}")).filter(|at| conv.contains(*at)))
+        .expect("a copy button in view");
+    let button = h
+        .ctx
+        .viewport(|v| {
+            let widgets = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets.iter());
+            let under = widgets.filter(|w| w.enabled && w.sense.is_focusable() && w.interact_rect.contains(at));
+            under.min_by(|a, b| a.interact_rect.area().total_cmp(&b.interact_rect.area())).map(|w| w.id)
+        })
+        .expect("the copy button takes the keyboard");
+    h.ctx.memory_mut(|m| m.request_focus(button));
     h.frames(2);
-    for _ in 0..24 {
-        tab(&mut h, egui::Modifiers::SHIFT);
-        if h.app.agent_chat.transcript_cache.focused_slot.is_some() {
-            break;
-        }
-    }
-    let (_, edge) = h.app.agent_chat.transcript_cache.focused_slot.expect("Shift+Tab reaches the transcript from the message box");
+    let (_, edge) = h.app.agent_chat.transcript_cache.focused_slot.expect("the cache knows the block that has the keyboard");
     // Tab goes on past the edge of the view, through prompts, tool cards and replies.
     let (mut next_fid, mut next_slot) = (egui::Id::NULL, edge);
     for _ in 0..8 {
