@@ -17332,7 +17332,7 @@ mod plan_mesh_once_tests {
         let m = crate::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7);
         let placed = |source: &ModelBody| {
             let mut p = ModelBody::new("Copy".into(), kernel::transform_matrix(&source.body, m).unwrap(), 1);
-            p.mesh_placement = Some(Arc::new(PlacedMesh::new(source, &m).unwrap()));
+            p.mesh_placement = Some(Arc::new(PlacedMesh::new(source, &p.body, &m).unwrap()));
             p
         };
         let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 8.0).unwrap();
@@ -17421,7 +17421,7 @@ mod plan_mesh_once_tests {
             let moved = kernel::transform_matrix(&source.body, m).unwrap();
             [0, 1].map(|_| {
                 let mut p = fresh("Copy", &moved);
-                p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &m).unwrap()));
+                p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &p.body, &m).unwrap()));
                 p
             })
         };

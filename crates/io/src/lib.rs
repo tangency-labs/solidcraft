@@ -1290,6 +1290,41 @@ fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOption
     Ok((mesh, mesh_notes(&stats, &spec)))
 }
 
+#[cfg(test)]
+mod export_mesh_counter {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static SCOPE: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<Arc<AtomicUsize>> {
+        SCOPE.with(|s| s.borrow().clone())
+    }
+
+    pub(super) fn record(counter: Option<&Arc<AtomicUsize>>) {
+        if let Some(c) = counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let c = Arc::new(AtomicUsize::new(0));
+        let prev = SCOPE.with(|s| s.borrow_mut().replace(c.clone()));
+        struct Reset(Option<Arc<AtomicUsize>>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+            }
+        }
+        let _reset = Reset(prev);
+        let out = f();
+        (out, c.load(Ordering::Relaxed))
+    }
+}
+
 /// A line for each face the mesh path left short of its shape or its tolerance, and each edge
 /// whose sampling stopped off its chord tolerance: what an export reports as warnings, so a
 /// mesh that falls short of its spec is never written silently. `spec` is the spec it was
@@ -2141,7 +2176,7 @@ fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshO
 /// ([`PartMesh::placed`]) for a placement of a part, else its own ([`export_mesh_sized`]), its
 /// chord from `size`, with its notes, each led by the body's name. A mesh it cannot make is an
 /// error led by the body's name too, so an export of several bodies says whose face it is.
-fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality: MeshOptions) -> Result<(Mesh, Vec<String>)> {
+fn body_mesh(b: &solidcraft_doc::ModelBody, placed: &Placed, quality: MeshOptions) -> Result<(Mesh, Vec<String>)> {
     #[cfg(test)]
     if test_unmeshable::is(&b.name) {
         return Err(IoError::Invalid(format!("{}: tessellation: face 7 (cylinder): boundary crosses itself", b.name)));
@@ -2150,28 +2185,43 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         IoError::Kernel(k) => IoError::Invalid(format!("{}: {k}", b.name)),
         other => other,
     };
-    let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
+    let placed_mesh = match &placed.part {
+        Some((part, rel)) => part.placed(&quality.quality.spec(placed.size), quality.faces(), rel).map_err(named)?,
         None => None,
     };
-    let (mesh, notes) = match placed {
-        Some(placed) => placed,
-        None => export_mesh_sized(body, *size, quality).map_err(named)?,
+    let (mesh, notes) = match placed_mesh {
+        Some(placed_mesh) => placed_mesh,
+        None => {
+            #[cfg(test)]
+            export_mesh_counter::record(placed.counter.as_ref());
+            export_mesh_sized(&placed.body, placed.size, quality).map_err(named)?
+        }
     };
     Ok((mesh, notes.into_iter().map(|n| format!("{}: {n}", b.name)).collect()))
 }
 
 /// A body of an export as it is meshed ([`shared_placements`]): the body, the size its chord is
-/// taken from, and for a placement of a part, the part's meshes and the placement relative to
-/// the part's first.
-type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, solidcraft_doc::Mat)>);
+/// taken from, and for a placement or rigid pattern copy of a part, the part's meshes and the
+/// transform relative to the shared origin.
+struct Placed {
+    body: solidcraft_kernel::Body,
+    size: f64,
+    part: Option<(std::sync::Arc<PartMesh>, solidcraft_doc::Mat)>,
+    #[cfg(test)]
+    counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
 
-/// A part's export meshes (its first placement's body), made once for all its placements, by
-/// spec: asked again, the same mesh without meshing again. The lock is held while meshing, so
-/// placements asking for the mesh wait for that one mesh rather than make it too.
+/// A part's export meshes (its origin or first placement's body), made once for all its copies,
+/// by spec: asked again, the same mesh without meshing again. The lock is held while meshing, so
+/// copies asking for the mesh wait for that one mesh rather than make it too. When created with a
+/// positive consumer budget (`remaining > 0`), the cached source meshes are released immediately
+/// once the last consumer finishes.
 struct PartMesh {
     original: solidcraft_kernel::Body,
     made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, solidcraft_kernel::FaceModes), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
+    remaining: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// Meshes a [`PartMesh`] keeps at most (the oldest goes first).
@@ -2179,7 +2229,26 @@ const PART_MESHES: usize = 4;
 
 impl PartMesh {
     fn new(original: solidcraft_kernel::Body) -> Self {
-        PartMesh { original, made: std::sync::Mutex::new(Vec::new()) }
+        Self::with_uses(original, 0)
+    }
+
+    fn with_uses(original: solidcraft_kernel::Body, uses: usize) -> Self {
+        PartMesh {
+            original,
+            made: std::sync::Mutex::new(Vec::new()),
+            remaining: std::sync::atomic::AtomicUsize::new(uses),
+            #[cfg(test)]
+            counter: export_mesh_counter::current(),
+        }
+    }
+
+    fn finish_use(&self) {
+        if self.remaining.fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1)
+            && let Ok(mut made) = self.made.lock()
+        {
+            made.clear();
+            made.shrink_to_fit();
+        }
     }
 
     /// The part's mesh to `spec`, its faces as `faces` says
@@ -2190,7 +2259,11 @@ impl PartMesh {
         faces: impl Into<solidcraft_kernel::FaceModes>,
     ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
         let faces = faces.into();
-        let make = || self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new);
+        let make = || {
+            #[cfg(test)]
+            export_mesh_counter::record(self.counter.as_ref());
+            self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new)
+        };
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
         let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), faces);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
@@ -2206,55 +2279,179 @@ impl PartMesh {
 
     /// The part's mesh to `spec`, moved by `rel` ([`solidcraft_kernel::placed_mesh`]), with its
     /// notes; `None` when `rel` is no rotation and translation (the placement is meshed on its own).
+    /// When `rel` is the exact identity, returns the unmoved source mesh directly without matrix
+    /// arithmetic so the origin body stays byte-identical.
     fn placed(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
         faces: impl Into<solidcraft_kernel::FaceModes>,
         rel: &solidcraft_doc::Mat,
     ) -> Result<Option<(Mesh, Vec<String>)>> {
+        struct Release<'a>(&'a PartMesh);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.finish_use();
+            }
+        }
+        let _release = Release(self);
         let made = self.mesh(spec, faces)?;
+        if *rel == solidcraft_doc::IDENTITY {
+            return Ok(Some((Mesh::clone(&made.0), mesh_notes(&made.1, spec))));
+        }
         Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
     }
 }
 
 /// The bodies of an export as they are meshed, each with the size its chord is taken from. Each
-/// placement of a component's body (a world state's computed placement) shows the mesh of the
-/// first placement of that body in `sel`, placed ([`PartMesh`], the first placement through it
-/// too), and takes that placement's size: every placement of one
-/// part asks for one spec, so the part is meshed once and its copies are those triangles, moved.
-/// The mesh path is not the same under a move to the bit: a copy's record is the part's moved,
-/// rounded (a rational form's weighted points round as they move), and its shaping can take
-/// other points for so small a difference; nor is a copy's own size its part's (a rotated box is
-/// another box). The share's lock is held while its part is meshed, so the copies wait for that
-/// one mesh rather than make it again; other parts are meshed on other threads meanwhile. Any
-/// other body is meshed as it is at its own size, and so is a placement that is not its first
-/// placement moved ([`placed_vertices_match`]).
+/// placement of a component's body or rigid copy from a body pattern (via
+/// [`ModelBody::export_mesh_placement`]) shares one [`PartMesh`] of the unmoved origin, moved by its
+/// own rigid transform. When two or more bodies in `sel` share a group (including when the origin
+/// itself is excluded), the origin is meshed once at its own size without materializing lazily moved
+/// copy records (`LazyMove`); isolated single bodies stay unshared and byte-identical. Component
+/// placements without a `PlacedMesh` link keep the `(source_name, source_key)` fallback with
+/// [`placed_vertices_match`].
 fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
-    type Leader = (std::sync::Arc<PartMesh>, solidcraft_doc::Mat, f64);
-    let mut leaders: std::collections::BTreeMap<(String, u64), Leader> = std::collections::BTreeMap::new();
-    sel.iter()
+    #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+    enum Group {
+        Def(usize),
+        Source(String, u64),
+    }
+
+    enum Candidate<'a> {
+        Own,
+        Linked { def_id: usize, origin: &'a solidcraft_kernel::Body, rel: solidcraft_doc::Mat },
+        UnlinkedOrigin { def_id: usize },
+        ComponentFallback { name: String, key: u64 },
+    }
+
+    #[cfg(test)]
+    let counter = export_mesh_counter::current();
+
+    let candidates: Vec<Candidate<'_>> = sel
+        .iter()
         .map(|b| {
-            let own = (b.body.clone(), b.body.size(), None);
-            let (Some(name), key) = (b.source_name.as_ref(), b.source_key()) else { return own };
-            if key == 0 || b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
-                return own;
+            if b.body.is_mesh() {
+                return Candidate::Own;
             }
-            match leaders.get(&(name.clone(), key)) {
-                None => {
-                    let share = std::sync::Arc::new(PartMesh::new(b.body.clone()));
-                    let size = b.body.size();
-                    leaders.insert((name.clone(), key), (share.clone(), *b.source_transform, size));
-                    (b.body.clone(), size, Some((share, solidcraft_doc::IDENTITY)))
+            if let Some((def_id, origin, rel)) = b.export_mesh_placement() {
+                if origin.try_record().map_or(true, |r| r.vertices.is_empty()) {
+                    return Candidate::Own;
                 }
-                Some((share, first, size)) => {
-                    let Some(rel) = solidcraft_doc::mat_inverse(first).map(|inv| solidcraft_doc::mat_mul(&b.source_transform, &inv)) else {
-                        return own;
+                return Candidate::Linked { def_id, origin, rel: *rel };
+            }
+            if !b.sheet && !b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
+                return Candidate::UnlinkedOrigin { def_id: b.export_definition_id() };
+            }
+            Candidate::Own
+        })
+        .collect();
+
+    let mut def_counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for c in &candidates {
+        match c {
+            Candidate::Linked { def_id, .. } | Candidate::UnlinkedOrigin { def_id } => {
+                *def_counts.entry(*def_id).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Any body whose `Def` group does not have >= 2 members falls back to `(source_name, source_key)`
+    // when present (e.g. a component with 1 occurrence placed alongside an in-place modified copy).
+    let mut final_groups: Vec<Option<Group>> = Vec::with_capacity(sel.len());
+    let mut group_counts: std::collections::BTreeMap<Group, usize> = std::collections::BTreeMap::new();
+    for (b, c) in sel.iter().zip(&candidates) {
+        let group = match c {
+            Candidate::Linked { def_id, .. } | Candidate::UnlinkedOrigin { def_id } if def_counts.get(def_id).copied().unwrap_or(0) >= 2 => {
+                Some(Group::Def(*def_id))
+            }
+            _ => match (b.source_name.as_ref(), b.source_key()) {
+                (Some(name), key) if key != 0 && !b.body.is_mesh() && !b.body.try_record().map_or(true, |r| r.vertices.is_empty()) => {
+                    Some(Group::Source(name.clone(), key))
+                }
+                _ => None,
+            },
+        };
+        if let Some(g) = &group {
+            *group_counts.entry(g.clone()).or_default() += 1;
+        }
+        final_groups.push(group);
+    }
+
+    type Leader = (std::sync::Arc<PartMesh>, solidcraft_doc::Mat, f64);
+    let mut leaders: std::collections::BTreeMap<Group, Leader> = std::collections::BTreeMap::new();
+
+    sel.iter()
+        .zip(candidates)
+        .zip(final_groups)
+        .map(|((b, cand), group)| {
+            let make_own = || Placed {
+                body: b.body.clone(),
+                size: b.body.size(),
+                part: None,
+                #[cfg(test)]
+                counter: counter.clone(),
+            };
+            let Some(group) = group else { return make_own() };
+            let uses = group_counts.get(&group).copied().unwrap_or(0);
+            if uses < 2 {
+                return make_own();
+            }
+            match group {
+                Group::Def(_) => {
+                    let (origin, rel) = match cand {
+                        Candidate::Linked { origin, rel, .. } => (origin, rel),
+                        Candidate::UnlinkedOrigin { .. } => (&b.body, solidcraft_doc::IDENTITY),
+                        Candidate::Own | Candidate::ComponentFallback { .. } => return make_own(),
                     };
-                    if !placed_vertices_match(&share.original, &b.body, &rel) {
-                        return own;
+                    let (share, size) = match leaders.get(&group) {
+                        Some((share, _, size)) => (share.clone(), *size),
+                        None => {
+                            let share = std::sync::Arc::new(PartMesh::with_uses(origin.clone(), uses));
+                            let size = origin.size();
+                            leaders.insert(group, (share.clone(), solidcraft_doc::IDENTITY, size));
+                            (share, size)
+                        }
+                    };
+                    Placed {
+                        body: b.body.clone(),
+                        size,
+                        part: Some((share, rel)),
+                        #[cfg(test)]
+                        counter: counter.clone(),
                     }
-                    (b.body.clone(), *size, Some((share.clone(), rel)))
                 }
+                Group::Source(..) => match leaders.get(&group) {
+                    None => {
+                        let share = std::sync::Arc::new(PartMesh::with_uses(b.body.clone(), uses));
+                        let size = b.body.size();
+                        leaders.insert(group, (share.clone(), *b.source_transform, size));
+                        Placed {
+                            body: b.body.clone(),
+                            size,
+                            part: Some((share, solidcraft_doc::IDENTITY)),
+                            #[cfg(test)]
+                            counter: counter.clone(),
+                        }
+                    }
+                    Some((share, first, size)) => {
+                        let Some(rel) = solidcraft_doc::mat_inverse(first).map(|inv| solidcraft_doc::mat_mul(&b.source_transform, &inv)) else {
+                            share.finish_use();
+                            return make_own();
+                        };
+                        if !placed_vertices_match(&share.original, &b.body, &rel) {
+                            share.finish_use();
+                            return make_own();
+                        }
+                        Placed {
+                            body: b.body.clone(),
+                            size: *size,
+                            part: Some((share.clone(), rel)),
+                            #[cfg(test)]
+                            counter: counter.clone(),
+                        }
+                    }
+                },
             }
         })
         .collect()
@@ -4553,6 +4750,437 @@ mod tests {
             assert!(m2.result(id).unwrap().error.is_none());
             assert!(m2.state().bodies[0].body.is_closed_mesh(), "{label}-3mf not closed on re-import");
         }
+    }
+
+    fn pattern_plate_doc(count1: usize, count2: usize, join: bool) -> Document {
+        let mut doc = Document::new("pattern plate export");
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Plate")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        let fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "fillet",
+            "edges": [[30.0, 0.0, 5.0]],
+            "radius": "2 mm",
+            "body": "Plate",
+        }))
+        .unwrap();
+        doc.add_feature(fillet, None).unwrap();
+        let cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [10.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "3",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        doc.add_feature(cut, None).unwrap();
+        if count1 > 1 || count2 > 1 {
+            let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [],
+                "bodies": ["Plate"],
+                "join": join,
+                "pattern": {
+                    "type": "rectangular",
+                    "dir1": [1.0, 0.0, 0.0],
+                    "count1": count1.to_string(),
+                    "spacing1": "50 mm",
+                    "dir2": [0.0, 1.0, 0.0],
+                    "count2": count2.to_string(),
+                    "spacing2": "40 mm",
+                }
+            }))
+            .unwrap();
+            doc.add_feature(pat, None).unwrap();
+        }
+        doc
+    }
+
+    /// #29829: Rigid body-pattern copies mesh once across STL (binary, ASCII, face-solids), OBJ,
+    /// and 3MF (plain & tagged); the origin body and standalone bodies stay byte-identical;
+    /// selecting only copies (excluding the origin) still meshes once; and exported copy meshes
+    /// stay closed with vertices within chord tolerance of each copy's exact B-rep surfaces.
+    #[test]
+    fn body_pattern_exports_mesh_once_keep_origin_byte_identical_and_stay_within_chord() {
+        let doc = pattern_plate_doc(3, 2, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 6);
+
+        let solo_doc = pattern_plate_doc(1, 1, false);
+        let mut solo_model = Model::new();
+        solo_model.evaluate(&solo_doc);
+        let solo_st = solo_model.state();
+
+        let ((solo_stl, solo_notes), solo_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&solo_st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(solo_meshes, 1);
+        assert_no_defect_notes(&solo_notes, "solo");
+        let solo_tris = stl_binary_facet_count(&solo_stl) as usize;
+        assert_stl_closed(&solo_stl, "solo");
+
+        // Exporting only the origin from the patterned design must be byte-for-byte identical.
+        let ((only_origin_stl, _), only_origin_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &["Plate".into()], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(only_origin_meshes, 1);
+        assert_eq!(only_origin_stl, solo_stl, "origin STL must be byte-identical to main/standalone");
+
+        // Full 6-body STL export: 1 export_mesh_with call total, 6x triangles, closed, zero defects.
+        let ((stl, notes), stl_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stl_meshes, 1, "rectangular body pattern shares one mesh across all 6 bodies");
+        assert_no_defect_notes(&notes, "pat-6-stl");
+        assert_eq!(stl_binary_facet_count(&stl) as usize, 6 * solo_tris);
+        assert_stl_closed(&stl, "pat-6-stl");
+
+        // ASCII STL & face-solids ASCII STL & excluding the origin body ("Plate" omitted).
+        let ((stla, stla_notes), stla_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlAscii, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stla_meshes, 1);
+        assert_no_defect_notes(&stla_notes, "pat-6-stla");
+        assert_eq!(read_stl(&stla).unwrap().len(), 6 * solo_tris);
+
+        let ((face_stla, face_notes), face_meshes) = export_mesh_counter::count(|| export_stl_face_solids(&st, &[], MeshQuality::Standard).unwrap());
+        assert_eq!(face_meshes, 1);
+        assert_no_defect_notes(&face_notes, "pat-6-face-stla");
+        assert_eq!(read_stl(&face_stla).unwrap().len(), 6 * solo_tris);
+
+        let subset = vec!["Plate (2)".to_string(), "Plate (3)".to_string(), "Plate (4)".to_string()];
+        let ((sub_stl, sub_notes), sub_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &subset, &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(sub_meshes, 1, "selecting only copies (origin excluded) still meshes once");
+        assert_no_defect_notes(&sub_notes, "pat-subset");
+        assert_eq!(stl_binary_facet_count(&sub_stl) as usize, 3 * solo_tris);
+        assert_stl_closed(&sub_stl, "pat-subset");
+
+        // OBJ, plain 3MF, and tagged 3MF also share 1 mesh via `per_placed_body`.
+        let ((obj_bytes, obj_notes), obj_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::Obj, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(obj_meshes, 1);
+        assert_no_defect_notes(&obj_notes, "pat-6-obj");
+        let (objs, _) = read_obj(&obj_bytes, "t").unwrap();
+        assert_eq!(objs.len(), 6);
+        for o in &objs {
+            assert_eq!(o.triangles.len(), solo_tris);
+            assert_mesh_closed(&o.positions, &o.triangles, false, &o.name);
+        }
+
+        for fmt in [Format::ThreeMf, Format::ThreeMfTagged] {
+            let ((tmf, tmf_notes), tmf_meshes) = export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], fmt, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            });
+            assert_eq!(tmf_meshes, 1, "{fmt:?}");
+            assert_no_defect_notes(&tmf_notes, &format!("{fmt:?}"));
+            let (raw_objs, _) = read_3mf(&tmf).unwrap();
+            assert_eq!(raw_objs.len(), 6);
+            for o in &raw_objs {
+                assert_eq!(o.triangles.len(), solo_tris);
+                assert_mesh_closed(&o.positions, &o.triangles, true, &o.name);
+            }
+        }
+
+        // Exported vertices of a moved copy lie on/within requested chord tolerance of the copy's
+        // exact B-rep surfaces (`point_closest`).
+        let copy6 = st.body("Plate (6)").unwrap();
+        let copy_only = vec![copy6.name.clone(), "Plate (2)".to_string()];
+        let copy6_stl =
+            export_with_parts_noted(&st, &[copy_only[0].clone()], &[], Format::StlAscii, "t", &Metadata::default(), MeshQuality::Standard, None)
+                .unwrap()
+                .0;
+        assert_eq!(read_stl(&copy6_stl).unwrap().len(), solo_tris);
+        let sel_copies: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| copy_only.contains(&b.name)).collect();
+        let placed = shared_placements(&sel_copies);
+        let placed_copy6 = placed.iter().zip(&sel_copies).find(|(_, b)| b.name == "Plate (6)").unwrap().0;
+        let (copy6_mesh, _) = body_mesh(copy6, placed_copy6, MeshQuality::Standard.into()).unwrap();
+        let faces: Vec<usize> = (0..copy6.body.face_count()).collect();
+        let chord = MeshQuality::Standard.chord(copy6.body.size());
+        for p in copy6_mesh.positions.iter().step_by(8) {
+            let d = solidcraft_kernel::point_closest(*p, &copy6.body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().distance;
+            assert!(d <= chord + 1e-6, "copy vertex off B-rep surface by {d} > chord {chord}");
+        }
+        for t in copy6_mesh.triangles.iter().step_by(16) {
+            let c = (copy6_mesh.positions[t[0] as usize] + copy6_mesh.positions[t[1] as usize] + copy6_mesh.positions[t[2] as usize]) / 3.0;
+            let d = solidcraft_kernel::point_closest(c, &copy6.body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().distance;
+            assert!(d <= chord + 1e-5, "copy triangle centroid off B-rep surface by {d} > chord {chord}");
+        }
+    }
+
+    /// #29829: Post-edited/moved/joined copies, post-edited origins, direct body replacements
+    /// (`lay_on_print_faces` / stale links), mirrors, non-rigid scales, mesh bodies, and `sheet`
+    /// flags never share stale or incompatible meshes.
+    #[test]
+    fn body_pattern_stl_isolates_edits_stale_links_mirrors_nonrigid_meshes_and_sheets() {
+        // 1. Copy edited later + source edited after pattern.
+        let mut doc = pattern_plate_doc(3, 1, false);
+        let move_copy: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "move",
+            "bodies": ["Plate (2)"],
+            "translate": ["0", "25", "0"],
+            "copy": false,
+        }))
+        .unwrap();
+        doc.add_feature(move_copy, None).unwrap();
+        let extra_cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [18.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "2.5",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        doc.add_feature(extra_cut, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 3);
+        let mut solo_doc = pattern_plate_doc(1, 1, false);
+        let solo_cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [18.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "2.5",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        solo_doc.add_feature(solo_cut, None).unwrap();
+        let mut solo_m = Model::new();
+        solo_m.evaluate(&solo_doc);
+        let solo_cut_stl =
+            export_with_parts_noted(&solo_m.state(), &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap().0;
+
+        let ((only_cut_src, _), cut_src_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &["Plate".into()], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(cut_src_meshes, 1);
+        assert_eq!(only_cut_src, solo_cut_stl, "edited origin matches unpatterned reference byte-for-byte");
+
+        let ((stl, notes), meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(meshes, 3, "cut origin, moved copy, and untouched copy each mesh separately");
+        assert_no_defect_notes(&notes, "edited");
+        assert_stl_closed(&stl, "edited");
+
+        // 2. Two untouched siblings (`Plate (2)`, `Plate (3)`) share 1 mesh; replacing `Plate (2).body`
+        //    in-place (like `lay_on_print_faces`) makes `export_mesh_placement()` reject the stale link.
+        let p3 = pattern_plate_doc(3, 1, false);
+        let mut m3 = Model::new();
+        m3.evaluate(&p3);
+        let mut st_stale = (*m3.state()).clone();
+        assert!(st_stale.body("Plate (2)").unwrap().export_mesh_placement().is_some());
+        let big_box = solidcraft_kernel::box_solid(Vec3::new(0.0, 80.0, 0.0), Vec3::new(5.0, 85.0, 5.0)).unwrap();
+        let big_box_stl = stl_binary(&[export_mesh(&big_box).unwrap()], "t");
+        let small_box_tris = stl_binary_facet_count(&big_box_stl) as usize;
+        st_stale.bodies[1].body = big_box;
+        assert!(st_stale.bodies[1].export_mesh_placement().is_none(), "replaced body invalidates placement link");
+        let ((stale_stl, _), stale_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st_stale, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stale_meshes, 2, "origin + Plate (3) share 1 mesh; replaced Plate (2) meshes separately");
+        let single_tris = stl_binary_facet_count(&solo_cut_stl);
+        assert_ne!(stl_binary_facet_count(&stale_stl) as usize, small_box_tris + single_tris);
+        assert_stl_closed(&stale_stl, "stale-replaced");
+
+        // 3. Joined pattern (`join: true`), Mirror, non-uniform Scale, mesh body, and `sheet` flag stay unshared.
+        let jdoc = pattern_plate_doc(2, 1, true);
+        let mut jm = Model::new();
+        jm.evaluate(&jdoc);
+        let jst = jm.state();
+        assert_eq!(jst.bodies.len(), 1);
+        let ((_, _), jmeshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&jst, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(jmeshes, 1);
+
+        let mut mdoc = pattern_plate_doc(1, 1, false);
+        let mir: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "mirror",
+            "features": [],
+            "plane": {
+                "type": "offset",
+                "base": { "type": "origin", "name": "YZ" },
+                "distance": "-10 mm",
+            },
+            "bodies": ["Plate"],
+            "combine": false,
+        }))
+        .unwrap();
+        mdoc.add_feature(mir, None).unwrap();
+        let mut mm = Model::new();
+        mm.evaluate(&mdoc);
+        assert!(mm.results.iter().all(|r| r.error.is_none()), "{:?}", mm.results);
+        let mst = mm.state();
+        assert_eq!(mst.bodies.len(), 2);
+        assert!(mst.bodies.iter().all(|b| b.export_mesh_placement().is_none()));
+        let ((mir_stl, _), mir_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&mst, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(mir_meshes, 2, "mirror copy is never shared with source");
+        assert_stl_closed(&mir_stl, "mirror");
+
+        // Non-uniform Scale on a pattern copy drops its share link and exports independently.
+        let mut sdoc = pattern_plate_doc(3, 1, false);
+        let sc: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "scale",
+            "bodies": ["Plate (2)"],
+            "factor": "1",
+            "factors": ["2", "1", "1"],
+        }))
+        .unwrap();
+        sdoc.add_feature(sc, None).unwrap();
+        let mut sm = Model::new();
+        sm.evaluate(&sdoc);
+        assert!(sm.results.iter().all(|r| r.error.is_none()), "{:?}", sm.results);
+        let sst = sm.state();
+        assert!(sst.body("Plate (2)").unwrap().export_mesh_placement().is_none());
+        let ((scale_stl, _), scale_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&sst, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(scale_meshes, 2, "origin + untouched Plate (3) share; scaled Plate (2) meshes on its own");
+        assert_stl_closed(&scale_stl, "scaled");
+
+        let mut st_sheet = (*m3.state()).clone();
+        st_sheet.bodies[1].sheet = true;
+        st_sheet.bodies[2].sheet = true;
+        assert!(st_sheet.bodies[1].export_mesh_placement().is_none());
+        let ((_, _), sheet_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st_sheet, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(sheet_meshes, 3, "bodies marked as sheet stay unshared");
+
+        let pts = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
+        let tris = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+        let mbody = solidcraft_kernel::mesh_body(&pts, &tris).unwrap();
+        let mb0 = solidcraft_doc::ModelBody::new("MeshA".into(), mbody.clone(), 1);
+        let mb1 = solidcraft_doc::ModelBody::new("MeshB".into(), mbody, 2);
+        let mesh_state = ModelState { bodies: vec![mb0, mb1], ..ModelState::default() };
+        let ((_, _), m_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&mesh_state, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(m_meshes, 2, "mesh bodies go through unshared path");
+    }
+
+    /// #29829: Component holding 1 plate + 9 body-pattern copies placed 4 times (40 world bodies)
+    /// meshes ONCE (never regresses against main's 10), respects MeshOptions spec differences,
+    /// and releases cached template meshes immediately after the last consumer finishes.
+    #[test]
+    fn body_pattern_in_multi_occurrence_component_and_spec_isolation_and_release() {
+        let mut doc = Document::new("rack component STL");
+        let rack = doc.add_component(Some("Rack"), 0).unwrap();
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Plate")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        doc.feature_mut(bid).unwrap().component = rack;
+        let fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "fillet",
+            "edges": [[30.0, 0.0, 5.0]],
+            "radius": "2 mm",
+            "body": "Plate",
+        }))
+        .unwrap();
+        let fid = doc.add_feature(fillet, None).unwrap();
+        doc.feature_mut(fid).unwrap().component = rack;
+        let cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [10.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "3",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        let cid = doc.add_feature(cut, None).unwrap();
+        doc.feature_mut(cid).unwrap().component = rack;
+        let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "pattern",
+            "features": [],
+            "bodies": ["Plate"],
+            "join": false,
+            "pattern": {
+                "type": "rectangular",
+                "dir1": [1.0, 0.0, 0.0],
+                "count1": "5",
+                "spacing1": "50 mm",
+                "dir2": [0.0, 1.0, 0.0],
+                "count2": "2",
+                "spacing2": "40 mm",
+            }
+        }))
+        .unwrap();
+        let pid = doc.add_feature(pat, None).unwrap();
+        doc.feature_mut(pid).unwrap().component = rack;
+        for k in 1..4 {
+            doc.add_occurrence(rack, 0, rigid(Vec3::new(0.0, 120.0 * k as f64, 20.0 * k as f64), Vec3::ZERO, Vec3::Z, 0.4 * k as f64)).unwrap();
+        }
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let world = world_state(&doc, &model.state()).unwrap();
+        assert_eq!(world.bodies.len(), 40);
+
+        let ((stl, notes), meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&world, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(meshes, 1, "all 40 placed pattern bodies share one export mesh (main: 10)");
+        assert_no_defect_notes(&notes, "rack-40");
+        assert_stl_closed(&stl, "rack-40");
+
+        // Different MeshOptions produce distinct meshes per spec (no stale cross-spec reuse).
+        let compact = MeshOptions { quality: MeshQuality::Standard, planar: solidcraft_kernel::PlanarFaces::Compact, curved: Default::default() };
+        let chord_only = MeshOptions { quality: MeshQuality::Chord(0.05), planar: Default::default(), curved: solidcraft_kernel::CurvedFaces::Chord };
+        let fine = MeshOptions { quality: MeshQuality::Fine, planar: Default::default(), curved: Default::default() };
+        let ((compact_stl, _), compact_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&world, &[], &[], Format::StlBinary, "t", &Metadata::default(), compact, None).unwrap()
+        });
+        let ((chord_stl, _), chord_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&world, &[], &[], Format::StlBinary, "t", &Metadata::default(), chord_only, None).unwrap()
+        });
+        let ((fine_stl, _), fine_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&world, &[], &[], Format::StlBinary, "t", &Metadata::default(), fine, None).unwrap()
+        });
+        assert_eq!((compact_meshes, chord_meshes, fine_meshes), (1, 1, 1));
+        assert!(stl_binary_facet_count(&compact_stl) < stl_binary_facet_count(&stl));
+        assert_ne!(stl_binary_facet_count(&chord_stl), stl_binary_facet_count(&stl));
+        assert!(stl_binary_facet_count(&fine_stl) > stl_binary_facet_count(&stl));
+
+        // Consumer budget in PartMesh releases the cached source mesh once the last user finishes.
+        let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let share = PartMesh::with_uses(part.clone(), 2);
+        let spec = solidcraft_kernel::MeshSpec::chord(part.size() * 2e-4);
+        let t = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [30., 0., 0., 1.]];
+        let _ = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, &solidcraft_doc::IDENTITY).unwrap().unwrap();
+        assert_eq!(share.made.lock().unwrap().len(), 1, "kept while 1 consumer remains");
+        let _ = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, &t).unwrap().unwrap();
+        assert!(share.made.lock().unwrap().is_empty(), "released immediately after last consumer finishes");
     }
 }
 
