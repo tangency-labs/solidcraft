@@ -562,7 +562,7 @@ fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place
     run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
     let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
     let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
-    run(&mut s, "occurrence.move", json!({"occurrence": wall, "axis": [0, 1, 0], "angle": "-pi/2"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "axis": [0, 1, 0], "angle": "-90 deg"}));
     run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["42 mm", "10 mm", "30 mm"]}));
     run(&mut s, "component.capture_position", json!({}));
     let reply = run(&mut s, "solid.tab_slot", params);
