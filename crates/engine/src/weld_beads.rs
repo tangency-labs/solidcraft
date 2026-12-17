@@ -104,7 +104,14 @@ struct Built {
     /// measured as the beads are kept, off the window thread when they were built there; `None`:
     /// any change builds the weld again.
     region: Option<Vec<Aabb3>>,
+    /// Later worlds already found [`untouched`] for these beads: the view draws an opened
+    /// design's own picture, never the world they were built on, and comparing every body of it
+    /// for every weld at every frame held the window thread (pg-merge, 17 Dec).
+    seen: Vec<Weak<ModelState>>,
 }
+
+/// How many later worlds a weld's beads remember as untouched ([`Built::seen`]).
+const SEEN_WORLDS: usize = 4;
 
 /// How far clear of a weld, its parts and its beads a changed part must stay for the weld to be
 /// kept as built: twice the reach joints are found within, room for every part a builder looks
@@ -168,7 +175,7 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         let up = apply_point(&m, c.up) - apply_point(&m, Vec3::ZERO);
         Arc::new(Course { path: c.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: c.half })
     });
-    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), course, region: Some(region) })
+    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), course, region: Some(region), seen: Vec::new() })
 }
 
 /// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
@@ -588,7 +595,7 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     }
     let region = region(&weld.settings, model, &beads);
     let course = course(&weld.settings, model);
-    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, course, region });
+    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, course, region, seen: Vec::new() });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -643,7 +650,7 @@ impl Session {
             if held.standard.is_some() {
                 paint(&mut beads, &weld.settings, held.standard);
             }
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course, region });
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course, region, seen: Vec::new() });
             held.shown = None;
         }
     }
@@ -701,7 +708,7 @@ impl Session {
             held.news.push(WeldNews::Placed(name.clone()));
             // (built on an empty model, with no region: stale, so the view builds it)
             let model = Arc::new(ModelState::default());
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course: None, region: None });
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course: None, region: None, seen: Vec::new() });
             held.shown = None;
         }
     }
@@ -791,8 +798,22 @@ impl Session {
                     }
                     rebuilt = true;
                 }
+                let current = held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| {
+                    if b.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model))) {
+                        return true;
+                    }
+                    let now = untouched(b, &model);
+                    if now && !Arc::ptr_eq(&b.model, &model) {
+                        // the few worlds the view draws in turn; a dropped one is let go
+                        b.seen.retain(|w| w.strong_count() > 0);
+                        if b.seen.len() >= SEEN_WORLDS {
+                            b.seen.remove(0);
+                        }
+                        b.seen.push(Arc::downgrade(&model));
+                    }
+                    now
+                });
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
-                let current = kept.is_some_and(|b| untouched(b, &model));
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
                     held.built.insert(weld.id, carried);
