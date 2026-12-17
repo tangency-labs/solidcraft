@@ -4418,7 +4418,10 @@ pub enum PanelMade {
     /// the order the pieces start along its line: its faces are pieces of `from`'s, whose chart it
     /// keeps.
     Fold { feature: u64, from: String, place: usize },
-    /// A panel Convert made from face `face` of the body it converted.
+    /// A panel Convert made from face `face` of the body it converted: the face's place in that
+    /// body as the conversion read it, which names the panel's faces after that face's while it
+    /// converts. The panel's key holds the face's name, never this place (see
+    /// [`SurfaceSheet::converted`]).
     Converted { feature: u64, face: usize },
 }
 
@@ -4751,13 +4754,19 @@ impl SurfaceSheet {
     }
 
     /// A converted body's sheet as the model keeps it, for the body `body` under the rule `rule`,
-    /// and its folded solid. `feature` is the Convert: each panel's key is its and the face of the
-    /// body the panel was (see [`PanelMade::Converted`]).
-    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64) -> Result<(SurfaceSheet, Body)> {
+    /// and its folded solid. `feature` is the Convert, and `names` the model's names for the faces
+    /// of the body it converted, by their places in it: each panel's key is the Convert's and the
+    /// name of the face the panel was (`F2/F1:+z`), never the face's place in the body, which an
+    /// edit before the Convert can change (#7990; see [`PanelMade::Converted`]).
+    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64, names: &[String]) -> Result<(SurfaceSheet, Body)> {
         let mut recipes = Vec::with_capacity(c.sheet.panels.len());
         let mut keyed = c.sheet.clone();
         for (panel, face) in keyed.panels.iter_mut().zip(&c.faces) {
-            panel.name = format!("F{feature}/face{face}");
+            let name = names
+                .get(*face)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| DocError::Invalid(format!("a face of `{body}` has no name to key its panel by")))?;
+            panel.name = format!("F{feature}/{name}");
             recipes.push((panel.name.clone(), PanelMade::Converted { feature, face: *face }));
         }
         // The flat lies where the conversion's development laid it out (see `made_flat`).
@@ -6106,7 +6115,8 @@ mod tests {
             let pick = Vec3::new(45.0 * mid.det_cos(), 45.0 * mid.det_sin(), 20.0);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: Some(pick), skip: &[] }, &[], false, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
-            let (sheet, solid) = SurfaceSheet::converted("Cone", "T1", &conv, 1).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
+            let (sheet, solid) =
+                SurfaceSheet::converted("Cone", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
             assert!(solid.validity().is_empty(), "{deg}°: {:?}", solid.validity());
             let vol = solidcraft_kernel::measure(&solid).unwrap().volume;
             let expected = 50.0 * 44.6 * rad;
@@ -6134,8 +6144,8 @@ mod tests {
             let mb = ModelBody::new("ConeSheet".into(), surface, 2);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::AllBut(&[]), &[], outward, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert sheet {deg}° outward={outward}: {e}"));
-            let (sheet, solid) =
-                SurfaceSheet::converted("ConeSheet", "T1", &conv, 2).unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
+            let (sheet, solid) = SurfaceSheet::converted("ConeSheet", "T1", &conv, 2, &crate::naming::face_names(&mb))
+                .unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
             assert!(solid.validity().is_empty(), "sheet {deg}° outward={outward}: {:?}", solid.validity());
             assert_eq!(sheet.regions.len(), 1, "sheet {deg}° outward={outward}: expected 1 flat region");
         }
@@ -6201,7 +6211,7 @@ mod tests {
         assert!((recognized.thickness - 2.0).abs() < 1e-9);
         assert_eq!(recognized.sheet.panels.len(), 2);
         assert_eq!(recognized.sheet.joints.len(), 1);
-        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1).unwrap();
+        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1, &crate::naming::face_names(&mb)).unwrap();
         assert!(rec_solid.validity().is_empty(), "{:?}", rec_solid.validity());
         assert_eq!(rec_sheet.regions.len(), 1);
         assert_eq!(rec_sheet.regions[0].holes.len(), 6);
@@ -6217,7 +6227,7 @@ mod tests {
         let converted = convert_surfaces(&mb, &|_| Ok(rule), &bend_pick, SheetFaces::Picked(&picked_faces), &[], false, &IDENTITY).unwrap();
         assert_eq!(converted.sheet.panels.len(), 2);
         assert_eq!(converted.sheet.joints.len(), 1);
-        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2).unwrap();
+        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2, &crate::naming::face_names(&mb)).unwrap();
         assert!(conv_solid.validity().is_empty(), "{:?}", conv_solid.validity());
         assert_eq!(conv_sheet.regions.len(), 1);
         assert_eq!(conv_sheet.regions[0].holes.len(), 6);
