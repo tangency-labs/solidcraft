@@ -30,7 +30,7 @@ impl Model {
             && !doc.has_capture_position_timeline()
             && !self.has_pending_import_checks()
             && self.placement_inputs.as_ref().is_some_and(|inputs| {
-                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads()))
+                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state()))
                     && !self.is_stale()
                     && (Arc::ptr_eq(doc, &inputs.document) || (same_geometry_inputs(doc, &inputs.document) && invertible_placements(doc)))
             });
@@ -45,7 +45,7 @@ impl Model {
         self.evaluate(doc);
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
         true
     }
@@ -58,10 +58,7 @@ impl Model {
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self
-                .placement_inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
+            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state())))
             && !self.is_stale();
         let known = self.evaluated_values.clone();
         #[cfg(test)]
@@ -73,7 +70,7 @@ impl Model {
         self.refingerprint_with(doc, keep, known);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
     }
 }
@@ -759,6 +756,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             body,
             plane,
             keep_name_at: _,
+            plane_trim,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -770,7 +768,9 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             extend: _,
             whole_curves: _,
         } => {
-            let tool_ok = if let Some(sk) = sketch {
+            let tool_ok = if let Some(trim) = plane_trim {
+                trim.planes.iter().all(|plane| local_plane(plane, 0))
+            } else if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
                 body_owned_by(doc, components, before, &t.body.0, f.component)
@@ -1039,6 +1039,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1071,6 +1072,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::SurfaceNetwork { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }

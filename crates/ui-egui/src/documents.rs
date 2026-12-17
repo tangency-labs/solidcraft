@@ -3190,7 +3190,8 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         doc.print_faces.clear();
     }
     let replaced = app.docs.active;
-    open_tab(app, Session::opened(doc, None))?;
+    let session = Session::opened_validating(doc, None, app.session.validation());
+    open_tab(app, session)?;
     close(app, replaced, true);
     let errors = app.session.model.results.iter().filter(|r| r.error.is_some()).count();
     let revision = app.session.design_revision();
@@ -3541,6 +3542,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
         app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {

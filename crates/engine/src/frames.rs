@@ -92,6 +92,8 @@ enum K {
     /// whose move is not captured goes from where the part is shown to where the design has it
     /// ([`pending_pick_frame`]).
     PendingPicks,
+    /// Ordered trim planes, each authored in the active component's frame.
+    HerePlanes,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -234,6 +236,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
+        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
@@ -244,9 +248,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => {
-            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
-        }
+        "solid.split_body" => &[
+            ("plane", Plane),
+            ("trim_planes", HerePlanes),
+            ("tool", Picks),
+            ("tool_faces", ToolPicks),
+            ("bodies", Body),
+            ("body", Body),
+            ("keep_name_at", BodyPoint),
+        ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -262,7 +272,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
-        "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
+        "solid.cell_grid" | "solid.living_hinge" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
@@ -1316,8 +1326,9 @@ struct Pick {
     frame: Mat,
 }
 
-/// How many picks of one command are remembered (a command takes few).
-const MAX_PICKS: usize = 4096;
+/// How many picks of one command are remembered (a command takes few; a rebuild takes at most
+/// this many faces, so each of its picks is remembered).
+pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
 
@@ -1355,6 +1366,20 @@ pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
+/// name), as a pick on that body is read: the frame `Mapper::pick` takes a pick into when that
+/// body is the one under it. For a command that chooses among the bodies under a pick itself (a
+/// shown one, say), so the point is read in the frame of the body it chose. `None` for a body
+/// with no frame.
+pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3> {
+    let frames = s.body_frames();
+    let (_, _, m) = frames.iter().find(|(w, _, _)| w == body)?;
+    if is_identity(m) {
+        return Some(world);
+    }
+    Some(apply_point(&mat_inverse(m)?, world))
 }
 
 /// Start a command with picks from the viewport and map them into their components' frames.
@@ -1646,7 +1671,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2400,6 +2425,23 @@ fn map_local_with_input(
                     m.f.sketch = keep;
                     r
                 }
+                HerePlanes => v.as_array().map(|planes| {
+                    Value::Array(
+                        planes
+                            .iter()
+                            .map(|plane| {
+                                let Some(fields) = plane.as_object() else { return plane.clone() };
+                                if fields.contains_key("saved_plane") {
+                                    return plane.clone();
+                                }
+                                let mut fields = fields.clone();
+                                fields.entry("origin").or_insert_with(|| pt(Vec3::ZERO));
+                                let explicit = Value::Object(fields);
+                                m.active_plane(&explicit).unwrap_or(explicit)
+                            })
+                            .collect(),
+                    )
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;
