@@ -9103,21 +9103,25 @@ fn a_combine_that_leaves_no_body_because_faces_were_closer_than_the_file_accurac
     std::fs::write(&path, coarse).unwrap_or_else(|e| panic!("{e}"));
     let warning = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
     let said = "Combine left no body; two faces were closer than the file accuracy";
-    let combined = |size: f64, corner: [f64; 3]| {
+    let combined = |corner: [f64; 3], [length, width, height]: [f64; 3]| {
         let mut s = Session::default();
         run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
         let target = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["name"].as_str().unwrap_or_default().to_string();
-        run(&mut s, "solid.box", json!({"corner": corner, "length": size, "width": size, "height": size, "body_name": "Tool"}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": "Tool"}));
         run(&mut s, "solid.combine", json!({"target": target, "tools": ["Tool"], "operation": "cut"}));
         let left = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().map_or(0, Vec::len);
         (left, warning(&s))
     };
-    let (left, w) = combined(9.996, [0.0, 0.0, 0.0]);
-    assert!(left == 0 && w.contains(said), "{left} bodies, warning {w:?}");
-    let (left, w) = combined(12.0, [-1.0, -1.0, -1.0]);
+    // The tool has the block's own footprint and stops 0.004 short of its top: a plate would be
+    // left, thinner than the file's accuracy of 0.01.
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 9.996]);
+    assert!(left == 0 && w.contains(said), "a plate thinner than the accuracy: {left} bodies, warning {w:?}");
+    let (left, w) = combined([-1.0, -1.0, -1.0], [12.0, 12.0, 12.0]);
     assert!(left == 0 && !w.contains(said), "a tool that covers the block: {left} bodies, warning {w:?}");
-    let (left, w) = combined(10.0, [0.0, 0.0, 0.0]);
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     assert!(left == 0 && !w.contains(said), "an exact copy: {left} bodies, warning {w:?}");
+    let (left, w) = combined([0.0, 0.0, 0.0], [10.0, 10.0, 10.0 - 1e-9]);
+    assert!(left == 0 && !w.contains(said), "a top apart by rounding: {left} bodies, warning {w:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
