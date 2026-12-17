@@ -130,9 +130,186 @@ pub fn hull_round_axis(
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// The rays from a cylinder's axis, between a plane that touches the cylinder along a line and a
+/// cylinder of another radius round the same axis, unrolled flat. The ray `φ` round the axis from
+/// the touching line meets the plane `radius tan φ` past that line, and lands `unrolled φ` past it
+/// on the other cylinder laid flat. Each way is the other's inverse: a point is carried across and
+/// back along the same ray. A curve is carried across within the bounds on each way's derivatives
+/// ([`TangentRays::unrolled_bounds`], [`TangentRays::on_plane_bounds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TangentRays {
+    radius: f64,
+    unrolled: f64,
+}
+
+impl TangentRays {
+    /// The rays of a cylinder of `radius`, and the coaxial one of radius `unrolled`. `None` unless
+    /// both are positive and finite.
+    #[must_use]
+    pub fn new(radius: f64, unrolled: f64) -> Option<Self> {
+        let fine = |r: f64| r > 0.0 && r.is_finite();
+        (fine(radius) && fine(unrolled)).then_some(Self { radius, unrolled })
+    }
+
+    /// Where the ray that meets the plane `past` the touching line lands on the unrolled
+    /// cylinder, past the same line: `unrolled atan(past / radius)`.
+    #[must_use]
+    pub fn unrolled(&self, past: f64) -> f64 {
+        self.unrolled * (past / self.radius).det_atan()
+    }
+
+    /// How fast [`TangentRays::unrolled`] moves at `past`, a unit along the plane:
+    /// `unrolled / (radius (1 + x²))`, `x = past / radius`.
+    #[must_use]
+    pub fn unrolled_rate(&self, past: f64) -> f64 {
+        let x = past / self.radius;
+        self.unrolled / self.radius / (1.0 + x * x)
+    }
+
+    /// Where the ray that lands `arc` past the touching line on the unrolled cylinder meets the
+    /// plane, past the same line: `radius tan(arc / unrolled)`. `None` for a ray a quarter turn
+    /// or more round, which never meets the plane.
+    #[must_use]
+    pub fn on_plane(&self, arc: f64) -> Option<f64> {
+        let phi = arc / self.unrolled;
+        (phi.abs() < std::f64::consts::FRAC_PI_2).then(|| self.radius * phi.det_tan())
+    }
+
+    /// How fast [`TangentRays::on_plane`] moves at `arc`, a unit along the unrolled cylinder:
+    /// `radius (1 + s²) / unrolled`, `s` the tangent of the ray's angle. `None` where
+    /// [`TangentRays::on_plane`] is.
+    #[must_use]
+    pub fn on_plane_rate(&self, arc: f64) -> Option<f64> {
+        let s = self.on_plane(arc)? / self.radius;
+        Some(self.radius / self.unrolled * (1.0 + s * s))
+    }
+
+    /// Bounds on the sizes of [`TangentRays::unrolled`]'s first four derivatives, anywhere: its
+    /// `k`th is `unrolled / radius^k` times atan's, which is at most 1, 3√3/8, 2 and, the fourth,
+    /// 24x(1 − x²)/(1 + x²)⁴ at x² = 1 − 2/√5. To the rounding of a few operations: a caller that
+    /// must hold them for sure rounds them out.
+    #[must_use]
+    pub fn unrolled_bounds(&self) -> [f64; 4] {
+        let (k, r) = (self.unrolled / self.radius, self.radius);
+        let x2 = 1.0 - 2.0 / 5f64.sqrt();
+        let fourth = 24.0 * x2.sqrt() * (1.0 - x2) / (1.0 + x2).det_powi(4);
+        [
+            k,
+            k / r * 3.0 * 3f64.sqrt() / 8.0,
+            k / (r * r) * 2.0,
+            k / (r * r * r) * fourth,
+        ]
+    }
+
+    /// Bounds on the sizes of [`TangentRays::on_plane`]'s first four derivatives over the arcs
+    /// within `reach` of the touching line. Its `k`th is `radius / unrolled^k` times tan's, which
+    /// with `s = tan φ` is `1 + s²`, `2s(1 + s²)`, `2(1 + s²)(1 + 3s²)` and `8s(1 + s²)(2 + 3s²)`:
+    /// each grows with `|φ|`, so it is largest at the reach. To the rounding of a few operations,
+    /// as [`TangentRays::unrolled_bounds`]. `None` for a reach of a quarter turn or more.
+    #[must_use]
+    pub fn on_plane_bounds(&self, reach: f64) -> Option<[f64; 4]> {
+        let s = self.on_plane(reach.abs())? / self.radius;
+        let c = 1.0 + s * s;
+        let (k, n) = (self.radius / self.unrolled, self.unrolled);
+        Some([
+            k * c,
+            k / n * 2.0 * s * c,
+            k / (n * n) * 2.0 * c * (1.0 + 3.0 * s * s),
+            k / (n * n * n) * 8.0 * s * c * (2.0 + 3.0 * s * s),
+        ])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bend's rays: the plate's surface on the outside of a 90° bend of radius 2 in 2 mm sheet
+    /// (radius 4), and the neutral surface at K 0.44 (radius 2.88).
+    fn bend() -> TangentRays {
+        TangentRays::new(4.0, 2.88).unwrap()
+    }
+
+    #[test]
+    fn a_ray_meets_the_plane_at_the_tangent_of_its_angle_and_the_unrolled_cylinder_at_its_arc() {
+        let rays = bend();
+        let eighth = std::f64::consts::FRAC_PI_4;
+        // The ray 45° round meets the plane one radius past the touching line.
+        assert!((rays.unrolled(4.0) - 2.88 * eighth).abs() <= 1e-15);
+        assert!((rays.on_plane(2.88 * eighth).unwrap() - 4.0).abs() <= 1e-14);
+        // 3 past it: the ray atan(3/4) = 36.87° round.
+        assert!((rays.unrolled(3.0) - 2.88 * 0.75f64.det_atan()).abs() <= 1e-15);
+        assert_eq!(rays.unrolled(0.0), 0.0);
+        assert_eq!(rays.on_plane(0.0), Some(0.0));
+    }
+
+    #[test]
+    fn each_way_is_the_others_inverse_and_their_rates_are_reciprocal() {
+        let rays = bend();
+        for k in -40..=40 {
+            let past = f64::from(k) * 0.25;
+            let arc = rays.unrolled(past);
+            let back = rays.on_plane(arc).unwrap();
+            assert!(
+                (back - past).abs() <= 1e-13 * past.abs().max(1.0),
+                "{past} -> {arc} -> {back}"
+            );
+            let product = rays.unrolled_rate(past) * rays.on_plane_rate(arc).unwrap();
+            assert!((product - 1.0).abs() <= 1e-13, "{past}: {product}");
+        }
+    }
+
+    #[test]
+    fn the_bounds_hold_the_rates_and_the_inverses_are_reached_at_the_reach() {
+        let rays = bend();
+        let [first, ..] = rays.unrolled_bounds();
+        assert!((first - 2.88 / 4.0).abs() <= 1e-15);
+        for k in -40..=40 {
+            assert!(rays.unrolled_rate(f64::from(k) * 0.5) <= first);
+        }
+        // Half the zone of a 90° bend: the ray 45° round, where tan's rates are 2, 4, 16, 80.
+        let reach = 2.88 * std::f64::consts::FRAC_PI_4;
+        let b = rays.on_plane_bounds(reach).unwrap();
+        let (k, n) = (4.0 / 2.88, 2.88);
+        let want = [
+            k * 2.0,
+            k / n * 4.0,
+            k / (n * n) * 16.0,
+            k / (n * n * n) * 80.0,
+        ];
+        for (got, want) in b.iter().zip(want) {
+            assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+        }
+        assert!((b[0] - rays.on_plane_rate(reach).unwrap()).abs() <= 1e-14);
+        // The second derivative there, by the rates on either side of it.
+        let h = 1e-6;
+        let second = (rays.on_plane_rate(reach + h).unwrap()
+            - rays.on_plane_rate(reach - h).unwrap())
+            / (2.0 * h);
+        assert!((second - b[1]).abs() <= 1e-6 * b[1], "{second} vs {}", b[1]);
+        // Nearer the touching line, every bound is smaller; any arc within the reach is held.
+        let near = rays.on_plane_bounds(reach / 2.0).unwrap();
+        assert!(near.iter().zip(&b).all(|(n, f)| n < f));
+        for k in -20..=20 {
+            assert!(
+                rays.on_plane_rate(reach * f64::from(k) / 20.0).unwrap() <= b[0] * (1.0 + 1e-15)
+            );
+        }
+    }
+
+    #[test]
+    fn no_rays_without_two_radii_and_none_reach_the_plane_a_quarter_turn_round() {
+        assert_eq!(TangentRays::new(0.0, 1.0), None);
+        assert_eq!(TangentRays::new(1.0, f64::INFINITY), None);
+        assert_eq!(TangentRays::new(-1.0, 1.0), None);
+        let rays = bend();
+        let quarter = 2.88 * std::f64::consts::FRAC_PI_2;
+        assert_eq!(rays.on_plane(quarter), None);
+        assert_eq!(rays.on_plane(-quarter * 1.5), None);
+        assert_eq!(rays.on_plane_rate(quarter), None);
+        assert_eq!(rays.on_plane_bounds(quarter), None);
+        assert!(rays.on_plane_bounds(quarter * 0.999).is_some());
+    }
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
