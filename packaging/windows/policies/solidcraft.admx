@@ -16,7 +16,7 @@
       <definition name="SUPPORTED_SolidCraft_0_46" displayName="$(string.SUPPORTED_SolidCraft_0_46)" />
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
       <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
-      <definition name="SUPPORTED_SolidCraft_0_66" displayName="$(string.SUPPORTED_SolidCraft_0_66)" />
+      <definition name="SUPPORTED_SolidCraft_0_67" displayName="$(string.SUPPORTED_SolidCraft_0_67)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -66,7 +66,7 @@
     </policy>
     <policy name="UpdateMaxVersion" class="Both" displayName="$(string.UpdateMaxVersion)" explainText="$(string.UpdateMaxVersion_Explain)" presentation="$(presentation.UpdateMaxVersion)" key="Software\Policies\SolidCraft">
       <parentCategory ref="SolidCraft" />
-      <supportedOn ref="SUPPORTED_SolidCraft_0_66" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_67" />
       <elements>
         <text id="UpdateMaxVersion" valueName="UpdateMaxVersion" maxLength="128" required="true" />
       </elements>
