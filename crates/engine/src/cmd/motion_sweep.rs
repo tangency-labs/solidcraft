@@ -566,7 +566,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             }
         });
         if deeper.is_none() && undecided {
-            return Err(bad("contact.sweep", CONTACT_DEPTH_UNDECIDED));
+            return Err(bad(cmd, CONTACT_DEPTH_UNDECIDED));
         }
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
         // Where: the nearest points of those bodies (passing into each other, at no gap).

@@ -55,7 +55,6 @@ pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
         (OUT_OF_TRANSFORMS, "work"),
         (OUT_OF_INTERSECTIONS, "intersections"),
         (OUT_OF_COLLISION_WORK, "work"),
-        (CONTACT_DEPTH_UNDECIDED, "bisections"),
         (OUT_OF_GAP_WORK, "work"),
         (OUT_OF_LOOP_WORK, "work"),
     ]
