@@ -3,6 +3,7 @@ use super::*;
 
 mod mirror_panel;
 mod pipe_panel;
+mod smooth_panel;
 
 /// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
 /// in the shared continuity picker. A level is the number the commands take (`order`, `continuity`).
@@ -19,6 +20,7 @@ pub(super) enum Mode {
     MakeSymmetric,
     Match,
     Pipe,
+    Smooth,
     Straighten,
     Surface,
     Thicken,
@@ -36,6 +38,7 @@ impl Mode {
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
+            Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
             Self::Thicken => "forms.prototype.thicken",
@@ -76,6 +79,7 @@ pub(super) struct State {
     surface_mapping: usize,
     pipe: Option<pipe_panel::Inputs>,
     mirror: Option<mirror_panel::Inputs>,
+    smooth: Option<smooth_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -146,7 +150,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Straighten)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten)) {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -233,7 +237,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Straighten) && surface::cap_selected(app) {
+    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::Fill
@@ -327,10 +331,17 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let size = bounds.size();
     let distance = (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string();
     let local_bridge = mode == Mode::Bridge && form.hierarchy.is_some();
-    let vertices = if mode == Mode::Fill && form.hierarchy.is_some() {
+    let mut vertices: Vec<usize> = if mode == Mode::Fill && form.hierarchy.is_some() {
         app.forms_prototype.elements.iter().filter_map(|element| if let Element::Vertex(id) = element { Some(*id) } else { None }).collect()
     } else {
         app.forms_prototype.selected.iter().copied().collect()
+    };
+    let smooth = match (mode == Mode::Smooth).then(|| smooth_panel::Inputs::new(app, &mut vertices)).transpose() {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            app.set_status(error, true);
+            return;
+        }
     };
     let (direction, controls) = controls::projection_settings(app);
     let (edges, faces) = tool_selection(app, mode);
@@ -434,6 +445,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         surface_mapping: 0,
         pipe: (mode == Mode::Pipe).then(|| pipe_panel::Inputs::new(app)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
+        smooth,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -465,7 +477,8 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         distance,
         sharp: true,
         direction,
-        controls,
+        // Smooth starts with control points, whatever the section has.
+        controls: controls || mode == Mode::Smooth,
         fill: 0,
         // Preview installs candidates in the live editor. Keep the choices
         // qualified against the original Form for the entire Apply/Cancel tool.
@@ -503,6 +516,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::MakeSymmetric {
         return mirror_panel::params(app, state);
+    }
+    if state.mode == Mode::Smooth {
+        return smooth_panel::params(app, state);
     }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
@@ -638,6 +654,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if state.mode == Mode::MakeSymmetric {
         mirror_panel::show(app, ui, &mut state);
+    }
+    if state.mode == Mode::Smooth {
+        smooth_panel::show(app, ui, &mut state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
@@ -1579,6 +1598,7 @@ mod tests {
         app.session.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,2],"continuity":0,"partition":false})).unwrap();
         assert!(unavailable(&app, Mode::Surface).is_none());
         assert!(unavailable(&app, Mode::Flatten).is_none());
+        assert!(unavailable(&app, Mode::Smooth).is_none());
         assert!(unavailable(&app, Mode::Straighten).is_none());
         assert_eq!(unavailable(&app, Mode::Match), Some("forms.prototype.surface_fixed_grid"));
         assert_eq!(topology_unavailable(&app, "extrude_faces"), Some("forms.prototype.surface_fixed_grid"));
@@ -1594,6 +1614,7 @@ mod tests {
         let source = app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(unavailable(&app, Mode::Surface).is_none());
         assert_eq!(unavailable(&app, Mode::Flatten), Some("forms.prototype.reattach_before_tool"));
+        assert_eq!(unavailable(&app, Mode::Smooth), Some("forms.prototype.reattach_before_tool"));
         assert_eq!(topology_unavailable(&app, "thicken"), Some("forms.prototype.reattach_before_tool"));
         start(&mut app, Mode::Thicken);
         assert!(!active(&app));

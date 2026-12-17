@@ -16,6 +16,7 @@ mod weld_references;
 const CREATE: TypedContract<params::Create> = TypedContract::new();
 const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
+const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const EMPTY: TypedContract<params::Empty> = TypedContract::new();
@@ -89,7 +90,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology or project: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -122,6 +123,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.project", "Straighten or Flatten Form", crate::checked!("form.prototype.project", project)).icon("edit")
         .noundo().doc_only().contract(&PROJECT).output(output_schema_for::<params::Reply>)
         .params("tool: straighten|flatten; vertices: distinct indices; points?: surface|control; direction?: line direction or plane normal; origin?: mm. Omitted direction uses least-squares fitting; omitted origin uses the centroid. One undoable edit, no reference association."),
+    CommandSpec::new("form.prototype.smooth", "Smooth Form", crate::checked!("form.prototype.smooth", smooth)).icon("edit")
+        .noundo().doc_only().contract(&SMOOTH).output(output_schema_for::<params::Reply>)
+        .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -240,12 +244,13 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 8] = [
+    let operations: [Preview; 9] = [
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
         ("topology", args.topology.is_some(), topology),
         ("project", args.project.is_some(), project),
+        ("smooth", args.smooth.is_some(), smooth),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
@@ -680,6 +685,54 @@ fn project(s: &mut Session, p: &Value) -> Result<Value> {
         params::ProjectionPoints::Control => form.set(&args.vertices, &positions, true),
         params::ProjectionPoints::Surface => form.set_surface(&args.vertices, &positions, true),
     })?;
+    Ok(form.inspect())
+}
+fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_feature_forms::smooth::{Smoothing, smooth_points};
+    let args: params::Smooth = parse(p)?;
+    let tolerance = crate::forms_prototype::derived_edit_tolerance(s)?;
+    let form = form(s)?;
+    let surface = matches!(args.points, params::ProjectionPoints::Surface);
+    // The Form's own points come first in both.
+    let points = if surface { form.surface.vertices.clone() } else { form.control_positions() };
+    let editable = |id: usize| id < form.logical.points.len() && form.selectable_control(id);
+    let weights = args.weights.unwrap_or_else(|| vec![1.0; args.vertices.len()]);
+    if weights.len() != args.vertices.len() {
+        return Err(EngineError::Other("give one weight from 0 to 1 per point".into()));
+    }
+    let mut moving = std::collections::BTreeMap::new();
+    if args.vertices.is_empty() {
+        moving.extend(form.logical.faces.iter().flatten().filter(|&&id| editable(id)).map(|&id| (id, 1.0)));
+    }
+    for (&id, weight) in args.vertices.iter().zip(weights) {
+        if !editable(id) || moving.insert(id, weight).is_some() {
+            return Err(EngineError::Other(format!("point {id} is not a point of this Form, or is listed twice")));
+        }
+    }
+    // The mirror image of a point moves as the point does, so that every step is mirrored.
+    if let Some(symmetry) = &form.symmetry {
+        for (id, weight) in moving.clone() {
+            let partner = symmetry.partners.get(id).copied().unwrap_or(id);
+            let shared = moving.get(&partner).map_or(weight, |other: &f64| other.max(weight));
+            moving.extend([(id, shared), (partner, shared)]);
+        }
+    }
+    let fixed = form.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
+    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id)).collect();
+    let mode = if args.mode == params::SmoothMode::EvenOut { Smoothing::EvenOut } else { Smoothing::Smooth };
+    let moved = smooth_points(&form.cage, form.hierarchy.as_ref(), &points, &moving, mode, args.strength, args.iterations)
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+    if moved.is_empty() {
+        return Err(EngineError::Other(
+            "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
+        ));
+    }
+    let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
+    // Surface points, and all points of a refined Form, are solved for, and that edit limits how
+    // many points it takes.
+    let solved = surface || form.hierarchy.is_some();
+    edit_with_derived_fit(form, tolerance, |form| if surface { form.set_surface(&ids, &positions, true) } else { form.set(&ids, &positions, true) })
+        .map_err(|e| if solved { EngineError::Other(format!("{e}; {} points would move", ids.len())) } else { e })?;
     Ok(form.inspect())
 }
 fn validate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7178,6 +7231,280 @@ mod tests {
             assert_eq!(form.cage.points[i].y, 2.0);
             assert_eq!(form.cage.points[i].z, 3.0);
         }
+    }
+    /// A flat sheet of 4 by 4 faces of 10 mm about the origin, as the active Form.
+    fn smooth_sheet() -> Session {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[40,40,1],"segments":[4,4,1],"levels":1})).unwrap();
+        s
+    }
+    /// The control of the active Form above (x, y), and where a control is.
+    fn smooth_id(s: &Session, x: f64, y: f64) -> usize {
+        s.forms_prototype.as_ref().unwrap().control_positions().iter().position(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9).unwrap()
+    }
+    fn smooth_at(s: &Session, id: usize) -> [f64; 3] {
+        let p = s.forms_prototype.as_ref().unwrap().control_positions()[id];
+        [p.x, p.y, p.z].map(|v| (v * 1e9).round() / 1e9 + 0.0)
+    }
+    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
+    #[test]
+    fn smooth_steps_points_toward_their_neighbours_in_one_undo_step() {
+        let mut s = smooth_sheet();
+        let [centre, beside, rim, corner] = [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [20.0, 20.0]].map(|[x, y]| smooth_id(&s, x, y));
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+        let lifted = s.forms_prototype.as_ref().unwrap().definition();
+        // Control points move unless surface points are asked for. Half the way to the average of
+        // the four neighbours, which lie at 0.
+        s.execute("form.prototype.smooth", &json!({"vertices":[centre]})).unwrap();
+        assert_eq!(smooth_at(&s, centre), [0.0, 0.0, 3.0]);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"], 2);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), lifted);
+        // Every point at full strength: the centre comes down, and each neighbour rises to a
+        // quarter of the 6 mm it saw. The rim is evenly spaced and stays.
+        s.execute("form.prototype.smooth", &json!({"strength":1})).unwrap();
+        assert_eq!(
+            [centre, beside, rim, corner].map(|id| smooth_at(&s, id)),
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 1.5], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]]
+        );
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        // Slid aside by 4 mm it comes back along the cage with Even out, and keeps its height.
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[4,0,6]]})).unwrap();
+        s.execute("form.prototype.smooth", &json!({"vertices":[centre],"mode":"even_out","strength":1})).unwrap();
+        assert_eq!(smooth_at(&s, centre), [0.0, 0.0, 6.0]);
+        // Refusals leave the Form as it is, without an undo step. Nothing moves where Even out has
+        // nowhere to take the point along a flat cage, where a point is held, and at no weight.
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        for (bad, message) in [
+            (json!({"vertices":[centre],"mode":"even_out","strength":1}), SMOOTH_NOTHING),
+            (json!({"vertices":[corner]}), SMOOTH_NOTHING),
+            (json!({"vertices":[rim],"strength":1,"iterations":3}), SMOOTH_NOTHING),
+            (json!({"vertices":[centre],"weights":[0]}), SMOOTH_NOTHING),
+            (json!({"vertices":[centre],"weights":[1,1]}), "give one weight from 0 to 1 per point"),
+            (json!({"vertices":[centre],"weights":[2]}), "subdivision: form cage: invalid input: give each point a weight from 0 to 1"),
+            (json!({"vertices":[999_999]}), "point 999999 is not a point of this Form, or is listed twice"),
+            (json!({"vertices":[rim,rim]}), &*format!("point {rim} is not a point of this Form, or is listed twice")),
+            (json!({"vertices":[centre],"iterations":0}), "subdivision: form cage: invalid input: iterations must be 1 to 100"),
+            (json!({"vertices":[centre],"iterations":101}), "subdivision: form cage: invalid input: iterations must be 1 to 100"),
+            (json!({"vertices":[centre],"strength":0}), "subdivision: form cage: invalid input: strength must be above 0 and at most 1"),
+            (json!({"vertices":[centre],"strength":1.5}), "subdivision: form cage: invalid input: strength must be above 0 and at most 1"),
+        ] {
+            assert_eq!(s.execute("form.prototype.smooth", &bad).unwrap_err().to_string(), message);
+            assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        }
+        for mode in ["even", "relax"] {
+            assert!(s.execute("form.prototype.smooth", &json!({"vertices":[centre],"mode":mode})).is_err());
+        }
+    }
+    #[test]
+    fn smooth_of_surface_points_moves_the_surface_and_previews_like_any_tool() {
+        let mut s = smooth_sheet();
+        let centre = smooth_id(&s, 0.0, 0.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let lifted = form.definition();
+        // The surface points of the four neighbours, which the bump has raised too.
+        let around = [[10.0, 0.0], [-10.0, 0.0], [0.0, 10.0], [0.0, -10.0]].map(|[x, y]| form.surface.vertices[smooth_id(&s, x, y)].z);
+        let average = around.iter().sum::<f64>() / 4.0;
+        assert!(around.iter().all(|z| *z > 0.1) && form.surface.vertices[centre].z > average + 1.0);
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        let preview = json!({"smooth":{"vertices":[centre],"points":"surface","strength":1}});
+        s.execute("form.prototype.tool.preview", &preview).unwrap();
+        assert!((s.forms_prototype.as_ref().unwrap().surface.vertices[centre].z - average).abs() < 1e-9);
+        s.execute("form.prototype.tool.cancel", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), lifted);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"], 1);
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        s.execute("form.prototype.tool.preview", &preview).unwrap();
+        s.execute("form.prototype.tool.preview", &preview).unwrap();
+        s.execute("form.prototype.tool.apply", &json!({})).unwrap();
+        assert!((s.forms_prototype.as_ref().unwrap().surface.vertices[centre].z - average).abs() < 1e-9);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"], 2);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), lifted);
+    }
+    #[test]
+    fn smooth_moves_the_mirror_side_alike_and_scales_by_weight() {
+        let mut s = smooth_sheet();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let [left, centre, right] = [-10.0, 0.0, 10.0].map(|x| smooth_id(&s, x, 0.0));
+        // The right side follows the pull.
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[left],"positions":[[-10,0,6]]})).unwrap();
+        assert_eq!(smooth_at(&s, right), [10.0, 0.0, 6.0]);
+        // One side and the point on the plane, two steps. First both sides come down to 0 and the
+        // centre rises to (6 + 6) / 4 = 3; then the sides rise to 3 / 4 and the centre comes down.
+        // Had only the left side come down in the first step, the centre would end at 6 / 4.
+        s.execute("form.prototype.smooth", &json!({"vertices":[left,centre],"points":"control","strength":1,"iterations":2})).unwrap();
+        assert_eq!([left, centre, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 0.75], [0.0, 0.0, 0.0], [10.0, 0.0, 0.75]]);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        // A weight of a half takes half the step, on both sides.
+        s.execute("form.prototype.smooth", &json!({"vertices":[left],"weights":[0.5],"points":"control","strength":1})).unwrap();
+        assert_eq!([left, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        // Both sides given with different weights: both take the larger, whichever side has it.
+        for weights in [[0.5, 1.0], [1.0, 0.5]] {
+            s.execute("form.prototype.smooth", &json!({"vertices":[left,right],"weights":weights,"points":"control","strength":1})).unwrap();
+            assert_eq!([left, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]);
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+        }
+        // The same on a refined Form: a face on each side refined, away from the lifted points.
+        // One split shows a control at 9/16 of its own lift plus 3/32 of each edge neighbour's and
+        // 1/64 of each diagonal neighbour's. With both sides lifted by 6: the sides at 3.375, the
+        // centre at 2 * 6 * 3/32 = 1.125, (±10, ±10) at 0.5625, (0, ±10) at 2 * 6 / 64 = 0.1875 and
+        // the rim at 0. First the sides come down to (0 + 1.125 + 2 * 0.5625) / 4 = 0.5625 and the
+        // centre rises to (2 * 3.375 + 2 * 0.1875) / 4 = 1.78125. Then the sides end at
+        // (0 + 1.78125 + 2 * 0.5625) / 4 and the centre at (2 * 0.5625 + 2 * 0.1875) / 4.
+        // Had only the left side come down, the centre would end at (0.5625 + 3.375 + 0.375) / 4.
+        s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        for x in [10.0, -20.0] {
+            let form = s.forms_prototype.as_ref().unwrap();
+            let corners = [smooth_id(&s, x, 10.0), smooth_id(&s, x + 10.0, 20.0)];
+            let face = form.logical.faces.iter().position(|face| corners.iter().all(|id| face.contains(id))).unwrap();
+            s.execute("form.prototype.refine", &json!({"faces":[face]})).unwrap();
+        }
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        assert!(s.forms_prototype.as_ref().unwrap().hierarchy.is_some());
+        assert_eq!([left, centre, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 3.375], [0.0, 0.0, 1.125], [10.0, 0.0, 3.375]]);
+        s.execute("form.prototype.smooth", &json!({"vertices":[left,centre],"points":"control","strength":1,"iterations":2})).unwrap();
+        assert_eq!([left, centre, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 0.7265625], [0.0, 0.0, 0.375], [10.0, 0.0, 0.7265625]]);
+    }
+    #[test]
+    fn smooth_keeps_the_rim_of_a_form_surface() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let base = s.model.state().bodies[0].body.clone();
+        let top = (0..base.face_count()).find(|&i| base.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top})).unwrap();
+        // Three by three guides: 4 is the one inside, the others lie on the rim of the face.
+        let original = s.forms_prototype.as_ref().unwrap().control_positions();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[4],"positions":[[original[4].x + 1.0, original[4].y, original[4].z + 1.0]]}))
+            .unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        // A point in the middle of a side, slid along it, would slide back on an ordinary Form.
+        assert_eq!(s.execute("form.prototype.smooth", &json!({"vertices":[1]})).unwrap_err().to_string(), SMOOTH_NOTHING);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        // With every point given, the inner guide goes to the average of the middles of the sides.
+        s.execute("form.prototype.smooth", &json!({"strength":1})).unwrap();
+        let after = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert!(after[4].dist(original[4]) < 1e-9);
+        assert!((0..9).filter(|&id| id != 4).all(|id| after[id] == original[id]));
+    }
+    #[test]
+    fn smooth_of_a_refined_form_uses_each_level() {
+        let mut s = smooth_sheet();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let corners = [smooth_id(&s, -10.0, -10.0), smooth_id(&s, 0.0, 0.0)];
+        let face = form.logical.faces.iter().position(|face| corners.iter().all(|id| face.contains(id))).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[face]})).unwrap();
+        // The middle of the refined face, lifted, comes down to its four neighbours of the same level.
+        let middle = smooth_id(&s, -5.0, -5.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[-5,-5,4]]})).unwrap();
+        s.execute("form.prototype.smooth", &json!({"vertices":[middle],"strength":1})).unwrap();
+        assert_eq!(smooth_at(&s, middle), [-5.0, -5.0, 0.0]);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"], 3);
+        // The middle of a side of the refined face is a control of the finer level, and the centre
+        // of the sheet beside it one of the base level. With that middle lifted the centre stays:
+        // its neighbours of its own level lie 10 mm away and flat, and the lifted point 5 mm away
+        // does not pull it. The lifted point comes down to its four neighbours of its level.
+        let [side, centre] = [smooth_id(&s, -5.0, 0.0), smooth_id(&s, 0.0, 0.0)];
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[side],"positions":[[-5,0,4]]})).unwrap();
+        assert_eq!(s.execute("form.prototype.smooth", &json!({"vertices":[centre],"strength":1})).unwrap_err().to_string(), SMOOTH_NOTHING);
+        s.execute("form.prototype.smooth", &json!({"vertices":[side],"strength":1})).unwrap();
+        assert_eq!(smooth_at(&s, side), [-5.0, 0.0, 0.0]);
+        // The Form is flat and even again. Its points beside faces of the other depth have three
+        // neighbours on show, and stay: nothing off the rim moves.
+        let flat = s.forms_prototype.as_ref().unwrap().inspect();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let inside: Vec<usize> = (0..form.logical.points.len())
+            .filter(|&id| form.selectable_control(id) && smooth_at(&s, id).iter().take(2).all(|v| v.abs() < 19.0))
+            .collect();
+        assert!(inside.contains(&middle) && inside.len() >= 10);
+        for mode in ["smooth", "even_out"] {
+            let request = json!({"vertices":inside,"mode":mode,"strength":1,"iterations":3});
+            assert_eq!(s.execute("form.prototype.smooth", &request).unwrap_err().to_string(), SMOOTH_NOTHING);
+            assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), flat);
+        }
+    }
+    #[test]
+    fn smooth_with_its_defaults_moves_control_points_at_the_default_display_level() {
+        // A flat, even sheet at the display level a new Form has: nothing to do.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[80,80,1],"segments":[8,8,1]})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        assert_eq!(before["levels"], 3);
+        assert_eq!(s.execute("form.prototype.smooth", &json!({})).unwrap_err().to_string(), SMOOTH_NOTHING);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        // The centre control lifted by 6: it comes half the way down to its four neighbours, and
+        // each of them rises by half of the quarter it saw. One undo step.
+        let [centre, beside] = [smooth_id(&s, 0.0, 0.0), smooth_id(&s, 10.0, 0.0)];
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+        s.execute("form.prototype.smooth", &json!({})).unwrap();
+        assert_eq!([centre, beside].map(|id| smooth_at(&s, id)), [[0.0, 0.0, 3.0], [10.0, 0.0, 0.75]]);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap(), before["undo"].as_u64().unwrap() + 2);
+    }
+    #[test]
+    fn a_refused_smooth_of_solved_points_says_how_many_would_move() {
+        // A sheet of 17 by 17 points bent to a bowl, at display level 1. Its 4 corners stay, and
+        // so does the middle of each side, whose two rim neighbours lie at one height: the other
+        // 281 would move. Surface points are solved for, 256 at once at most.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[160,160,1],"segments":[16,16,1],"levels":1})).unwrap();
+        let flat = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert_eq!(flat.len(), 289);
+        let (all, bowl): (Vec<usize>, Vec<[f64; 3]>) = flat.iter().map(|p| [p.x, p.y, (p.x * p.x + p.y * p.y) / 100.0]).enumerate().unzip();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":all,"positions":bowl})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        assert_eq!(
+            s.execute("form.prototype.smooth", &json!({"points":"surface"})).unwrap_err().to_string(),
+            "surface edits require 1..256 matching vertices and positions; 281 points would move"
+        );
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        // Control points of an unrefined Form are not solved for; those of a refined Form are.
+        s.execute("form.prototype.smooth", &json!({"points":"control"})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[0]})).unwrap();
+        let message = s.execute("form.prototype.smooth", &json!({"points":"control"})).unwrap_err().to_string();
+        assert!(message.starts_with("select at most256 matching hierarchical targets; ") && message.ends_with(" points would move"), "{message}");
+    }
+    #[test]
+    fn smooth_leaves_the_rim_of_a_trim_wall_to_the_form() {
+        // A refined sheet with one small face deleted and a wall drawn up from a side of the hole.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":1})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[5],"counts":[2,2]})).unwrap();
+        let hole = s.forms_prototype.as_ref().unwrap().logical.faces[16].clone();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[16]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let hierarchy = form.hierarchy.as_ref().unwrap();
+        let edge = hole
+            .iter()
+            .zip(hole.iter().cycle().skip(1))
+            .find_map(|(&a, &b)| hierarchy.trim_attachments(&[[a, b]]).ok()?.into_iter().find(|t| t.root == 5).map(|t| t.edge))
+            .unwrap();
+        s.execute("form.prototype.extrude_drag", &json!({"edges":[edge],"displacement":[0,0,2]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        // The two points of the wall's upper rim are points of the Form that its evaluator does
+        // not have.
+        let wall = form.cage.points.len();
+        assert!(form.hierarchy.as_ref().unwrap().has_trim_wall() && form.logical.points.len() == wall + 2 && form.selectable_control(wall));
+        // A control away from the hole, lifted, comes down to the average of its four neighbours
+        // when every point is taken, the wall's among them.
+        let lifted = smooth_id(&s, 5.0, 5.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[lifted],"positions":[[5,5,4]]})).unwrap();
+        let around = [[0.0, 5.0], [10.0, 5.0], [5.0, 0.0], [5.0, 10.0]].map(|[x, y]| smooth_at(&s, smooth_id(&s, x, y))[2]);
+        // The wall's rim stands 2 mm above its foot, an end of the hole's side.
+        let above = |s: &Session| {
+            let points = s.forms_prototype.as_ref().unwrap().control_positions();
+            let off = edge.map(|foot| points[wall] - points[foot]).map(|up| up.x.abs().max(up.y.abs()).max((up.z - 2.0).abs()));
+            off[0].min(off[1])
+        };
+        assert!(above(&s) < 1e-9);
+        s.execute("form.prototype.smooth", &json!({"strength":1})).unwrap();
+        assert!((smooth_at(&s, lifted)[2] - around.iter().sum::<f64>() / 4.0).abs() < 1e-8 && smooth_at(&s, lifted)[2] < 2.0);
+        // The wall's rim still stands there: it follows the Form. Alone it does not move at all.
+        assert!(above(&s) < 1e-9);
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        assert_eq!(s.execute("form.prototype.smooth", &json!({"vertices":[wall, wall + 1]})).unwrap_err().to_string(), SMOOTH_NOTHING);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
     }
     #[test]
     fn changing_a_primitive_preserves_the_previous_sculpt_in_undo() {

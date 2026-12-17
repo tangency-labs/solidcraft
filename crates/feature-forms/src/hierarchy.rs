@@ -15,6 +15,7 @@ mod trim_wall;
 
 pub use fill::{FreeRimSide, QuadCapRim, QuadCapSide};
 pub use fitting::{FaceFrameSite, Region};
+pub(crate) use topology::edge_uses;
 pub use topology::{AlignedLoop, BoundaryCollapse, LeafCut, LoopPoint, ParameterEdge, ParameterLeaf, UnweldSplit};
 pub use trim_attachment::TrimAttachment;
 pub use trim_wall::TrimWall;
@@ -416,20 +417,24 @@ impl Hierarchy {
         Ok(())
     }
     fn tags(&self) -> Result<(Cage, Vec<Tag>, Vec<usize>)> {
+        self.tags_at(self.depth)
+    }
+    /// The evaluator's topology at `depth` (its points are not placed) and each face's chart.
+    fn tags_at(&self, depth: usize) -> Result<(Cage, Vec<Tag>, Vec<usize>)> {
         self.validate_extrusion_levels()?;
         let mut cage = self.base.clone();
         cage.points.fill(Vec3::ZERO);
         let mut counts = Vec::with_capacity(self.depth + 1);
         let mut charts = cage.faces.len();
         let mut tags: Vec<_> = (0..charts).map(|f| (f, [[0, 0], [GRID, 0], [GRID, GRID], [0, GRID]])).collect();
-        for level in 0..=self.depth {
+        for level in 0..=depth {
             for operation in self.extrusions_at(level) {
                 let result = operation.replay(&cage, true)?;
                 operation.rechart(&mut tags, &mut charts, &result.walls)?;
                 cage = result.cage;
             }
             counts.push(cage.points.len());
-            if level == self.depth {
+            if level == depth {
                 break;
             }
             let mut next = Vec::with_capacity(tags.len() * 4);
@@ -446,6 +451,23 @@ impl Hierarchy {
             tags = next;
         }
         Ok((cage, tags, counts))
+    }
+    /// The faces of the evaluator at `level` of which the Form still has a part.
+    pub(crate) fn level_faces(&self, level: usize) -> Result<Vec<Vec<usize>>> {
+        let (cage, tags, _) = self.tags_at(level)?;
+        let mut active: BTreeMap<usize, Vec<[usize; 4]>> = BTreeMap::new();
+        for leaf in self.leaves.iter().filter(|leaf| leaf.active) {
+            active.entry(leaf.root).or_default().push(leaf.domain);
+        }
+        let mut faces = Vec::new();
+        for (face, (root, uv)) in cage.faces.into_iter().zip(tags) {
+            let [u, v] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).min().unwrap_or(0));
+            let [x, y] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).max().unwrap_or(0));
+            if active.get(&root).into_iter().flatten().any(|&[a, b, c, d]| a < x && u < c && b < y && v < d) {
+                faces.push(face);
+            }
+        }
+        Ok(faces)
     }
     fn locations(&self) -> Result<(BTreeMap<(usize, usize, usize), usize>, Vec<Tag>, Vec<usize>)> {
         let (cage, tags, counts) = self.tags()?;

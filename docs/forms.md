@@ -146,6 +146,48 @@ These tools can act on control points or points on the evaluated Form. Some
 topology operations require a base cage; unsupported inputs leave the accepted
 source intact.
 
+**Smooth** in the same section takes bumps and uneven spacing out of the
+selected points, or out of every point when none is selected. The mode
+**Smooth** steps each point toward the average of the points it shares a cage
+edge with; repeated, it shrinks a curved region. The mode **Even out** takes
+only the part of that step that lies along the cage, which evens the spacing
+and keeps the shape approximately. **Strength** (above 0, at most 1) is the
+share of each step a point takes, and **Iterations** (1 to 100) repeats the
+step. At strength 1 the finest ripple only flips over at each step; a lower
+strength with several iterations settles it. Smooth is refused when no point
+would move. Apply is one Undo step; scripts use `form.prototype.smooth`.
+
+In both modes a point on an open rim or on a crease slides only along it,
+toward the middle of its two neighbours there, on the straight edges between
+the points as they are when Smooth starts. So a straight rim stays straight
+and a bump of the rim cannot grow. A round rim with unevenly spaced points
+loses a little size, because its points slide on those straight edges; evenly
+spaced it does not move. Where a rim or crease turns by more than 75 degrees
+it has a corner, and the point there stays, like the corners of a rectangular
+hole. Sheet corners, crease ends, points where creases meet, sharp points and
+the rim of a Form Surface stay too. The rim of a capped opening is a rim, and
+the cap follows it. With soft selection on, the points it reaches move by
+their weights, 256 points at most. With symmetry on, the mirror image of each
+point moves with it.
+
+**Move control points** is on when Smooth opens, whatever the section has.
+With it off the surface points move, and SolidCraft solves for the control
+points that put them there: 256 at once at most, and fewer at a high display
+level. The same holds for all points of a refined Form. A refusal says how
+many points would move.
+
+On a refined Form each control point steps toward the control points of its
+own level, at the positions shown, and every edit is a solved one with the
+limit above. A control point stays where its level shows another rim or crease
+than the Form has. A crease that has faded on the refined Form still guides
+the control points of its own level. Where a rim has control points of two
+levels, each level slides on its own line, so the rim there can change a
+little. A refined Form shows the corner of a sheet inside its control point,
+and so do surface points. The rim points
+beside the corner therefore step toward even spacing on show, and with more
+iterations their neighbours follow: a flat, even sheet stays exactly as it is
+only unrefined and with control points.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.

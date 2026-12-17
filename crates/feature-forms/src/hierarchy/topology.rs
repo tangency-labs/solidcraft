@@ -1,7 +1,7 @@
 //! Logical deletion and region merging preserve all evaluator control identities.
 use super::*;
 
-fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
+pub(crate) fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
     let mut uses: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (id, face) in faces.iter().enumerate() {
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
