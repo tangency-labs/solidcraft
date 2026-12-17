@@ -5016,25 +5016,38 @@ fn round_cylinder_wall_edge_across_the_cylinders_split_still_builds() {
     }
 }
 
-/// #31708: under deterministic maths, `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall`
-/// is refused by `solid_result_holds` (every region void though faces are left). It must surface
-/// that named cause (`ResultBoundsNoMaterial`) rather than the bare `solidcore failed (status 1001)`.
+/// #31708, #33642: under deterministic maths, `booleans/23570-sector-groove-cut-by-screwed-disc-top-wall`
+/// is refused (its walls are nets about 4e-5 off their exact screw surfaces; the -tight-nets case
+/// builds). Until #33642 the curve/curve coincidence trim cut the first curve's interval where a
+/// coincidence ends at the second curve's end, so a crossing was missed and the cut went on to
+/// `solid_result_holds`, which refused it as `ResultBoundsNoMaterial`. With the trim on the second
+/// curve the crossing is found and the merge stops earlier, in face building:
+/// `topology::brep::p6` `NoSectorForNewEdgeuse` (no radial sector of a duplicate edge takes the
+/// new edge use), caused by `topology::edge` `NoRadialSectorBetween`. solidcore-ops passes topology
+/// reasons on as the generic status (1001), so the text names no cause; the failure code does.
+/// That `ResultBoundsNoMaterial` reaches ops by name is still covered by
+/// `result_bounds_no_material_becomes_the_typed_error` in `solidcore-ops/src/error.rs`.
 #[test]
-fn issue_31708_23570_top_wall_refuses_by_name_not_bare_status() {
+fn issue_31708_23570_top_wall_is_refused_in_face_building() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let entry = corpus().join("booleans/23570-sector-groove-cut-by-screwed-disc-top-wall.json");
     let text = std::fs::read_to_string(&entry).unwrap();
     let e: Value = serde_json::from_str(&text).unwrap();
+    REFUSED.with(|r| r.set(None));
     let Err(Stop::Fail(msg)) = run_case(&entry, &e) else {
         panic!("expected known-failing refusal on 23570 top wall");
     };
     assert!(
-        !msg.contains("status 1001"),
-        "expected a named cause instead of bare status 1001, got: {msg}"
+        msg.starts_with("call 4 (boolean) refused"),
+        "expected the boolean refused, got: {msg}"
     );
-    assert!(
-        msg.contains("keeps faces that bound no material"),
-        "expected ResultBoundsNoMaterial message, got: {msg}"
+    let code = REFUSED
+        .with(std::cell::Cell::take)
+        .expect("the refused boolean records its failure code");
+    assert_eq!(code.call, "SmApiBoolean", "{code:?}");
+    assert_eq!(
+        code.operation, "topology::brep::p6",
+        "expected the refusal from face building (NoSectorForNewEdgeuse), got: {code:?} ({msg})"
     );
 }
 
