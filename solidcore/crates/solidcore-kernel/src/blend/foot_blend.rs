@@ -3233,7 +3233,10 @@ impl FootBlend {
     ///   stations `t*` reaches, the edge's points widened by the edge's and the face's
     ///   tolerances, with at least one box over those stations ([`FootBlend::strip_cover`]: the
     ///   chains' boxes, every point of the strip from the root to the toe in one of them); or
-    ///   `t*` is in an end's margin. The edge's points taken `pad` about its curve have their
+    ///   `t*` is in an end's margin. On the joint's own edge (its curve the leader itself) a
+    ///   pair is cleared too where the box of `e′` over the hull of its two pieces has a
+    ///   positive product with `e′` over the joint's piece: `(e(τ) − e(t))·e′(t)` is then zero
+    ///   at `τ = t` only, the root. The edge's points taken `pad` about its curve have their
     ///   stations within `t*`'s widened by `pad |e′| / |g_t|` (the mean value form of `g` in
     ///   `t`): the enclosure's boxes over those are asked.
     ///
@@ -3438,6 +3441,8 @@ impl FootBlend {
             let cn = NurbsCurve::of(&form)?;
             let (knots, _) = form.knots(None)?;
             let range = edge::interval(target, e)?;
+            // the joint's own edge: its curve the leader itself, its points the root's
+            let on_joint = cn == joint;
             // the edge is on the face's surface only to the edge's and the face's tolerances:
             // its points are taken that far about its curve against the strip's enclosure
             let pad = edge::tolerance(target, e)? + face_tolerance;
@@ -3445,6 +3450,24 @@ impl FootBlend {
             let pair = |ep: [f64; 2], jp: [f64; 2], span: [f64; 2]| -> Result<StripPair> {
                 let [ta, tb] = jp;
                 let [ua, ub] = ep;
+                // the joint's own edge: a point `e(τ)` is in the station plane of `t` where
+                // `g = (e(τ) − e(t))·e′(t) = 0`, and `g = (τ − t) m·e′(t)` with `m` the mean of
+                // `e′` between `t` and `τ`, inside the box of `e′` over the hull of the two
+                // pieces. Where that box's product with `e′` over the joint's piece is
+                // positive, `g` is zero only at `τ = t`, where the point is the root itself
+                // (`|w| = 0 < η`): no point of the pair is in the band. Without it the pairs
+                // along the diagonal `τ ≈ t` were halved until `|w|` fell under `η`: some 30000
+                // pairs of a bead round a rod, against at most a few hundred for any other edge
+                if on_joint {
+                    let hull = Ivl::new(ua.min(ta), ub.max(tb));
+                    let over_hull = curve_derivs_over(&joint, hull, 1, None)?;
+                    let over_piece = curve_derivs_over(&joint, Ivl::new(ta, tb), 1, None)?;
+                    if let (Some(&m), Some(&d)) = (over_hull.get(1), over_piece.get(1)) {
+                        if idot(m, d).lo > 0.0 {
+                            return Ok(StripPair::Clear);
+                        }
+                    }
+                }
                 let um = 0.5 * (ua + ub);
                 let o = curve.evaluate_point(k, um)?;
                 let about = [o.x, o.y, o.z];
