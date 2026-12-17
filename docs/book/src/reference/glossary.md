@@ -890,6 +890,17 @@ angle from vertical before 3D printing.
 - **For translators:** the tilt of a surface relative to the direction in which the printed part
   grows. A vertical wall is at 0° and a horizontal underside is at 90°.
 
+### parameter namespace
+
+A user parameter group whose name becomes a dot-separated prefix of its members' expression names.
+
+An ordinary parameter group only organizes rows in the Parameters table without changing how expressions refer to them; a parameter namespace opts in so its members are named by full dot path (for example `servo.width` or `servo.mounting.hole`), and child groups inherit the setting.
+
+- **In SolidCraft:** `parameters.group.create` (`namespace: true`), `parameters.group.rename`, `parameters.group.delete`, `parameters.group.assign`; the `user_parameter_groups` design-file key; **Use group name in expressions** in the Parameters dialog.
+- **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
+- **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
+- **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.

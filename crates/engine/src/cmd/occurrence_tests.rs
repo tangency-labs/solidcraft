@@ -179,7 +179,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         s.doc.features.iter().find(|f| f.name == name).map(|f| &f.kind).unwrap()
     }
     match saved(&s, "From O") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::TwoPoints { a, .. } => match a {
                 GeoRef::Datum { datum } => {
                     assert_eq!(datum.path, path, "the datum names the nested placement");
@@ -192,7 +192,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         other => panic!("expected a construction axis, got {other:?}"),
     }
     match saved(&s, "On X") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::Edge { edge } => match edge {
                 GeoRef::Datum { datum } => assert_eq!(datum.item, DatumItem::X),
                 other => panic!("expected the X datum, got {other:?}"),
@@ -2883,6 +2883,44 @@ fn absolute_move_to_matrix_in_world_under_a_turned_parent() {
     let r = run(&mut s, "occurrence.move", json!({"occurrence": child, "to_matrix": target}));
     near(&r["transform"][3][0], 10.0);
     near(&r["transform"][3][1], 20.0);
+}
+
+/// `component.list`'s transform is column-major (its translation in the fourth row) and
+/// `to_matrix` is row-major: the listed transform given back as it is stays refused, but the
+/// refusal says it is column-major and to transpose it, not that it is projective. Its transpose
+/// puts the occurrence back. A projective or scaled 4×4 keeps the old refusal.
+#[test]
+fn a_listed_transform_given_to_to_matrix_is_refused_as_column_major() {
+    let mut s = Session::default();
+    let (component, occ) = created(&mut s, "Part");
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "to": {"position": [0, -222.1, 0], "axis": [0, 0, 1], "angle": "90 deg"}}));
+    let list = run(&mut s, "component.list", json!({}));
+    let block = list["components"].as_array().unwrap().iter().find(|c| c["id"] == component).unwrap().clone();
+    let listed = block["occurrences"].as_array().unwrap().iter().find(|o| o["id"] == occ).unwrap()["transform"].clone();
+    near(&listed[3][1], -222.1);
+    near(&listed[0][1], 1.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "to": {"position": [5, 5, 5]}}));
+    let flat: Vec<f64> = listed.as_array().unwrap().iter().flat_map(|c| c.as_array().unwrap().iter().map(|x| x.as_f64().unwrap())).collect();
+    for given in [listed.clone(), Value::from(flat)] {
+        let err = s.execute("occurrence.move", &json!({"occurrence": occ, "to_matrix": given})).unwrap_err().to_string();
+        assert!(err.contains("column-major") && err.contains("transpose"), "{err}");
+        assert!(!err.contains("projective"), "{err}");
+    }
+    let still = s.doc.occurrences.iter().find(|o| o.id == occ).unwrap().transform;
+    assert!((still[3][0] - 5.0).abs() < 1e-9, "{still:?}");
+    let rows: Vec<Vec<f64>> = (0..4).map(|row| (0..4).map(|col| listed[col][row].as_f64().unwrap()).collect()).collect();
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": occ, "to_matrix": Value::from(rows)}));
+    for col in 0..4 {
+        for row in 0..4 {
+            near(&r["transform"][col][row], listed[col][row].as_f64().unwrap());
+        }
+    }
+    for projective in
+        [json!([[1, 0, 0, 3], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0.5, 1]]), json!([[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 2, 3, 1]])]
+    {
+        let err = s.execute("occurrence.move", &json!({"occurrence": occ, "to_matrix": projective})).unwrap_err().to_string();
+        assert!(err.contains("not affine") && !err.contains("column-major"), "{err}");
+    }
 }
 
 #[test]

@@ -542,6 +542,7 @@ fn surface_loft_contract_and_reply() {
             "rail_fit",
             "rails",
             "sampled_ends",
+            "sampled_sections",
             "sections",
             "stays_surface",
         ],

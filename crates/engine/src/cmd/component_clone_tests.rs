@@ -1031,7 +1031,7 @@ fn cloned_datum_references_follow_the_copy() {
     let new_child_occ = s.doc.occurrences.iter().find(|o| o.parent == new_comp).unwrap().id;
     let axis =
         s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. })).unwrap();
-    let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &axis.kind else { panic!("expected a construction axis: {:?}", axis.kind) };
+    let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &axis.kind else { panic!("expected a construction axis: {:?}", axis.kind) };
     let solidcraft_doc::construct::AxisDef::TwoPoints { a, .. } = def else { panic!("expected a two-points axis: {def:?}") };
     match a {
         solidcraft_doc::construct::GeoRef::Datum { datum } => {
@@ -1053,7 +1053,7 @@ fn cloned_datum_references_follow_the_copy() {
     assert!(
         features().any(|f| matches!(
             &f.kind,
-            FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } }
+            FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. }
                 if datum.path == [outside_occ] && datum.item == DatumItem::O
         )),
         "the copied axis keeps the outside origin point"
@@ -1126,7 +1126,7 @@ fn pasted_coil_and_datum_keep_the_selected_ancestor_occurrences() {
         };
         assert_eq!(path, &expected);
         assert_eq!(author_path, &author);
-        let FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } } = &features.next().unwrap().kind else {
+        let FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. } = &features.next().unwrap().kind else {
             panic!("expected the copied datum axis");
         };
         assert_eq!(datum.path, expected);
@@ -1168,7 +1168,7 @@ fn pasted_coil_and_datum_go_through_the_parents_second_placement() {
         panic!("expected the copied Coil");
     };
     assert_eq!((path, author_path), (&expected, &expected));
-    let Some(FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. } }) = kinds.next() else {
+    let Some(FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a: GeoRef::Datum { datum }, .. }, .. }) = kinds.next() else {
         panic!("expected the copied datum axis");
     };
     assert_eq!(datum.path, expected);
@@ -2748,4 +2748,25 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
     assert_eq!(copied_faces.len(), 1, "{copied_faces:?}");
     assert_eq!(copied_faces[0].look.color, [0x00, 0xff, 0x00]);
     assert!(copied_faces[0].name.is_some());
+}
+
+#[test]
+fn namespace_component_copy_avoids_existing_text_names() {
+    let mut source = solidcraft_doc::Document::new("source");
+    source.create_parameter_group("servo", None, true).unwrap();
+    source.set_param("servo.width", "4 mm", None, None).unwrap();
+    source.set_param("span", "servo.width * 2", None, None).unwrap();
+    let mut target = Session::default();
+    target.doc_mut().set_text_param("servo_width", "existing", None).unwrap();
+    let mut names = std::collections::BTreeMap::new();
+    super::copy_user_parameters(&mut target, &source, &[], vec!["span".to_string()], &mut names).unwrap();
+    assert_eq!(names["servo.width"], "servo_width_2");
+    assert_eq!(target.doc.param("span").unwrap().expr, "servo_width_2 * 2");
+    assert_eq!(target.doc.param_values().0["span"].v, 8.0);
+    let mut table = solidcraft_doc::config::ConfigTable::default();
+    table.columns.push(solidcraft_doc::config::Column::Param("servo.width".into()));
+    table.clone_targets(&solidcraft_doc::config::ConfigCloneMaps { parameters: names, ..Default::default() }).unwrap();
+    assert!(table.columns.contains(&solidcraft_doc::config::Column::Param("servo_width_2".into())));
+    let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
+    assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
