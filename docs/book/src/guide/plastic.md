@@ -40,8 +40,9 @@ Lip refuses other faces and says why:
 | A face whose inner edges are where other features stand on it, not an opening | There is no cavity under it: Shell a face open, then pick that rim. |
 | A face with several openings of about the same size, such as a plate full of holes | No single opening is the case's: Shell one cavity, or pick a rim round one opening. |
 
-A smaller opening in the rim, such as a screw hole, doesn't stop it: the band runs round the
-case's opening.
+The rim must be a plain ring, with no hole through it. A screw hole in the top of a wall makes
+Lip refuse the rim ("the face must have an outer and one inner loop"), so add the lip or groove
+before such holes.
 
 ### Sizing
 
@@ -49,16 +50,17 @@ case's opening.
 - **Width** is how wide the band is, measured across the rim from the edge it runs along.
   **Rim Edge** chooses that edge: **Inside** (the default), at the opening, or **Outside**, at
   the case's outer face. Keep the width under the wall thickness, so that some rim is left beside
-  the band.
+  the band. For a groove, keep the width plus its clearance under the wall thickness.
 - **Height** is how far a lip stands up from the rim, or how deep a groove is cut.
-- **Gap** applies only to a groove. It adds clearance so that the lip slides in: the groove is
-  that much wider *and* that much deeper than the width and height you give. The default is the
-  body's Plastic Rule clearance, or none if the body has no rule.
+- **Clearance** (`gap` in scripts) shows only for a groove. It lets the lip slide in: the groove
+  is that much wider *and* that much deeper than the width and height you give. Left empty, it
+  is the clearance of the body's Plastic Rule, or of the active rule when the body has none of
+  its own; with neither, it is 0.
 
 The case above, with a lip 1 wide and 2 high on the inside edge: the band runs round the
 76 × 46 opening, out to 78 × 48. It adds (78 × 48 − 76 × 46) × 2 = 496 mm³ to the case.
 
 The matching lid is a box 80 × 50 × 10, shelled 2 thick on its top face. Give it a **groove**,
-1 wide and 2 high, with a gap of 0.2. The cut is 1.2 wide, out to 78.4 × 48.4, and 2.2 deep:
+1 wide and 2 high, with a clearance of 0.2. The cut is 1.2 wide, out to 78.4 × 48.4, and 2.2 deep:
 it removes (78.4 × 48.4 − 76 × 46) × 2.2 = 656.832 mm³ from the lid. Turned over onto the case,
 the lid's groove takes the lip with 0.2 to spare in width and in depth.
