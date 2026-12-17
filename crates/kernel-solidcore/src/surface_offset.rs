@@ -451,17 +451,37 @@ mod tests {
     }
 
     /// A box's top and bottom (100 × 60, 20 apart) moved in by 10 both land on z = 10 with one
-    /// outline: their offsets coincide edge for edge, but the faces share no edge in the box, so
-    /// they are not sewn: two shells of 4 free edges, 2 · 6000 = 12000.
+    /// outline: the two moved faces lie on each other entirely. SMLib's stitch, which runs before
+    /// the sewing check, refuses that (status 1001), as main and 0.66.0 do ("SMLib stitch: SMLib
+    /// failed (status 1001)"): an error, not a panic and not a body.
     #[test]
-    fn faces_that_share_no_edge_are_not_sewn_where_their_offsets_coincide() {
+    fn faces_whose_offsets_lie_on_each_other_are_refused_by_the_stitch_as_on_main() {
         let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
         let faces = [face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0))];
-        let out = offset_surface(&b, &faces, -10.0, 0.01).unwrap();
-        assert!(rel(measure(&out).unwrap().area, 12000.0) < 1e-9);
-        assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8));
-        assert_eq!(sewn_soundly(&out), (true, 8));
-        offsets_of(&out, &faces);
+        let e = offset_surface(&b, &faces, -10.0, 0.01).unwrap_err().to_string();
+        assert!(e.contains("stitch"), "{e}");
+    }
+
+    /// All six faces of the same box moved in (tangency-labs/solidcraft#33025): by −10 top and
+    /// bottom land on z = 10, by −30 the two 100 × 20 sides land on y = 30, by −20 each side's
+    /// corners land on the moved top's and bottom's edges. The faces' shared edges move to
+    /// different places in each pair of neighbours (a top edge at (0, y, 20) goes to (0, y, −d)
+    /// on the top and (−d, y, 20) on the side), so no two moved edges are images of one source
+    /// edge: nothing is sewn. Six open shells of 4 free edges, each face its own offset, area
+    /// 2·6000 + 2·1200 + 2·2000 = 18400 at every distance (main and 0.66.0 build these too: one
+    /// shell of 40 edges at −20, a body that can't be measured at −10 and −30).
+    #[test]
+    fn a_blocks_faces_moved_onto_each_other_come_apart() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let points = [(50.0, 30.0, 20.0), (50.0, 30.0, 0.0), (0.0, 30.0, 10.0), (100.0, 30.0, 10.0), (50.0, 0.0, 10.0), (50.0, 60.0, 10.0)];
+        let faces: Vec<usize> = points.iter().map(|&(x, y, z)| face_at(&b, Vec3::new(x, y, z))).collect();
+        for d in [-10.0, -20.0, -30.0] {
+            let out = offset_surface(&b, &faces, d, 0.01).unwrap();
+            assert!(rel(measure(&out).unwrap().area, 18400.0) < 1e-9, "d {d}");
+            assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (6, 6, 24), "d {d}");
+            assert_eq!(sewn_soundly(&out), (true, 24), "d {d}");
+            offsets_of(&out, &faces);
+        }
     }
 
     /// A smooth spiral sheet, 10 high: a line (0, 0)–(20, 0), a half turn of radius 5 round

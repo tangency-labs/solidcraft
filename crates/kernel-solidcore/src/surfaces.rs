@@ -1466,15 +1466,23 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
 /// The offsets of the faces of `picked` in `groups` (positions in `picked`), each group stitched
 /// on its own ([`offset_faces_sewn`], face by face where that stitch sews what the sources do not
 /// join either), and the groups put side by side unsewn: no group's faces share an edge with
-/// another's in `body` along which they were sewn soundly.
+/// another's in `body` along which they were sewn soundly. A group whose own stitch fails goes
+/// face by face: the stitch of all the faces succeeded, so the fallback refuses nothing main built
+/// for want of a group's stitch.
 fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance: f64, tolerance: f64) -> Result<Body> {
-    let made = groups
-        .iter()
-        .map(|g| {
-            let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
-            offset_faces_sewn(body, &faces, distance, tolerance, false)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut made = Vec::new();
+    for g in groups {
+        let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
+        match offset_faces_sewn(body, &faces, distance, tolerance, false) {
+            Ok(m) => made.push(m),
+            Err(_) if faces.len() > 1 => {
+                for f in &faces {
+                    made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false)?);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
     side_by_side(body, made)
 }
 
