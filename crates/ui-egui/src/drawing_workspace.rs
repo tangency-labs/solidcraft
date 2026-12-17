@@ -3383,6 +3383,8 @@ mod tests {
     #[test]
     fn title_block_reads_the_design_ticks_on_and_off() {
         let mut h = Harness::new();
+        // The tick sits below the sheet's scale and line ends; a taller window keeps it on screen.
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1400}));
         h.app.home.open = false;
         h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
         enter(&mut h.app, true).unwrap();
