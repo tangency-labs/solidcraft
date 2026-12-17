@@ -7134,7 +7134,21 @@ mod fillet_groups {
             for (command, params) in commands {
                 h.app.run(&command, params).unwrap();
             }
-            assert_eq!(saved(&h), before, "units {units}");
+            // Where the design is not in mm, a bare saved number comes back with its unit written
+            // (the same length: a bare number in a saved feature is mm).
+            let explicit = |mut v: serde_json::Value| {
+                let bare = |t: &str| t.parse::<f64>().is_ok();
+                if let Some(serde_json::Value::String(r)) = v.get_mut("radius").filter(|r| r.as_str().is_some_and(bare)) {
+                    *r = format!("{r} mm");
+                }
+                if let Some(serde_json::Value::Array(rs)) = v.get_mut("edge_radii") {
+                    for r in rs.iter_mut().filter(|r| r.as_str().is_some_and(bare)) {
+                        *r = json!(format!("{} mm", r.as_str().unwrap_or_default()));
+                    }
+                }
+                v
+            };
+            assert_eq!(explicit(saved(&h)), explicit(before), "units {units}");
         }
     }
 
