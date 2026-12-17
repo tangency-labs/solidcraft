@@ -365,7 +365,8 @@ fn growing_face_retains_stationary_hole_arcs_and_shared_centre() {
 
 #[test]
 fn crossed_face_boundaries_refuse_without_retargeting_ids() {
-    for x in [10.5, 11.0] {
+    // A hole crossing the face's round edge from inside (9.5) and from outside (10.5).
+    for x in [9.5, 10.5] {
         let mut sk = Sketch::new();
         let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Circle(Vec2::ZERO, 10.0), LinkGeom::Circle(Vec2::ZERO, 1.0)]).unwrap();
         let saved = sk.clone();
@@ -2449,3 +2450,4 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
 }
+
