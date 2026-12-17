@@ -447,7 +447,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let request: crate::schema::edit::UndoParams = serde_json::from_value(p.clone()).map_err(|e| bad("edit.undo", e.to_string()))?;
     let want = request.steps.unwrap_or(1);
     if want == 0 {
-        return Err(bad("edit.undo", "`steps` must be at least 1".into()));
+        return Err(bad("edit.undo", "`steps` must be at least 1"));
     }
     // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
     // step before it and take the last feature back (#29572): it closes the editing instead.
