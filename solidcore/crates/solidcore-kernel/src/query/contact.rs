@@ -2312,9 +2312,7 @@ fn body_inside_cylinder(
                 }
             }
             SurfaceKind::Plane(plane) => {
-                if !prepare_planar_trims(k, brep, fp.face)? {
-                    return Ok(false);
-                }
+                prepare_planar_trims(k, brep, fp.face)?;
                 let Some(fu) = brep.face(fp.face)?.faceuse else {
                     return Ok(false);
                 };
@@ -2399,19 +2397,13 @@ fn origin_to_segment_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
     det::hypot(a[0] + t * u, a[1] + t * v)
 }
 
-fn prepare_planar_trims(k: &Kernel, body: &mut Brep, face: FaceId) -> Result<bool> {
+fn prepare_planar_trims(k: &Kernel, body: &mut Brep, face: FaceId) -> Result<()> {
     use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
 
-    if face_uv_curves_present(body, face)? {
-        return Ok(true);
+    if !face_uv_curves_present(body, face)? {
+        create_uv_trim_curves(k, body, face)?;
     }
-    // Generated trim curves are cached on the face. The radial proof needs
-    // all curves, so no certificate is issued if any trim fails to prepare.
-    match create_uv_trim_curves(k, body, face) {
-        Ok(()) => Ok(true),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(false),
-    }
+    Ok(())
 }
 
 fn segment_radial_bounds(
@@ -2633,9 +2625,7 @@ fn body_outside_cylinder(
                     Err(e) if e.is_cancelled() => return Err(e),
                     _ => return Ok(false),
                 }
-                if !prepare_planar_trims(k, brep, fp.face)? {
-                    return Ok(false);
-                }
+                prepare_planar_trims(k, brep, fp.face)?;
                 let Some(fu) = brep.face(fp.face)?.faceuse else {
                     return Ok(false);
                 };
