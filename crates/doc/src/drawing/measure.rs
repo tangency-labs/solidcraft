@@ -6,6 +6,7 @@
 //! `foreshortened` says a measured line isn't parallel to the view's plane, so the two differ. The
 //! view's scale and place on the sheet never change a measurement.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use super::dimension::SetKind;
@@ -244,7 +245,38 @@ impl Sphere {
     /// wide as its diameter: its contour, the great circle square to the view's normal, so its size
     /// reads true.
     pub fn contour_point(&self, basis: &Plane, angle: f64) -> Vec3 {
-        self.center + (basis.x * angle.cos() + basis.y * angle.sin()) * self.radius
+        self.center + (basis.x * angle.det_cos() + basis.y * angle.det_sin()) * self.radius
+    }
+}
+
+/// A torus as a measurement takes it (model): the centre of its ring, its axis, the ring's radius
+/// (`major`) and the tube's (`minor`). The round of a round part's edge is a piece of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub major: f64,
+    pub minor: f64,
+}
+
+impl Torus {
+    /// The centres of the two circles the tube shows on a view through `basis` that is square to
+    /// the torus's axis: where the view's plane through the axis cuts the ring, the first on the
+    /// side `normal × axis` points to. Each is a circle of the tube's radius lying flat on the view,
+    /// so the radius reads true there. A view that leans to the axis shows the tube as no circle.
+    pub fn tube_centres(&self, basis: &Plane) -> Result<[Vec3; 2]> {
+        use cad_geom::torus_view::NoTubeCircle;
+        validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
+        cad_geom::torus_view::tube_centres(self.center, self.axis, self.major, basis.normal(), 1e-6).map_err(|why| match why {
+            NoTubeCircle::Leans => Invalid("the rounded edge shows its radius only on a view square to its axis (a side view of the round part)"),
+            NoTubeCircle::NoDirection => Invalid("the rounded edge's axis has no direction"),
+        })
+    }
+
+    /// The point `angle` round the tube's circle about `centre` ([`Torus::tube_centres`]) on the
+    /// view through `basis`, from the view's horizontal and counter-clockwise as the view shows it.
+    pub fn tube_point(&self, centre: Vec3, basis: &Plane, angle: f64) -> Vec3 {
+        cad_geom::torus_view::circle_point(centre, basis.x, basis.y, self.minor, angle)
     }
 }
 
@@ -274,13 +306,13 @@ impl Cone {
         let along = basis.normal().dot(axis);
         let across = basis.normal() - axis * along;
         let u = across.normalized().ok_or_else(|| end_on.clone())?;
-        let (sin, cos) = self.half_angle.sin_cos();
+        let (sin, cos) = self.half_angle.det_sin_cos();
         let at = along * sin / (across.len() * cos);
         if at.abs() >= 1.0 - EPS {
             return Err(end_on);
         }
-        let (v, off) = (axis.cross(u), at.acos());
-        let side = |phi: f64| axis * cos + (u * phi.cos() + v * phi.sin()) * sin;
+        let (v, off) = (axis.cross(u), at.det_acos());
+        let side = |phi: f64| axis * cos + (u * phi.det_cos() + v * phi.det_sin()) * sin;
         Ok(([side(off), side(-off)], out_of_plane(basis, axis)))
     }
 }
@@ -416,7 +448,7 @@ fn on_view(basis: &Plane, d: Vec3) -> Result<Vec3> {
 fn between(u: Vec3, v: Vec3) -> Result<f64> {
     let sine = u.cross(v).len();
     require(sine > PARALLEL * u.len() * v.len(), "the lines are parallel: there is no angle between them")?;
-    Ok(sine.atan2(u.dot(v)))
+    Ok(sine.det_atan2(u.dot(v)))
 }
 
 /// Whether `d` leaves the view's plane: the sine of its angle to the plane is over [`PARALLEL`].

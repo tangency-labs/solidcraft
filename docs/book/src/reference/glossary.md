@@ -671,6 +671,35 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### manipulator
+
+The on-screen arrows and rings for moving and rotating selected geometry.
+
+- **In SolidCraft:** the **3D manipulator** option in **Move/Copy Sketch Entities**
+  (`sketch.move`) uses world axes.
+- **For translators:** a control for geometry.
+
+### manipulator anchor
+
+The point where the move arrows start and the rotation rings meet. **Move anchor**
+changes this point without changing the selected geometry or its preview.
+
+- **In SolidCraft:** `spatial.center` is the rotation centre in world coordinates
+  before applying the translation.
+- **For translators:** a control location. It does not add a sketch constraint.
+### Make symmetric
+
+A Form edit that pairs the control points through the cage layout and mirrors one side onto the
+other about a plane, then keeps the Form symmetric about that plane.
+
+- **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
+  `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
+  `symmetry` carries `normal` for a tilted plane.
+- **Don't use:** mirror (Mirror copies bodies or features), symmetrize.
+- **Elsewhere:** symmetrize, make symmetric.
+- **For translators:** not Mirror, which makes a mirrored copy; this changes one Form so that its
+  two halves match.
+
 ### master spline
 
 One tooth left out, or one space filled, in a shaft spline, so that the hub goes on in one position only.
@@ -680,6 +709,7 @@ One tooth left out, or one space filled, in a shaft spline, so that the hub goes
 - **Don't use:** key, keyway (for the odd tooth).
 - **Elsewhere:** master spline, indexing spline.
 - **For translators:** not a sketch spline, which is a curve through points.
+
 ### material
 
 The physical substance of a body, which sets its density and mechanical properties.
@@ -860,6 +890,17 @@ angle from vertical before 3D printing.
 - **For translators:** the tilt of a surface relative to the direction in which the printed part
   grows. A vertical wall is at 0° and a horizontal underside is at 90°.
 
+### parameter namespace
+
+A user parameter group whose name becomes a dot-separated prefix of its members' expression names.
+
+An ordinary parameter group only organizes rows in the Parameters table without changing how expressions refer to them; a parameter namespace opts in so its members are named by full dot path (for example `servo.width` or `servo.mounting.hole`), and child groups inherit the setting.
+
+- **In SolidCraft:** `parameters.group.create` (`namespace: true`), `parameters.group.rename`, `parameters.group.delete`, `parameters.group.assign`; the `user_parameter_groups` design-file key; **Use group name in expressions** in the Parameters dialog.
+- **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
+- **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
+- **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.
@@ -986,6 +1027,22 @@ dependents that were suppressed separately there in the same session.
 - **Don't use:** restore, undo suppression.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
+
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the text it showed: the row's revision, or the text typed over it.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
 
 ### rigid occurrence
 
@@ -1383,6 +1440,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
+| | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

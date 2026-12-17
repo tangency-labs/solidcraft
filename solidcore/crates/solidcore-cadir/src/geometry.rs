@@ -51,9 +51,9 @@
 //! of its direction too: the record holds a line by two points, and the second one's rounding
 //! turns the line by up to an ulp of it over its length, which grows with the parameter.
 
+use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
 use cadmpeg_ir::geometry::{
-    CurveGeometry, ProceduralSurfaceDefinition, SolvedCurveGeometry, SolvedSurfaceGeometry,
-    SurfaceGeometry,
+    CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
 };
 use cadmpeg_ir::units::OrthonormalFrame3;
 use solidcore::Vec3;
@@ -510,14 +510,17 @@ pub(crate) fn degenerate(g: &CurveGeometry) -> bool {
 }
 
 /// How far, as its producer states it, a curve carrier may lie from the curve it stands for (mm):
-/// a polyline's chordal deflection, scaled with the placements it is under; 0 for any other.
+/// a polyline's chordal deflection, scaled with the placements it is under; 0 for any other,
+/// and for a polyline whose producer states none.
 /// A procedural carrier's construction states its cache's fit apart ([`curve`] reads the cache).
 pub(crate) fn curve_deviation(g: &CurveGeometry) -> f64 {
     let mut at = g.solved();
     let mut scale = 1.0;
     for _ in 0..=MAX_PLACEMENTS {
         match at {
-            Some(SolvedCurveGeometry::Polyline(p)) => return scale * p.chordal_deflection().get(),
+            Some(SolvedCurveGeometry::Polyline(p)) => {
+                return scale * p.chordal_deflection().map_or(0.0, |d| d.get());
+            }
             Some(SolvedCurveGeometry::Transformed(placed)) => {
                 // A placement that is not a similarity refuses the curve ([`curve`]).
                 match Similarity::of(placed.transform().rows3()) {

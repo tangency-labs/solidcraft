@@ -8,6 +8,7 @@
 //! applies it to the values it had when the drag started: [`ring_order`] says how a turn goes on
 //! top of the angles.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -160,7 +161,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
             let i = axis(&r[1..])?;
             let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
             let th = turn.to_radians();
-            return Some(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l) + by);
+            return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
         a => c + frame[axis(a)?] * (0.75 * l),
     };
@@ -178,7 +179,7 @@ pub(crate) fn ring_grip(proj: &Proj, t: &Triad, ring: usize) -> Option<f64> {
     let (e1, e2) = t.basis(ring);
     (0..72).map(|k| f64::from(k) * 5.0).find(|a| {
         let th = a.to_radians();
-        proj.to_screen(t.center + (e1 * th.cos() + e2 * th.sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
+        proj.to_screen(t.center + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
     })
 }
 
@@ -274,7 +275,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             let (e1, e2) = t.basis(i);
             let pts: Vec<Pos2> = (0..=64)
                 .map(|k| k as f64 / 64.0 * std::f64::consts::TAU)
-                .filter_map(|th| proj.to_screen(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l)))
+                .filter_map(|th| proj.to_screen(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)))
                 .collect();
             if pts.len() > 2 {
                 s.rings.push((i, pts));
@@ -389,20 +390,38 @@ pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
     })
 }
 
-/// Draw the triad and run a drag on it. `step` is the distance snap step.
+/// Draw the triad and run a drag on it. `step` is the distance snap step in millimetres.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
     show_mode(ui, painter, proj, id, t, step, false)
 }
-pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, scale, false)
+
+/// Run a move drag with the caller's snap setting. `None` skips distance and angle snapping.
+pub(crate) fn show_with_snap(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: Option<f64>) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, false, false)
 }
+
+pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
+    // Form can omit distance snapping while keeping the five-degree angle steps.
+    show_with(ui, painter, proj, id, t, Some(step), scale, false)
+}
+
 /// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
 /// angle at the round ones ([`sticky_angle`]).
 pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, false, true)
+    show_with(ui, painter, proj, id, t, Some(step), false, true)
 }
+
 #[allow(clippy::too_many_arguments)]
-fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool, sticky: bool) -> Option<Drag> {
+fn show_with(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    id: egui::Id,
+    t: &Triad,
+    step: Option<f64>,
+    scale: bool,
+    sticky: bool,
+) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
@@ -491,7 +510,8 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
-    let free = crate::tool_modifiers::manipulator_free();
+    let free = crate::tool_modifiers::manipulator_free() || step.is_none();
+    let step = step.unwrap_or(0.0);
     if state.is_some() || r.dragged() || r.drag_started() {
         crate::tool_modifiers::set_manipulator_dragging(true);
     }
@@ -606,7 +626,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
 
 /// A 3×3 rotation (rows) about a unit axis.
 pub fn rotation(axis: Vec3, angle: f64) -> [[f64; 3]; 3] {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let (x, y, z) = (axis.x, axis.y, axis.z);
     [
@@ -669,7 +689,7 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
     let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
     if angle < 1e-12 {
         return (Vec3::Z, 0.0);
     }

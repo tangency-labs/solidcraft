@@ -172,22 +172,47 @@ pub fn contraction<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
 ) -> ([[T; N]; N], f64) {
-    let mut cm = [[T::lift(0.0); N]; N];
-    let mut q = 0.0_f64;
-    for (i, (yi, ci)) in y.iter().zip(cm.iter_mut()).enumerate() {
-        let mut row = 0.0_f64;
-        for (j, cij) in ci.iter_mut().enumerate() {
+    contraction_matrix(
+        |i, j| {
             let mut c = T::lift(if i == j { 1.0 } else { 0.0 });
-            for (&yik, jk) in yi.iter().zip(jac) {
-                // never read: `j < N` and every row of `jac` holds N entries
+            // Both indices come from arrays of length N.
+            for (&yik, jk) in y.get(i).into_iter().flatten().zip(jac) {
                 let jkj = jk.get(j).copied().unwrap_or_else(|| T::lift(0.0));
                 c = c - jkj.scaled(yik);
             }
-            *cij = c;
-            row = round_up(row + c.hull().mag());
-        }
-        q = cmax(q, row);
-    }
+            c
+        },
+        |c: T| c.hull().mag(),
+        |a, b| round_up(a + b),
+    )
+}
+
+/// Assemble an operator matrix and its outward upper infinity norm.
+/// `entry(i, j)` encloses `(I − Y J)[i,j]` in the caller's directed arithmetic;
+/// `mag` bounds its magnitude and `sum_up` rounds an addition up. This lets
+/// interval clients requiring tightly preserved zeros use the same proof
+/// structure without changing the legacy interval or Taylor-model bits.
+#[must_use]
+pub fn contraction_matrix<T: Copy, const N: usize>(
+    mut entry: impl FnMut(usize, usize) -> T,
+    mut mag: impl FnMut(T) -> f64,
+    mut sum_up: impl FnMut(f64, f64) -> f64,
+) -> ([[T; N]; N], f64) {
+    let mut q = 0.0_f64;
+    let cm = std::array::from_fn(|i| {
+        let mut norm = 0.0;
+        let row = std::array::from_fn(|j| {
+            let c = entry(i, j);
+            norm = sum_up(norm, mag(c));
+            c
+        });
+        q = if norm.is_nan() || q.is_nan() {
+            f64::INFINITY
+        } else {
+            cmax(q, norm)
+        };
+        row
+    });
     (cm, q)
 }
 

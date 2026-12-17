@@ -128,7 +128,7 @@ fn a_corner_that_is_not_square() {
 }
 
 #[test]
-fn two_corners_on_one_edge_meet_only_when_their_distances_reach_its_length() {
+fn two_corners_on_one_edge_overlap_only_when_their_distances_exceed_its_length() {
     let a = |d: f64| {
         corner(
             0,
@@ -161,11 +161,17 @@ fn two_corners_on_one_edge_meet_only_when_their_distances_reach_its_length() {
     let cuts = plan(&[a(4.0), b(5.9)], 1e-6).unwrap();
     assert_eq!(cuts.len(), 2);
     assert!((cuts[0].volume + cuts[1].volume - (4.0 + 5.9) / 6.0).abs() < TOL);
-    match plan(&[a(4.0), b(6.0)], 1e-6) {
+    // Meeting at one point on the shared edge (4 + 6 == 10) is valid: both points coincide at (4, 0, 0).
+    let meeting = plan(&[a(4.0), b(6.0)], 1e-6).unwrap();
+    assert_eq!(meeting.len(), 2);
+    assert!(near(meeting[0].points[0], v(4.0, 0.0, 0.0)));
+    assert!(near(meeting[1].points[0], v(4.0, 0.0, 0.0)));
+    assert!((meeting[0].volume + meeting[1].volume - 10.0 / 6.0).abs() < TOL);
+    match plan(&[a(4.0), b(6.1)], 1e-6) {
         Err(Refusal::Overlap {
             distances, length, ..
         }) => {
-            assert_eq!(distances, [4.0, 6.0]);
+            assert_eq!(distances, [4.0, 6.1]);
             assert!((length - 10.0).abs() < TOL);
         }
         other => panic!("{other:?}"),
@@ -185,7 +191,7 @@ fn what_is_not_a_corner_of_three_straight_edges_is_refused() {
         ));
     }
     assert!(matches!(
-        refusal(corner(0, at, &box_edges, [10.0, 1.0, 1.0])),
+        refusal(corner(0, at, &box_edges, [10.0 + 1e-6, 1.0, 1.0])),
         Refusal::TooLong { .. }
     ));
     // Two edges, and four.
@@ -280,4 +286,72 @@ fn unequal_valid_corner_with_small_distances_succeeds() {
     assert!(near(cut.points[2], v(0.0, 0.0, d2)));
     assert!((cut.volume - d0 * d1 * d2 / 6.0).abs() < 1e-20);
     holds(&cut, at);
+}
+
+#[test]
+fn distance_equal_to_edge_length_places_cut_point_at_far_vertex() {
+    let at = v(60.0, 40.0, 25.0);
+    let far_x = v(0.0, 40.0, 25.0);
+    let far_y = v(60.0, 0.0, 25.0);
+    let far_z = v(60.0, 40.0, 0.0);
+    let cut = one(corner(0, at, &[far_x, far_y, far_z], [6.0, 4.0, 25.0]));
+    assert!(near(cut.points[0], v(54.0, 40.0, 25.0)));
+    assert!(near(cut.points[1], v(60.0, 36.0, 25.0)));
+    assert_eq!(cut.points[2], far_z, "exact far vertex when d == length");
+    assert!((cut.volume - 6.0 * 4.0 * 25.0 / 6.0).abs() < TOL);
+    holds(&cut, at);
+
+    // Rounding of a rotated/shifted edge a few ULPs shorter than `d` still lands on `far`.
+    let shift = v(100_000.0, -200_000.0, 50_000.0);
+    let far_z_ulp = shift + v(0.0, 0.0, -25.0 + 1e-10);
+    let shifted = one(corner(
+        0,
+        shift,
+        &[
+            shift + v(-60.0, 0.0, 0.0),
+            shift + v(0.0, -40.0, 0.0),
+            far_z_ulp,
+        ],
+        [6.0, 4.0, 25.0],
+    ));
+    assert_eq!(shifted.points[2], far_z_ulp);
+    // An unrelated large coordinate along an orthogonal axis (x = 1e8 on a Z edge of length 25)
+    // must not widen the Z tolerance: shorter distances still interpolate and overshoots still
+    // refuse.
+    let far_x_at = v(1e8, 0.0, 0.0);
+    let far_x_edges = [
+        v(1e8 + 60.0, 0.0, 0.0),
+        v(1e8, 40.0, 0.0),
+        v(1e8, 0.0, 25.0),
+    ];
+    let translated_short = one(corner(0, far_x_at, &far_x_edges, [6.0, 4.0, 24.999999]));
+    assert!((translated_short.points[2].z - 24.999999).abs() < 1e-12);
+    assert!(matches!(
+        plan(
+            &[corner(0, far_x_at, &far_x_edges, [6.0, 4.0, 25.000001])],
+            1e-6
+        ),
+        Err(Refusal::TooLong { .. })
+    ));
+    // A genuine overshoot past the edge is still refused.
+    assert!(matches!(
+        plan(
+            &[corner(
+                0,
+                at,
+                &[far_x, far_y, far_z],
+                [6.0, 4.0, 25.0 + 1e-6]
+            )],
+            1e-6
+        ),
+        Err(Refusal::TooLong { .. })
+    ));
+    // A genuinely shorter distance (1e-5 short) is not snapped to `far`.
+    let short = one(corner(
+        0,
+        at,
+        &[far_x, far_y, far_z],
+        [6.0, 4.0, 25.0 - 1e-5],
+    ));
+    assert!((short.points[2].z - 1e-5).abs() < 1e-12);
 }

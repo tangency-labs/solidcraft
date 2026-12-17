@@ -1,5 +1,7 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
+use cad_geom::det::DetMath;
+
 #[cfg(test)]
 use crate::modules::command_search::command_score;
 use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
@@ -38,6 +40,8 @@ pub struct ShortcutBox {
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
     design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
+    /// The last ranking of the commands, reused while its query and inputs are unchanged.
+    pub(crate) ranking: std::cell::RefCell<Option<crate::modules::command_search::Ranking>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -76,7 +80,7 @@ impl Reveal {
         if !animate || !(0.0..REVEAL_PULSE).contains(&t) {
             return if self.preview { 1.0 } else { 0.0 };
         }
-        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).cos()) as f32
+        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).det_cos()) as f32
     }
 }
 
@@ -130,9 +134,10 @@ impl ShortcutBox {
     }
     /// A command was run from the box: it goes to the front of the recent list.
     pub fn used(&mut self, id: &str) {
-        if solidcraft_engine::find_command(id).is_none() {
+        // Kept under the command's own id, however it was typed (`SOLID.Box`).
+        let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
-        }
+        };
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
@@ -745,6 +750,8 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // #32368: Convert STL to STEP has no dialog and needs its two file names.
+        assert!(hidden.contains("file.stl_to_step"), "search offers Convert STL to STEP, which can only fail from there");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
@@ -804,6 +811,24 @@ mod tests {
             assert!(ids(&search(&app, query)).contains(&id), "{query:?} still offers {id}");
             assert!(crate::toolbar::file_menu_row(id).is_some(), "{id} starts through the File menu");
         }
+    }
+
+    /// Installed Slicers only answers with what it found: picked from search, it says so in the
+    /// status line instead of doing nothing visible (#29524).
+    #[test]
+    fn installed_slicers_picked_from_search_shows_what_it_found() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(ids(&search(&app, "installed slicers")).contains(&"file.slicers"));
+        activate_command(&mut app, "file.slicers");
+        let (text, _, error) = app.status.clone().expect("picking Installed Slicers shows a status line");
+        assert!(!error, "{text}");
+        let found = app.session.execute("file.slicers", &json!({})).expect("file.slicers runs");
+        assert_eq!(text, app.slicers_found_status(&found));
+        // The text for each answer, with slicers made up: the machine running the test may have none.
+        assert_eq!(app.slicers_found_status(&json!({"slicers": []})), "No slicer found");
+        let two =
+            json!({"slicers": [{"id": "prusa", "name": "PrusaSlicer", "program": "/a"}, {"id": "orca", "name": "OrcaSlicer", "program": "/b"}]});
+        assert_eq!(app.slicers_found_status(&two), "Slicers found: PrusaSlicer, OrcaSlicer");
     }
 
     #[test]
@@ -1013,7 +1038,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
@@ -1078,6 +1103,20 @@ mod tests {
         run_typed(&mut app, r#"not.a.command {}"#);
         assert!(app.status.as_ref().is_some_and(|(m, _, err)| *err && m.contains("no command")), "{:?}", app.status);
         assert_eq!(app.session.doc.features.len(), before + 1);
+    }
+
+    /// A command id typed in another case runs the command, and the recent list keeps it under its
+    /// own id, once: an empty search lists it first, as when it was typed as it is spelled.
+    #[test]
+    fn a_line_typed_in_another_case_is_recent_under_the_command_id() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let before = app.session.doc.features.len();
+        app.sbox.used("solid.box");
+        app.sbox.used("solid.shell");
+        run_typed(&mut app, r#"SOLID.Box {"length": 10, "width": 10, "height": 10}"#);
+        assert_eq!(app.session.doc.features.len(), before + 1, "{:?}", app.status);
+        assert_eq!(app.sbox.recent, ["solid.box", "solid.shell"]);
+        assert_eq!(search(&app, "").first().map(|row| row.0), Some("solid.box"));
     }
 
     #[test]
