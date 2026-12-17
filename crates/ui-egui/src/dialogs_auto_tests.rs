@@ -502,6 +502,30 @@ fn the_handles_of_an_axis_from_an_axis_drag_its_values() {
     assert_eq!(axis_value(&mut h, "turn"), "90 deg", "towards Z");
 }
 
+/// The value boxes of Axis at Angle stand clear of each other where their handles are close.
+#[test]
+fn the_value_boxes_of_an_axis_at_an_angle_do_not_overlap() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 8})).unwrap();
+    h.settle();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.app.start("construct.axis.at_angle");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    *axis_value(&mut h, "angle") = "30 deg".into();
+    *axis_value(&mut h, "distance") = "20 mm".into();
+    h.frames(4);
+    let first = egui::Id::unique("sc_canvas_area");
+    let boxes: Vec<_> = [first, egui::Id::unique(("sc_canvas_area_axis", "turn")), egui::Id::unique(("sc_canvas_area_axis", "distance"))]
+        .into_iter()
+        .map(|id| h.ctx.memory(|m| m.area_rect(id)).expect("the box is drawn"))
+        .collect();
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(boxes[i + 1..].iter().all(|b| !a.intersects(*b)), "{boxes:?}");
+    }
+}
+
 /// A construction axis has no plane to measure from: OK keeps the window open and says what to pick.
 #[test]
 fn offset_axis_from_a_construction_axis_asks_for_a_plane() {

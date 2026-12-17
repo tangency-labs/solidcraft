@@ -149,7 +149,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         }
     }
     own_box_drag(ui.ctx(), opened);
-    let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
+    let place = box_place(app, proj);
     // In the window's order, so Tab goes through the boxes as it goes through the fields.
     for (i, v) in values.iter_mut().enumerate() {
         let Some(beside) = boxes.iter().find(|b| b.key == v.key) else { continue };
@@ -159,7 +159,10 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             (egui::Id::unique(("sc_canvas_area_axis", v.key)), egui::Id::unique(("sc_canvas_value_axis", v.key)))
         };
         let label = v.label_from(letter);
+        let place = BoxPlace { handle_obstacles: &handles, ..place };
         value_box_in(ui, ids, label, &mut v.text, (beside.at, egui::Align2::LEFT_TOP), (i == 0 && focus) || beside.dragged, false, place);
+        // The next boxes keep clear of this one as they do of the handles.
+        handles.extend(ui.ctx().memory(|m| m.area_rect(ids.0)));
     }
 }
 

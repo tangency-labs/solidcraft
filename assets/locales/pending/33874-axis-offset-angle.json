@@ -70,5 +70,14 @@
     "ui.axis_distance_from_plane": "평면에서의 거리",
     "ui.axis_distance_in_plane": "평면 내 거리",
     "ui.axis_turn": "축 둘레 회전"
+  },
+  "fr": {
+    "cmd.construct_axis_at_angle": "Axe incliné",
+    "cmd.construct_axis_offset": "Axe décalé",
+    "help.construct.axis.at_angle": "Crée un axe de construction qui croise un autre axe, une arête droite ou une ligne d'esquisse selon un angle. Utile pour un pied, un rayon ou une entretoise incliné par rapport à un axe connu.",
+    "help.construct.axis.offset": "Crée un axe de construction parallèle à un autre axe, à une arête droite ou à une ligne d'esquisse, à deux distances de celui-ci. Utile pour un axe de charnière, d'alésage ou de répétition dont la position vient de vos paramètres.",
+    "ui.axis_distance_from_plane": "Distance au plan",
+    "ui.axis_distance_in_plane": "Distance dans le plan",
+    "ui.axis_turn": "Rotation autour de l'axe"
   }
 }
