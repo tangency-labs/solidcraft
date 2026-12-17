@@ -2770,6 +2770,17 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
 }
 
 #[test]
+fn dialog_hook_metadata_key_is_reserved() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{
+        "type":"object","properties":{"$ui_locale":{"type":"string"}}
+    }}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".properties.$ui_locale")));
+    value["runtime"]["entries"][0]["input_schema"]["properties"] = json!({"locale":{"type":"string"}});
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
     let long_svg = format!("icons/{}.svg", "a".repeat(118));
     assert_eq!(long_svg.len(), 128);

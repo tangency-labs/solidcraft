@@ -2995,6 +2995,60 @@ mod native {
         f
     }
 
+    // Catalog installation is process-wide: every independently runnable locale test must
+    // install the same list, including the regional tag exercised below.
+    fn install_dialog_hook_catalogs() {
+        static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
+        static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
+        static EN_GB: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en-GB", "English (UK)", "{}");
+        static CATALOGS: &[&solidcraft_ui_text::Catalog] = &[&EN, &DE, &EN_GB];
+        solidcraft_ui_text::install(CATALOGS);
+    }
+
+    #[test]
+    fn dialog_hook_import_context_preserves_values_and_file_facts() {
+        install_dialog_hook_catalogs();
+        let file = dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
+        for language in ["de", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&json!({"mode":"parts"}), Some(&file));
+            assert_eq!(context["locale"], language);
+            assert_eq!(context["values"], json!({"mode":"parts"}));
+            assert_eq!(context["file"], serde_json::to_value(&file).unwrap());
+        }
+    }
+
+    #[test]
+    fn dialog_hook_general_context_preserves_locale_input() {
+        install_dialog_hook_catalogs();
+        let values = json!({"mode":"parts", "count":3, "locale":"caller-value"});
+        for language in ["de", "en-GB", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&values, None);
+            assert_eq!(context, json!({"mode":"parts", "count":3, "locale":"caller-value", "$ui_locale":language}));
+            assert_eq!(values["locale"], "caller-value", "hook context must not mutate command arguments");
+        }
+    }
+
+    #[test]
+    fn dialog_hook_context_contains_ui_locale() {
+        install_dialog_hook_catalogs();
+        for language in ["de", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            // The guest checks the actual JSON string delivered across the WIT boundary.
+            let expected = json!({"$ui_locale": language, "locale":"fr"}).to_string();
+            let mut code = format!("local.get 3 i32.const {} i32.ne if unreachable end\n", expected.len());
+            for (offset, byte) in expected.bytes().enumerate() {
+                code.push_str(&format!("local.get 2 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
+            }
+            let f = dialog_fixture(&code);
+            let s = Session::default();
+            let mut package = read_package(&f.path()).unwrap();
+            package.manifest.runtime.as_mut().unwrap().entries[0].input_schema["properties"]["locale"] = json!({"type":"string"});
+            super::update_dialog(&s, &package, "make", &json!({"locale":"fr"}), &BTreeSet::new(), true).unwrap();
+        }
+    }
+
     #[test]
     fn plugin_run_dialog_hook_fills_omissions_preserves_callers_and_rejects_narrowed_choices() {
         let f = dialog_fixture("");
