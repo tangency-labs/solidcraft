@@ -1,5 +1,7 @@
 mod command_catalog;
 pub(crate) mod command_search;
+#[cfg(test)]
+mod command_search_tests;
 pub(crate) mod notices;
 mod selection_filter;
 mod status_line;

@@ -163,6 +163,8 @@ pub struct State {
     setting_pivot: bool,
     controls: controls::Fields,
     pending: Option<finish::Pending>,
+    /// Finish pressed in the header: started on the next frame, which has the window context.
+    finish_requested: bool,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -216,6 +218,7 @@ impl Default for State {
             setting_pivot: false,
             controls: Default::default(),
             pending: None,
+            finish_requested: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -231,13 +234,50 @@ impl Default for State {
     }
 }
 
-pub fn startup(app: &mut SolveApp) {
-    if solidcraft_engine::geom::env::var_os("FORMS_PROTOTYPE").is_some() {
-        match app.session.execute("form.prototype.create", &json!({})) {
-            Ok(_) => opened(app),
-            Err(e) => app.set_status(e.to_string(), true),
-        }
+/// Whether a Form is waiting on work it started (a preview, a fit, an exchange, a tool, a support
+/// to reattach): Finish waits for it.
+pub(super) fn finish_waits(app: &SolveApp) -> bool {
+    app.forms_prototype.pending.is_some()
+        || app.forms_prototype.interchange.is_some()
+        || tool_panel::active(app)
+        || extrusion::active(app)
+        || transform_job::active(app)
+        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
+}
+
+/// Cancel Form: the Form is dropped with whatever it was waiting on; the design is unchanged.
+pub(super) fn cancel_form(app: &mut SolveApp) {
+    app.forms_prototype.pending = None;
+    app.forms_prototype.interchange = None;
+    app.forms_prototype.tool_panel = None;
+    app.forms_prototype.finish_requested = false;
+    run(app, "form.prototype.close", json!({}));
+}
+
+/// A FORM tab button pressed while a Form is open (`environment::Form`): Finish and Cancel, and
+/// the cage tools, which are the Form panel's own. `false` for any other command.
+pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() {
+        return false;
     }
+    match id {
+        "form.prototype.commit" => {
+            if !finish_waits(app) {
+                app.forms_prototype.finish_requested = true;
+            }
+        }
+        "form.prototype.close" => cancel_form(app),
+        "form.prototype.insert_edge" | "form.prototype.insert_points" => {
+            if !finish_waits(app) {
+                tools::toggle_insert(app, id == "form.prototype.insert_points");
+            }
+        }
+        "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
+        "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
+        "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        _ => return false,
+    }
+    true
 }
 pub(crate) fn enter(app: &mut SolveApp, id: u64) {
     if app.session.active_sketch.is_some() {
@@ -410,6 +450,11 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
+/// Whether the Form's source curves are being prepared on their worker. Until they are, the
+/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
+pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
+    curves::busy(app)
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     selection::drain_region(app);
     repair_entry_tick(app);
@@ -523,6 +568,9 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 }
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
+        finish::start(app, ui.ctx());
+    }
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
@@ -1311,6 +1359,7 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             fallback(ui, proj, ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
             extrusion::scene_submitted(app, proj);
         }
+        crate::ref_images::show(app, ui, ui.painter(), proj);
         return;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -1445,12 +1494,13 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
         clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
         cap: [0.0; 4],
-        images: Vec::new(),
+        images: crate::ref_images::gpu_images(app),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, if app.cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
@@ -1493,6 +1543,70 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
 
+    #[test]
+    fn forms_viewport_preserves_visible_canvas_guides_on_both_renderers() {
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([90, 180, 220, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        for name in ["Guide", "Hidden"] {
+            h.app.run("canvas.insert", json!({"path":data,"name":name,"plane":"XY","width":16,"opacity":0.5})).unwrap();
+        }
+        h.app.run("canvas.edit", json!({"canvas":"Hidden","visible":false})).unwrap();
+        let guide = h.app.session.doc.canvases[0].id;
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let frame = viewport_frame(&h.app, &proj, 1.0, 0);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
+        assert_eq!(frame.images[0].opacity, 0.5);
+        assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
+
+        let textures = h.ctx.tex_manager();
+        let textures = textures.read();
+        let painted: Vec<_> = h
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Mesh(mesh) = &s.shape else { return None };
+                textures.meta(mesh.texture_id)?.name.strip_prefix("sc_canvas_")
+            })
+            .collect();
+        assert_eq!(painted, [guide.to_string()]);
+    }
+
+    #[test]
+    fn an_open_form_leaves_no_search_commands_box_over_its_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let slot = egui::Id::unique("sc_ribbon_search");
+        h.ctx.data_mut(|d| d.insert_temp(slot, egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))));
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
+        // the stale place is gone and the box is above the Form panel and view, never over them.
+        let view = h.app.viewport.rect.unwrap();
+        let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
+        assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
+        assert!(search.is_none_or(|search| search.bottom() <= view.top()), "the search box {search:?} is above the Form panel and view {view:?}");
+    }
+
+    #[test]
+    fn forms_viewport_axis_click_switches_to_top() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.home.open = false;
+        h.frames(3);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        let p = crate::scenario::handle_at("axis_view:z").unwrap();
+        h.call("ui.move", json!({"x":p.x,"y":p.y}));
+        assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
+        h.call("ui.click", json!({"x":p.x,"y":p.y}));
+        assert!(h.app.cam.back().dist(Vec3::Z) < 1e-6);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {
         app.run("form.prototype.create", json!({"primitive":"face","dimensions":[8,8,1],"segments":[4,4,1],"levels":0})).unwrap();
@@ -1526,7 +1640,7 @@ mod tests {
         live_cad::install_for_test(&mut h.app);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
@@ -3140,7 +3254,7 @@ mod tests {
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
@@ -3208,7 +3322,7 @@ mod tests {
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();

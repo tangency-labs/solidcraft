@@ -193,6 +193,50 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
     profile_selection_indices_lenient(ss, selection).map(|(_, notes)| notes).unwrap_or_default()
 }
 
+/// What a feature that takes every profile of a sketch says when a closed loop of the sketch
+/// crosses itself (#29849): the loop bounds several regions where one was drawn, and the feature
+/// takes each of them, so a change that makes a loop cross itself makes more bodies (or cuts or
+/// joins more) with no error. One note per such loop that bounds more than one of the profiles
+/// the feature takes; empty for any other selection. Public so that a command's reply can say it
+/// too, from the same words.
+pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
+    if !matches!(selection, ProfileSel::All) {
+        return Vec::new();
+    }
+    // The profiles "every profile" takes (`select_profiles`).
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let taken = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
+    // A note needs a loop that bounds more than one taken profile, so a single simple outline
+    // (one profile) needs no search for crossings.
+    if taken.len() < 2 {
+        return Vec::new();
+    }
+    let loops = solidcraft_sketch::crossing_loops(&ss.sketch);
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let verb = match &feature.kind {
+        crate::FeatureKind::Extrude { .. } => "extrudes",
+        crate::FeatureKind::Revolve { .. } => "revolves",
+        _ => "takes",
+    };
+    loops
+        .iter()
+        .filter_map(|l| {
+            let regions = taken.iter().filter(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|c| l.curves.contains(c))).count();
+            (regions > 1).then(|| {
+                let pairs: Vec<String> = l.crossings.iter().map(|(a, b)| format!("`{a}` and `{b}`")).collect();
+                format!(
+                    "the outline of `{}` crosses itself ({} cross), so it bounds {regions} regions and `{}` {verb} each of them",
+                    ss.name,
+                    pairs.join(", "),
+                    feature.name
+                )
+            })
+        })
+        .collect()
+}
+
 /// A curve that is a line, an arc or a circle, and not the output of a free-form offset.
 fn is_analytic(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
     sketch.curves.iter().any(|curve| {
@@ -347,6 +391,7 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
 /// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
 /// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
+/// Only while a feature is evaluated: a command's pick is checked by the exact rule.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
     if curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
@@ -488,7 +533,10 @@ fn selection_indices_in(
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
-                        if let Some(index) = same_curve_runs(ss, curves) {
+                        // Only while a feature is evaluated: a command's pick stays exact.
+                        if notes.is_some()
+                            && let Some(index) = same_curve_runs(ss, curves)
+                        {
                             if !indices.contains(&index) {
                                 indices.push(index);
                             }
