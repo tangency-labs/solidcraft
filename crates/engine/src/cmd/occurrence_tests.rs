@@ -372,7 +372,7 @@ fn body_and_component_renames_keep_hidden_copies_through_history() {
 }
 
 #[test]
-fn a_component_rename_keeps_a_locked_copy_locked_and_see_through() {
+fn a_component_rename_keeps_a_locked_copy_locked() {
     let mut s = Session::default();
     let (component, first) = created(&mut s, "Knob");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Knob"}));
