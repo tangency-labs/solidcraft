@@ -952,7 +952,9 @@ fn body_of(s: &Session, name: &str) -> String {
 /// (stiffness, damping and target, its force limited by the effort) is a `UsdPhysics` angular
 /// drive, per degree as USD's angular drives are; its armature and speed limit are
 /// `PhysxJointAPI`'s (the speed in degrees per second) and its friction torque
-/// `PhysxJointAxisAPI`'s static and dynamic friction effort; `self_collision: false` turns the
+/// `PhysxJointAxisAPI`'s static and dynamic friction effort; Newton's `NewtonJointAPI` carries the
+/// armature, passive damping, friction and speed limit too (per degree, as Newton's angular
+/// attributes are), since Newton reads its own; `self_collision: false` turns the
 /// articulation's self-collision off; and each body collides as `body.collision` says: `auto`
 /// as its mesh's convex hull, `box` and `sphere` as its bounding shapes, `none` not at all. MJCF
 /// writes the armature too.
@@ -962,7 +964,7 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     let mut s = Session::default();
     coupled_leg(&mut s);
     let dynamics = json!({
-        "joint": "J_K1", "effort": 0.5, "velocity": 6.0, "friction": 0.01, "armature": 2e-5,
+        "joint": "J_K1", "effort": 0.5, "velocity": 6.0, "friction": 0.01, "armature": 2e-5, "damping": 0.02,
         "drive_stiffness": 3.0, "drive_damping": 0.05, "drive_target": 0.1,
     });
     let reply = run(&mut s, "joint.dynamics", dynamics);
@@ -984,6 +986,7 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     let text = std::fs::read_to_string(&path).unwrap();
     let joint = prim_block(&text, "PhysicsRevoluteJoint", "J_K1");
     assert!(joint.contains("PhysicsDriveAPI:angular") && joint.contains("PhysxJointAPI") && joint.contains("PhysxJointAxisAPI:angular"), "{joint}");
+    assert!(joint.contains("\"NewtonJointAPI\""), "{joint}");
     // The saved friction is a torque, never PhysX's friction coefficient.
     assert!(!joint.contains("jointFriction"), "{joint}");
     let per_degree = std::f64::consts::PI / 180.0;
@@ -996,6 +999,10 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
         ("float physxJointAxis:angular:staticFrictionEffort = ", 0.01),
         ("float physxJointAxis:angular:dynamicFrictionEffort = ", 0.01),
         ("float physxJoint:maxJointVelocity = ", 6.0 / per_degree),
+        ("float newton:armature = ", 2e-5),
+        ("float newton:damping = ", 0.02 * per_degree),
+        ("float newton:friction = ", 0.01),
+        ("float newton:velocityLimit = ", 6.0 / per_degree),
     ] {
         let got = value_after(joint, 0, line);
         assert!((got[0] - want).abs() <= 1e-5 * want.abs(), "{line}{got:?}, not {want}:\n{joint}");

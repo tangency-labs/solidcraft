@@ -72,7 +72,9 @@ for an asset loaded into a simulator's own scene; `name` names the root prim; an
 `link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
 keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
 position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
-PhysX joint attributes, and the friction as PhysX's per-axis friction effort; `self_collision: false` (or `true`) turns an articulation's
+PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
+attributes, gets the armature, passive damping, friction and speed limit as `NewtonJointAPI`'s;
+`self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
 warning) and `none` not at all. With bodies chosen, or a placement that is not rigid, no physics is written, and a

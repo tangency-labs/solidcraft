@@ -172,26 +172,35 @@ fn drive(d: &JointDynamics, turns: bool) -> Option<JointDrive> {
     })
 }
 
-/// The PhysX settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
+/// The solver settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
 /// joint `joint`, in canonical units from SI: `PhysxJointAPI`'s armature and speed limit, and the
 /// saved friction (a torque or a force) as `PhysxJointAxisAPI`'s static and dynamic friction
-/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient. Empty when it
-/// saves none of them.
+/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient; and the same
+/// with the passive damping as Newton's `NewtonJointAPI`, which Newton reads in place of PhysX's
+/// attributes. Empty when it saves none of them.
 fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool) -> Result<Vec<SolverSettings>, String> {
     let real = |value: f64, dimension: Quantity| FiniteReal::new(value).map(|value| SolverValue::Real { value, dimension });
-    let (armature, speed, friction) = if turns {
+    let (armature, speed, friction, damping) = if turns {
         (
             d.armature.and_then(|a| real(a * 1e6, Quantity::of(2, 1, 0, 0))),
             d.velocity.and_then(|v| real(v, Quantity::of(0, 0, 1, -1))),
             d.friction.and_then(|f| real(f * 1e6, Quantity::of(2, 1, 0, -2))),
+            d.damping.and_then(|c| real(c * 1e6, Quantity::of(2, 1, -1, -1))),
         )
     } else {
         (
             d.armature.and_then(|a| real(a, Quantity::of(0, 1, 0, 0))),
             d.velocity.and_then(|v| real(v * 1e3, Quantity::of(1, 0, 0, -1))),
             d.friction.and_then(|f| real(f * 1e3, Quantity::of(1, 1, 0, -2))),
+            d.damping.and_then(|c| real(c, Quantity::of(0, 1, 0, -1))),
         )
     };
+    let newton = vec![
+        ("newton:armature".to_owned(), armature.clone()),
+        ("newton:damping".to_owned(), damping),
+        ("newton:friction".to_owned(), friction.clone()),
+        ("newton:velocityLimit".to_owned(), speed.clone()),
+    ];
     let values = |pairs: Vec<(String, Option<SolverValue>)>| -> BTreeMap<String, SolverValue> {
         pairs.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
     };
@@ -217,8 +226,18 @@ fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool)
             id: id::<SolverSettingsId>("joint-axis-settings", key)?,
             solver: "physx".into(),
             schema: format!("PhysxJointAxisAPI:{axis}"),
-            target,
+            target: target.clone(),
             values: axis_values,
+        });
+    }
+    let newton_values = values(newton);
+    if !newton_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-newton-settings", key)?,
+            solver: "newton".into(),
+            schema: "NewtonJointAPI".into(),
+            target,
+            values: newton_values,
         });
     }
     Ok(out)
