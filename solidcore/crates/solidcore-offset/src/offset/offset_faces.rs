@@ -445,6 +445,56 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// Not in the fork: the trims of the faces across the edges of `faces` (outside `faces`)
+/// made again where they are missing. Clearing a face's trims
+/// ([`crate::topology::trimming_tools::clear_uv_trim_curves`]) clears every use of its
+/// edges, the uses on the faces across them too, and making the face's trims again makes
+/// only its own: a face across keeps its surface and its edge, so its trim is made again on
+/// them as it was (`create_uv_trim_curves` makes only the uses that have none), as the
+/// exact-edge pass does for every face of an edge it changes. `adjust_tolerances` as for
+/// the faces themselves.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the trims.
+fn retrim_faces_across(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    adjust_tolerances: bool,
+) -> Result<()> {
+    let mut across = Vec::new();
+    for &f in faces {
+        for e in face_edges(b, f)? {
+            for g in edge::faces(b, e, None)? {
+                if !faces.contains(&g) && !across.contains(&g) {
+                    across.push(g);
+                }
+            }
+        }
+    }
+    for g in across {
+        crate::topology::face::p3::create_uv_trim_curves(k, b, g, adjust_tolerances, None)?;
+    }
+    Ok(())
+}
+
+/// The tolerance of each vertex, then of each edge, of `b`, in list order.
+///
+/// # Errors
+///
+/// Those of the vertex and edge lookups.
+fn tolerances(b: &Brep) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for &v in b.vertex_list() {
+        out.push(b.vertex(v)?.tolerance);
+    }
+    for &e in b.edge_list() {
+        out.push(b.edge(e)?.tolerance);
+    }
+    Ok(out)
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -4778,10 +4828,26 @@ fn put_on(
     b.sync_face_surface_tolerance(f)?;
     crate::topology::face::p2::set_uv_domain(b, f, &natural)?;
     crate::topology::trimming_tools::clear_uv_trim_curves(b, f)?;
+    let before = tolerances(b)?;
     match crate::topology::face::p3::create_uv_trim_curves(k, b, f, true, None) {
         Ok(_) => {}
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(false),
+    }
+    // the faces across `f`'s edges lost their trims of those edges with `f`'s
+    match retrim_faces_across(k, b, &[f], true) {
+        Ok(()) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    }
+    // the surface holds the face's own points: a trim that meets its edges only within a
+    // tolerance grown to cover the gap is on the wrong surface, and the face keeps its own
+    if tolerances(b)?
+        .iter()
+        .zip(&before)
+        .any(|(now, was)| now > was)
+    {
+        return Ok(false);
     }
     let domain = match crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
         k, b, f, false, false, false,
@@ -6763,6 +6829,269 @@ mod tests {
                     "rim {rim} d {d}: volume {got}, expected {want}"
                 );
             }
+        }
+    }
+
+    /// The edge uses of `b` that have no trim curve, with their faces.
+    fn untrimmed_uses(b: &Brep) -> Vec<(FaceId, crate::topology::EdgeuseId)> {
+        let mut out = Vec::new();
+        for &f in b.face_list() {
+            for lu in crate::topology::face::p4::upward_loopuses(b, f, false, None).unwrap() {
+                for eu in crate::topology::loopuse::edgeuses(b, lu, None, None).unwrap() {
+                    if crate::topology::edgeuse::p1::uv_trim_curve(b, eu)
+                        .unwrap()
+                        .0
+                        .is_none()
+                    {
+                        out.push((f, eu));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Not in the fork: a round's own cylinder put back on its face ([`put_on`], as
+    /// [`regrow_on_their_cylinders`] does) keeps the trim of every edge use: the faces across
+    /// the round's edges keep theirs too.
+    #[test]
+    fn a_round_put_back_on_its_cylinder_keeps_the_trims_across_its_edges() {
+        let (mut k, mut b) = block_rounded(12.0, 5.0);
+        let round = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
+                    Some(SurfaceKind::Cone(c)) if c.cylinder || c.semi_angle_deg == 0.0
+                )
+            })
+            .unwrap();
+        let surface = crate::topology::face::p2::surface(&b, round)
+            .unwrap()
+            .unwrap()
+            .clone();
+        let entity = EntityRef::Face(round);
+        let owner = surface.owner().unwrap_or_else(|| {
+            crate::topology::owner_identity_of(
+                b.naming(),
+                b.geometry_owner_keys().get(&entity).copied(),
+                entity,
+            )
+        });
+        assert!(untrimmed_uses(&b).is_empty(), "the input");
+        assert!(put_on(&mut k, &mut b, round, surface, owner).unwrap());
+        assert!(
+            untrimmed_uses(&b).is_empty(),
+            "edge uses without a trim: {:?}",
+            untrimmed_uses(&b)
+        );
+    }
+
+    /// Not in the fork: a cylinder that stands off a round's edges by three times their
+    /// vertices' tolerance is not put on the round by raising those tolerances to cover the
+    /// gap ([`put_on`] gives `false`, and [`regrow_on_their_cylinders`] keeps the spline):
+    /// the cylinder a regrow puts on holds the face's own points, so a gap it would need a
+    /// larger tolerance for is the wrong cylinder.
+    #[test]
+    fn a_cylinder_off_its_round_is_not_put_on_by_raising_tolerances() {
+        let (mut k, mut b) = block_rounded(12.0, 5.0);
+        let round = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
+                    Some(SurfaceKind::Cone(c)) if c.cylinder || c.semi_angle_deg == 0.0
+                )
+            })
+            .unwrap();
+        let mut surface = crate::topology::face::p2::surface(&b, round)
+            .unwrap()
+            .unwrap()
+            .clone();
+        let axis = match surface.kind() {
+            SurfaceKind::Cone(c) => c.rev.position.z_axis().unitize().unwrap(),
+            _ => unreachable!(),
+        };
+        let across = axis
+            .cross(if axis.x.abs() < 0.9 {
+                Vec3::new(1.0, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            })
+            .unitize()
+            .unwrap();
+        let before = vertex_tolerances(&b);
+        let gap = 3.0 * before.values().copied().fold(0.0_f64, f64::max);
+        let mut shift = crate::geom::axis2_placement::Axis2Placement::IDENTITY;
+        shift.translate(across * gap);
+        surface.transform(&k, &shift, None).unwrap();
+        let entity = EntityRef::Face(round);
+        let owner = surface.owner().unwrap_or_else(|| {
+            crate::topology::owner_identity_of(
+                b.naming(),
+                b.geometry_owner_keys().get(&entity).copied(),
+                entity,
+            )
+        });
+        let put = put_on(&mut k, &mut b, round, surface, owner).unwrap();
+        let grown: Vec<_> = vertex_tolerances(&b)
+            .into_iter()
+            .filter(|(v, t)| before.get(v).is_some_and(|was| t > was))
+            .collect();
+        assert!(
+            !put || grown.is_empty(),
+            "put on with grown tolerances: {grown:?}"
+        );
+    }
+
+    /// Not in the fork: the side x = 21 of the block rounded R12 with an R5 rim, with a blind
+    /// bore r 2 drilled along x from the opposite side (x = -21) to x = 15 at y = 0, z = 28,
+    /// moved in by 11 to x = 10, would cut the bore: the moved side would have to open into
+    /// it, which the stretch (every face kept, nothing intersected) cannot build. The bore
+    /// opens only in the opposite side, outside the stretch, so no face the stretch makes
+    /// again shows the crossing. The move is refused, not returned as a body whose side
+    /// passes through the bore (the check's region test, Brep test 8, finds the crossing).
+    /// Moved in by 5.9 to x = 15.1, short of the bore's end, it builds: V = V0 - 5.9 times
+    /// the side's section, the bore unchanged. The same with a closed void (the box x 12 to
+    /// 16, y -3 to 3, z 15 to 25, a shell of its own): moved in by 7 the side would cut it,
+    /// refused; moved in by 3 it builds, V = V0 - 3 times the section.
+    #[test]
+    fn a_stretch_never_carries_the_side_through_a_bore() {
+        use crate::boolean::api_brep::boolean_difference;
+        let (mut k, b) = block_rounded(12.0, 5.0);
+        let along_x = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(-22.0, 0.0, 28.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let bore =
+            crate::primitive::api_primitives::create_cylinder_on(&mut k, &along_x, 2.0, 37.0)
+                .unwrap();
+        let mut b = boolean_difference(&mut k, b, bore).unwrap();
+        let v0 = volume(&k, &mut b);
+        let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+        let mut ex = OffsetFacesExecutive::new();
+        let r = ex.offset_faces(&mut k, &mut b, &[side], -11.0);
+        let v = if r.is_ok() { volume(&k, &mut b) } else { v0 };
+        assert!(
+            r.is_err(),
+            "the side moved through the bore: volume {v}, {v0} before"
+        );
+        let short = ex.offset_faces(&mut k, &mut b, &[side], -5.9);
+        assert!(short.is_ok(), "short of the bore: {short:?}");
+        let want = v0 - 5.9 * side_section(5.0);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "short of the bore: volume {got}, expected {want}"
+        );
+        let (mut k, b) = block_rounded(12.0, 5.0);
+        let void = create_box(&mut k, Point3::new(12.0, -3.0, 15.0), 4.0, 6.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, b, void).unwrap();
+        let v0 = volume(&k, &mut b);
+        let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+        let mut ex = OffsetFacesExecutive::new();
+        let through = ex.offset_faces(&mut k, &mut b, &[side], -7.0);
+        assert!(through.is_err(), "the side moved through the void");
+        let short = ex.offset_faces(&mut k, &mut b, &[side], -3.0);
+        assert!(short.is_ok(), "short of the void: {short:?}");
+        let want = v0 - 3.0 * side_section(5.0);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "short of the void: volume {got}, expected {want}"
+        );
+    }
+
+    /// Not in the fork: a stretch whose moved vertex stands off its edges by three times its
+    /// tolerance (a gap the exact translation never makes) is refused, not accepted by
+    /// raising the vertex's tolerance to cover the gap: the stretch moves every point by one
+    /// exact translation, so a gap it would need a larger tolerance for is a wrong body.
+    #[test]
+    fn a_stretch_never_raises_a_tolerance_to_cover_a_gap() {
+        let (mut k, mut b) = block_rounded(12.0, 5.0);
+        let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+        let tol = b.tolerance();
+        let plan = stretch::plan(&k, &mut b, side, Vec3::new(5.0, 0.0, 0.0), tol)
+            .unwrap()
+            .unwrap();
+        let v = crate::topology::face::p4::vertices(&b, side, None, false, None).unwrap()[0];
+        let before = vertex_tolerances(&b);
+        let gap = 3.0 * before[&v];
+        let p = b.vertex(v).unwrap().point;
+        b.vertex_mut(v).unwrap().point = p + Vec3::new(0.0, 0.0, gap);
+        let applied = stretch::apply(&mut k, &mut b, &plan).unwrap();
+        let after = vertex_tolerances(&b);
+        let grown: Vec<_> = after
+            .iter()
+            .filter(|(w, t)| before.get(w).is_some_and(|was| *t > was))
+            .collect();
+        assert!(
+            !applied || grown.is_empty(),
+            "applied with grown tolerances: {grown:?}"
+        );
+    }
+
+    /// Each vertex of `b` with its tolerance.
+    fn vertex_tolerances(b: &Brep) -> std::collections::BTreeMap<VertexId, f64> {
+        b.vertex_list()
+            .iter()
+            .map(|&v| (v, b.vertex(v).unwrap().tolerance))
+            .collect()
+    }
+
+    /// Not in the fork: a face moved with its rounds as a stretch, or a turned top whose
+    /// rounds are put back on their cylinders, keeps the trim of every edge use, also on the
+    /// faces outside the moved set (the side opposite a moved side shares an edge with the
+    /// bottom that grows), and no vertex's tolerance grows: the stretch moves every point
+    /// by the same exact translation, and the cylinder holds the same points as the spline
+    /// it replaces, so each rebuilt trim meets its vertices within the tolerance they had.
+    #[test]
+    fn a_stretch_keeps_every_trim_and_every_vertex_tolerance() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let check = |b: &Brep, before: &std::collections::BTreeMap<VertexId, f64>, what: &str| {
+            assert!(
+                untrimmed_uses(b).is_empty(),
+                "{what}: edge uses without a trim: {:?}",
+                untrimmed_uses(b)
+            );
+            for (v, tol) in vertex_tolerances(b) {
+                if let Some(&was) = before.get(&v) {
+                    assert!(tol <= was, "{what}: vertex {v:?} tolerance {was} -> {tol}");
+                }
+            }
+        };
+        for rim in [12.0, 11.9, 5.0] {
+            for d in [22.0, -5.0] {
+                let (mut k, mut b) = block_rounded(12.0, rim);
+                assert!(untrimmed_uses(&b).is_empty(), "rim {rim}: the input");
+                let before = vertex_tolerances(&b);
+                let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+                let r = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[side], d);
+                assert!(r.is_ok(), "rim {rim} d {d}: {r:?}");
+                check(&b, &before, &format!("side, rim {rim} d {d}"));
+            }
+        }
+        for deg in [5.0, 30.0] {
+            let (mut k, mut b) = block_rounded_sized(20.0, 20.0, 40.0, 6.0, 6.0);
+            let before = vertex_tolerances(&b);
+            let top = face_where(&b, |p| (p.z - 40.0).abs() < 1e-6);
+            let turn = FaceMotion::new(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, 40.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                f64::to_radians(deg),
+            )
+            .unwrap();
+            let surface = transformed_face_surface(&k, &b, top, &turn)
+                .unwrap()
+                .unwrap();
+            let r = OffsetFacesExecutive::new()
+                .transform_following(&mut k, &mut b, top, &turn, surface);
+            assert!(r.is_ok(), "{deg} deg turn: {r:?}");
+            check(&b, &before, &format!("top turned {deg} deg"));
         }
     }
 
