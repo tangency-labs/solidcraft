@@ -248,6 +248,42 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn duffy_rows_beside_a_cusp_pole_depend_on_the_triangle() {
+        // Bilinear patch whose corner 00 leaves at one velocity along both
+        // sides (S_u = S_v = X): a cusp, as a dissolved subdivision edge makes.
+        let knots = vec![0., 0., 1., 1.];
+        let controls = [
+            [0., 0., 0., 1.],
+            [1., 0., 0., 1.],
+            [1., 0., 0., 1.],
+            [1., 1., 1., 1.],
+        ];
+        let row = |corners| {
+            let tensor = triangle([1, 1], [&knots, &knots], &controls, corners).unwrap();
+            let width = tensor.degree[0] + 1;
+            let points = (0..width)
+                .map(|j| {
+                    let [x, y, z, w] = tensor.controls[1 + width * j];
+                    [x / w, y / w, z / w]
+                })
+                .collect::<Vec<_>>();
+            (0..3)
+                .map(|k| {
+                    let values = points.iter().map(|p| p[k]);
+                    values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+                })
+                .fold(0., f64::max)
+        };
+        // Pole triangle on the cell sides: every ray leaves at X, so the
+        // second row collapses onto one point beside the pole row.
+        assert_eq!(row([0, 1, 3]), 0.);
+        // Pole triangles on the diagonal through the pole: the rays leave at
+        // X .. 2X (or 2X .. X), so the second row spans a segment.
+        assert!((row([0, 1, 2]) - 0.5).abs() < 1e-12);
+        assert!((row([0, 2, 3]) - 0.5).abs() < 1e-12);
+    }
+
     fn atlas_quarter_cylinder() -> Tensor {
         let w = std::f64::consts::FRAC_1_SQRT_2;
         Tensor {
