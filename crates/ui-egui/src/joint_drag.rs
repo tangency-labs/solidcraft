@@ -70,9 +70,12 @@ enum Frames {
     /// the last one (#6325).
     Shown(Box<Shown>),
     /// Each frame runs `joint.reach` on the design, as before #6325 ([`on_the_design`]).
-    /// `pushed`: the drag's undo step is on top of the history (it went in with the first frame
-    /// that moved).
-    Applied { pushed: bool },
+    /// `step`: the drag's undo step, once the first frame that moved put it on top of the history,
+    /// as the history's length then and the design the step goes back to. Each later frame takes
+    /// the step off and puts it back, so while it is the drag's it stays on top: when it no longer
+    /// is (an undo took it back), the drag ends. The length tells it from an earlier step that goes
+    /// back to the same design: hiding or showing something leaves the design as it was.
+    Applied { step: Option<(usize, Arc<Document>)> },
 }
 
 /// A drag whose frames are shown before the release applies the last.
@@ -207,7 +210,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             normal,
             pivot: None,
             pointer: at,
-            frames: Frames::Applied { pushed: false },
+            frames: Frames::Applied { step: None },
             scope: crate::drag_scope::reach_scope(app),
         });
         return true;
@@ -266,7 +269,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let revision = app.session.design_revision();
     let s = &app.session;
     let frames = if on_the_design(app) {
-        Frames::Applied { pushed: false }
+        Frames::Applied { step: None }
     } else {
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),
@@ -397,6 +400,14 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         app.session.drag_preview = None;
         return;
     }
+    // Frames run on the design keep the drag's one undo step on top of the history. Once it is no
+    // longer on top (an undo took it back), the drag ends where the design is: its next frame
+    // would take the step on top, an earlier edit's, for its own and fold the drag into it.
+    if let Frames::Applied { step: Some((len, doc)) } = &d.frames
+        && !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)))
+    {
+        return;
+    }
     let (o, dir) = proj.ray(p);
     let facing = dir.dot(d.normal);
     let target = o + dir * ((d.origin - o).dot(d.normal) / facing);
@@ -426,8 +437,11 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         if let Some(aimed) = aimed {
             if let Frames::Shown(sh) = &mut d.frames {
                 show(app, d.occurrence, &d.path, d.local, d.scope, sh, aimed);
-            } else if let Frames::Applied { pushed } = &mut d.frames {
-                *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope), *pushed);
+            } else if let Frames::Applied { step } = &mut d.frames {
+                let pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope), step.is_some());
+                // The step the first frame that moved put on top; later frames put that one back.
+                let undo = &app.session.undo;
+                *step = if pushed { step.take().or_else(|| undo.last().map(|s| (undo.len(), s.doc.clone()))) } else { None };
             }
         }
     }
@@ -1269,6 +1283,55 @@ mod tests {
         release(&mut h, b);
         assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == undo, "the release applies nothing");
         assert!(arm_at(&h, end).dist(end) < 1e-9);
+    }
+
+    /// Undo during a drag whose frames run on the design (contact sets on) takes the drag back and
+    /// ends it. Each frame of such a drag takes its own undo step off the top of the history and
+    /// puts it back; after the undo the step on top is the edit made before the drag, and the next
+    /// frame used to fold the drag into it, so one more undo took back that edit and the drag
+    /// together. Now the drag ends, and that edit keeps its own undo step. The edit before the
+    /// drag is a new parameter, or hiding the hinge, which leaves the design as it was: its undo
+    /// step goes back to the same design as the drag's.
+    #[test]
+    fn undo_during_a_drag_on_the_design_leaves_the_edit_before_it_alone() {
+        for hide in [false, true] {
+            undo_during_a_drag_on_the_design_after(hide);
+        }
+    }
+
+    fn undo_during_a_drag_on_the_design_after(hide: bool) {
+        let (mut h, end, a, b) = hinged_arm();
+        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
+        let (design, shown_before) = (h.app.session.doc.clone(), h.app.session.visibility.clone());
+        if hide {
+            run(&mut h, "browser.visibility", json!({"items": ["Hinge"], "visible": false}));
+            assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "hiding leaves the design as it was");
+            assert_ne!(h.app.session.visibility, shown_before, "the hinge is hidden");
+        } else {
+            run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        }
+        h.frames(2);
+        let (before, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        press_and_move(&mut h, a, b);
+        assert!(shown(&h).is_none() && h.app.viewport.joint_drag.is_some(), "the drag's frames run on the design");
+        assert!(arm_at(&h, end).dist(end) > 10.0, "the arm turned: {:?}", arm_at(&h, end));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        run(&mut h, "edit.undo", json!({}));
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc), "the undo took the drag back");
+        // The pointer goes on moving, the button still held, and is let go halfway back.
+        let halfway = b + (a - b) * 0.5;
+        h.app.synthetic.extend((1..=6).map(|k| egui::Event::PointerMoved(b + (a - b) * (k as f32 / 12.0))));
+        play(&mut h);
+        release(&mut h, halfway);
+        assert_eq!(h.app.session.undo.len(), undo, "no undo step was added after the undo");
+        // A drag going on after the undo moved the arm inside the earlier edit's undo step.
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "nothing moved the arm after the undo ({hide}): {:?}", arm_at(&h, end));
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc), "nor changed the design");
+        assert!(h.app.viewport.joint_drag.is_none(), "the undo ended the drag");
+        run(&mut h, "edit.undo", json!({}));
+        assert!(!h.app.session.doc.params.iter().any(|p| p.name == "width"), "the next undo takes back that edit ({hide})");
+        assert_eq!(h.app.session.visibility, shown_before, "the next undo takes back that edit ({hide})");
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "and only that edit ({hide}): {:?}", arm_at(&h, end));
     }
 
     /// The slot of body `name` in the motion table (0: none).
