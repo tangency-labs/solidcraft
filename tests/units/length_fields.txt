@@ -1185,6 +1185,8 @@ sketch.transform .center<SketchPointOrId> Point2
 sketch.transform .translate Move2
 sketch.trim .at<SketchPickPoint> Point2
 sketch.trim .at<SketchPickPoint> Point3
+sketch.trim.construction .at<SketchPickPoint> Point2
+sketch.trim.construction .at<SketchPickPoint> Point3
 sketch.trim.path .points[] Point2
 solid.align .from_face Point3
 solid.align .from_plane<Plane>.origin PointExpr3

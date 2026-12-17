@@ -12,6 +12,7 @@ use solidcraft_kernel::planar;
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within};
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
+use super::sketch_freeform::PieceAction;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, expr, num, req_expr, req_move2, req_vec2, str_, string_list, vec2, vec2_list};
@@ -107,7 +108,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .key("T")
         .enabled(in_sketch)
-        .params(concat!("curve: id, at: [x,y] (the piece to remove: between the nearest crossings or points constrained onto the curve). Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter", sketch_target_doc!(), created_doc!())),
+        .params(concat!("curve: id, at: [x,y] (the piece between the nearest crossings or points constrained onto the curve). construction?: bool (default false): keep the picked piece as construction geometry on the sketch plane. Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter", sketch_target_doc!(), created_doc!())),
+    CommandSpec::new("sketch.trim.construction", "Trim to Construction", crate::checked!("sketch.trim.construction", trim_to_construction))
+        .in_sketch_part()
+        .contract(&TRIM_CONTRACT)
+        .output(output_schema_for::<TrimResult>)
+        .at("SKETCH", "MODIFY")
+        .icon("trim_construction")
+        .enabled(in_sketch)
+        .params(concat!("curve: id, at: [x,y]. Keep the picked piece between crossings as construction geometry on the sketch plane. Equivalent to sketch.trim with construction: true.", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.trim.path", "Trim Along Path", crate::checked!("sketch.trim.path", trim_path))
         .in_sketch_part()
         .contract(&TRIM_PATH_CONTRACT)
@@ -115,7 +124,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .enabled(in_sketch)
         .params(concat!(
-            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). Every piece the path crosses is removed as `sketch.trim` removes the piece at that crossing, in the order the path crosses them; a piece crossed again after it is gone is not trimmed twice; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each removed piece as a polyline)",
+            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). construction?: bool (default false): keep crossed pieces as construction geometry, skipping existing construction. Each crossing trims as `sketch.trim` does, in path order, once per piece; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each trimmed piece as a polyline)",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -252,7 +261,7 @@ fn curve_by_id_with(sk: &Sketch, id: &str, cmd: &str, live: bool) -> Result<usiz
             refuse_unlive(sk, c, cmd)?;
         } else {
             let action = match cmd {
-                "sketch.trim" => "Trim",
+                "sketch.trim" | "sketch.trim.construction" => "Trim",
                 "sketch.extend" => "Extend",
                 "sketch.break" => "Break",
                 _ => "edit",
@@ -898,8 +907,28 @@ fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, 
     }
 }
 
+// A malformed request to keep geometry must never fall back to deleting it.
+fn trim_construction(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("construction") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(bad(cmd, "`construction` must be true or false")),
+    }
+}
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.trim";
+    trim_at(s, p, "sketch.trim", trim_construction(p, "sketch.trim")?)
+}
+
+fn trim_to_construction(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.trim.construction";
+    if p.get("construction").is_some_and(|v| !v.is_null()) && !trim_construction(p, cmd)? {
+        return Err(bad(cmd, "use sketch.trim to delete a segment"));
+    }
+    trim_at(s, p, cmd, true)
+}
+
+fn trim_at(s: &mut Session, p: &Value, cmd: &str, construction: bool) -> Result<Value> {
     let pick = req_pick_point(cmd, p, "at")?;
     let model_edit = !s.sheet_sketching();
     // A drawn 3D line or arc trims in 3D against other wires and plane curves (#25678).
@@ -907,11 +936,14 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(wire) = str_(p, "curve")
         && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
     {
+        if construction {
+            return Err(bad(cmd, "only curves on the sketch plane can become construction geometry"));
+        }
         let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
         return reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() });
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
-    if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
+    if !construction && let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
@@ -922,7 +954,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let watch = connector_watch(sk, doc, sketch);
         let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
         let before_ids = curve_ids(sk);
-        let (out, _) = remove_piece(sk, ci, at, cmd)?;
+        let (out, _) = trim_selected(sk, ci, at, construction, cmd)?;
         if let Some(sketch) = sketch
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
@@ -935,7 +967,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out.released(released))
     })?;
     let follows = match &out {
-        TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
+        TrimOutcome::Trimmed { trimmed, .. } | TrimOutcome::Construction { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
     };
     reply(cmd, TrimResult { result: out.following(follows), sketch: info, created: None, param_warnings: Vec::new() })
@@ -1410,30 +1442,50 @@ fn hold_cut(sk: &mut Sketch, before: Option<&Sketch>, midpoints: &[usize], pi: u
 /// side, including points held on the curve, or the whole curve without boundaries. Returns what `sketch.trim` reports and the
 /// removed piece as a polyline.
 fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(TrimOutcome, Vec<Vec2>)> {
-    loosen_along(sk, ci);
-    let id = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
-    if sk.curves.get(ci).is_some_and(|c| c.infinite) {
+    trim_selected(sk, ci, at, false, cmd)
+}
+
+/// Use the same boundaries and attachments for both Trim results. Construction keeps
+/// the picked interval in the chain, sharing its ends with the profile pieces.
+fn trim_selected(sk: &mut Sketch, ci: usize, at: Vec2, construction: bool, cmd: &str) -> Result<(TrimOutcome, Vec<Vec2>)> {
+    let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
+    if construction && curve.construction {
+        return Err(bad(cmd, "the curve is already construction geometry"));
+    }
+    let id = curve.id.clone();
+    let kept = |construction| TrimOutcome::Construction { trimmed: id.clone(), construction, offset_released: Vec::new(), follows: None };
+    if curve.infinite {
         return Err(bad(cmd, "an infinite line has no ends to trim back to: make it a normal line first"));
     }
-    if sk.curves.get(ci).is_some_and(|c| c.kind.is_freeform()) {
+    if curve.kind.is_freeform() {
         let whole = sk.polyline(ci);
-        let r = super::sketch_freeform::trim_or_break(sk, ci, at, true, cmd)?;
+        let action = if construction { PieceAction::Construction } else { PieceAction::Delete };
+        let r = super::sketch_freeform::trim_or_break(sk, ci, at, action, cmd)?;
         let removed = match r.get("removed").and_then(Value::as_array) {
             Some(pts) => pts.iter().filter_map(|q| Some(Vec2::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect(),
             None => whole,
         };
         let pieces = r.get("curves").and_then(strings);
+        if construction {
+            let ids =
+                pieces.into_iter().flatten().filter(|id| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| c.construction)).collect();
+            return Ok((kept(ids), removed));
+        }
         return Ok((TrimOutcome::Freeform { trimmed: id, pieces, offset_released: Vec::new() }, removed));
     }
     let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let tq = sh.param(sh.project(at));
     let (cuts, full) = trim_cuts(sk, ci, cmd)?.around(tq);
     if cuts.is_empty() {
-        // Nothing crosses it: the whole curve goes.
         let removed = sk.polyline(ci);
+        if construction {
+            sk.curves.get_mut(ci).ok_or_else(|| bad(cmd, "curve"))?.construction = true;
+            return Ok((kept(vec![id.clone()]), removed));
+        }
         sk.remove_curves(&[ci]);
         return Ok((TrimOutcome::Deleted { deleted: id, offset_released: Vec::new() }, removed));
     }
+    loosen_along(sk, ci);
     refuse_offset_ends(sk, ci, "trim", cmd)?;
     // For parallel lines, any point on the output measures the same normal distance.
     // Move an endpoint witness to the surviving piece before removing its old endpoint.
@@ -1473,11 +1525,11 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
             welds.push((*pi, m));
         }
     }
-    let gone = pieces.get(k).copied().ok_or_else(|| bad(cmd, "piece"))?;
-    let keep: Vec<usize> = pieces.iter().copied().filter(|x| *x != gone).collect();
-    // The original curve keeps its id (and constraints): swap geometry into it if needed.
-    let gone = match keep.first() {
-        Some(&other) if gone == ci => {
+    let picked = pieces.get(k).copied().ok_or_else(|| bad(cmd, "piece"))?;
+    // Only deletion needs a swap to preserve the original id and constraints. When
+    // keeping every piece, preserve their order for features following the curve.
+    let picked = match pieces.get(1) {
+        Some(&other) if !construction && picked == ci => {
             let ka = sk.curves.get(ci).map(|c| c.kind.clone());
             let kb = sk.curves.get(other).map(|c| c.kind.clone());
             if let (Some(ka), Some(kb)) = (ka, kb) {
@@ -1490,10 +1542,10 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
             }
             other
         }
-        _ => gone,
+        _ => picked,
     };
     rebind_endpoint_tangencies(sk, ci, &pieces, &tangencies);
-    let keep: Vec<usize> = pieces.iter().copied().filter(|x| *x != gone).collect();
+    let keep: Vec<usize> = pieces.iter().copied().filter(|x| construction || *x != picked).collect();
     for &(from, to) in &welds {
         for piece in &keep {
             if let Some(c) = sk.curves.get_mut(*piece) {
@@ -1503,6 +1555,19 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
     }
     rebind_attached_points(sk, ci, &keep);
     tie(sk, &keep)?;
+    if construction {
+        // As in Break, a point held halfway along the original line still bisects it.
+        if matches!(cuts.as_slice(), [cut] if cut.cutter.is_none() && cut.point.is_some_and(|p| midpoints.contains(&p)))
+            && let [a, b] = pieces.as_slice()
+        {
+            add_c(sk, ConstraintKind::Equal { a: *a, b: *b })?;
+        }
+        sk.remove_points(&welds.iter().map(|&(from, _)| from).collect::<Vec<_>>());
+        let piece = sk.curves.get_mut(picked).ok_or_else(|| bad(cmd, "piece"))?;
+        piece.construction = true;
+        let result = kept(vec![piece.id.clone()]);
+        return Ok((result, sk.polyline(picked)));
+    }
     if let Some((a, _)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) {
         for dimension in &mut sk.constraints {
             if witnesses.contains(&dimension.id)
@@ -1512,8 +1577,8 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
             }
         }
     }
-    let removed = sk.polyline(gone);
-    sk.remove_curves(&[gone]);
+    let removed = sk.polyline(picked);
+    sk.remove_curves(&[picked]);
     Ok((TrimOutcome::Trimmed { trimmed: id, offset_released: Vec::new(), follows: None }, removed))
 }
 
@@ -1521,17 +1586,25 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
 /// work a hostile path can ask for).
 const MAX_PATH_TRIMS: usize = 500;
 
+// The original delete-only drag used by the dry-run comparison.
+#[cfg(test)]
+fn next_crossing(sk: &Sketch, path: &[Vec2], after: (usize, f64)) -> Option<(usize, f64, usize, Vec2)> {
+    next_trim_crossing(sk, path, after, false)
+}
+
 /// The first place along `path` after `after` (segment, parameter along it) where the path
 /// crosses a curve that a trim may change: (segment, parameter, curve, the crossing point). Crossings are found on the
 /// curves' display polylines; the trim projects them onto the exact curve.
-fn next_crossing(sk: &Sketch, path: &[Vec2], after: (usize, f64)) -> Option<(usize, f64, usize, Vec2)> {
+fn next_trim_crossing(sk: &Sketch, path: &[Vec2], after: (usize, f64), construction: bool) -> Option<(usize, f64, usize, Vec2)> {
     let bounds = |pts: &[Vec2]| {
         pts.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), q| {
             (Vec2::new(lo.x.min(q.x), lo.y.min(q.y)), Vec2::new(hi.x.max(q.x), hi.y.max(q.y)))
         })
     };
     let trimmable: Vec<(usize, Vec<Vec2>, (Vec2, Vec2))> = (0..sk.curves.len())
-        .filter(|ci| curve_ok(sk, *ci))
+        // Ignore construction before picking the first crossing: a return stroke
+        // should pass through a piece it just converted without spending a trim.
+        .filter(|ci| curve_ok(sk, *ci) && !(construction && sk.curves.get(*ci).is_some_and(|c| c.construction)))
         .map(|ci| {
             let poly = sk.polyline(ci);
             let b = bounds(&poly);
@@ -1612,7 +1685,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
-        let trims = trim_along(sk, &mut TrimDoc::Edit(doc, sketch), &mut cuts, &path, cmd)?;
+        let trims = trim_along(sk, &mut TrimDoc::Edit(doc, sketch), &mut cuts, &path, p)?;
         if let Some(sketch) = sketch {
             for (curve, pieces) in &cuts {
                 doc.follow_split_curve(sketch, curve, pieces);
@@ -1633,18 +1706,20 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
 }
 
-/// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
+/// What a trim along a path did: each trim's result, each trimmed piece as a polyline, and why
 /// crossings were passed over, each reason once.
 type PathTrims = (Vec<TrimOutcome>, Vec<Vec<[f64; 2]>>, Vec<String>);
 
 /// Trim each piece of `sk` that `path` crosses, in the order it crosses them; refused when none is.
-fn trim_along(sk: &mut Sketch, doc: &mut TrimDoc<'_>, cuts: &mut Vec<(String, Vec<String>)>, path: &[Vec2], cmd: &str) -> Result<PathTrims> {
+fn trim_along(sk: &mut Sketch, doc: &mut TrimDoc<'_>, cuts: &mut Vec<(String, Vec<String>)>, path: &[Vec2], p: &Value) -> Result<PathTrims> {
+    let cmd = "sketch.trim.path";
+    let construction = trim_construction(p, cmd)?;
     let mut trimmed: Vec<TrimOutcome> = Vec::new();
     let mut removed: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut after = (0, f64::NEG_INFINITY);
     for _ in 0..MAX_PATH_TRIMS {
-        let Some((si, t, ci, q)) = next_crossing(sk, path, after) else { break };
+        let Some((si, t, ci, q)) = next_trim_crossing(sk, path, after, construction) else { break };
         after = (si, t);
         // A piece trim refuses (a closed spline crossed once) stays as it was, including any
         // downstream profile selections frozen before an attempted topology offset release.
@@ -1657,7 +1732,7 @@ fn trim_along(sk: &mut Sketch, doc: &mut TrimDoc<'_>, cuts: &mut Vec<(String, Ve
             let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
             let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
             let before_ids = curve_ids(sk);
-            let (out, gone) = remove_piece(sk, ci, q, cmd)?;
+            let (out, gone) = trim_selected(sk, ci, q, construction, cmd)?;
             if let Some(pieces) = cut_pieces(sk, &cut, &before_ids) {
                 cuts.push((cut, pieces));
             }
@@ -1705,7 +1780,7 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
         return Ok(None);
     }
     let preview = super::sketch::preview_edit(s, p, cmd, |sk, doc| {
-        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), &mut Vec::new(), path, cmd)?;
+        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), &mut Vec::new(), path, p)?;
         Ok(solve_reads_only(sk, &kept).then_some(trims))
     })?;
     Ok(preview.map(|((trimmed, removed, skipped), info)| TrimPathResult {
@@ -1815,7 +1890,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 super::sketch_freeform::break_at_points(sk, ci, points, cmd)?
             } else {
                 let at = req_vec2(cmd, p, "at")?;
-                super::sketch_freeform::trim_or_break(sk, ci, at, false, cmd)?
+                super::sketch_freeform::trim_or_break(sk, ci, at, PieceAction::Break, cmd)?
             };
             if let Some(sketch) = sketch
                 && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)

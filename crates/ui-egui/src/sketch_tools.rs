@@ -17,6 +17,7 @@ use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
 use crate::selection::nearest_glyph;
+use crate::sketch_families::is_trim;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::tools::{Kind, Tool};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
@@ -66,6 +67,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "canvas.insert", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.decal", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.trim", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "sketch.trim.construction", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.extend", scopes: NONE, bindings: EXTEND_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.break", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.line.midpoint", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -138,7 +140,7 @@ thread_local! {
     static MARKS: RefCell<Vec<(Vec3, String)>> = const { RefCell::new(Vec::new()) };
     /// Center of Mass has just started: measure everything on the next frame.
     static DEFERRED: Cell<bool> = const { Cell::new(false) };
-    /// A Trim drag: the pieces its path would remove (sketch polylines), and where the path's
+    /// A Trim drag: the pieces its path would trim (sketch polylines), and where the path's
     /// last point is on screen.
     static TRIM_REMOVED: RefCell<Vec<Vec<Vec2>>> = const { RefCell::new(Vec::new()) };
     static TRIM_LAST: Cell<Option<Pos2>> = const { Cell::new(None) };
@@ -158,7 +160,7 @@ fn on_sketch_plane(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec2> {
 /// A piece is selected on the side of its boundary under the cursor. Drawing snaps can move
 /// a click across that boundary, so both hover and click use the pointer's plane position.
 pub(super) fn tool_point_at(app: &SolveApp, proj: &Proj, pos: Pos2, cmd: Option<&str>) -> Option<(Vec2, Option<String>)> {
-    if matches!(cmd, Some("sketch.break" | "sketch.trim")) {
+    if cmd == Some("sketch.break") || cmd.is_some_and(is_trim) {
         on_sketch_plane(app, proj, pos).map(|p| (p, None))
     } else {
         sketch_point_at(app, proj, pos)
@@ -181,21 +183,29 @@ fn picked_shared_end(app: &SolveApp, curve: &str, hits: &[Hit]) -> Option<Vec2> 
 /// the path crosses is trimmed when it is let go (`sketch.trim.path`).
 pub fn trim_drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Some(q) = on_sketch_plane(app, proj, press) else { return false };
-    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == "sketch.trim") else { return false };
+    let Some(tool) = app.tool.as_mut().filter(|t| is_trim(t.cmd)) else { return false };
     tool.pts = vec![(q, None)];
     TRIM_LAST.with(|c| c.set(Some(press)));
     TRIM_REMOVED.with(|r| r.borrow_mut().clear());
     true
 }
 
-/// The Trim drag's path reaches `pos`: the pieces it would remove light up (a dry run of the
+/// A drag preview and release use the active Trim variant.
+fn trim_params(tool: &Tool, mut params: Value) -> Value {
+    if tool.cmd == "sketch.trim.construction" {
+        params["construction"] = json!(true);
+    }
+    params
+}
+
+/// The Trim drag's path reaches `pos`: the pieces it would trim light up (a dry run of the
 /// command the release runs).
 pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     if TRIM_LAST.with(Cell::get).is_some_and(|last| last.distance(pos) < TRIM_STEP_PX) {
         return;
     }
     let Some(q) = on_sketch_plane(app, proj, pos) else { return };
-    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == "sketch.trim" && !t.pts.is_empty()) else { return };
+    let Some(tool) = app.tool.as_mut().filter(|t| is_trim(t.cmd) && !t.pts.is_empty()) else { return };
     if tool.pts.len() >= TRIM_PATH_MAX {
         return;
     }
@@ -204,7 +214,7 @@ pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let points: Vec<[f64; 2]> = tool.pts.iter().map(|p| [p.0.x, p.0.y]).collect();
     let removed = app
         .session
-        .execute("sketch.trim.path", &json!({"points": points, "dry_run": true}))
+        .execute("sketch.trim.path", &trim_params(tool, json!({"points": points, "dry_run": true})))
         .map(|v| {
             v["removed"]
                 .as_array()
@@ -221,7 +231,7 @@ pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
 /// closer than a step to the one before, once the path has left the press (a press that never
 /// moved a step away stays a click).
 pub fn trim_drag_release_at(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
-    let left_press = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim" && t.pts.len() >= 2);
+    let left_press = app.tool.as_ref().is_some_and(|t| is_trim(t.cmd) && t.pts.len() >= 2);
     if left_press && TRIM_LAST.with(Cell::get) != Some(pos) {
         TRIM_LAST.with(|c| c.set(None));
     }
@@ -236,12 +246,13 @@ const TRIM_PATH_MAX: usize = 2_000;
 pub fn trim_drag_end(app: &mut SolveApp) -> bool {
     TRIM_LAST.with(|c| c.set(None));
     let crossed = TRIM_REMOVED.with(|r| !std::mem::take(&mut *r.borrow_mut()).is_empty());
-    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == "sketch.trim") else { return false };
+    let Some(tool) = app.tool.as_mut().filter(|t| is_trim(t.cmd)) else { return false };
     let points: Vec<[f64; 2]> = std::mem::take(&mut tool.pts).iter().map(|p| [p.0.x, p.0.y]).collect();
     if !crossed || points.len() < 2 {
         return false;
     }
-    let _ = app.run("sketch.trim.path", json!({"points": points}));
+    let params = trim_params(tool, json!({"points": points}));
+    let _ = app.run("sketch.trim.path", params);
     true
 }
 
@@ -1619,7 +1630,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.repair_link" => Mode::ModelRef,
         "inspect.curvature_comb" | "canvas.insert" | "canvas.decal" => Mode::ModelRef,
         "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.control_net" | "inspect.continuity" => Mode::ModelRef,
-        "sketch.trim" | "sketch.extend" | "sketch.break" => Mode::CurveAt,
+        "sketch.trim" | "sketch.trim.construction" | "sketch.extend" | "sketch.break" => Mode::CurveAt,
         "sketch.line.midpoint" => Mode::Points(2),
         "sketch.arc.tangent" => Mode::Points(2),
         "sketch.ellipse" | "sketch.conic" | "sketch.slot.center_point" => Mode::Points(3),
@@ -1702,6 +1713,7 @@ pub fn hint(id: &str) -> Option<String> {
             "canvas.insert" => tr!("canvas.place_hint"),
             "canvas.decal" => tr!("canvas.decal_place_hint"),
             "sketch.trim" => tr!("sketch.hint.trim"),
+            "sketch.trim.construction" => tr!("sketch.hint.trim-construction"),
             "sketch.extend" => tr!("sketch.hint.extend"),
             "sketch.break" => tr!("sketch.hint.break"),
             "sketch.line.midpoint" => "Midpoint line: click the middle, then an end",
@@ -2174,7 +2186,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             });
             if let Some((active, id, hit_point)) = curve {
                 let is_wire = solved_sketch(app, active).is_some_and(|ss| ss.sketch.wire_index(&id).is_some());
-                let at_val = if is_wire && matches!(cmd, "sketch.trim" | "sketch.extend") {
+                let at_val = if is_wire && (is_trim(cmd) || cmd == "sketch.extend") {
                     Some(json!([hit_point.x, hit_point.y, hit_point.z]))
                 } else {
                     at.map(|(p, _)| {
@@ -2209,8 +2221,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     } else {
                         tool.picks.clear();
                         tool.point_picks.clear();
+                        let params = json!({"curve": id, "at": at_val});
                         // A cut of a projected curve stays live: say so (#8979).
-                        if let Ok(done) = app.run(cmd, json!({"curve": id, "at": at_val}))
+                        if let Ok(done) = app.run(cmd, params)
                             && (done.pointer("/result/follows").or_else(|| done.get("follows"))).is_some_and(Value::is_string)
                         {
                             app.set_tool_hint(tr!(app, "sketch.hint.trim-follows").to_string());
@@ -2695,6 +2708,7 @@ impl SketchStateKey {
 /// preview both ask for it each frame).
 struct TrimHoverCache {
     key: SketchStateKey,
+    trim_construction: bool,
     hover: Option<solidcraft_engine::cmd::TrimHover>,
     piece: Option<([u64; 2], Option<Vec<Vec2>>)>,
 }
@@ -2713,23 +2727,29 @@ thread_local! {
 }
 
 /// With Trim active and the cursor over curve `id` of `sketch` (the active sketch): the piece a
-/// click takes away (#3052), which the hover shows in place of the whole curve. `None` with
+/// click trims (#3052), which the hover shows in place of the whole curve. `None` with
 /// another tool, or for a curve trim cuts otherwise (`solidcraft_engine::cmd::trim_piece`).
 pub(crate) fn trim_hover_piece(app: &SolveApp, sketch: u64, id: &str) -> Option<Vec<Vec2>> {
-    let tool = app.tool.as_ref().filter(|t| t.cmd == "sketch.trim")?;
+    let tool = app.tool.as_ref().filter(|t| is_trim(t.cmd))?;
     let (at, _) = tool.hover.as_ref()?;
     if active_sketch(app) != Some(sketch) {
         return None;
     }
     let solve = solved_sketch(app, sketch)?;
+    let trim_construction = tool.cmd == "sketch.trim.construction";
     let cursor = [at.x.to_bits(), at.y.to_bits()];
     TRIM_HOVER.with(|c| {
         let mut c = c.borrow_mut();
         let cache = match c.take() {
-            Some(cache) if cache.key.matches(app, &solve, id) => c.insert(cache),
+            Some(cache) if cache.trim_construction == trim_construction && cache.key.matches(app, &solve, id) => c.insert(cache),
             _ => c.insert(TrimHoverCache {
                 key: SketchStateKey::new(app, &solve, id),
-                hover: solidcraft_engine::cmd::trim_hover(&solve.sketch, id),
+                trim_construction,
+                hover: if trim_construction && solve.sketch.curves.iter().find(|c| c.id == id).is_some_and(|c| c.construction) {
+                    None
+                } else {
+                    solidcraft_engine::cmd::trim_hover(&solve.sketch, id)
+                },
                 piece: None,
             }),
         };
@@ -2830,8 +2850,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             .map(|piece| piece.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
             .or_else(|| trim_hover_piece_3d(app, *sketch, id, *point));
         if let Some(world) = trim_world {
-            // In the error colour, thicker than a hover: it is what the click deletes.
-            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
+            let color = if t.cmd == "sketch.trim.construction" { tk.preview_new } else { tk.error };
+            crate::tools::paint_sketch_path(&world, u8::from(t.cmd == "sketch.trim.construction"), 0.0, painter, proj, Stroke::new(4.5, color));
         }
         // Extend preview: the line or arc that would be added (or the end that would move).
         let extend_world = extend_preview_piece(app, *sketch, id)
@@ -2843,12 +2863,17 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         }
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
-    // A Trim drag: the pieces it will remove, then the path drawn so far.
-    if t.cmd == "sketch.trim" && !t.pts.is_empty() {
+    // A Trim drag: the pieces it will trim, then the path drawn so far.
+    if is_trim(t.cmd) && !t.pts.is_empty() {
         TRIM_REMOVED.with(|r| {
             for piece in r.borrow().iter() {
-                let line: Vec<Pos2> = piece.iter().filter_map(|p| to(*p)).collect();
-                painter.add(egui::Shape::line(line, Stroke::new(4.0, tk.error.gamma_multiply(0.8))));
+                if t.cmd == "sketch.trim.construction" {
+                    let world: Vec<_> = piece.iter().map(|p| ss.plane.to_world(*p)).collect();
+                    crate::tools::paint_sketch_path(&world, 1, 0.0, painter, proj, Stroke::new(4.0, tk.preview_new));
+                } else {
+                    let line: Vec<Pos2> = piece.iter().filter_map(|p| to(*p)).collect();
+                    painter.add(egui::Shape::line(line, Stroke::new(4.0, tk.error.gamma_multiply(0.8))));
+                }
             }
         });
         let path: Vec<Pos2> = t.pts.iter().filter_map(|p| to(p.0)).collect();

@@ -50,7 +50,7 @@ mod tests {
                 Some("surface")
             } else if c.panel == "CONSTRAINTS" {
                 Some("constraint")
-            } else if matches!(c.id, "sketch.construction" | "sketch.centerline" | "sketch.crosshairs")
+            } else if matches!(c.id, "sketch.construction" | "sketch.centerline" | "sketch.crosshairs" | "sketch.trim.construction")
                 || c.id.starts_with("sketch.construction_line")
             {
                 Some("construction")

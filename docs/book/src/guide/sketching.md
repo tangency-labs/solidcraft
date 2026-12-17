@@ -134,9 +134,16 @@ fit-point and control-point splines, conics, points and text. **Construction** (
 into reference geometry that doesn't form profiles. It switches selected points too: a
 construction point is drawn as an open square and a Hole from the whole sketch leaves it out.
 A Hole already made keeps its sites. Preferences › Sketch › *X switches selected points to construction* (on by default) controls this: off, points are left out and X with only points selected switches the drawing mode, as it always has. Modify tools include trim (T), extend, break,
-fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
-piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
-and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
+fillet, chamfer, offset (O), mirror, patterns, move/copy and scale.
+
+**Trim** removes the piece you click. To keep it as a guide, choose **Trim to Construction**
+from the Trim dropdown or select the dashed icon under **Feature Options**. The piece between
+the nearest crossings becomes construction geometry and stops dividing the sketch profile.
+In either mode, drag across several pieces to preview them and release to trim them in one
+undo step (`sketch.trim.path`). By default, **T** starts the last Trim mode you used. Check
+**Shortcut starts the listed tool** to make **T** start regular Trim.
+
+Removing a whole curve
 that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
 keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another

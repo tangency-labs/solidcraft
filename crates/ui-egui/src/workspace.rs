@@ -1303,6 +1303,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sketch.pattern.circular", "Circular"),
     ("sketch.pattern.rectangular", "Rectangular"),
     ("sketch.rectangle.two_point", "Rectangle"),
+    ("sketch.trim.construction", "Trim"),
     ("solid.move", "Move / Copy"),
     ("solid.pattern.rectangular", "Pattern"),
     ("surface.extrude", "Extrude"),

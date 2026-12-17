@@ -335,8 +335,8 @@ impl JsonSchema for PickPoint {
     }
 }
 
-/// Remove the piece between the nearest boundaries around the pick. Crossings with other curves
-/// and points constrained onto the curve are boundaries. With no boundaries the whole curve goes.
+/// Trim the piece between the nearest crossings or constrained points around the pick.
+/// With no boundaries the choice applies to the whole curve.
 /// Trimming a curve that has offsets, or a piece of an offset's copy, releases the offset into
 /// the dimensions that held it (#8074). One undo step.
 #[derive(Debug, JsonSchema)]
@@ -346,11 +346,15 @@ pub struct TrimParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub curve: Option<String>,
-    /// A point on the piece to remove, in mm (`[x, y]` on the sketch plane, or `[x, y, z]` in
+    /// A point on the piece to trim, in mm (`[x, y]` on the sketch plane, or `[x, y, z]` in
     /// world space for a 3D sketch curve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PickPoint")]
     pub at: Option<PickPoint>,
+    /// Keep the picked piece as construction geometry. Defaults to false for `sketch.trim`
+    /// and is always true for `sketch.trim.construction`.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -365,11 +369,12 @@ impl TrimParams {
         let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
-        Ok(TrimParams { curve, at, sketch })
+        let construction = flag(p, "construction")?;
+        Ok(TrimParams { construction, curve, at, sketch })
     }
 }
 
-/// Trim every piece a path drawn across the sketch crosses, as `sketch.trim` removes the piece
+/// Trim every piece a path drawn across the sketch crosses, as `sketch.trim` treats the piece
 /// at each crossing, in the order the path crosses them. A piece crossed again after it is gone
 /// is not trimmed twice. Projected geometry, infinite lines, offset outputs other than a single
 /// line's, and pieces `sketch.trim` refuses are passed over (the reply's `skipped` says why).
@@ -384,6 +389,9 @@ pub struct TrimPathParams {
     /// Report what would be trimmed without changing the design. Default: false.
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// Keep the trimmed part as construction geometry on the sketch plane. Default: false (delete).
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -407,7 +415,8 @@ impl TrimPathParams {
         };
         let dry_run = flag(p, "dry_run")?;
         let sketch = sketch_of(p)?;
-        Ok(TrimPathParams { points, dry_run, sketch })
+        let construction = flag(p, "construction")?;
+        Ok(TrimPathParams { construction, points, dry_run, sketch })
     }
 }
 
@@ -1532,10 +1541,21 @@ read_params!(
 // ---------------------------------------------------------------------------------------------
 // Replies
 
-/// What `sketch.trim` removed from a curve, and what became of it.
+/// What happened to the picked piece of a curve.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TrimOutcome {
+    /// The pick stays in the sketch as construction geometry.
+    Construction {
+        /// The curve that was trimmed.
+        trimmed: String,
+        /// The ids of the construction curves on the picked interval.
+        construction: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        offset_released: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
+    },
     /// Nothing crossed the curve: it went whole.
     Deleted {
         /// The curve that went.
@@ -1572,7 +1592,8 @@ impl TrimOutcome {
     /// The outcome with the offsets whose linked extents the trim released.
     pub fn released(mut self, ids: Vec<String>) -> Self {
         match &mut self {
-            TrimOutcome::Deleted { offset_released, .. }
+            TrimOutcome::Construction { offset_released, .. }
+            | TrimOutcome::Deleted { offset_released, .. }
             | TrimOutcome::Freeform { offset_released, .. }
             | TrimOutcome::Trimmed { offset_released, .. } => {
                 *offset_released = ids;
@@ -1583,7 +1604,7 @@ impl TrimOutcome {
 
     /// The outcome with the projected curve the kept piece follows.
     pub fn following(mut self, source: Option<String>) -> Self {
-        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+        if let TrimOutcome::Trimmed { follows, .. } | TrimOutcome::Construction { follows, .. } = &mut self {
             *follows = source;
         }
         self
@@ -1593,7 +1614,7 @@ impl TrimOutcome {
 /// What `sketch.trim` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TrimResult {
-    /// What was removed.
+    /// What was trimmed.
     pub result: TrimOutcome,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
@@ -1610,7 +1631,7 @@ pub struct TrimResult {
 pub struct TrimPathResult {
     /// Each trim's result, in the order the path crossed the pieces.
     pub trimmed: Vec<TrimOutcome>,
-    /// Each removed piece as a polyline of [x, y] points, in the same order.
+    /// Each piece removed from the profile (deleted or kept as construction), as a polyline of [x, y] points in the same order.
     pub removed: Vec<Vec<[f64; 2]>>,
     /// Why crossings were passed over, each reason once.
     pub skipped: Vec<String>,

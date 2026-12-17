@@ -207,7 +207,7 @@ construction = [
   "centerline", "construction", "construction_line", "construction_line_angle",
   "construction_line_bisector", "construction_line_horizontal", "construction_line_parallel",
   "construction_line_perpendicular", "construction_line_tangent_at", "construction_line_tangent_external",
-  "construction_line_tangent_two", "construction_line_vertical", "infinite",
+  "construction_line_tangent_two", "construction_line_vertical", "infinite", "trim_construction",
 ]
 mesh = [
   "mesh_body",

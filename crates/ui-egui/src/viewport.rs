@@ -7102,7 +7102,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
         // yield so a drawn rectangle on a face is not refused as projected geometry (#8979).
-        let trim_prefers_free = active_tool.is_some_and(|t| matches!(t.cmd, "sketch.trim" | "sketch.extend" | "sketch.break"));
+        let trim_prefers_free =
+            active_tool.is_some_and(|t| crate::sketch_families::is_trim(t.cmd) || matches!(t.cmd, "sketch.extend" | "sketch.break"));
         // Line-only constraint tools prefer straight lines (including spline tangent handles) over
         // curved geometry under the same click, while lone circles still wake their centre (#25717).
         let line_only = active_tool.is_some_and(|t| {
@@ -12565,7 +12566,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Trim also trims by press and drag across the pieces to remove (its own release handling,
         // so not a click that moved on the way below).
-        if app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim")
+        if app.tool.as_ref().is_some_and(|t| crate::sketch_families::is_trim(t.cmd))
             && !held
             && primary_nav.is_none()
             && mode.is_none()
