@@ -2787,7 +2787,10 @@ impl Surface {
                         // and its UV tangent taken. Only the tangent: the rest of the start
                         // (its point, its boundary state) is the walk's. A copy that does not
                         // drop has no tangent to give, and the start keeps the one it has. So
-                        // does a start on a side of the domain: there the fix-up of the flushed
+                        // does a start on a side of the domain that the curve turns into or out
+                        // of (a curve running along the side has no across component for the fix-up
+                        // to move, so it takes the tangent ahead too, as the span after a corner of
+                        // a rim on the domain's edge must): there the fix-up of the flushed
                         // polygon moves the control points beside the knot onto the side, so
                         // the tangent is not the one the trim keeps, and a long span that the
                         // right tangent lets pass would be moved by it, past the tolerance
@@ -2804,7 +2807,10 @@ impl Surface {
                                     &s_uv_domain,
                                     false,
                                 ) {
-                                    Ok(_) if again.on_boundary == Some(true) => {}
+                                    Ok(_)
+                                        if again.on_boundary == Some(true)
+                                            && (again.entering_domain != Some(false)
+                                                || again.leaving_domain != Some(false)) => {}
                                     Ok(_) => start.uv_pd[1] = again.uv_pd[1],
                                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                                     Err(_) => {}
