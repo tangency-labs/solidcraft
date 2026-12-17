@@ -25,6 +25,10 @@ use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Bo
 const TAN_59: f64 = 1.664_279_482_350_518_3;
 /// tan 30° = 1/√3.
 const TAN_30: f64 = 0.577_350_269_189_625_8;
+/// tan 2°, cos 20° and sin 20°, the creased bar's taper and tilt.
+const TAN_2: f64 = 0.034_920_769_491_747_73;
+const COS_20: f64 = 0.939_692_620_785_908_4;
+const SIN_20: f64 = 0.342_020_143_325_668_7;
 
 fn degrees(d: f64) -> f64 {
     d * PI / 180.0
@@ -1515,8 +1519,8 @@ fn a_drum_screwed_across_a_ring_sector() {
 /// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
 /// three rectangles, whose edges are degree-1 splines. Returns the bar, its corners and `n`.
 fn creased_bar() -> (Body, Vec<[f64; 3]>, [f64; 3]) {
-    let t = det::tan(degrees(2.0));
-    let (c, s) = (det::cos(degrees(20.0)), det::sin(degrees(20.0)));
+    let t = TAN_2;
+    let (c, s) = (COS_20, SIN_20);
     let (v, n) = ([0.0, c, -s], [0.0, s, c]);
     let at = |a: f64, b: f64, h: f64| [a, b * v[1] + h * n[1], b * v[2] + h * n[2]];
     let mut corners = Vec::new();
@@ -1580,7 +1584,7 @@ fn hull_area(points: &[[f64; 2]]) -> f64 {
 #[test]
 fn a_lofted_creased_bar_slid_is_its_envelope() {
     let (bar, corners, n) = creased_bar();
-    let t = det::tan(degrees(2.0));
+    let t = TAN_2;
     let section = |h: f64| (3.0 - 2.0 * h * t) * (4.0 - 2.0 * h * t);
     let volume = 2.0 * 4.0 / 6.0 * (section(0.0) + 4.0 * section(2.0) + section(4.0));
     let from_above: Vec<[f64; 2]> = corners.iter().map(|p| [p[0], p[1]]).collect();
