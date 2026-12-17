@@ -150,6 +150,8 @@ pub enum Lap {
     /// Each panel's metal kept `gap / 2` off the surface halfway between the two, through its
     /// whole thickness: a mitered corner, or a slit `gap` wide through a flat panel.
     Miter { gap: f64 },
+    /// One panel ends square against the other, with `gap` between their faces.
+    Butt { covering_a: bool, gap: f64 },
     /// One panel covers the other's thickness, with `gap` between their facing surfaces: a
     /// lapped corner. `covering_a` says the joint's `a` panel is the one that covers; `None`
     /// as the amount covers the whole thickness, and so follows the sheet's.

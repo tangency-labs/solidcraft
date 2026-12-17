@@ -25,6 +25,7 @@ impl Lap {
     pub fn cuts(&self, turn: f64, thickness: f64) -> (f64, f64) {
         match *self {
             Lap::Cut(a, b) => (a.max(0.0), b.max(0.0)),
+            Lap::Butt { covering_a, gap } => Lap::Overlap { covering_a, amount: Some(0.0), gap }.cuts(turn, thickness),
             Lap::Overlap { covering_a, amount, gap } => {
                 let (sin, cos) = turn.det_sin_cos();
                 let face = if turn > 0.0 { thickness } else { 0.0 };

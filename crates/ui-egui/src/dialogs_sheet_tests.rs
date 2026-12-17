@@ -9,9 +9,9 @@ use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 #[test]
 fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
     assert_eq!(corner_kind(0, ""), CornerJoinKind::Butt);
-    assert_eq!(corner_kind(1, ""), CornerJoinKind::Miter);
-    assert_eq!(corner_kind(2, ""), CornerJoinKind::FullOverlap);
-    assert_eq!(corner_kind(2, "1 mm"), CornerJoinKind::PartialOverlap);
+    assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
+    assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
+    assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
 }
 
 /// A 100 x 60 base flange on XY (2.5 mm steel).
