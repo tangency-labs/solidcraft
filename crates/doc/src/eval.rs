@@ -38048,7 +38048,7 @@ mod chain_tests {
         assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
     }
 
-    /// The same plate, 40 deep through a parameter `w`, chamfered 30 at a pick on its front top edge
+    /// The same plate, 40 deep through a parameter `w`, chamfered 45 at a pick on its front top edge
     /// and one on its back top edge, with the box the body had when they were picked saved beside
     /// them. Widened to 60 deep, the back pick lies 20 from every edge, but its place in the body's
     /// box follows the edge: it is found again, not carried by distance. The chamfer is too large
@@ -38069,7 +38069,7 @@ mod chain_tests {
         doc.add_feature(plate, None).unwrap();
         let chamfer = FeatureKind::Chamfer {
             edges: [Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)].into_iter().map(crate::Position).collect(),
-            distance: "30".into(),
+            distance: "45".into(),
             distance2: None,
             angle: None,
             flip: false,
