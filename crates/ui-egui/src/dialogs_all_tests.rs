@@ -7197,7 +7197,7 @@ mod fillet_groups {
             "two groups are past {fit} mm and no edge is named"
         );
         assert_eq!(groups::refused_group(dialog(&h), &h.app.session, &error, Some(fit)), Some(1), "{error}");
-        let label = tr!("ui.fillet_use_fit_size", size = crate::length_input::shown(&h.app.session.doc, fit)).to_string();
+        let label = tr!("ui.fillet_use_fit_size", size = &crate::length_input::shown(&h.app.session.doc, fit)).to_string();
         h.step(&json!({"widget": label})).unwrap();
         h.frames(4);
         assert_eq!(groups::radius_text(dialog(&h), 0), "8 mm", "the block's group is not the refused one: {error}");
