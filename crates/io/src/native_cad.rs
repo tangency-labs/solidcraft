@@ -616,6 +616,9 @@ pub struct CadmpegOptions {
     /// OpenUSD physics: the named joint origin whose point the link of its placement is written
     /// about (`base_frame`).
     pub base_frame: Option<String>,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
 pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};

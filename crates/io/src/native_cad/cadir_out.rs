@@ -133,7 +133,7 @@ fn structure(
                 id: o.id,
                 component: o.component,
                 parent: o.parent,
-                name: o.name.clone(),
+                name: crate::step_occurrence_name(doc, o, !options.omit_instance_suffix),
                 transform: o.transform,
                 grounded: o.grounded,
             })
