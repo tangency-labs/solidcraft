@@ -8005,13 +8005,17 @@ struct ThreadSearch {
     read: Arc<[usize]>,
 }
 
+/// How many states the search of one thread is kept for ([`THREAD_SEARCHES`]).
+const THREAD_SEARCHES_PER_FEATURE: usize = 16;
+
 thread_local! {
-    /// The last search of each modelled thread, by feature. The search measures every body of the
-    /// state against the thread's box, and a thread asks for it when it is fingerprinted, when it is
-    /// keyed, and when its placements are read: made again each time, a design with a thread for
-    /// each screw cost its threads times its bodies on every evaluation, one served from the cache
-    /// as well.
-    static THREAD_SEARCHES: std::cell::RefCell<std::collections::HashMap<u64, ThreadSearch>> = std::cell::RefCell::default();
+    /// The last searches of each modelled thread, by feature: one for each of the states it was
+    /// recently looked up in (a drive back and forth between poses meets each of them again). The
+    /// search measures every body of the state against the thread's box, and a thread asks for it
+    /// when it is fingerprinted, when it is keyed, and when its placements are read: made again
+    /// each time, a design with a thread for each screw cost its threads times its bodies on every
+    /// evaluation, one served from the cache as well.
+    static THREAD_SEARCHES: std::cell::RefCell<std::collections::HashMap<u64, Vec<ThreadSearch>>> = std::cell::RefCell::default();
 }
 
 /// The bodies a modelled thread with `targets` reads in `st`: the indices of the targets, and the
@@ -8029,13 +8033,14 @@ fn thread_search(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName
     };
     let found = THREAD_SEARCHES.with(|searches| {
         let searches = searches.borrow();
-        let s = searches.get(&f.id)?;
-        let same = s.resized == resized
-            && s.designation == designation
-            && s.targets == read
-            && s.bodies.len() == st.bodies.len()
-            && s.bodies.iter().zip(&st.bodies).all(|((name, identity), b)| *name == b.name && identity.matches(&b.body));
-        same.then(|| s.read.clone())
+        searches.get(&f.id)?.iter().find_map(|s| {
+            let same = s.resized == resized
+                && s.designation == designation
+                && s.targets == read
+                && s.bodies.len() == st.bodies.len()
+                && s.bodies.iter().zip(&st.bodies).all(|((name, identity), b)| *name == b.name && identity.matches(&b.body));
+            same.then(|| s.read.clone())
+        })
     });
     if let Some(all) = found {
         return Some((read, all));
@@ -8043,11 +8048,15 @@ fn thread_search(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName
     let all: Arc<[usize]> = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?.into();
     THREAD_SEARCHES.with(|searches| {
         let mut searches = searches.borrow_mut();
-        if searches.len() >= 4096 {
+        if searches.len() >= 1024 {
             searches.clear();
         }
         let bodies = st.bodies.iter().map(|b| (b.name.clone(), b.body.weak_identity())).collect();
-        searches.insert(f.id, ThreadSearch { resized, designation, targets: read.clone(), bodies, read: all.clone() });
+        let kept = searches.entry(f.id).or_default();
+        if kept.len() >= THREAD_SEARCHES_PER_FEATURE {
+            kept.remove(0);
+        }
+        kept.push(ThreadSearch { resized, designation, targets: read.clone(), bodies, read: all.clone() });
     });
     Some((read, all))
 }
