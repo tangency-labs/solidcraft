@@ -17659,6 +17659,9 @@ fn with_failing_edge_hint(
 /// How many points along each edge [`left_sharp_note`] checks.
 const LEFT_SHARP_SAMPLES: usize = 7;
 
+/// How many of the edges [`left_sharp_note`] gives a point on; the others are counted.
+const LEFT_SHARP_SHOWN: usize = 8;
+
 /// Points along each edge that `picks` run on into tangentially beyond the picked edges
 /// themselves ([`kernel::tangent_chain_beyond_points`]), on `body` before the blend: the edges a
 /// blend with tangent propagation would take with them, [`LEFT_SHARP_SAMPLES`] points each.
@@ -17710,22 +17713,31 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
         Ok(classes) => classes,
         Err(e) => return Some(unchecked(&e)),
     };
+    // For each edge still sharp, the point of it on the result's boundary nearest the middle of its
+    // samples (the samples at its ends are the ones next to a vertex, where other edges are as
+    // near): the way to pick it in another blend without reading the whole topology.
     let mut start = 0;
-    let n = beyond
-        .iter()
-        .filter(|edge| {
-            let end = start + edge.len();
-            let points = classes.get(start..end).unwrap_or_default();
-            start = end;
-            points.iter().any(|c| matches!(c, kernel::PointClass::OnBoundary))
-        })
-        .count();
+    let mut sharp: Vec<Vec3> = Vec::new();
+    for edge in beyond {
+        let end = start + edge.len();
+        let on_edge = classes.get(start..end).unwrap_or_default();
+        start = end;
+        let middle = edge.len() / 2;
+        let sharp_at = edge.iter().zip(on_edge).enumerate().filter(|(_, (_, c))| matches!(c, kernel::PointClass::OnBoundary));
+        if let Some((_, (at, _))) = sharp_at.min_by_key(|(k, _)| k.abs_diff(middle)) {
+            sharp.push(*at);
+        }
+    }
+    let n = sharp.len();
     if n == 0 {
         return None;
     }
-    let (edges, are, them) = if n == 1 { ("1 edge".to_string(), "is", "it") } else { (format!("{n} edges"), "are", "them") };
+    let (edges, are, them, each) = if n == 1 { ("1 edge".to_string(), "is", "it", "it") } else { (format!("{n} edges"), "are", "them", "each") };
+    let shown: Vec<String> = sharp.iter().take(LEFT_SHARP_SHOWN).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).collect();
+    let more = if n > LEFT_SHARP_SHOWN { format!(" and {} more", n - LEFT_SHARP_SHOWN) } else { String::new() };
     Some(format!(
-        "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet)"
+        "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet); a point on {each}: {}{more}",
+        shown.join("; ")
     ))
 }
 
@@ -38123,13 +38135,21 @@ mod chain_tests {
         let socket = (Vec3::new(20.0, 0.0, 5.0), Operation::Cut);
         let quarter = Vec3::new(20.0 + 3.0 * FRAC_1_SQRT_2, 0.0, 5.0 - 3.0 * FRAC_1_SQRT_2);
         let (warning, removed) = build(socket, fillet(quarter, "0.5", false));
+        let warning = warning.unwrap_or_default();
+        let (note, points) = warning.split_once("; a point on each: ").unwrap_or((warning.as_str(), ""));
         assert_eq!(
-            warning.as_deref(),
-            Some(
-                "2 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false rounds only the \
-                 picked edges (to blend them too, pick them in another fillet, which may fail where the edges meet)"
-            )
+            note,
+            "2 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false rounds only the \
+             picked edges (to blend them too, pick them in another fillet, which may fail where the edges meet)"
         );
+        // A point on each edge left sharp, on the socket's rim (radius 3 about (20, 0, 5), in the plane y = 0), to pick it by.
+        let points: Vec<Vec<f64>> =
+            points.split("; ").map(|p| p.trim_matches(['(', ')']).split(", ").filter_map(|v| v.parse().ok()).collect()).collect();
+        assert_eq!(points.len(), 2, "{warning}");
+        for p in &points {
+            assert_eq!(p.len(), 3, "{warning}");
+            assert!(p[1].abs() < 1e-3 && ((p[0] - 20.0).det_hypot(p[2] - 5.0) - 3.0).abs() < 5e-3, "{p:?} is not on the rim: {warning}");
+        }
         // A quarter of the rim rounded: about a quarter of the 1.05 mm³ the whole rim's round takes.
         assert!(removed < -0.15 && removed > -0.4, "{removed}");
         let bevel = FeatureKind::Chamfer {
@@ -38144,6 +38164,7 @@ mod chain_tests {
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
         assert!(warning.contains("tangent_chain: false chamfers only the picked edges") && warning.contains("in another chamfer"), "{warning}");
+        assert!(warning.contains("; a point on each: ("), "{warning}");
         let ball = (Vec3::new(20.0, 20.0, 10.0), Operation::Join);
         let (warning, added) = build(ball, fillet(Vec3::new(20.0 + 3.0 * FRAC_1_SQRT_2, 20.0 + 3.0 * FRAC_1_SQRT_2, 10.0), "0.5", false));
         assert_eq!(warning, None);
@@ -38205,6 +38226,7 @@ mod chain_tests {
         };
         let warning = variable(false);
         assert!(warning.starts_with("7 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false"), "{warning}");
+        assert!(warning.contains("; a point on each: ("), "{warning}");
         let warning = variable(true);
         assert!(warning.starts_with("7 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
         assert!(warning.contains("takes its picked edge alone where the tangent chain closes on itself"), "{warning}");
