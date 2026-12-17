@@ -116,11 +116,10 @@ fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
     }
 }
 
-/// A cut in the flat that runs from the base across the wall's bend and takes that end of the
-/// bend away leaves new free edges on the base. Folded again, an edge flange takes the one along
-/// the base, as it takes an edge of a cut that stops short of the bend (#25042).
-#[test]
-fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
+/// A 200 x 100 base with a 30 high wall inside along its edge at y = 100, unfolded, a cut in the
+/// flat from (150, 80) across the wall's bend and on past the base's end at x = 200, and folded
+/// again: the cut leaves new free edges on the base, the one along it from (150, 80) to (200, 80).
+fn cut_across_the_wall() -> Session {
     let mut s = session();
     rule(&mut s, "AL2", T, 0.44, 2.0, T);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
@@ -131,18 +130,20 @@ fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
     run(&mut s, "sheet.unfold", json!({}));
     run(&mut s, "solid.box", json!({"corner": [150, 80, -1], "length": 51, "width": 80, "height": 4, "operation": "cut"}));
     run(&mut s, "sheet.refold", json!({}));
-    let v0 = exact_volume(&s);
-    let cylinders = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"]["cylinder"].as_u64();
-    let c0 = cylinders(&mut s);
-    // The edge from (150, 80) to (200, 80), on the base's top face.
-    run(&mut s, "sheet.flange", json!({"edges": [[175, 80, T]], "height": 15, "position": "inside"}));
-    let bends = flat(&mut s)["bends"].as_array().cloned().unwrap_or_default();
+    s
+}
+
+/// Checks that a 15 high edge flange inside on the edge from (150, 80) to (200, 80) of
+/// [`cut_across_the_wall`], whose volume was `v0` and its round faces `c0`, stands there.
+fn flanged_on_the_cut_edge(s: &mut Session, v0: f64, c0: Option<u64>) {
+    let bends = flat(s)["bends"].as_array().cloned().unwrap_or_default();
     // The wall's bend, which the cut left 150 long, and the new flange's bend along the 50 long edge.
     let mut lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
     lengths.sort_by(f64::total_cmp);
     assert!(lengths.len() == 2 && (lengths[0] - 50.0).abs() < 1e-9 && (lengths[1] - 150.0).abs() < 1e-9, "{bends:?}");
     // The new bend adds its two round faces, inside and outside.
-    assert_eq!(cylinders(&mut s), c0.map(|c| c + 2));
+    assert!(c0.is_some(), "the body's faces are classified");
+    assert_eq!(cylinders(s), c0.map(|c| c + 2));
     // Inside, the flange's outer face stays on the edge's line, so along its 50 the base gives
     // up the bend's outside setback, (R + T) tan 45° = 4, and the flange adds its leg,
     // 15 - (R + T) = 11, T thick, and its bend, a quarter of the ring between R and R + T. The
@@ -152,7 +153,49 @@ fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
     let (r, leg, ba) = (2.0, 15.0 - 4.0, PI / 2.0 * (2.0 + 0.44 * T));
     let slot = T * (T / 2.0 + ba + leg + T);
     let want = v0 + T * 50.0 * (leg - 4.0) + 50.0 * PI / 4.0 * ((r + T) * (r + T) - r * r) - T * slot;
-    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(s));
+}
+
+/// The round faces of the body.
+fn cylinders(s: &mut Session) -> Option<u64> {
+    run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"]["cylinder"].as_u64()
+}
+
+/// A cut in the flat that runs from the base across the wall's bend and takes that end of the
+/// bend away leaves new free edges on the base. Folded again, an edge flange takes the one along
+/// the base, as it takes an edge of a cut that stops short of the bend (#25042).
+#[test]
+fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
+    let mut s = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&s), cylinders(&mut s));
+    // The edge from (150, 80) to (200, 80), on the base's top face, kept by its name.
+    run(&mut s, "sheet.flange", json!({"edges": [[175, 80, T]], "height": 15, "position": "inside", "name": "Lip"}));
+    let named = s.doc.find_feature("Lip").map(|f| f.edge_names.clone()).unwrap_or_default();
+    assert!(named.first().is_some_and(|n| !n.is_empty()), "{named:?}");
+    flanged_on_the_cut_edge(&mut s, v0, c0);
+}
+
+/// A pick on that edge 1 from its end at (200, 80) lies within reach (twice the thickness) of
+/// the base's end at x = 200 as well, whose edge in the base's outline still runs on where the
+/// cut took the material. The edge the cut left is the nearer, and the flange stands on it.
+#[test]
+fn an_edge_flange_picked_near_the_end_of_an_edge_a_flat_cut_across_a_bend_leaves_takes_it() {
+    let mut s = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&s), cylinders(&mut s));
+    run(&mut s, "sheet.flange", json!({"edges": [[199, 80, T]], "height": 15, "position": "inside"}));
+    flanged_on_the_cut_edge(&mut s, v0, c0);
+}
+
+/// 30 high, the flange lies flat from its bend's start at y = 80 - 4 out past its allowance
+/// π/2 (R + K T) and its leg, 30 - 4, to y = 106.5, across the wall's bend, which starts at
+/// y = 100 - 4 = 96: where the cut took the wall's material, which would come back. It is refused.
+#[test]
+fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it_lies_on_the_bend() {
+    let mut s = cut_across_the_wall();
+    let v0 = exact_volume(&s);
+    let e = s.execute("sheet.flange", &json!({"edges": [[175, 80, T]], "height": 30, "position": "inside"})).unwrap_err().to_string();
+    assert!(e.contains("make the flange lower"), "{e}");
+    assert!((exact_volume(&s) - v0).abs() < 1e-9 * v0, "{} vs {v0}", exact_volume(&s));
 }
 
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
