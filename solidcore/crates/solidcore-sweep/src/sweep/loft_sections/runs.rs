@@ -705,7 +705,7 @@ pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
             d.filter(|d| (1..=MAX_DEGREE).contains(d)).map(|d| m.max(d))
         })
         .ok_or_else(bad)?;
-    let mut raised: Vec<Vec<[f64; 4]>> = Vec::with_capacity(pieces.len());
+    let mut raised: Vec<Vec<[f64; 4]>> = Vec::new();
     for p in pieces {
         if p.iter()
             .any(|h| !(h.iter().all(|v| v.is_finite()) && h[3] > 0.0))

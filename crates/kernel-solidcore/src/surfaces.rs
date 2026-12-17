@@ -2796,6 +2796,12 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(unpaired)?;
                 let parts = cad_geom::space_section::span_parts(&sources, s, whole).ok_or_else(unpaired)?;
+                // Parts of one circle or line are that curve, parameterised as it is: a piece
+                // across two halves of a circle seamed elsewhere is the arc it covers.
+                let parts = cad_geom::space_section::one_curve_runs(&parts);
+                if let [part] = parts.as_slice() {
+                    return crate::loft_rails::path_seg_nurbs(part);
+                }
                 let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
                 for part in &parts {
                     let beziers = cad_geom::space_section::span_beziers(part).ok_or_else(unpaired)?;

@@ -7,12 +7,12 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::path::{PathSpan, rotate_about};
-use crate::profile::Seg2Geom as _;
+use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, points_on_one_line,
-    section_frame, section_in_frame, short_segment, span_beziers, span_in_frame, span_part,
-    span_parts, vector_area,
+    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, one_curve_runs,
+    points_on_one_line, section_frame, section_in_frame, short_segment, span_beziers,
+    span_in_frame, span_part, span_parts, vector_area,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -317,7 +317,7 @@ fn a_loop_is_framed_in_another_loops_plane() {
     assert!(farthest_off(&flat, &frame, 1e-5).unwrap() < 1e-12);
     let f = section_in_frame(&flat, &frame).unwrap();
     assert!(f.of.iter().all(|k| *k == 0), "{:?}", f.of);
-    let area: f64 = f.segs.iter().map(|s| s.area_term()).sum();
+    let area: f64 = f.segs.iter().map(Seg2Geom::area_term).sum();
     assert!((area.abs() - 25.0 * PI).abs() < 1e-9, "area {area}");
     for (seg, span) in f.segs.iter().zip(&f.spans) {
         for t in [0.0, 0.3, 1.0] {
@@ -482,7 +482,7 @@ fn a_sections_frame_is_square_to_the_area_its_curves_enclose() {
         "{:?}",
         f.frame
     );
-    let enclosed: f64 = f.segs.iter().map(|s| s.area_term()).sum();
+    let enclosed: f64 = f.segs.iter().map(Seg2Geom::area_term).sum();
     assert!((enclosed - 45.0).abs() < 1e-9, "{enclosed}");
 
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -644,6 +644,92 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
     assert_eq!(line[0].degree(), 1);
 }
 
+/// Parts of one circle or one line are that curve ([`one_curve_runs`]): the two parts a piece of
+/// 0° to 180° takes from a circle of radius 5 seamed at 37° (its arc from 217° round to 37°, then
+/// its arc from 37°) are one arc from 0° turning π, the arc of the same piece of a circle seamed
+/// at 0°. Two lines along one line running on are one line. An arc of another circle, a line that
+/// turns, a line running back, and a run of arcs past a whole turn stay apart.
+#[test]
+fn parts_of_one_circle_or_line_are_that_curve() {
+    let c = Vec3::new(0.0, 0.0, 3.0);
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let on = |deg: f64| rotate_about(Vec3::new(5.0, 0.0, 3.0), c, z, deg.to_radians());
+    let arc = |from: f64, turn: f64| PathSpan::Arc {
+        a: on(from),
+        center: c,
+        axis: z,
+        angle: turn.to_radians(),
+    };
+    let one = one_curve_runs(&[arc(0.0, 37.0), arc(37.0, 143.0)]);
+    let [
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        },
+    ] = one[..]
+    else {
+        panic!("{one:?}")
+    };
+    assert!(a.dist(on(0.0)) < 1e-12 && center.dist(c) < 1e-12 && axis.dist(z) < 1e-12);
+    assert!((angle - PI).abs() < 1e-12, "{angle}");
+    // The same arc turning back about the axis turned over goes on too.
+    let back = PathSpan::Arc {
+        a: on(37.0),
+        center: c,
+        axis: z * -1.0,
+        angle: (-143f64).to_radians(),
+    };
+    assert_eq!(one_curve_runs(&[arc(0.0, 37.0), back]).len(), 1);
+    // An arc from the same point on a circle of radius 6 (its centre 1 back from the point's
+    // radius), or one turning the other way, stays apart.
+    let wider = PathSpan::Arc {
+        a: on(37.0),
+        center: c - (on(37.0) - c) * 0.2,
+        axis: z,
+        angle: 1.0,
+    };
+    assert_eq!(one_curve_runs(&[arc(0.0, 37.0), wider]).len(), 2);
+    assert_eq!(one_curve_runs(&[arc(37.0, -37.0), arc(0.0, 90.0)]).len(), 2);
+    // Arcs past a whole turn stay apart.
+    assert_eq!(
+        one_curve_runs(&[arc(0.0, 270.0), arc(270.0, 180.0)]).len(),
+        2
+    );
+    // Lines: on along one line, turning, and back.
+    let line = |a: [f64; 3], b: [f64; 3]| PathSpan::Line {
+        a: Vec3::new(a[0], a[1], a[2]),
+        b: Vec3::new(b[0], b[1], b[2]),
+    };
+    let lines = one_curve_runs(&[
+        line([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+        line([2.0, 1.0, 1.0], [6.0, 3.0, 3.0]),
+    ]);
+    assert!(
+        matches!(lines[..], [PathSpan::Line { a, b }] if a.len() < 1e-12 && b.dist(Vec3::new(6.0, 3.0, 3.0)) < 1e-12),
+        "{lines:?}"
+    );
+    assert_eq!(
+        one_curve_runs(&[
+            line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [2.0, 1.0, 0.0])
+        ])
+        .len(),
+        2
+    );
+    assert_eq!(
+        one_curve_runs(&[
+            line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+        ])
+        .len(),
+        2
+    );
+    // Parts that do not meet stay apart.
+    assert_eq!(one_curve_runs(&[arc(0.0, 30.0), arc(37.0, 30.0)]).len(), 2);
+}
+
 /// A part of no length on a full circle is refused, not read as the whole turn (its ends are
 /// equal, as the whole turn's are).
 #[test]
@@ -712,7 +798,7 @@ fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
     );
 }
 
-/// A curve within a hair of the limit is decided by the curve, not its hull (CodeRabbit on
+/// A curve within a hair of the limit is decided by the curve, not its hull (from the review of
 /// #33026): a quadratic whose control points rise 0, 1.7499125e-5 and 4.37478125e-6 off the
 /// plane rises at most 9.9995e-6 (at t = 4/7), within 1e-5, though its hull halved until it
 /// agrees with its ends to a thousandth still reached 1.00056e-5. The same curve 1.0001 times
@@ -764,7 +850,7 @@ fn a_sections_area_does_not_hang_on_its_spans_weights() {
     assert!(plane_normal(&frame).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
 }
 
-/// Nor on how far a conic's middle weight is from one (CodeRabbit on #33009): two rational
+/// Nor on how far a conic's middle weight is from one (from the review of #33009): two rational
 /// quadratics (0,0) (5,5) (10,0) and back by (5,−5), each with weights 1, 1e20, 1, are their
 /// control polygons to rounding, so the loop encloses 50 and has its frame (Gauss–Legendre
 /// measured about 6e-16). With middle weights 1e-20 each arc is its chord: no area, no frame.
@@ -838,7 +924,7 @@ fn xy() -> Plane {
 
 /// A cubic closed at a corner, (0,0) (3,4) (−3,4) (0,0) in the frame, run backwards is its part
 /// backwards: at its seam its two ends leave different ways, so each end of the part is compared
-/// with the side of the seam it leaves or reaches (CodeRabbit on #33026). Run forwards it is
+/// with the side of the seam it leaves or reaches (from the review of #33026). Run forwards it is
 /// itself.
 #[test]
 fn a_cubic_closed_at_a_corner_runs_the_way_its_part_does() {
@@ -866,7 +952,7 @@ fn a_cubic_closed_at_a_corner_runs_the_way_its_part_does() {
     }
 }
 
-/// A whole turn that sets off inside a span comes round to it again (CodeRabbit on #33026): the
+/// A whole turn that sets off inside a span comes round to it again (from the review of #33026): the
 /// circle of radius 5 as two half circles, from the top of the first round to the top again, is
 /// the first's tail, the whole second, and the first's head; the other way round, the same
 /// three backwards.
@@ -917,7 +1003,7 @@ fn a_whole_turn_from_inside_a_span_comes_round_to_it_again() {
 }
 
 /// A conic's part is in standard form, its parameter not a linear one of the conic's, so a point
-/// found on an eighth of it is placed back on the conic through that form (CodeRabbit on
+/// found on an eighth of it is placed back on the conic through that form (from the review of
 /// #33026). The conic (0,0,0) (10,0,4) (−1,0,8), weights 1, 2, 1, projects onto the frame's x
 /// axis out to x ≈ 6.5 and back: x = 1 at t ≈ 0.027 going out and t ≈ 0.947 coming back. The
 /// piece from x = 1 to x = −1 is the coming back one, from z ≈ 7.2534 to the end.
@@ -949,7 +1035,7 @@ fn a_part_on_a_conics_returning_branch_is_found() {
 }
 
 /// An arc may turn either way: −2π about z is 2π about −z, as Bézier spans too, and frames as a
-/// section; a quarter turn back ends a quarter turn back (CodeRabbit on #33026).
+/// section; a quarter turn back ends a quarter turn back (from the review of #33026).
 #[test]
 fn an_arc_turning_back_is_the_arc_about_its_axis_turned_over() {
     let a = Vec3::new(5.0, 0.0, 0.0);
@@ -1022,7 +1108,7 @@ fn points_lie_on_one_line_only_where_their_chords_are_it() {
 }
 
 /// Closing a joint by moving a short line's start onto its end leaves it no length, and that is
-/// found (CodeRabbit on #33026): a line 1e-5 long that starts 1e-5 past where the line before it
+/// found (from the review of #33026): a line 1e-5 long that starts 1e-5 past where the line before it
 /// ends is drawn back to nothing; one 1e-3 long keeps its length.
 #[test]
 fn a_short_line_a_joint_draws_to_nothing_is_found() {
