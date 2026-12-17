@@ -1838,4 +1838,73 @@ fn issue_33634_chamfer_past_narrow_end_face_caps_at_end_edge() {
             removed - want
         );
     }
+
+    // Without the shank behind x = -63 (convex back corners at (-63, +-7)), the back wall
+    // x = -63 clips the chamfer at the same plane and must remove the identical closed-form
+    // volume at d = 5 and d = 8.
+    let no_shank = [
+        Curve::Line {
+            start: [-63.0, -7.0, 0.0],
+            end: [-60.0, -10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, -10.0, 0.0],
+            end: [0.0, -10.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [0.0, 10.0, 0.0],
+            end: [-60.0, 10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, 10.0, 0.0],
+            end: [-63.0, 7.0, 0.0],
+        },
+        Curve::Line {
+            start: [-63.0, 7.0, 0.0],
+            end: [-63.0, -7.0, 0.0],
+        },
+    ];
+    for d in [5.0, 8.0] {
+        let body = extrude(
+            &no_shank,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let v0 = common::volume(&body);
+        let edges = [
+            edge_at(&body, [-30.0, -10.0, 0.0]),
+            edge_at(&body, [10.0, 0.0, 0.0]),
+            edge_at(&body, [-30.0, 10.0, 0.0]),
+        ];
+        blend(
+            &body,
+            Blend::Chamfer,
+            &edges,
+            &[d, d, d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "no_shank d={d}: {}", report.text);
+        let removed = v0 - common::volume(&body);
+        let want = closed_form_removed(d);
+        assert!(
+            (removed - want).abs() <= 1e-4,
+            "no_shank d={d}: removed={removed:.6} want={want:.6} diff={:.6}",
+            removed - want
+        );
+    }
 }
