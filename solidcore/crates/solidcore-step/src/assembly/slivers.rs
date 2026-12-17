@@ -204,10 +204,12 @@ impl Assembly<'_> {
     pub(crate) fn collapse_coincident_pairs(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<usize> {
         let mut left_out = 0;
         let mut fi = 0;
+        let mut tol_log: Option<BaselineTolLog> = None;
         while fi < self.faces.len() {
-            if let Some(chosen) = self.coincident_pair(fi)? {
+            if let Some(chosen) = self.coincident_pair(fi, &mut tol_log)? {
                 self.apply(&chosen);
                 self.drop_faces(&HashSet::from([fi]), shells)?;
+                tol_log = None;
                 left_out += 1;
                 continue;
             }
@@ -218,7 +220,7 @@ impl Assembly<'_> {
 
     /// The collapse of face `fi`, where it is a face of two coincident edges that the read's own
     /// pcurves take collapsed ([`Self::collapse_coincident_pairs`]), with the edge kept chosen.
-    fn coincident_pair(&self, fi: usize) -> R<Option<Collapse>> {
+    fn coincident_pair(&self, fi: usize, tol_log: &mut Option<BaselineTolLog>) -> R<Option<Collapse>> {
         let Some(face) = self.faces.get(fi) else { return Ok(None) };
         let [Bound::Edges(es)] = face.loops.as_slice() else { return Ok(None) };
         if es.len() != 2
@@ -231,6 +233,9 @@ impl Assembly<'_> {
         if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.tol)? {
             return Ok(None);
         }
+        // Build the baseline tolerance log once on demand so `read_takes` can replay only the
+        // faces affected by the collapse while preserving exact earlier-face tolerance writes.
+        let log = tol_log.get_or_insert_with(|| BaselineTolLog::build(self));
         // Each edge as the one kept, on a copy: the tolerance the read holds it to, where the
         // read's pcurves take the collapse.
         let mut best: Option<(f64, u32, Collapse)> = None;
@@ -239,7 +244,7 @@ impl Assembly<'_> {
             if let Some(p) = choice.pairs.first_mut() {
                 (p.kept, p.gone) = (kept, gone);
             }
-            let Some(tolerance) = self.read_takes(fi, &choice)? else { continue };
+            let Some(tolerance) = self.read_takes(fi, &choice, log)? else { continue };
             if best.as_ref().is_none_or(|(t, k, _)| (tolerance, kept) < (*t, *k)) {
                 best = Some((tolerance, kept, choice));
             }
@@ -251,16 +256,56 @@ impl Assembly<'_> {
     /// the read then holds the edge kept to: the collapse made on a copy, and the copy's faces'
     /// pcurves made by the read's own step ([`Self::face_pcurves`]) in the read's order, up to
     /// the last face that uses the edge kept. `None` where any of them is refused.
-    fn read_takes(&self, fi: usize, c: &Collapse) -> R<Option<f64>> {
+    fn read_takes(&self, fi: usize, c: &Collapse, log: &BaselineTolLog) -> R<Option<f64>> {
         let Some(kept) = c.pairs.first().map(|p| p.kept) else { return Ok(None) };
         let mut copy = self.clone();
         copy.apply(c);
         copy.drop_faces(&HashSet::from([fi]), &mut [])?;
         let uses_kept = |f: &super::FaceB| f.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == kept)));
         let Some(last) = copy.faces.iter().rposition(uses_kept) else { return Ok(None) };
-        for f in 0..=last {
-            if copy.face_pcurves(f).is_err() {
-                return Ok(None);
+        let kept_verts = copy.edges.get(kept as usize).map(|e| e.vertices);
+        // Any face in `0..=last` that uses `kept` or touches its endpoints is replayed directly
+        // on `copy`; every other face in `0..=last` is unaffected by collapsing `fi`, so we apply
+        // its recorded vertex/edge tolerance writes from `log` in exact original face order.
+        let mut replay_mask = vec![false; last + 1];
+        for (idx, slot) in replay_mask.iter_mut().enumerate() {
+            *slot = copy.faces.get(idx).is_some_and(|f| {
+                f.loops.iter().any(|l| match l {
+                    Bound::Edges(es) => es.iter().any(|&(e, _)| {
+                        e == kept
+                            || kept_verts.is_some_and(|[va, vb]| {
+                                copy.edges
+                                    .get(e as usize)
+                                    .is_some_and(|ed| ed.vertices[0] == va || ed.vertices[0] == vb || ed.vertices[1] == va || ed.vertices[1] == vb)
+                            })
+                    }),
+                    Bound::Vertex(v) => kept_verts.is_some_and(|[va, vb]| *v == va || *v == vb),
+                })
+            });
+        }
+        // Map `copy`'s face index back to `self`'s face index (dropping `fi` shifted `>= fi` down by 1).
+        for (copy_idx, &must_replay) in replay_mask.iter().enumerate() {
+            if must_replay {
+                if copy.face_pcurves(copy_idx).is_err() {
+                    return Ok(None);
+                }
+            } else {
+                let orig_idx = if copy_idx >= fi { copy_idx + 1 } else { copy_idx };
+                if log.failed.contains(&orig_idx) {
+                    return Ok(None);
+                }
+                if let Some((v_raises, e_raises)) = log.raises.get(orig_idx) {
+                    for &(v, tol) in v_raises {
+                        if let Some(vert) = copy.vertices.get_mut(v as usize) {
+                            vert.tolerance = vert.tolerance.max(tol);
+                        }
+                    }
+                    for &(e, tol) in e_raises {
+                        if let Some(edge) = copy.edges.get_mut(e as usize) {
+                            edge.tolerance = edge.tolerance.max(tol);
+                        }
+                    }
+                }
             }
         }
         Ok(copy.edges.get(kept as usize).map(|e| e.tolerance))
@@ -554,5 +599,75 @@ impl Assembly<'_> {
                 kept.tolerance = kept.tolerance.max(gone_tolerance).max(p.apart);
             }
         }
+    }
+}
+
+/// Per-face vertex/edge tolerance raises recorded by running `face_pcurves` once on an unmodified
+/// copy of the assembly, so `read_takes` can replay only faces touching the collapsed pair while
+/// preserving exact earlier-face tolerance writes in face order.
+struct BaselineTolLog {
+    raises: Vec<(Vec<(u32, f64)>, Vec<(u32, f64)>)>,
+    failed: HashSet<usize>,
+}
+
+impl BaselineTolLog {
+    fn build(asm: &Assembly<'_>) -> Self {
+        let mut copy = asm.clone();
+        let mut raises = Vec::new();
+        let mut failed = HashSet::new();
+        for fi in 0..copy.faces.len() {
+            let mut touched_edges = Vec::new();
+            let mut touched_verts = Vec::new();
+            if let Some(f) = copy.faces.get(fi) {
+                for l in &f.loops {
+                    match l {
+                        Bound::Edges(es) => {
+                            for &(e, _) in es {
+                                if !touched_edges.contains(&e) {
+                                    touched_edges.push(e);
+                                    if let Some(ed) = copy.edges.get(e as usize) {
+                                        for v in ed.vertices {
+                                            if !touched_verts.contains(&v) {
+                                                touched_verts.push(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Bound::Vertex(v) => {
+                            if !touched_verts.contains(v) {
+                                touched_verts.push(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_v: Vec<(u32, f64)> = touched_verts.iter().filter_map(|&v| copy.vertices.get(v as usize).map(|x| (v, x.tolerance))).collect();
+            let prev_e: Vec<(u32, f64)> = touched_edges.iter().filter_map(|&e| copy.edges.get(e as usize).map(|x| (e, x.tolerance))).collect();
+            if copy.face_pcurves(fi).is_err() {
+                failed.insert(fi);
+                raises.push((Vec::new(), Vec::new()));
+                continue;
+            }
+            let mut v_raises = Vec::new();
+            for (v, before) in prev_v {
+                if let Some(after) = copy.vertices.get(v as usize).map(|x| x.tolerance)
+                    && after > before
+                {
+                    v_raises.push((v, after));
+                }
+            }
+            let mut e_raises = Vec::new();
+            for (e, before) in prev_e {
+                if let Some(after) = copy.edges.get(e as usize).map(|x| x.tolerance)
+                    && after > before
+                {
+                    e_raises.push((e, after));
+                }
+            }
+            raises.push((v_raises, e_raises));
+        }
+        Self { raises, failed }
     }
 }

@@ -6,7 +6,7 @@
 use crate::compare::closest_on_triangle;
 use crate::prelude::*;
 use crate::{Aabb3, Bvh, Mesh};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// A mesh's triangles with their B-rep faces, indexed for distance queries.
 #[derive(Clone, Debug, Default)]
@@ -17,15 +17,9 @@ pub struct TriangleSet {
     bounds: Aabb3,
 }
 
-/// The nearest points of two triangle sets, and the triangles they lie on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeshClosest {
-    pub distance: f64,
-    pub a: Vec3,
-    pub b: Vec3,
-    pub tri_a: u32,
-    pub tri_b: u32,
-}
+/// The nearest points of two triangle sets, and the triangles they lie on: kernel-api's value, which
+/// a kernel's distance shape answers too.
+pub use solidcraft_kernel_api::body_values::MeshClosest;
 
 impl TriangleSet {
     /// The set of `mesh`'s triangles (ones with a vertex that is not finite are left out).
@@ -106,19 +100,25 @@ impl TriangleSet {
 
     /// The nearest points of this set and `other`, if they come within `limit` of each other
     /// (`f64::INFINITY`: always). Triangles that cross count as distance 0, at a point where
-    /// they meet.
+    /// they meet. Of pairs at the same distance the first one met is kept, so the walk stops at
+    /// the first pair at distance 0: no later pair can replace it.
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
         let mut best: Option<MeshClosest> = None;
         let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
+        let met = std::cell::Cell::new(false);
         let mut found = |i: u32, j: u32| {
+            if met.get() {
+                return;
+            }
             let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
             let (d, a, b) = triangle_distance(x, y);
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
+                met.set(d <= 0.0);
             }
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| box_gap(x, y) <= bound.get(), &mut found);
+        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
         best
     }
 
@@ -309,5 +309,66 @@ mod tests {
         assert!(b.estimated_bytes() > 0);
         let c = a.closest(&b, f64::INFINITY).unwrap();
         assert!((c.distance - 5.0).abs() < 1e-12, "{c:?}");
+    }
+
+    /// An `n` by `n` grid of square cells from `at`, along `u` and `v`, two triangles a cell.
+    fn grid(at: Vec3, u: Vec3, v: Vec3, n: u32) -> Mesh {
+        let mut m = Mesh::default();
+        for i in 0..=n {
+            for j in 0..=n {
+                m.positions.push(at + u * f64::from(i) + v * f64::from(j));
+            }
+        }
+        let k = |i: u32, j: u32| i * (n + 1) + j;
+        for i in 0..n {
+            for j in 0..n {
+                m.triangles.push([k(i, j), k(i + 1, j), k(i + 1, j + 1)]);
+                m.triangles.push([k(i, j), k(i + 1, j + 1), k(i, j + 1)]);
+                m.tri_face.push(0);
+                m.tri_face.push(0);
+            }
+        }
+        m
+    }
+
+    /// The nearest pair within `limit`, met first in the order of the walk over every pair.
+    fn first_nearest(a: &TriangleSet, b: &TriangleSet, limit: f64) -> Option<MeshClosest> {
+        let mut best: Option<MeshClosest> = None;
+        a.within(b, f64::INFINITY, |c| {
+            if c.distance <= limit && best.is_none_or(|m| c.distance < m.distance) {
+                best = Some(c);
+            }
+        });
+        best
+    }
+
+    fn bits(c: Option<MeshClosest>) -> Option<(u64, [u64; 6], u32, u32)> {
+        c.map(|c| (c.distance.to_bits(), [c.a.x, c.a.y, c.a.z, c.b.x, c.b.y, c.b.z].map(f64::to_bits), c.tri_a, c.tri_b))
+    }
+
+    /// Stopping at the first pair at distance 0 keeps the same answer to the bit as walking every
+    /// pair: grids lying on one another, crossing, meeting along an edge and apart. Crossing and
+    /// along the edge, the nearest pair is at distance 0 exactly, where the walk stops.
+    #[test]
+    fn the_nearest_pair_is_the_first_met_at_the_least_distance() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let floor = TriangleSet::new(&grid(Vec3::ZERO, x, y, 40));
+        let cases = [
+            ("on the floor", grid(Vec3::new(0.5, 0.25, 0.0), x, y, 40), false),
+            ("through the floor", grid(Vec3::new(0.3, 0.2, -5.0), x + z * 0.25, y, 40), true),
+            ("along an edge", grid(Vec3::new(40.0, 0.0, 0.0), y, x + z * 0.5, 40), true),
+            ("above the floor", grid(Vec3::new(0.5, 0.25, 0.5), x, y, 40), false),
+        ];
+        for (name, mesh, meets) in &cases {
+            let other = TriangleSet::new(mesh);
+            for limit in [f64::INFINITY, 1.0, 0.1, 0.0] {
+                let got = floor.closest(&other, limit);
+                assert_eq!(bits(got), bits(first_nearest(&floor, &other, limit)), "{name}, limit {limit}");
+                if *meets {
+                    assert_eq!(got.map(|c| c.distance), Some(0.0), "{name}, limit {limit}");
+                }
+            }
+            assert_eq!(bits(other.closest(&floor, 1.0)), bits(first_nearest(&other, &floor, 1.0)), "{name}, swapped");
+        }
     }
 }

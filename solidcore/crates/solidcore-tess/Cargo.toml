@@ -11,15 +11,21 @@ repository = "https://github.com/tangency-labs/solidcore"
 keywords = ["cad", "brep", "nurbs", "tessellation", "mesh"]
 categories = ["graphics", "mathematics"]
 
-# Layers §3: tess depends on the kernel and the record only (and their one conversion).
+# Layers §3: tess depends on the kernel and the record only (and their one conversion), and the
+# open crates.
 [dependencies]
 solidcore = { path = "../solidcore" }
+# Display levels of detail (`simplify`) and the mesher's map hasher are the open maths crate's.
+cad-geom = { path = "../cad-geom" }
+cad-mesh = { path = "../cad-mesh" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
 serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 # Constrained Delaunay triangulation, the general face method.
 spade = { version = "2.15", default-features = false, features = ["std"] }
+# The browser build's worker pool (`par::map`); the desktop keeps its Rayon pool.
+solidcore-par = { path = "../solidcore-par" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1.12"

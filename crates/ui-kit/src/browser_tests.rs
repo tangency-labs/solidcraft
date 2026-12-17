@@ -15,6 +15,60 @@ fn group_menu() -> Vec<Item> {
     vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
 }
 
+/// #27402: Right on an open row goes to its first item and Left on an item goes back to the row
+/// holding it; on a row that can fold they still open and close it first.
+#[test]
+fn right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item() {
+    use egui::Key::{ArrowLeft, ArrowRight};
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Select { id: 9, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: false }]);
+    // A closed row at the top has nowhere to go.
+    rig.frame(Vec::new());
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: true }]);
+    // A body's folder can't be selected, so Left stays on the body.
+    rig.click(rig.at("row:A"));
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+}
+
+/// Left and Right arriving together on an open row close it and go nowhere: its items are about
+/// to be hidden.
+#[test]
+fn left_and_right_in_one_frame_do_not_go_into_the_closing_row() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    let press = |key| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let events = rig.frame(vec![press(egui::Key::ArrowLeft), press(egui::Key::ArrowRight)]);
+    assert_eq!(events, vec![Event::Fold { id: GROUP, open: false }]);
+}
+
+/// The keys move over the rows on screen: a query typed this frame is not drawn yet, so its
+/// matches are not reachable until it is.
+#[test]
+fn the_keys_do_not_reach_a_match_that_is_not_drawn_yet() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.search.set(true);
+    rig.frame(Vec::new());
+    rig.state.borrow_mut().set_query("c");
+    rig.frame(Vec::new());
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:C"));
+    rig.state.borrow_mut().set_query("a");
+    rig.frame(Vec::new());
+    // C is the last row drawn, so Down stays on it rather than reaching A.
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
+}
+
 /// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
 /// settings row that is no item.
 struct Host {
@@ -30,6 +84,8 @@ struct Host {
     g_takes: Option<Zone>,
     /// B is laid out by the host itself, out of view: passed, not drawn.
     pass_b: bool,
+    /// G holds one item while open.
+    g_child: bool,
     /// Each row's response this frame.
     outs: RefCell<Vec<(NodeId, RowOut)>>,
 }
@@ -45,6 +101,7 @@ impl Default for Host {
             hidden_in_drag: None,
             g_takes: None,
             pass_b: false,
+            g_child: false,
             outs: RefCell::new(Vec::new()),
         }
     }
@@ -126,6 +183,10 @@ impl Host {
                 ..Default::default()
             },
         );
+        if self.g_child && self.folds.is_open("g", true) {
+            let row = Row { depth: 1, icon: "body", label: "In G", ..Default::default() };
+            self.emit(rows, Node { id: 9, key: "in_g", row, select: Selectable::Yes(0), ..Default::default() });
+        }
         self.emit(
             rows,
             Node {
@@ -172,6 +233,9 @@ struct Rig {
     host: RefCell<Host>,
     state: RefCell<BrowserState>,
     keyboard: Cell<bool>,
+    enter_opens: Cell<bool>,
+    /// Enter was still unread after the panel drew, for the window to use.
+    enter_left: Cell<bool>,
     search: Cell<bool>,
     /// Whether G takes a drop inside it (the host's rule).
     into_g: Cell<bool>,
@@ -194,6 +258,8 @@ impl Rig {
             host: RefCell::new(Host::default()),
             state: RefCell::new(BrowserState::default()),
             keyboard: Cell::new(false),
+            enter_opens: Cell::new(true),
+            enter_left: Cell::new(false),
             search: Cell::new(false),
             into_g: Cell::new(true),
             height: Cell::new(500.0),
@@ -231,6 +297,7 @@ impl Rig {
             let mut browser = Browser::new(&mut state, Style::default(), 7)
                 .accept(&accept)
                 .keyboard(self.keyboard.get())
+                .enter_opens(self.enter_opens.get())
                 .events_per_row(self.per_row.get())
                 .scroll(self.scroll.get())
                 .active(self.active.get());
@@ -238,6 +305,7 @@ impl Rig {
                 browser = browser.header(Header { title: "Objects", count: "6", collapsible: true, search: Some("Search") });
             }
             out = ui.allocate_ui(vec2(280.0, self.height.get()), |ui| browser.show(ui, |rows| host.rows(rows))).inner;
+            self.enter_left.set(ui.input(|i| i.key_pressed(egui::Key::Enter)));
         });
         let mut events = out.events;
         if self.per_row.get() {
@@ -517,6 +585,67 @@ fn a_revealed_row_is_scrolled_into_view_and_reported_once() {
     assert!(rig.rect(129).bottom() <= 600.0);
 }
 
+/// #30727: rows dragged to the bottom edge of their scroll area and held there scroll it, so they
+/// can be dropped where they were out of view; a press held still by that edge for a click's time
+/// scrolls nothing.
+#[test]
+fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
+    let rig = Rig::new();
+    rig.host.borrow_mut().extra = 30;
+    rig.height.set(120.0);
+    rig.frame(Vec::new());
+    let top = rig.rect(1).top();
+    let a = rig.at("row:A");
+    let edge = pos2(a.x, top + 116.0);
+    let folder_top = || rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
+    // Pressed by the edge and held still for half a second, within egui's click time: a click,
+    // not a drag to the edge.
+    rig.frame(vec![Input::PointerMoved(edge)]);
+    rig.press(edge, PointerButton::Primary, true, Modifiers::NONE);
+    for _ in 0..30 {
+        rig.frame(vec![Input::PointerMoved(edge)]);
+    }
+    assert_eq!(folder_top(), Some(top), "a press held still scrolls nothing");
+    rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
+    // A's row dragged down to the edge and held there.
+    rig.time.set(rig.time.get() + 1.0);
+    rig.frame(vec![Input::PointerMoved(a)]);
+    rig.press(a, PointerButton::Primary, true, Modifiers::NONE);
+    rig.frame(vec![Input::PointerMoved(a + vec2(0.0, 8.0))]);
+    for _ in 0..30 {
+        rig.frame(vec![Input::PointerMoved(edge)]);
+    }
+    assert!(folder_top().is_none_or(|t| t < top - 40.0), "held at the bottom edge, the rows scrolled down: {:?} from {top}", folder_top());
+    rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
+}
+
+/// #30727: a row pressed by the bottom edge, dragged away and brought back to where it was pressed
+/// is still dragged, so held there it scrolls the rows.
+#[test]
+fn a_drag_brought_back_to_its_press_point_by_the_edge_still_scrolls() {
+    let rig = Rig::new();
+    rig.host.borrow_mut().extra = 30;
+    rig.height.set(120.0);
+    rig.frame(Vec::new());
+    let top = rig.rect(1).top();
+    let a = rig.at("row:A");
+    // The row under this point, near the bottom edge, is pressed and dragged up, then back.
+    let low = pos2(a.x, top + 112.0);
+    rig.time.set(rig.time.get() + 1.0);
+    rig.frame(vec![Input::PointerMoved(low)]);
+    rig.press(low, PointerButton::Primary, true, Modifiers::NONE);
+    // Away for a few frames, as a hand moves (the drag starts on the first of them), then back.
+    for step in 1..=4 {
+        rig.frame(vec![Input::PointerMoved(low - vec2(0.0, 10.0 * step as f32))]);
+    }
+    for _ in 0..30 {
+        rig.frame(vec![Input::PointerMoved(low)]);
+    }
+    let folder_top = rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
+    assert!(folder_top.is_none_or(|t| t < top - 40.0), "back at its press point by the edge, the drag still scrolls: {folder_top:?} from {top}");
+    rig.press(low, PointerButton::Primary, false, Modifiers::NONE);
+}
+
 #[test]
 fn keyboard_and_search_are_off_by_default() {
     let rig = Rig::new();
@@ -536,6 +665,22 @@ fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
     // A press outside the panel takes the keys back.
     rig.click(pos2(390.0, 590.0));
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), Vec::new());
+}
+
+/// With Enter left to the window (a form open beside the panel), Enter after a row click opens
+/// nothing and stays unread for the form's OK; the arrows still move through the rows.
+#[test]
+fn with_enter_left_to_the_window_enter_opens_no_row_and_the_arrows_still_move() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.enter_opens.set(false);
+    assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
+    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter does not open A");
+    assert!(rig.enter_left.get(), "Enter is still there for the window");
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }]);
+    rig.enter_opens.set(true);
+    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(3)]);
+    assert!(!rig.enter_left.get(), "the panel used Enter");
 }
 
 #[test]

@@ -11,11 +11,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::Vec3Geom as _;
 
 use super::check::{located, whole};
@@ -149,6 +149,22 @@ fn component_and_path_required(schema: &mut Schema) {
 /// a file or one the caller holds in memory.
 fn path_or_document_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["path"]}, {"required": ["document"]}]));
+    explicit_configuration_for_identity(schema);
+}
+
+fn explicit_configuration_for_identity(schema: &mut Schema) {
+    schema.insert(
+        "allOf".into(),
+        json!([{"anyOf": [
+            {"not": {"required": ["configuration_identity"]}},
+            {"required": ["configuration"], "properties": {"configuration": {"not": {"type": "null"}}}}
+        ]}]),
+    );
+}
+
+fn relink_schema(schema: &mut Schema) {
+    component_and_path_required(schema);
+    explicit_configuration_for_identity(schema);
 }
 
 /// Select a source configuration row, or follow the saved source state with `null`.
@@ -160,6 +176,17 @@ fn configuration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RowRef>, D::E
             n.as_u64().map(|id| Some(RowRef::Id(id))).ok_or_else(|| D::Error::custom(whole("`configuration` must be a row name, id, or null")))
         }
         _ => Err(D::Error::custom(whole("`configuration` must be a row name, id, or null"))),
+    }
+}
+
+/// An expected row creation identity: absent is unchecked; null names a legacy row.
+fn configuration_identity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Some(None)),
+        value => value
+            .as_u64()
+            .map(|identity| Some(Some(identity)))
+            .ok_or_else(|| D::Error::custom(whole("`configuration_identity` must be an unsigned integer or null"))),
     }
 }
 
@@ -220,6 +247,12 @@ pub struct InsertDesignKeys {
     /// saved state. The link stores the resolved id, so renaming the row keeps the selection.
     #[serde(default, deserialize_with = "configuration")]
     pub configuration: Option<RowRef>,
+    /// Expected creation identity of the selected configuration. An unsigned integer must
+    /// match its identity; null requires a legacy row without one. Omitted does not check.
+    /// Requires an explicit, non-null `configuration`.
+    #[serde(default, deserialize_with = "configuration_identity")]
+    #[schemars(with = "Option<u64>")]
+    pub configuration_identity: Option<Option<u64>>,
     /// Values to build the design with on top of the selected row: its parameter names to
     /// expressions (`{"length": "600 mm"}`; a number is in the design's unit). The link keeps
     /// them, so Update Links builds the part with them again. A value outside the limits the
@@ -242,8 +275,8 @@ pub struct InsertDesignKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Direction3")]
     pub axis: Option<Direction3>,
-    /// The turn about `axis`: radians (a number) or an angle expression such as "90 deg". Default: 0.
-    /// Not with `matrix` or `to_matrix`.
+    /// The turn about `axis`: radians (a number; the reply adds `angle_note` saying so) or an
+    /// angle expression such as "90 deg". Default: 0. Not with `matrix` or `to_matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveAngle")]
     pub angle: Option<MoveAngle>,
@@ -306,7 +339,11 @@ impl<'de> Deserialize<'de> for InsertDesignParams {
         {
             return Err(D::Error::custom(whole(format!("give either {key} or {k}, not both"))));
         }
-        serde_path_to_error::deserialize(&value).map(InsertDesignParams).map_err(|e| D::Error::custom(located(&e)))
+        let keys: InsertDesignKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        if keys.configuration_identity.is_some() && keys.configuration.is_none() {
+            return Err(D::Error::custom(whole("`configuration_identity` requires an explicit, non-null `configuration`")));
+        }
+        Ok(InsertDesignParams(keys))
     }
 }
 
@@ -331,6 +368,10 @@ impl JsonSchema for InsertDesignParams {
 pub struct InsertDesignResult {
     #[serde(flatten)]
     pub inserted: DesignInserted,
+    /// When `angle` was a plain number: that it was read as radians, the turn in degrees, and
+    /// how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -436,6 +477,11 @@ pub struct UpdateLinksKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentList")]
     pub components: Option<ComponentList>,
+    /// Allow linked designs that currently have failing features to update using their surviving
+    /// solid bodies instead of refusing them, reporting those failing features in `warnings`.
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_failing_features: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
@@ -508,7 +554,7 @@ pub struct LinkFailure {
 /// keeping their identities and placements, or with `occurrence` for that one only. The design is
 /// read and checked before anything changes; one undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = component_and_path_required)]
+#[schemars(deny_unknown_fields, transform = relink_schema)]
 pub struct RelinkParams {
     // Optional in the type and required in the schema (`component_and_path_required`).
     /// The linked component, by id or name.
@@ -523,6 +569,10 @@ pub struct RelinkParams {
     /// the same source file; a different file follows its saved state. Null clears the selection.
     #[serde(default, deserialize_with = "configuration")]
     pub configuration: Option<RowRef>,
+    /// The selected row's expected creation identity, or null for a legacy row.
+    #[serde(default, deserialize_with = "configuration_identity")]
+    #[schemars(with = "Option<u64>")]
+    pub configuration_identity: Option<Option<u64>>,
     /// Values to build the design with, as `component.insert_design` takes them. Omitted keeps
     /// the link's for the same source file; null clears them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,9 +697,31 @@ pub struct RelinkResult {
     pub joint_deviations: Vec<JointDeviation>,
     /// Occurrences whose solved world pose moved after the relink.
     pub moved_occurrences: Vec<MovedOccurrence>,
+    /// Joints the relink removed (their part is gone, or the linked design no longer has them),
+    /// with why.
+    pub removed_joints: Vec<JointDiagnostic>,
+    /// Motion links (couplings between two joints) the relink removed, with why.
+    pub removed_motion_links: Vec<RemovedMotionLink>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
+/// each it tied (two links between the same joints tie different values).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemovedMotionLink {
+    /// The driving joint, by id.
+    pub a: u64,
+    /// The driving value's index, as `joint.list` gives it for the link.
+    pub ia: usize,
+    pub a_name: String,
+    /// The driven joint, by id.
+    pub b: u64,
+    /// The driven value's index, as `joint.list` gives it for the link.
+    pub ib: usize,
+    pub b_name: String,
+    pub why: String,
 }
 
 /// A joint the solver reports after a relink.
