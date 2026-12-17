@@ -163,8 +163,37 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
         let check = body.check(CheckLevel::All).unwrap();
         assert!(check.is_valid(), "R{radius}: {check:?}");
         assert_eq!(body.solid_count().unwrap(), 1);
-        assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
         assert!(volume(&body) < before, "R{radius}");
+
+        // Halfway up the straight wall, the ball centre lies on the two offset
+        // circles. In the scallop's frame their centres are (0, 0) and (0, 20).
+        // The bisector of the two contact normals points to the middle of the arc.
+        let faces: Vec<_> = (0..record.faces.len()).collect();
+        let on_body = |p| {
+            let hit = body
+                .closest_to_point(&order, &faces, &[], p)
+                .unwrap()
+                .unwrap();
+            assert!(
+                hit.distance <= brep.tolerance(),
+                "R{radius} at {p:?}: {hit:?}"
+            );
+        };
+        let (outer, inner) = (20.0 - radius, 8.0 + radius);
+        let y = (400.0 + outer * outer - inner * inner) / 40.0;
+        let (sin, cos) = directions[3];
+        for sign in [-1.0, 1.0] {
+            let x = sign * det::sqrt(outer * outer - y * y);
+            let nx = x / outer - x / inner;
+            let ny = y / outer + (20.0 - y) / inner;
+            let scale = radius / det::sqrt(nx * nx + ny * ny);
+            let (u, v) = (x + nx * scale, y + ny * scale);
+            on_body([u * cos - v * sin, u * sin + v * cos, 9.25]);
+            // The unpicked scallop on +Y still has the sharp R20/R8 crossing.
+            on_body([sign * det::sqrt(400.0 - 18.4 * 18.4), 18.4, 9.25]);
+        }
     }
 }
 
