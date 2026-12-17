@@ -2532,6 +2532,18 @@ mod tests {
         assert_eq!(made.record(), want.record());
     }
 
+    #[test]
+    fn held_boxes_return_their_exact_penetration() {
+        let size = Vec3::new(10.0, 10.0, 10.0);
+        let offset = Vec3::new(8.0, 2.0, 2.0);
+        let a = LoopbackKernel::hold_made(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let b = LoopbackKernel::hold_made(crate::box_solid(offset, offset + size).unwrap());
+        let mut remaining = usize::MAX;
+        let depth = a.penetration(&*b, 0.001, &mut remaining).unwrap().unwrap();
+        let Penetration::Bracket([lower, upper]) = depth else { panic!("{depth:?}") };
+        assert!(lower <= 2.0 && 2.0 <= upper && upper <= lower + 0.001 / 8.0, "{depth:?}");
+    }
+
     /// A face the loopback split stays in two pieces on its own form: Offset Face on one piece
     /// moves that piece alone, as on solidcore's split, not the whole face it came from.
     #[test]

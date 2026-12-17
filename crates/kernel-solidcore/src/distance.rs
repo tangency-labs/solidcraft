@@ -650,7 +650,7 @@ pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f
 
 /// Deepest penetration of either boundary inside the other body, on the trimmed faces.
 /// The caller interprets the returned bracket at its tolerance. A mesh body returns an error.
-fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
+pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
             && ha.backend() == hb.backend()
