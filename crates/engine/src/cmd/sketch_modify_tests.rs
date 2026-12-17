@@ -6656,6 +6656,50 @@ fn freeform_offsets_trim_folds_and_round_chain_corners_into_an_extrudable_wall()
 }
 
 #[test]
+fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
+    // #33927: the last two control points nearly meet, so the spline ends in a hook far
+    // smaller than the offset distance. On the hook's inner side the plain offset folds there
+    // and its tail runs back over the source without crossing the rest of the offset: it was
+    // refused ("no interior certificate correspondence"). The offset is cut back where it stops
+    // being the distance from the source, the end piece trimmed away. The last point 1 mm past
+    // the third one folds nothing and builds as before. (The hook's outer side, where the offset
+    // swings round the hook, is a fit of its own and not this.)
+    for last in [[19.996, 0.003], [19.9, 0.01], [19.0, 0.1], [21.0, -0.1]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 1], [20, 0], last]}));
+        let before = s.doc.to_json();
+        let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "0.5", "chain": false}));
+        let curves = ids(&out["curves"]);
+        assert!(!curves.is_empty(), "{last:?}: {out}");
+        let check = |s: &Session, d: f64| {
+            let sk = sketch(s);
+            let source = sk.exact_pieces(0);
+            let near = |p: Vec2| source.iter().map(|g| g.point_at(g.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
+            let mut far_end = f64::NEG_INFINITY;
+            for c in &curves {
+                for seg in sk.exact_pieces(sk.curve_index(c).unwrap()) {
+                    for k in 0..=64 {
+                        let p = seg.point_at(k as f64 / 64.0);
+                        assert!((near(p) - d).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{last:?} at {d}: {} from the source at {p:?}", near(p));
+                        far_end = far_end.max(p.x);
+                    }
+                }
+            }
+            // Only the hook is trimmed: the offset runs on to the end of the spline's long span.
+            assert!(far_end > 18.0, "{last:?} at {d}: the offset stops at x = {far_end}");
+        };
+        check(&s, 0.5);
+        // The distance still drives it: a rebuild at another distance trims it again.
+        let param = out["param"].as_str().unwrap_or_else(|| panic!("the offset is driven by its distance: {out}"));
+        run(&mut s, "parameters.change", json!({"name": param, "expression": "0.4 mm"}));
+        check(&s, 0.4);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{last:?}");
+    }
+}
+
+#[test]
 fn freeform_chain_offsets_take_the_straight_pieces_of_the_chain_along() {
     // Outlines mix straight pieces with free-form ones: an SVG path with `L` commands, a
     // text glyph (lines and conics). Picking one curve offsets the whole chain, lines too.
