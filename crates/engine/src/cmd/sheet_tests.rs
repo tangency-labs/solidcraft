@@ -5067,6 +5067,7 @@ fn split_body_sheet_redefined_from_plane_trim_keeps_the_named_blank() {
 
 /// The plane x + z = 50 meets the two skins at x = 50 and x = 47.5.
 /// The two square cuts must leave that clearance through the whole gauge.
+#[cfg(feature = "solidcore")]
 #[test]
 fn split_body_sheet_oblique_edges_are_square_and_both_take_flanges() {
     let mut s = Session::default();
