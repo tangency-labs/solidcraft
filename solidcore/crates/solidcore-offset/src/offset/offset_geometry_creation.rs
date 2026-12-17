@@ -2020,6 +2020,51 @@ pub fn is_first_point_again(
     is_closed_base(k, curve, &span, tol)
 }
 
+/// Not upstream (SCX catalogue 229, #34027): the closed curve `curve` started at its
+/// parameter `at` instead of its old seam (the piece from `at` to its end joined to the piece
+/// from its start to `at`), stored back; its new natural interval. `None` (the curve as it was)
+/// where `at` is at the old seam, the curve is no closed B-spline, or a piece is too short to
+/// trim.
+///
+/// # Errors
+///
+/// Those of the trims and the join.
+fn reseat_closed_curve<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    curve: O,
+    at: f64,
+) -> Result<Option<Extent1d>> {
+    let CurveKind::BSpline(whole) = curve_of(brep, curve)?.kind() else {
+        return Ok(None);
+    };
+    let whole = whole.clone();
+    let ivl = whole.natural_interval();
+    let tiny = EFF_ZERO_PARAM * (1.0 + ivl.max_dimension());
+    if at - ivl.min() <= tiny || ivl.max() - at <= tiny {
+        return Ok(None);
+    }
+    let mut head = whole.clone();
+    head.trim(
+        k,
+        &mut Extent1d::from_min_max(at, ivl.max()),
+        TrimMode::Silent,
+    )?;
+    let mut tail = whole;
+    tail.trim(
+        k,
+        &mut Extent1d::from_min_max(ivl.min(), at),
+        TrimMode::Silent,
+    )?;
+    head.join_with(k, true, &mut tail, false, None)?;
+    let new_ivl = head.natural_interval();
+    let stored = brep
+        .curve_mut(curve)
+        .ok_or(dangling("curve handle cannot be resolved"))?;
+    *stored = Curve::from(head);
+    Ok(Some(new_ivl))
+}
+
 /// Not upstream (WR-673): whether an open edge's two vertices lie more than `tol` apart
 /// (see [`is_first_point_again`]).
 ///
@@ -5997,6 +6042,155 @@ impl OffsetGeometryCreation {
         Ok(Some(handles))
     }
 
+    /// Not upstream (SCX catalogue 229, #34027): where the original vertex `vertex` of
+    /// `base_edge` has one other edge whose two faces both keep their surfaces and meet
+    /// tangentially along it, the parameter on `curve` (the base edge's offset curve) of its
+    /// crossing with that edge's curve, run on by the distance from the vertex to the farther
+    /// end of `curve` past both ends: the crossing nearest the vertex, within that run.
+    /// `None` without exactly one such edge, without a crossing, or where the crossing is off
+    /// the edge's faces' surfaces (the moved face steps off the edge, as a sphere's cap moved
+    /// out over the sphere it was cut from, whose seam run on leaves the sphere: a step wall
+    /// closes that).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads, the curve copies, the extension and the intersection.
+    fn end_on_kept_tangent_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        curve: O,
+    ) -> Result<Option<f64>> {
+        let tan_tol_deg = self.tangency_tol_degrees();
+        let mut kept: Option<O> = None;
+        for g in brep.vertex_edges(vertex)? {
+            if g == base_edge {
+                continue;
+            }
+            let faces = brep.edge_faces(g)?;
+            if faces.is_empty() || faces.iter().any(|&f| executive.moves_face_surface(f)) {
+                continue;
+            }
+            let Some(&eu) = brep.edge_edgeuses(g)?.first() else {
+                continue;
+            };
+            if !brep.edgeuse_is_tangent_sector(k, eu, tan_tol_deg)? {
+                continue;
+            }
+            if kept.replace(g).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(g) = kept else {
+            return Ok(None);
+        };
+        let Some(gh) = brep.edge_create_trimmed_nurbs_curve(k, g)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(g_curve) = curve_of(brep, gh)?.kind() else {
+            return Ok(None);
+        };
+        let g_curve = g_curve.clone();
+        let at = brep.vertex_point(vertex)?;
+        let own = curve_of(brep, curve)?;
+        let own_ivl = own.natural_interval();
+        let reach = distance(own.evaluate_point(k, own_ivl.min())?, at)
+            .max(distance(own.evaluate_point(k, own_ivl.max())?, at));
+        if !(reach.is_finite() && reach > 0.0) {
+            return Ok(None);
+        }
+        let mut run_on = g_curve;
+        for end in [
+            crate::nurbs::crv_adv::p1::CurveEnd::Start,
+            crate::nurbs::crv_adv::p1::CurveEnd::End,
+        ] {
+            let Some(longer) =
+                run_on.create_extended_curve_by_distance(reach, end, ContinuityType::G1)?
+            else {
+                return Ok(None);
+            };
+            run_on = longer;
+        }
+        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+        let run_h = store_curve(brep, Curve::from(run_on))?;
+        let run = curve_of(brep, run_h)?;
+        let own = curve_of(brep, curve)?;
+        let roots: SolutionArray<O> = own.global_curve_intersect(
+            k,
+            &own_ivl,
+            run,
+            &run.natural_interval(),
+            tol,
+            &CurveIntersectOptions {
+                skip_global_coincidence_check: false,
+                handles: [Some(curve), Some(run_h)],
+                analytic_handles: [None, None],
+            },
+        )?;
+        let mut best: Option<(f64, f64)> = None;
+        for root in roots.as_slice() {
+            if root.solution_type != SolutionType::SingleValue {
+                continue;
+            }
+            let t = root.start.param(0)?;
+            let gap = distance(own.evaluate_point(k, t)?, at);
+            if best.is_none_or(|(_, g)| gap < g) {
+                best = Some((t, gap));
+            }
+        }
+        let Some((t, _)) = best else {
+            return Ok(None);
+        };
+        // the faces stay, so the vertex is on both: a run past an end that leaves them (an
+        // arc's tangent run on) is no place for it
+        let point = curve_of(brep, curve)?.evaluate_point(k, t)?;
+        for f in brep.edge_faces(g)? {
+            if !Self::lies_on_face_surface(k, brep, f, point, tol)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(t))
+    }
+
+    /// Not upstream (#34027): whether `point` lies within `tol` of the surface of face `f`
+    /// over the surface's whole natural domain. `false` for a face without a surface.
+    ///
+    /// # Errors
+    ///
+    /// Those of the point solve.
+    fn lies_on_face_surface<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        f: O,
+        point: Vec3,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(handle) = brep.face_surface(f)? else {
+            return Ok(false);
+        };
+        let surface = surface_of(brep, handle)?;
+        // (point testing off: the surface's whole domain, not its face's trims)
+        let feet: SolutionArray<O> = surface.global_point_solve_point_test_off(
+            k,
+            Some(handle),
+            &surface.natural_uv_domain_with_nurb(k)?,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::Single,
+        )?;
+        let Some(foot) = feet.get(0) else {
+            return Ok(false);
+        };
+        let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
+        let gap = surface.evaluate_point(k, uv)?.distance(point);
+        Ok(gap.is_finite() && gap <= tol)
+    }
+
     /// [`Self::trim_extended_edge`] with the order of its trim points: the trim interval,
     /// and whether the edge's offset is inverted (see [`TrimmedEdge`]).
     ///
@@ -6361,6 +6555,47 @@ impl OffsetGeometryCreation {
                             *cut = true;
                         }
                         periodic_ends.extend(events);
+                        continue;
+                    }
+                }
+            }
+
+            // Not upstream (SCX catalogue 229, #34027): in a local operation, a vertex on an
+            // edge whose two faces stay and are tangent along it (a boss standing tangent to a
+            // wall) stays on that edge: the edge keeps its curve, run on or cut back. Its
+            // other two faces' meeting there is tangential, so the crossing of the curve with
+            // a neighbour's offset is found only to the square root of the residual (0.076
+            // off on a top turned 5 degrees over such a boss). The end is the curve's
+            // crossing of that edge's curve, run on past its ends, which is transversal.
+            if executive.is_local_operation() {
+                if let Some(param) = self.end_on_kept_tangent_edge(
+                    k,
+                    brep,
+                    &*executive,
+                    base_vertex,
+                    base_edge,
+                    curve_3d,
+                )? {
+                    if brep.edge_is_closed(base_edge)? {
+                        // a closed edge's one vertex is both its ends: its curve is started
+                        // there and kept whole
+                        if i == 0 {
+                            if let Some(whole) = reseat_closed_curve(k, brep, curve_3d, param)? {
+                                trim_ivl.add_value(whole.min());
+                                trim_ivl.add_value(whole.max());
+                                ends = [whole.min(), whole.max()];
+                                cuts = [true, true];
+                                break;
+                            }
+                        }
+                    } else {
+                        trim_ivl.add_value(param);
+                        if let Some(end) = ends.get_mut(i) {
+                            *end = param;
+                        }
+                        if let Some(cut) = cuts.get_mut(i) {
+                            *cut = true;
+                        }
                         continue;
                     }
                 }

@@ -1,0 +1,1 @@
+offset: a moved face's vertex on an edge whose faces stay and are tangent (a boss tangent to a wall) is that edge's crossing with the moved face's new edge, and a closed edge through it starts there; it was solved from tangential neighbours and the move refused (#34027)
