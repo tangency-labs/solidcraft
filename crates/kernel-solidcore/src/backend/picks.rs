@@ -30,6 +30,10 @@ impl FacePicks for Solidcore {
         crate::topo::cylinder_face(body, mesh, face)
     }
 
+    fn exact_cylinder_face(&self, body: &Body, face: usize) -> Option<CylinderFace> {
+        crate::topo::exact_cylinder_face(body, face)
+    }
+
     fn cone_face(&self, body: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         crate::topo::cone_face(body, face)
     }
