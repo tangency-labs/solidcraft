@@ -502,6 +502,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let intended = set_aside_intended(s, &mut geometry);
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
+    let mut last_checked = None;
     let mut booleans = MAX_BOOLEANS;
     // A design with a Cable feature, whose body follows the joints, is rebuilt and its geometry
     // read again at every pose (a body made from the cable's, or one a study's configuration
@@ -509,7 +510,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     // sample is not clear.
     let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
-    // The samples where a cable was not built: not counted as checked.
+    // Samples with a failed cable build or an undecided depth are incomplete.
     let mut unchecked = std::collections::BTreeSet::new();
     let mut depth_undecided = false;
     let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
@@ -548,6 +549,9 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         if !complete {
             depth_undecided = true;
             unchecked.insert(k);
+        }
+        if !unchecked.contains(&k) {
+            last_checked = Some(k);
         }
         for ((a, an), (b, bn), depth) in hits {
             // Each pair once, ordered by member key.
@@ -631,8 +635,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         // `checked` are taken off.
         samples: checked - unchecked.range(..checked).count(),
         truncated,
-        // At least one sample was checked (none is refused above), so this is a step.
-        checked_to: if truncated { checked.checked_sub(1).map(|k| step_of(&m, k, n)) } else { None },
+        checked_to: if truncated { last_checked.map(|k| step_of(&m, k, n)) } else { None },
         budget_s: seconds,
         stop: stop.stop,
         param_warnings: Vec::new(),
