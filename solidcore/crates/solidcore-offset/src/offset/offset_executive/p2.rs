@@ -5177,15 +5177,15 @@ pub fn faceuse_offset(
 
 /// The unit `axis` of a cone, a point `origin` of it, and the cone's radius
 /// `radius + tan_angle h` at the height `h` along the axis from there.
-struct ConeEquation {
+pub(super) struct ConeEquation {
     origin: crate::math::Point3,
-    axis: Vec3,
+    pub(super) axis: Vec3,
     radius: f64,
     tan_angle: f64,
 }
 
 /// The equation of `surface`, where it is a cone or a cylinder.
-fn cone_equation(surface: &crate::surface::surface::Surface) -> Option<ConeEquation> {
+pub(super) fn cone_equation(surface: &crate::surface::surface::Surface) -> Option<ConeEquation> {
     use crate::surface::implicit::{AnalyticSupport, Implicit};
     match AnalyticSupport::of(surface)?.implicit() {
         Implicit::Cone {
@@ -5305,10 +5305,13 @@ fn run_shell_offset(
         }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
-        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
+        // its surface, at a split from the next open face on that surface
+        let joined = super::open_splits::join(kernel, &mut source, &mut open, t)?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open, triangles))
+        (was_clipped || joined || seams || triangles).then_some((source, open, triangles))
     } else {
         None
     };

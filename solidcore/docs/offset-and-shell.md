@@ -549,8 +549,21 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
   (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
   edge that starts on the tangent edge counting as a side of the strip by its other end.
-  A dome cut off or split below the crossing is bridged. The case is decided before any
-  edge is built.
+  A dome cut off below the crossing is bridged. The case is decided before any edge is built.
+- **An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
+  offset is mated to the one open face beside it, so a dome split into a band and a cap below the
+  crossing did not hold it, and one split upright into halves was refused. An edge between two
+  open faces on one surface (`Surface::same_analytic_surface`) bounds nothing in the cavity. So
+  where a wall's crossing is certified, the open faces on that surface that follow each other edge
+  to edge are joined on the private copy the cavity is made from (`run_shell_offset`), before
+  anything is offset. The input keeps its split, and so does the result. The pieces of a sphere
+  are first given one seam. The joined sphere is placed about the wall's axis, so that no pole
+  lies beside its rim. The joined copy stands only where no wall loses a crossing it had and,
+  where some lacked theirs, one gains it; where each edge keeps to ten times the body's tolerance
+  (or its own, if larger); and where the joined face passes the trimming check. Otherwise the
+  faces stay as they were
+  (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
+  `solidcore-ops/src/offset/tests.rs`).
 - **The merge** joins the offset faces into one body. Two offsets mated along an edge are not
   intersected again, with one exception: an open face and a face beside it on another kind of
   surface whose offset has vertices on both sides of the open face's plane. That offset ends

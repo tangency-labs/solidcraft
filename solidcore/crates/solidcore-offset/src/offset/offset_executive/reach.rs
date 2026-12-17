@@ -67,6 +67,7 @@ mod opening;
 mod quadric;
 
 pub use opening::opening_crossing;
+pub(in crate::offset) use opening::{crossing, smooth_openings};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";

@@ -49,6 +49,8 @@
 //!
 //! Bounds: no recursion; the pieces are halved by [`interval_maximum`] under its caps.
 
+use std::collections::BTreeSet;
+
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
     plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
@@ -57,7 +59,8 @@ use super::{
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::surface::surface::Surface;
-use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
+use crate::topology::face::p2 as face2;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
@@ -153,7 +156,8 @@ fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
 /// - the face's own seam (both its uses on the face) bounds nothing;
 /// - an edge that shares no vertex with `e` must be clear of it as a whole (a dome cut off
 ///   below the crossing, or split there into a second face, is not: the wall's offset would
-///   be mated to a surface whose face ends before the crossing);
+///   be mated to a surface whose face ends before the crossing; where the second face is open
+///   too and on the same surface, the two are joined before, `open_splits`);
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
 ///   flat faces): its other end must be clear.
 ///
@@ -298,23 +302,51 @@ fn piece(
 /// Whether the surface `moved`, the offset of the wall beside the open face of edge use
 /// `open_use`, run straight on across the edge, crosses that face's surface on the open
 /// face's side all along the edge (module docs): the certified largest distance from the
-/// edge of the crossing, or `None` where the crossing is not certified (the wall's offset
-/// has no straight lines across the edge, they never meet the open surface there or meet
-/// it only within the body's tolerance of the edge, the surfaces are of classes not decided
-/// here, a piece stayed undecided under the caps, or the open face does not hold the strip
-/// up to the crossing, [`holds`]).
+/// edge of the crossing, or `None` where the crossing is not certified ([`crossing`]) or the
+/// open face does not hold the strip up to it ([`holds`]).
 ///
 /// # Errors
 ///
-/// Those of the surfaces' exact classes ([`exact_class`]), of the edge use's binormal and
-/// of the edge's enclosures; a cancel; [`crate::error::SolidError::NotFound`] for a
-/// dangling id.
+/// Those of [`crossing`].
 pub fn opening_crossing(
     k: &Kernel,
     b: &mut Brep,
     open_use: EdgeuseId,
     moved: &Surface,
 ) -> Result<Option<f64>> {
+    Ok(crossing(k, b, open_use, moved)?
+        .filter(|found| found.held)
+        .map(|found| found.reach))
+}
+
+/// A certified crossing of a wall's offset with the surface of the open face beside it
+/// ([`crossing`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::offset) struct Crossing {
+    /// Its largest distance from the edge, certified from above.
+    reach: f64,
+    /// Whether the open face holds the strip up to it ([`holds`]).
+    pub(in crate::offset) held: bool,
+}
+
+/// [`opening_crossing`], with a crossing certified on the open face's surface that the face
+/// itself does not hold: the face ends before it, at an edge with another face. `None` where
+/// the crossing is not certified: the wall's offset has no straight lines across the edge,
+/// they never meet the open surface there or meet it only within the body's tolerance of the
+/// edge, the surfaces are of classes not decided here, or a piece stayed undecided under the
+/// caps.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes ([`exact_class`]), of the edge use's binormal and
+/// of the edge's enclosures; a cancel; [`crate::error::SolidError::NotFound`] for a
+/// dangling id.
+pub(in crate::offset) fn crossing(
+    k: &Kernel,
+    b: &mut Brep,
+    open_use: EdgeuseId,
+    moved: &Surface,
+) -> Result<Option<Crossing>> {
     let tolerance = b.tolerance();
     let (Some(e), Some(face)) = (eu::edge(b, open_use)?, eu::face(b, open_use)?) else {
         return Ok(None);
@@ -334,7 +366,7 @@ pub fn opening_crossing(
     if !(binormal.x.is_finite() && binormal.y.is_finite() && binormal.z.is_finite()) {
         return Ok(None);
     }
-    let Some(open) = crate::topology::face::p2::surface(b, face)? else {
+    let Some(open) = face2::surface(b, face)? else {
         return Ok(None);
     };
     let (Some(open), Some(moved)) = (
@@ -385,7 +417,70 @@ pub fn opening_crossing(
         Some((reach, false, true)) if reach.is_finite() => reach,
         _ => return Ok(None),
     };
-    Ok(holds(b, open_use, e, face, reach, tolerance)?.then_some(reach))
+    Ok(Some(Crossing {
+        reach,
+        held: holds(b, open_use, e, face, reach, tolerance)?,
+    }))
+}
+
+/// An edge where a wall of a shell runs smoothly into a face it keeps open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::offset) struct SmoothOpening {
+    /// The open face's use of the edge.
+    pub(in crate::offset) open_use: EdgeuseId,
+    /// The edge.
+    pub(in crate::offset) edge: EdgeId,
+    /// The open face.
+    pub(in crate::offset) open: FaceId,
+    /// The wall.
+    pub(in crate::offset) wall: FaceId,
+}
+
+/// The edges of `b` between a face of `open` and one outside it that is tangent to it there,
+/// within `tangency` degrees: each edge once, in the order of `open`.
+///
+/// # Errors
+///
+/// Those of the tangency test; [`crate::error::SolidError::NotFound`] for a dangling id.
+pub(in crate::offset) fn smooth_openings(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    tangency: f64,
+) -> Result<Vec<SmoothOpening>> {
+    let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut found = Vec::new();
+    for &face in open {
+        let (primary, mate) = face2::faceuses(b, face)?;
+        for faceuse in [primary, mate].into_iter().flatten() {
+            for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
+                for open_use in loopuse::edgeuses(b, lu, None, None)? {
+                    let Some(e) = eu::edge(b, open_use)? else {
+                        continue;
+                    };
+                    let wall = match eu::radial(b, open_use)? {
+                        Some(r) if r != open_use => eu::face(b, r)?,
+                        _ => None,
+                    };
+                    let Some(wall) = wall else {
+                        continue;
+                    };
+                    if wall == face || open.contains(&wall) || !seen.insert(e) {
+                        continue;
+                    }
+                    if eu2::is_tangent_sector(k, b, open_use, tangency, false, true)? {
+                        found.push(SmoothOpening {
+                            open_use,
+                            edge: e,
+                            open: face,
+                            wall,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
