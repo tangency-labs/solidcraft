@@ -741,6 +741,52 @@ fn move_features_carries_a_body_patterns_placement_of_a_moved_body() {
     }
 }
 
+/// `Source` has one occurrence of its own, but sits in `Parent`, which is placed twice: the world
+/// shows `Source` twice, so there is no single frame to keep its geometry in. A root pattern or
+/// mirror that picked `Bar` through the second `Parent` would otherwise be repointed at the first
+/// placement and its copy would jump; moving into a component shown twice would add a body. The
+/// move is refused and nothing changes.
+#[test]
+fn move_features_refuses_a_component_shown_twice_through_its_parent() {
+    for (copier, into_source) in [("pattern", false), ("mirror", false), ("none", true)] {
+        let what = format!("{copier}, into Source {into_source}");
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+        let (parent, parent_occ) = (parent["component"].as_u64().unwrap(), parent["occurrence"].as_u64().unwrap());
+        let source = run(&mut s, "component.create", json!({"name": "Source", "parent": parent, "activate": true}));
+        let (source, source_occ) = (source["component"].as_u64().unwrap(), source["occurrence"].as_u64().unwrap());
+        if !into_source {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent_occ, "translate": [100, 0, 0]}));
+        let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+        let picked = vec![second, source_occ];
+        match copier {
+            "pattern" => {
+                let st = s.model.state();
+                let name = s.doc.body_frames(&st).into_iter().find(|(_, _, path, _)| *path == picked).unwrap().0;
+                run(&mut s, "solid.pattern.rectangular", json!({"bodies": [name], "count1": 2, "spacing1": 30, "dir1": [1, 0, 0]}));
+            }
+            "mirror" => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": [picked], "plane": "YZ"}));
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+            }
+        }
+        let before = world_bodies(&s);
+        let (doc, steps) = (s.doc.to_json(), s.undo.len());
+        let target = if into_source { source } else { 0 };
+        let r = s.execute("component.move_features", &json!({"features": ["Box1"], "component": target}));
+        let after = world_bodies(&s);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("more than once"), "{what}: {e}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (doc, steps), "{what}: nothing changed");
+        assert_eq!(after, before, "{what}");
+    }
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]

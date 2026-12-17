@@ -38,17 +38,21 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "already in that component"));
     }
     let moved: Vec<Feature> = s.doc.features.iter().filter(|f| moving.contains(&f.id)).cloned().collect();
-    // One placement each: a component placed twice has no single frame to keep the geometry in.
-    let placements = |c: u64| s.doc.occurrences.iter().filter(|o| o.component == c).count();
+    // One placement each: a component the world shows twice, through its own occurrences or an
+    // ancestor's, has no single frame to keep the geometry in.
+    let shown_more_than_once = |c: u64| {
+        s.doc.occurrences.iter().filter(|o| o.component == c).count() > 1 || s.doc.component_placement_paths(c).is_none_or(|paths| paths.len() > 1)
+    };
     let sources: BTreeSet<u64> = moved.iter().map(|f| f.component).collect();
-    if sources.iter().chain([&dest]).any(|c| *c != 0 && placements(*c) > 1) {
+    if sources.iter().chain([&dest]).any(|c| *c != 0 && shown_more_than_once(*c)) {
         return Err(bad(cmd, "a component placed more than once can't take part in this move"));
     }
     if moved.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })) {
         return Err(bad(cmd, "a recorded body transfer can't be moved"));
     }
     // The bodies that move with the features: those they are the origin of.
-    let moved_bodies: BTreeSet<String> = s.body_origins().into_iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body).collect();
+    let origins = s.body_origins();
+    let moved_bodies: BTreeSet<String> = origins.iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body.clone()).collect();
     if moved_bodies.iter().any(|b| s.doc.body_components.contains_key(b) || s.doc.body_offsets.contains_key(b)) {
         return Err(bad(cmd, "a body that was transferred between components can't be moved with its features"));
     }
@@ -178,10 +182,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // A body pattern or mirror copies each body where the placement it was picked at
             // shows it. A moved body is shown by the target component's placement now (the move
-            // keeps it in place in the world), so the copies stay the same (#33878).
+            // keeps it in place in the world), so the copies stay the same (#33878). Only the
+            // placement the move keeps the body at is carried over: any other path is left as it
+            // was, and evaluation refuses the move if it no longer shows the body.
             FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => {
                 for (body, path) in bodies.iter().zip(placements.iter_mut()) {
-                    if moved_bodies.contains(body.as_ref()) {
+                    let kept_at = origins
+                        .get(body.as_ref())
+                        .filter(|origin| moving.contains(*origin))
+                        .and_then(|origin| s.doc.feature(*origin))
+                        .map(|old| s.doc.first_path(old.component));
+                    if kept_at.as_ref() == Some(path) {
                         *path = dest_path.clone();
                     }
                 }
