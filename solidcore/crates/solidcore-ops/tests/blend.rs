@@ -7503,6 +7503,155 @@ fn a_round_ending_where_a_slanted_wall_overhangs_its_plate_ends_on_the_wall() {
     }
 }
 
+/// How far the leaning block's front runs back per unit of height.
+const LEAN: f64 = 0.25;
+
+/// A low block whose front leans back beside a tall part with a curved end (#34108). The low
+/// block is the section `(y, z)`: `(-1, 0)`, `(6, 0)`, `(6, 4)`, `(0, 4)`, run from `x = 0` to
+/// 15, so its front leans back from `y = -1` at its foot to `y = 0` on top. The tall part, 8
+/// high, is bounded by the arc of radius `sqrt 18` about `(c, 3)` from `(10, 0)` to `(10, 6)`
+/// (bulging out for `c = 7`, in for `c = 13`), `x = 20`, `y = 6`, `y = -2` and, in front of the
+/// arc, the plane `x = 10` from `y = -2` to 0.
+fn leaning_block_beside_a_curved_end(c: f64) -> Body {
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let low = extrude(
+        &[
+            line([0.0, -4.0 * LEAN, 0.0], [0.0, 6.0, 0.0]),
+            line([0.0, 6.0, 0.0], [0.0, 6.0, 4.0]),
+            line([0.0, 6.0, 4.0], [0.0, 0.0, 4.0]),
+            line([0.0, 0.0, 4.0], [0.0, -4.0 * LEAN, 0.0]),
+        ],
+        [1.0, 0.0, 0.0],
+        15.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // the arc from (10, 0) to (10, 6), turning about +z for c < 10 and -z otherwise
+    let (axis, reference) = if c < 10.0 {
+        ([0.0, 0.0, 1.0], [1.0, -1.0, 0.0])
+    } else {
+        ([0.0, 0.0, -1.0], [-1.0, -1.0, 0.0])
+    };
+    let s = 0.5_f64.sqrt();
+    let wall = Curve::Arc {
+        center: [c, 3.0, 0.0],
+        axis,
+        reference: [reference[0] * s, reference[1] * s, 0.0],
+        radius: 18.0_f64.sqrt(),
+        start: 0.0,
+        end: PI / 2.0,
+    };
+    let tall = extrude(
+        &[
+            wall,
+            line([10.0, 6.0, 0.0], [20.0, 6.0, 0.0]),
+            line([20.0, 6.0, 0.0], [20.0, -2.0, 0.0]),
+            line([20.0, -2.0, 0.0], [10.0, -2.0, 0.0]),
+            line([10.0, -2.0, 0.0], [10.0, 0.0, 0.0]),
+        ],
+        [0.0, 0.0, 1.0],
+        8.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(low, tall, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume a round `r` on the front top edge of [`leaning_block_beside_a_curved_end`]
+/// takes off. The round's axis is at `z = 4 - r`, `y = r (sqrt(1 + k^2) - k)`, `k` = [`LEAN`];
+/// at the angle `t` from the top its section `z = 4 - r + r sin t` runs in `y` from the front
+/// `-k (4 - z)` to `y_c - r cos t`, and in `x` from 0 to the end faces: `x = 10` in front of
+/// `y = 0`, the cylinder `x = c -+ sqrt(18 - (y - 3)^2)` behind. The inner integral, in `y`,
+/// is closed; the outer one, over `t` from where the round leaves the front to the top, is
+/// composite Simpson's (its integrand smooth there).
+fn taken_off_leaning(c: f64, r: f64) -> f64 {
+    let k = LEAN;
+    // int sqrt(18 - u^2) du
+    let disc = |u: f64| {
+        let w = (18.0 - u * u).max(0.0);
+        0.5 * (u * w.sqrt() + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
+    };
+    let bulge = if c < 10.0 { 1.0 } else { -1.0 };
+    let across = |y0: f64, y1: f64| {
+        let (mut s, mut y0) = (0.0, y0);
+        if y0 < 0.0 {
+            s += 10.0 * (y1.min(0.0) - y0);
+            y0 = 0.0;
+        }
+        if y1 > y0 {
+            s += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
+        }
+        s
+    };
+    let q1 = (1.0 + k * k).sqrt();
+    let (zc, yc) = (4.0 - r, r * (q1 - k));
+    let t0 = (k / q1).asin();
+    let f = |t: f64| {
+        let z = zc + r * t.sin();
+        across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos()
+    };
+    let n = 200_000;
+    let step = (PI / 2.0 - t0) / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            w * f(t0 + f64::from(i) * step)
+        })
+        .sum();
+    sum * step / 3.0
+}
+
+/// #34108: the front top edge of [`leaning_block_beside_a_curved_end`] rounded 0.5, 1 and 2.
+/// The round's end meets two end faces, the plane `x = 10` and the cylinder, with the edge
+/// between them; the low block's front edge runs down the plane, off the cylinder, and the
+/// top's edge along the cylinder is off the plane, so neither end face holds the other side
+/// edge. The body is cut by both: what the round takes off is [`taken_off_leaning`]. The
+/// input, `900 -+ 36 (pi / 2 - 1)` (the blocks, 390 and `8 (80 -+ A)`, less their common part,
+/// `10 + 4 (30 -+ A)`, `A` the arc's segment `9 (pi / 2 - 1)`), is checked first. The round was
+/// refused (`NotSolidBecause(PointersInvalid)`) for all six.
+#[test]
+fn a_round_ending_on_a_plane_and_a_cylinder_beside_a_leaning_front_takes_off_both_ends() {
+    rig_fixes();
+    // the volumes taken off, from the issue's report of the truth
+    let reported = [
+        (7.0, [0.296_648_649, 1.193_796_986, 4.825_610_457]),
+        (13.0, [0.292_689_224, 1.163_554_506, 4.603_795_509]),
+    ];
+    for (c, offs) in reported {
+        let segment = 9.0 * (PI / 2.0 - 1.0);
+        let before = 900.0 + if c < 10.0 { -4.0 } else { 4.0 } * segment;
+        for (r, off) in [0.5, 1.0, 2.0].into_iter().zip(offs) {
+            let want_off = taken_off_leaning(c, r);
+            assert!((want_off - off).abs() < 1e-8, "c {c} r {r}: {want_off}");
+            let b = leaning_block_beside_a_curved_end(c);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c}");
+            assert!(rel(volume(&b), before) < 1e-12, "c {c}: {}", volume(&b));
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            let got = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+            assert!(got.is_ok(), "c {c} r {r}: {got:?}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
+            let v = b.volume(1e-12).unwrap();
+            assert!(
+                rel(v, before - want_off) < 1e-10,
+                "c {c} r {r}: {v} against {}",
+                before - want_off
+            );
+        }
+    }
+}
+
 /// The box [-50, 50] x [-25, 25] x [0, 10] with a block on top: its top face's outline
 /// extruded 10 up with a 52° draft outward, so the block overhangs the box on all four
 /// sides (solidcore#3330).
