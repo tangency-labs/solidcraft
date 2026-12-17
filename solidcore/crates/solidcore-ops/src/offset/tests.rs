@@ -18065,3 +18065,59 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         "volume {volume}"
     );
 }
+
+/// tangency-labs/solidcraft#34111: a closed shell of a 30x20x10 block whose front top edge has a
+/// G2 curvature-continuous round (size 4) and whose other three top edges have r = 1 rounds must
+/// build at t = 1.5 as well as t = 2.0 (instead of refusing t = 1.5 as collapsing at curvature
+/// radius 1 while t = 2.0 builds).
+#[test]
+fn issue_34111_g2_rounded_block_shell_past_curvature_builds_at_1_5() {
+    all_fixes();
+
+    let make_block = || {
+        let b = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let front_top = edge_at(&b, [15.0, 0.0, 10.0]);
+        blend(
+            &b,
+            Blend::Curvature,
+            &[front_top],
+            &[4.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let other_three = [
+            edge_at(&b, [30.0, 10.0, 10.0]),
+            edge_at(&b, [15.0, 20.0, 10.0]),
+            edge_at(&b, [0.0, 10.0, 10.0]),
+        ];
+        blend(
+            &b,
+            Blend::Round,
+            &other_three,
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        b
+    };
+
+    let mut prev_cavity = f64::INFINITY;
+    for t in [1.5_f64, 2.0] {
+        let b = make_block();
+        let before = b.volume(1e-9).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        shell(&b, &order, &[], -t).unwrap_or_else(|e| panic!("t={t} failed: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: invalid body: {}", report.text);
+        assert_eq!(b.solid_count().unwrap(), 1, "t={t}: expected 1 solid");
+        let after = b.volume(1e-9).unwrap();
+        let cavity = before - after;
+        assert!(
+            cavity > 0.0 && cavity < before && cavity < prev_cavity,
+            "t={t}: unexpected cavity volume {cavity} (before={before}, prev={prev_cavity})"
+        );
+        prev_cavity = cavity;
+    }
+}
