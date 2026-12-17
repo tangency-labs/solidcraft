@@ -13989,8 +13989,10 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
 /// are only added.
 pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bool) {
     if !add {
-        // A joint picked in the browser (highlighted even when hidden) lets go.
+        // A joint or a component picked in the browser (highlighted even when hidden) lets go:
+        // V, Delete and the other commands then act on what the click picked (#34383).
         app.tree.picked_joints.clear();
+        app.tree.picked_components.clear();
     }
     match sel {
         Some(x) => {

@@ -2023,6 +2023,22 @@ fn v_toggles_what_is_selected() {
     assert_eq!(find(&context_menu::items(&app, &Target::Body { name: body(&app) }), "Show/Hide").shortcut, "V");
 }
 
+/// A body clicked in the view is what V hides, not a component picked in the browser before
+/// the click: the design row stays picked after activating it, and V hid the whole assembly
+/// (#34383).
+#[test]
+fn v_after_a_click_in_the_view_hides_only_the_clicked_body() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let clicked = app.session.model.state().bodies.last().unwrap().name.clone();
+    assert!(app.session.model.state().bodies.len() > 1, "the design has other bodies");
+    app.tree.picked_components = vec![0];
+    crate::viewport::select(&mut app, Some(solidcraft_engine::Sel::Body { name: clicked.clone() }), false, false);
+    assert!(app.tree.picked_components.is_empty(), "the click lets go of the picked component");
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(app.session.visibility.hidden_bodies, vec![clicked]);
+}
+
 /// V pressed with a browser menu open runs that menu's Show/Hide, as its row says, on the row
 /// the menu was opened for: a folder, the Origin folder or an origin plane is not selected by
 /// the right-click, so V used to act on the selection instead (nothing, or another body).
