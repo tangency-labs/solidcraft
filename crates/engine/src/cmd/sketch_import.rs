@@ -618,9 +618,16 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     _ => None,
                 })
                 .collect();
-            // The sketch is flat, so it lies at the middle of the placed heights, where the points are,
-            // and moves with them (Place by, Z box), instead of staying at Z 0.
-            let z = solidcraft_io::bounds_3d(&geom3).map_or(0.0, |(lo, hi)| (lo[2] + hi[2]) * 0.5);
+            // The sketch is flat, so it lies at the height of the file's points (the labels belong to
+            // them; the file's other lines may run far above or below), else at the middle of the
+            // placed heights, and moves with them (Place by, Z box) instead of staying at Z 0.
+            let heights: Vec<f64> =
+                geom3.iter().filter_map(|g| if let solidcraft_io::Geom3::Point(p) = &g.geom { Some(p.z) } else { None }).collect();
+            let z = if heights.is_empty() {
+                solidcraft_io::bounds_3d(&geom3).map_or(0.0, |(lo, hi)| (lo[2] + hi[2]) * 0.5)
+            } else {
+                heights.iter().sum::<f64>() / heights.len() as f64
+            };
             let plane = json!({"origin": [0.0, 0.0, z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
             if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, plane, texts, angle)? {
                 skipped.retain(|(name, _)| !name.eq_ignore_ascii_case("TEXT"));
@@ -1626,7 +1633,23 @@ mod tests {
             assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
             assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
         }
-        // With Keep Z the Text sketch lies at the middle of the placed heights and follows `at_z`.
+        // With Keep Z the Text sketch lies at the height of the file's points (else the middle of
+        // the placed heights) and follows `at_z`: a file whose lines run far above its points
+        // keeps the labels with the points.
+        let tall = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nA\n10\n0\n20\n0\n30\n1985\n0\nLINE\n8\nB\n10\n0\n20\n0\n30\n1000\n11\n10\n21\n10\n31\n3000\n0\nTEXT\n8\nA\n10\n1\n20\n1\n30\n1985\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for (extra, z) in
+            [(json!({"align": "origin"}), 1985.0), (json!({"align": "origin", "at_z": -1985}), 0.0), (json!({"align": "center"}), -15.0)]
+        {
+            let mut params = json!({"text": tall, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
+        }
         for (extra, z) in
             [(json!({"align": "origin"}), 1990.0), (json!({"align": "origin", "at_z": -2000}), -10.0), (json!({"align": "center", "at_z": 7}), 7.0)]
         {
