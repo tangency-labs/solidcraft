@@ -39,12 +39,17 @@ const MAX_PIECES: usize = 64;
 const AXIS_SAMPLES: usize = 128;
 
 /// Points of a face's boundary (its edges sampled) and of its seam edges (used twice), and each
-/// of its edge loops walked in order (each use sampled the way the loop runs it).
+/// of its edge loops walked in order (each use sampled the way the loop runs it), and each
+/// boundary edge's curve with its parameter range on it.
 #[derive(Default)]
 pub(crate) struct Extent {
     pub points: Vec<Vec3>,
     pub seam: Vec<Vec3>,
     pub walks: Vec<Vec<Vec3>>,
+    /// Each boundary edge's curve and its parameter range: its support bounds the face's heights
+    /// between samples — an edge's height peak can fall between its nine points, and a cone read
+    /// as its cylinder or plane must stay within `tol` over the whole boundary.
+    pub curves: Vec<(BCurve, [f64; 2])>,
 }
 
 fn p3(v: Vec3) -> P3 {
@@ -1036,10 +1041,10 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
 /// that plane: the plane through the placement's origin across its axis, the cone's limit as
 /// its angle opens to 90°. The cone's height above it is `(rho - radius) cot a` at parameter
 /// radius `rho`, monotone in `rho` away from the apex: over the face it stays within the
-/// heights of the boundary points and, should the face hold the axis, the apex's
-/// (`radius cot a`). `None` unless that deviation is within `tol`. STEP's normal there is
-/// `-rho tan a` along the axis, so the record's (the axis) is opposite STEP's where
-/// `rho tan a > 0`.
+/// heights of the boundary — each boundary curve's support bounding them between its samples —
+/// and, should the face hold the axis, the apex's (`radius cot a`). `None` unless that deviation
+/// is within `tol`. STEP's normal there is `-rho tan a` along the axis, so the record's (the
+/// axis) is opposite STEP's where `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
     let cot = det::cos(semi_angle) / det::sin(semi_angle);
@@ -1053,6 +1058,9 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
         if widest.is_none_or(|(w, _)| r > w) {
             widest = Some((r, h));
         }
+    }
+    for (c, interval) in &ext.curves {
+        deviation = deviation.max(support_bound(c, *interval, &o, &k, 0));
     }
     let (_, h) = widest?;
     if !(deviation <= tol) {
@@ -1068,11 +1076,12 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
 /// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
 /// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a band —
 /// a face of two or more loops, its region lying between the boundary heights — that deviation
-/// is largest at the boundary heights. A face of one loop is a cap running to the apex, where
-/// the deviation is `radius` however small the angle, so a cap is kept as the cone it is (its
-/// pole seam needs the apex, which a cylinder has none of). `None` unless the deviation is
-/// within `tol`. STEP's normal there is `radius + v tan a` along the radial, the cylinder's
-/// along the same radial, so the record's is opposite STEP's where `radius + v tan a < 0`.
+/// is largest at the boundary heights, which each boundary curve's support bounds between its
+/// samples. A face of one loop is a cap running to the apex, where the deviation is `radius`
+/// however small the angle, so a cap is kept as the cone it is (its pole seam needs the apex,
+/// which a cylinder has none of). `None` unless the deviation is within `tol`. STEP's normal
+/// there is `radius + v tan a` along the radial, the cylinder's along the same radial, so the
+/// record's is opposite STEP's where `radius + v tan a < 0`.
 fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     // One loop bounds a cap whose region reaches the apex, where the deviation is the radius;
     // only a band of two or more loops stays within its boundary heights. (#33823)
@@ -1092,12 +1101,75 @@ fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, 
             widest = Some((r, h));
         }
     }
+    for (c, interval) in &ext.curves {
+        deviation = deviation.max(support_bound(c, *interval, &o, &k, 0) * tan.abs());
+    }
     let (_, h) = widest?;
     if !(deviation <= tol) {
         return None;
     }
     *reversed ^= (radius + h * tan) < 0.0;
     Some(BSurface::Cylinder { frame: frame(position), radius })
+}
+
+/// How deeply an intersection curve's leaders are followed for a height bound before the bound
+/// is unbounded: a leader is a polyline or a spline, so one level is what producers write, and
+/// the rest is defence against a file nesting them.
+const LEADER_DEPTH: usize = 8;
+
+/// A bound on `|(p − o)·k|` for every point `p` of the record curve `c`: each kind's support in
+/// the direction `k`, which bounds an edge's heights between samples — nine points per edge miss
+/// a curve's height peak, and a cone read as its cylinder or plane must stay within tolerance
+/// over the whole boundary. A line is exact at its interval's two ends; a circle's or ellipse's
+/// is its centre's height plus its in-plane spread about `k`, an arc's within it; a polyline's or
+/// spline's is its control points', the curve lying in their convex hull; a rational spline's
+/// needs every weight positive; an intersection curve's is its leader's plus its tolerance,
+/// nested to [`LEADER_DEPTH`]. An edge's parameter range only narrows a curve, so the whole
+/// curve bounds the edge. Past that depth, or on a radius or weight that is not physical, the
+/// bound is `f64::MAX`: the cone is kept rather than simplified, the safe side — and `f64::MAX`
+/// times a zero taper is zero, not NaN, so a zero-angle cone still reads as the cylinder it is.
+fn support_bound(c: &BCurve, interval: [f64; 2], o: &Vec3, k: &Vec3, depth: usize) -> f64 {
+    let at = |p: Vec3| -> f64 { (p - *o).dot(*k).abs() };
+    match c {
+        BCurve::Line { start, end } => {
+            let (s, e) = (v3(*start), v3(*end));
+            let [lo, hi] = interval;
+            at(s + (e - s) * lo).max(at(s + (e - s) * hi))
+        }
+        BCurve::Circle { frame, radius } => {
+            if !radius.is_finite() || *radius < 0.0 {
+                return f64::MAX;
+            }
+            let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
+            let (xk, yk) = (x.dot(*k), y.dot(*k));
+            at(v3(frame.origin)) + *radius * det::sqrt(xk * xk + yk * yk)
+        }
+        BCurve::Ellipse { frame, radii } => {
+            let [r0, r1] = *radii;
+            let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
+            let (xk, yk) = (r0 * x.dot(*k), r1 * y.dot(*k));
+            at(v3(frame.origin)) + det::sqrt(xk * xk + yk * yk)
+        }
+        BCurve::Polyline { points } | BCurve::Spline { points, .. } => points.iter().map(|p| at(v3(*p))).fold(0.0, f64::max),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            let mut bound: f64 = 0.0;
+            for row in homogeneous {
+                let &[xw, yw, zw, w] = row;
+                if !(w > 0.0) || !w.is_finite() {
+                    return f64::MAX;
+                }
+                bound = bound.max(at(v3([xw / w, yw / w, zw / w])));
+            }
+            bound
+        }
+        BCurve::SurfaceIntersection { leader, tolerance, .. } => {
+            if depth >= LEADER_DEPTH || !tolerance.is_finite() || *tolerance < 0.0 {
+                f64::MAX
+            } else {
+                support_bound(leader, interval, o, k, depth + 1) + tolerance
+            }
+        }
+    }
 }
 
 /// The STEP parameters of `ps` and `pe` on a hyperbola or parabola.
