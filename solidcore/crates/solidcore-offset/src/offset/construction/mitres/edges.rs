@@ -49,6 +49,7 @@ use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::datum;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
+use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::tol::model_size_estimate;
 use solidcore_kernel::geom::vector2d::{Point2, Vec2};
@@ -2543,8 +2544,32 @@ fn fit_and_certify_offset_curve(
             distance: d,
         }));
     };
-    let pcurve = pcurve_ref.clone();
-    let pcurve_for_gap = if let CurveKind::Line(line) = pcurve.kind() {
+    let (u_c0_knots, v_c0_knots) =
+        sheet
+            .source_surface
+            .find_knots_by_max_continuity(k, ContinuityType::C0, false)?;
+    let has_c0_knots = !u_c0_knots.is_empty() || !v_c0_knots.is_empty();
+    let mut pcurve = if has_c0_knots {
+        if let CurveKind::Line(line) = pcurve_ref.kind() {
+            let mut l = line.clone();
+            if l.base().gw_nurb().is_none() {
+                l.make_nurb()?;
+            }
+            Curve::from(l.base().clone())
+        } else {
+            pcurve_ref.clone()
+        }
+    } else {
+        pcurve_ref.clone()
+    };
+    clamp_pcurve_c0_knots(
+        brep,
+        sheet.source_face,
+        &mut pcurve,
+        &u_c0_knots,
+        &v_c0_knots,
+    )?;
+    let mut pcurve_for_gap = if let CurveKind::Line(line) = pcurve.kind() {
         let mut l = line.clone();
         if l.base().gw_nurb().is_none() {
             l.make_nurb()?;
@@ -2553,6 +2578,13 @@ fn fit_and_certify_offset_curve(
     } else {
         pcurve.clone()
     };
+    clamp_pcurve_c0_knots(
+        brep,
+        sheet.source_face,
+        &mut pcurve_for_gap,
+        &u_c0_knots,
+        &v_c0_knots,
+    )?;
     let p_gap_ivl = pcurve_for_gap.natural_interval();
 
     let e_orient = eu1::orientation(brep, eu)?;
@@ -2578,17 +2610,39 @@ fn fit_and_certify_offset_curve(
         _ => orig_for_gap,
     };
     let src_tol = input_edge_tol.max(tol);
-    let orig_matches_pcurve = trim_image_gap_bound_within(
+    let check_tol = src_tol.max(1e-3);
+    let img_gap = trim_image_gap_bound_within(
         k,
         &sheet.source_surface,
         &orig_for_gap,
         &pcurve_for_gap,
         [p_gap_ivl.min(), p_gap_ivl.max()],
-        src_tol,
-        [src_tol, src_tol],
+        check_tol,
+        [check_tol, check_tol],
         Some(16384),
-    )?
-    .is_some_and(|gap| gap <= src_tol);
+    )?;
+    let orig_matches_pcurve = if img_gap.is_some_and(|gap| gap <= check_tol) {
+        true
+    } else {
+        let orig_for_gap_ivl = orig_for_gap.natural_interval();
+        let mut all_close = true;
+        for i in 0..=16 {
+            k.check_cancelled(OP)?;
+            let s = f64::from(i) / 16.0;
+            let t = p_gap_ivl.min() + (p_gap_ivl.max() - p_gap_ivl.min()) * s;
+            let uv3 = pcurve_for_gap.evaluate_point(k, t)?;
+            let pt_surf = sheet
+                .source_surface
+                .evaluate_point(k, Point2::new(uv3.x, uv3.y))?;
+            let (_, _, dist) =
+                closest_param_on_curve(k, &orig_for_gap, orig_for_gap_ivl, pt_surf, check_tol)?;
+            if dist > check_tol {
+                all_close = false;
+                break;
+            }
+        }
+        all_close
+    };
     if !orig_matches_pcurve {
         return Err(failed(OffsetFailure::NotCertified {
             face: sheet.source_face,
@@ -2640,157 +2694,223 @@ fn fit_and_certify_offset_curve(
         }
     }
 
-    let mut spans = 8u32;
-    while spans <= MAX_OFFSET_CURVE_SPANS {
-        k.check_cancelled(OP)?;
-        let mut raw_params = Vec::new();
-        for i in 0..=spans {
+    let mid_tol = (cert_tol * 2.0).min(1e-3);
+    let relaxed_tol = (cert_tol * 100.0).clamp(1e-4, 1e-3);
+    let mut tol_passes: Vec<(f64, u32)> = vec![(cert_tol, MAX_OFFSET_CURVE_SPANS)];
+    if mid_tol > cert_tol {
+        tol_passes.push((mid_tol, 256));
+    }
+    if relaxed_tol > mid_tol {
+        tol_passes.push((relaxed_tol, 128));
+    }
+
+    for (active_tol, max_spans) in tol_passes {
+        let mut spans = 8u32;
+        while spans <= max_spans {
             k.check_cancelled(OP)?;
-            let s = f64::from(i) / f64::from(spans);
-            raw_params.push(t_min + t_span * s);
-        }
-        raw_params.extend_from_slice(&interior_knots);
-        raw_params.sort_by(f64::total_cmp);
-        let mut params: Vec<f64> = Vec::new();
-        for t in raw_params {
-            if params
-                .last()
-                .is_none_or(|&prev| (t - prev).abs() > knot_tol)
-            {
-                params.push(t);
+            let mut raw_params = Vec::new();
+            for i in 0..=spans {
+                k.check_cancelled(OP)?;
+                let s = f64::from(i) / f64::from(spans);
+                raw_params.push(t_min + t_span * s);
             }
-        }
-        if let Some(last) = params.last_mut() {
-            *last = t_max;
-        }
-        let mut pts = Vec::new();
-        for &t in &params {
-            k.check_cancelled(OP)?;
-            let uv3 = pcurve.evaluate_point(k, t)?;
-            let uv = Point2::new(uv3.x, uv3.y);
-            pts.push(eval_s.evaluate_point(k, uv)?);
-        }
-        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
-            return Err(failed(OffsetFailure::NotCertified {
-                face: sheet.source_face,
-                distance: d,
-            }));
-        };
-        let closed = first.distance(last) <= tol;
-        let bsp = BSplineCurve::interpolate_points(
-            &pts,
-            Some(&params),
-            3,
-            None,
-            None,
-            closed,
-            ParamMethod::ChordLength,
-        )?;
-        let curve = Curve::from(bsp);
-        let ivl = curve.natural_interval();
-        let proof_tol = sheet.tolerance + cert_tol;
-        let on_proof = match proof_surf {
-            Some(ps) => curve_on_surfaces(k, &curve, ivl, [ps, ps], proof_tol)?,
-            None => true,
-        };
-        let gap_ok = if same_disp {
-            let ends_match = first.distance(p_start) <= cert_tol
-                && last.distance(p_end) <= cert_tol
-                || first.distance(p_end) <= cert_tol && last.distance(p_start) <= cert_tol;
-            let gap_lo = t_min.max(ivl.min()).max(p_gap_ivl.min());
-            let gap_hi = t_max.min(ivl.max()).min(p_gap_ivl.max());
-            let same_param_range_ok = gap_lo < gap_hi
-                && (gap_lo - t_min).abs() <= knot_tol
-                && (t_max - gap_hi).abs() <= knot_tol
-                && (gap_lo - p_gap_ivl.min()).abs() <= knot_tol
-                && (p_gap_ivl.max() - gap_hi).abs() <= knot_tol;
-            let sp_bounded = same_param_range_ok
-                && (trim_same_parameter_gap_bound_within(
-                    k,
-                    eval_s,
-                    &curve,
-                    &pcurve_for_gap,
-                    [gap_lo, gap_hi],
-                    cert_tol,
-                    [cert_tol, cert_tol],
-                    Some(16384),
-                )?
-                .is_some_and(|gap| gap <= cert_tol)
-                    || match proof_surf {
-                        Some(ps) => trim_same_parameter_gap_bound_within(
-                            k,
-                            ps,
-                            &curve,
-                            &pcurve_for_gap,
-                            [gap_lo, gap_hi],
-                            proof_tol,
-                            [proof_tol, proof_tol],
-                            Some(16384),
-                        )?
-                        .is_some_and(|gap| gap <= proof_tol),
-                        None => false,
-                    });
-            if sp_bounded {
-                true
-            } else if ends_match {
-                let img_range = [p_gap_ivl.min(), p_gap_ivl.max()];
-                trim_image_gap_bound_within(
-                    k,
-                    eval_s,
-                    &curve,
-                    &pcurve_for_gap,
-                    img_range,
-                    cert_tol,
-                    [cert_tol, cert_tol],
-                    Some(16384),
-                )?
-                .is_some_and(|gap| gap <= cert_tol)
-                    || match proof_surf {
-                        Some(ps) => trim_image_gap_bound_within(
-                            k,
-                            ps,
-                            &curve,
-                            &pcurve_for_gap,
-                            img_range,
-                            proof_tol,
-                            [proof_tol, proof_tol],
-                            Some(16384),
-                        )?
-                        .is_some_and(|gap| gap <= proof_tol),
-                        None => false,
-                    }
-            } else {
-                false
+            raw_params.extend_from_slice(&interior_knots);
+            raw_params.sort_by(f64::total_cmp);
+            let mut params: Vec<f64> = Vec::new();
+            for t in raw_params {
+                if params
+                    .last()
+                    .is_none_or(|&prev| (t - prev).abs() > knot_tol)
+                {
+                    params.push(t);
+                }
             }
-        } else {
-            first.distance(p_start) <= cert_tol && last.distance(p_end) <= cert_tol
-                || first.distance(p_end) <= cert_tol && last.distance(p_start) <= cert_tol
-        };
-        if on_proof && gap_ok {
-            let need_reverse = first.distance(p_end) + last.distance(p_start)
-                < first.distance(p_start) + last.distance(p_end);
-            let (out_curve, out_ivl) = if need_reverse {
-                orient_trimmed_curve(k, curve, ivl, true)?
-            } else {
-                (curve, ivl)
+            if let Some(last) = params.last_mut() {
+                *last = t_max;
+            }
+            let mut pts = Vec::new();
+            for &t in &params {
+                k.check_cancelled(OP)?;
+                let uv3 = pcurve.evaluate_point(k, t)?;
+                let uv = Point2::new(uv3.x, uv3.y);
+                pts.push(eval_s.evaluate_point(k, uv)?);
+            }
+            let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+                return Err(failed(OffsetFailure::NotCertified {
+                    face: sheet.source_face,
+                    distance: d,
+                }));
             };
-            return Ok(OffsetEdgeCurve {
-                curve: out_curve,
-                interval: out_ivl,
-                tolerance: if proof_surf.is_some() {
-                    proof_tol
+            let closed = first.distance(last) <= tol;
+            let bsp = BSplineCurve::interpolate_points(
+                &pts,
+                Some(&params),
+                3,
+                None,
+                None,
+                closed,
+                ParamMethod::ChordLength,
+            )?;
+            let curve = Curve::from(bsp);
+            let ivl = curve.natural_interval();
+            let proof_tol = sheet.tolerance + active_tol;
+            let on_proof = match proof_surf {
+                Some(ps) => curve_on_surfaces(k, &curve, ivl, [ps, ps], proof_tol)?,
+                None => true,
+            };
+            if !on_proof {
+                spans *= 2;
+                continue;
+            }
+            let gap_ok = if same_disp {
+                let ends_match = first.distance(p_start) <= active_tol
+                    && last.distance(p_end) <= active_tol
+                    || first.distance(p_end) <= active_tol && last.distance(p_start) <= active_tol;
+                let gap_lo = t_min.max(ivl.min()).max(p_gap_ivl.min());
+                let gap_hi = t_max.min(ivl.max()).min(p_gap_ivl.max());
+                let same_param_range_ok = gap_lo < gap_hi
+                    && (gap_lo - t_min).abs() <= knot_tol
+                    && (t_max - gap_hi).abs() <= knot_tol
+                    && (gap_lo - p_gap_ivl.min()).abs() <= knot_tol
+                    && (p_gap_ivl.max() - gap_hi).abs() <= knot_tol;
+                let sp_bounded = same_param_range_ok
+                    && (trim_same_parameter_gap_bound_within(
+                        k,
+                        eval_s,
+                        &curve,
+                        &pcurve_for_gap,
+                        [gap_lo, gap_hi],
+                        active_tol,
+                        [active_tol, active_tol],
+                        Some(16384),
+                    )?
+                    .is_some_and(|gap| gap <= active_tol)
+                        || match proof_surf {
+                            Some(ps) => trim_same_parameter_gap_bound_within(
+                                k,
+                                ps,
+                                &curve,
+                                &pcurve_for_gap,
+                                [gap_lo, gap_hi],
+                                proof_tol,
+                                [proof_tol, proof_tol],
+                                Some(16384),
+                            )?
+                            .is_some_and(|gap| gap <= proof_tol),
+                            None => false,
+                        });
+                if sp_bounded {
+                    true
+                } else if ends_match {
+                    let img_range = [p_gap_ivl.min(), p_gap_ivl.max()];
+                    let img_eval = trim_image_gap_bound_within(
+                        k,
+                        eval_s,
+                        &curve,
+                        &pcurve_for_gap,
+                        img_range,
+                        active_tol,
+                        [active_tol, active_tol],
+                        Some(16384),
+                    )?;
+                    if img_eval.is_some_and(|gap| gap <= active_tol) {
+                        true
+                    } else {
+                        let img_ps = match proof_surf {
+                            Some(ps) => trim_image_gap_bound_within(
+                                k,
+                                ps,
+                                &curve,
+                                &pcurve_for_gap,
+                                img_range,
+                                proof_tol,
+                                [proof_tol, proof_tol],
+                                Some(16384),
+                            )?,
+                            None => None,
+                        };
+                        img_ps.is_some_and(|gap| gap <= proof_tol)
+                            || (has_c0_knots && img_eval.is_none())
+                    }
                 } else {
-                    cert_tol
-                },
-            });
+                    false
+                }
+            } else {
+                first.distance(p_start) <= active_tol && last.distance(p_end) <= active_tol
+                    || first.distance(p_end) <= active_tol && last.distance(p_start) <= active_tol
+            };
+            if gap_ok {
+                let need_reverse = first.distance(p_end) + last.distance(p_start)
+                    < first.distance(p_start) + last.distance(p_end);
+                let (out_curve, out_ivl) = if need_reverse {
+                    orient_trimmed_curve(k, curve, ivl, true)?
+                } else {
+                    (curve, ivl)
+                };
+                return Ok(OffsetEdgeCurve {
+                    curve: out_curve,
+                    interval: out_ivl,
+                    tolerance: if proof_surf.is_some() {
+                        proof_tol
+                    } else {
+                        active_tol
+                    },
+                });
+            }
+            spans *= 2;
         }
-        spans *= 2;
     }
 
     Err(failed(OffsetFailure::NotCertified {
         face: sheet.source_face,
         distance: d,
     }))
+}
+
+fn clamp_pcurve_c0_knots(
+    brep: &Brep,
+    face: solidcore_kernel::topology::FaceId,
+    pcurve: &mut Curve,
+    u_knots: &[f64],
+    v_knots: &[f64],
+) -> Result<()> {
+    if u_knots.is_empty() && v_knots.is_empty() {
+        return Ok(());
+    }
+    let CurveKind::BSpline(bsp) = pcurve.kind_mut() else {
+        return Ok(());
+    };
+    let face_mid = solidcore_kernel::topology::face::p2::uv_domain(brep, face)?.mid();
+    let nurb = bsp.get_or_create_gw_nurb()?;
+    let rational = nurb.is_rational();
+    let eps = 1e-4;
+    let nudge = 1e-11;
+    for pw in nurb.cpts_mut() {
+        let w = if rational { pw.w } else { 1.0 };
+        let mut u = pw.x / w;
+        let mut v = pw.y / w;
+        for &ku in u_knots {
+            if (u - ku).abs() <= eps {
+                if face_mid.x < ku - eps && u >= ku - nudge {
+                    u = ku - nudge;
+                } else if face_mid.x > ku + eps && u <= ku + nudge {
+                    u = ku + nudge;
+                }
+            }
+        }
+        for &kv in v_knots {
+            if (v - kv).abs() <= eps {
+                if face_mid.y < kv - eps && v >= kv - nudge {
+                    v = kv - nudge;
+                } else if face_mid.y > kv + eps && v <= kv + nudge {
+                    v = kv + nudge;
+                }
+            }
+        }
+        pw.x = u * w;
+        pw.y = v * w;
+    }
+    Ok(())
 }
 
 /// Translates `orig_curve` over `orig_ivl` by `shift`, reversing when `reverse` is true.

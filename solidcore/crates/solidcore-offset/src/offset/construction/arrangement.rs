@@ -3519,9 +3519,7 @@ fn sigma_sheets_non_self_intersecting(
     for (i, (sa, ba)) in sheet_boxes.iter().enumerate() {
         for (sb, bb) in sheet_boxes.iter().skip(i + 1) {
             let pair = if *sa < *sb { (*sa, *sb) } else { (*sb, *sa) };
-            if adjacent_pairs.contains(&pair) {
-                continue;
-            }
+            let is_adjacent = adjacent_pairs.contains(&pair);
             if !ba.are_disjoint(bb, tol_pad) {
                 let faces_a = sheet_faces.get(sa).map_or(&[][..], Vec::as_slice);
                 let faces_b = sheet_faces.get(sb).map_or(&[][..], Vec::as_slice);
@@ -3538,6 +3536,59 @@ fn sigma_sheets_non_self_intersecting(
                         };
                         let dom_b =
                             solidcore_kernel::topology::face::p2::uv_domain(sigma_brep, fb)?;
+                        if is_adjacent {
+                            if std::mem::discriminant(surf_a.kind())
+                                != std::mem::discriminant(surf_b.kind())
+                            {
+                                continue;
+                            }
+                            for fu in [0.25, 0.5, 0.75] {
+                                for fv in [0.25, 0.5, 0.75] {
+                                    let uv = Point2::new(
+                                        dom_a.u_interval().evaluate(fu),
+                                        dom_a.v_interval().evaluate(fv),
+                                    );
+                                    let pt = surf_a.evaluate_point(k, uv)?;
+                                    let mut pc_a =
+                                        PointClassification::<EntityRef>::new(raw.tolerance);
+                                    let in_a = matches!(
+                                        qf1::point_3d_classify_at(
+                                            k,
+                                            sigma_brep,
+                                            fa,
+                                            pt,
+                                            raw.tolerance,
+                                            false,
+                                            &mut pc_a,
+                                            qf1::Point3dClassifyOptions::default(),
+                                        ),
+                                        Ok(Some(_))
+                                            if matches!(pc_a.point_class(), PointClassType::Face)
+                                    );
+                                    if !in_a {
+                                        continue;
+                                    }
+                                    let mut pc_b =
+                                        PointClassification::<EntityRef>::new(raw.tolerance);
+                                    if let Ok(Some(_)) = qf1::point_3d_classify_at(
+                                        k,
+                                        sigma_brep,
+                                        fb,
+                                        pt,
+                                        raw.tolerance,
+                                        false,
+                                        &mut pc_b,
+                                        qf1::Point3dClassifyOptions::default(),
+                                    ) {
+                                        if matches!(pc_b.point_class(), PointClassType::Face) {
+                                            actually_intersects = true;
+                                            break 'pair_check;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let ssi = surf_a.global_surface_intersect(
                             k,
                             &dom_a,

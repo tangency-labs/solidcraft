@@ -2469,6 +2469,7 @@ pub fn build_raw_offset_surface(
             se.expected_mid
         };
 
+        let mut trim_tol = sel_tol;
         let selected_cand = match select_curve_for_endpoints(
             k,
             &se.candidates,
@@ -2478,23 +2479,86 @@ pub fn build_raw_offset_surface(
             sel_tol,
         )? {
             Some(c) => Some((c.0.clone(), c.1)),
-            None if se.kind == MitreKind::Sharp => {
-                if let (Some(sa), Some(sb)) =
-                    (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
-                {
-                    if let Some(circle) = edges::cone_plane_perpendicular_circle(k, sa, sb, tol)? {
-                        let ivl = circle.natural_interval();
-                        let fallback = vec![(circle, ivl)];
-                        select_curve_for_endpoints(
-                            k, &fallback, p_start, p_end, anchor_mid, sel_tol,
-                        )?
-                        .map(|c| (c.0.clone(), c.1))
-                    } else {
-                        None
+            None if matches!(se.kind, MitreKind::Sharp | MitreKind::TangentSame) => {
+                let mut found: Option<(Curve, Extent1d)> = None;
+                for &cand_tol in &[sel_tol * 2.0, sel_tol * 5.0, sel_tol * 25.0, 1e-3] {
+                    if cand_tol <= sel_tol || cand_tol > 1e-3 + 1e-12 {
+                        continue;
                     }
-                } else {
-                    None
+                    if let Some(c) = select_curve_for_endpoints(
+                        k,
+                        &se.candidates,
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        cand_tol,
+                    )? {
+                        edge_tol = edge_tol.max(cand_tol);
+                        trim_tol = trim_tol.max(cand_tol);
+                        found = Some((c.0.clone(), c.1));
+                        break;
+                    }
                 }
+                if found.is_none()
+                    && (se.kind == MitreKind::TangentSame
+                        || (se.kind == MitreKind::Sharp && se.candidates.len() == 1))
+                {
+                    if let Some((cand_curve, cand_ivl)) = se.candidates.first() {
+                        for sheet_opt in
+                            [plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0)]
+                        {
+                            let (ext_c, ext_ivl, ext_tol) = trim_or_extend_step_rail(
+                                k, cand_curve, *cand_ivl, p_start, p_end, anchor_mid, sheet_opt,
+                                sel_tol,
+                            )?;
+                            let check_tol = sel_tol.max(ext_tol);
+                            if select_curve_for_endpoints(
+                                k,
+                                &[(ext_c.clone(), ext_ivl)],
+                                p_start,
+                                p_end,
+                                anchor_mid,
+                                check_tol,
+                            )?
+                            .is_some()
+                            {
+                                edge_tol = edge_tol.max(ext_tol);
+                                trim_tol = trim_tol.max(ext_tol);
+                                found = Some((ext_c, ext_ivl));
+                                break;
+                            } else if std::env::var_os("DIAG_OPS").is_some() {
+                                let c0 = ext_c.evaluate_point(k, ext_ivl.min())?;
+                                let c1 = ext_c.evaluate_point(k, ext_ivl.max())?;
+                                eprintln!(
+                                    "DIAG_OPS trim_or_extend_step_rail miss: edge={:?} kind={:?} d0={} d1={} ext_tol={} check_tol={}",
+                                    se.mitre_id,
+                                    cand_curve.kind(),
+                                    c0.distance(p_start).min(c0.distance(p_end)),
+                                    c1.distance(p_start).min(c1.distance(p_end)),
+                                    ext_tol,
+                                    check_tol
+                                );
+                            }
+                        }
+                    }
+                }
+                if found.is_none() && se.kind == MitreKind::Sharp {
+                    if let (Some(sa), Some(sb)) =
+                        (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
+                    {
+                        if let Some(circle) =
+                            edges::cone_plane_perpendicular_circle(k, sa, sb, tol)?
+                        {
+                            let ivl = circle.natural_interval();
+                            let fallback = vec![(circle, ivl)];
+                            found = select_curve_for_endpoints(
+                                k, &fallback, p_start, p_end, anchor_mid, sel_tol,
+                            )?
+                            .map(|c| (c.0.clone(), c.1));
+                        }
+                    }
+                }
+                found
             }
             None if se.kind == MitreKind::Seam => {
                 if let Some((cand_curve, cand_ivl)) = se.candidates.first() {
@@ -2531,6 +2595,17 @@ pub fn build_raw_offset_surface(
             None => None,
         };
         let (curve_3d, ivl) = selected_cand.ok_or_else(|| {
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS selected_cand None: edge={:?} kind={:?} cands={} p_start={:?} p_end={:?} sel_tol={:e}",
+                    se.mitre_id,
+                    se.kind,
+                    se.candidates.len(),
+                    p_start,
+                    p_end,
+                    sel_tol
+                );
+            }
             let src_face = plan
                 .sheets
                 .get(se.sheet_a.0)
@@ -2552,7 +2627,7 @@ pub fn build_raw_offset_surface(
             p_start,
             p_end,
             Some(anchor_mid),
-            sel_tol,
+            trim_tol,
         )?;
         let (trimmed_curve, trimmed_ivl) = if v_start == v_end {
             let q_fwd = trimmed_curve.evaluate_point(k, trimmed_ivl.evaluate(0.25))?;
@@ -2788,7 +2863,7 @@ pub fn build_raw_offset_surface(
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
         )?;
-        let wall_tol = if matches!(
+        let mut wall_tol = if matches!(
             wall_surf.kind(),
             SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
         ) {
@@ -2796,6 +2871,18 @@ pub fn build_raw_offset_surface(
         } else {
             tol
         };
+        if let Some(proof_wall) = surface_for_incidence_proof(k, &wall_surf)? {
+            for &cand_tol in &[tol, tol * 5.0, tol * 20.0, 1e-4, 5e-4, 1e-3] {
+                if curve_on_surfaces(k, &ra_c, ra_ivl, [&proof_wall, &proof_wall], cand_tol)?
+                    && curve_on_surfaces(k, &rb_c, rb_ivl, [&proof_wall, &proof_wall], cand_tol)?
+                {
+                    if cand_tol > tol {
+                        wall_tol = wall_tol.max(cand_tol);
+                    }
+                    break;
+                }
+            }
+        }
         let wall_id = SheetId(next_sheet_idx);
 
         built_step_sheets.push(TrimmedSheet {

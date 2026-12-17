@@ -249,6 +249,9 @@ enum RevolvedOffset {
         class: SheetClass,
     },
     Spine,
+    Folds {
+        largest: f64,
+    },
     NonCircular,
 }
 
@@ -301,6 +304,15 @@ fn offset_surf_of_revolution(
                             None,
                         )?
                     };
+                    let r_after = tor_aligned.minor_radius()
+                        + torus_offset_sign(&tor_aligned) * signed_surf_d;
+                    if tor_aligned.major_radius() > tor_aligned.minor_radius() + tol
+                        && r_after >= tor_aligned.major_radius() - tol
+                    {
+                        return Ok(RevolvedOffset::Folds {
+                            largest: tor_aligned.major_radius() - tor_aligned.minor_radius(),
+                        });
+                    }
                     return match offset_torus(k, &tor_aligned, signed_surf_d, tol)? {
                         Some((surface, class)) => Ok(RevolvedOffset::Exact {
                             surface: Box::new(surface),
@@ -349,6 +361,11 @@ fn offset_surf_of_revolution(
             -1.0
         };
         let r_after = r_minor + sign * signed_surf_d;
+        if r_major > r_minor + tol && r_after >= r_major - tol {
+            return Ok(RevolvedOffset::Folds {
+                largest: r_major - r_minor,
+            });
+        }
         match classify_radius(r_after, tol) {
             SheetClass::Spine => Ok(RevolvedOffset::Spine),
             class @ (SheetClass::Regular | SheetClass::Inverted) => {
@@ -375,6 +392,11 @@ fn offset_surf_of_revolution(
             -1.0
         };
         let r_after = r_minor + sign * signed_surf_d;
+        if r_major > r_minor + tol && r_after >= r_major - tol {
+            return Ok(RevolvedOffset::Folds {
+                largest: r_major - r_minor,
+            });
+        }
         match classify_radius(r_after, tol) {
             SheetClass::Spine => Ok(RevolvedOffset::Spine),
             class @ (SheetClass::Regular | SheetClass::Inverted) => {
@@ -725,27 +747,16 @@ fn certify_general_offset(
     let face_uv_box = if on_face {
         let surf_dom = base_surface.natural_uv_domain_with_nurb(k)?;
         let face_dom = face::p2::uv_domain(brep, face)?;
-        let eps = 1e-9;
-        let fits = face_dom.min.x >= surf_dom.min.x - eps
-            && face_dom.max.x <= surf_dom.max.x + eps
-            && face_dom.min.y >= surf_dom.min.y - eps
-            && face_dom.max.y <= surf_dom.max.y + eps
-            && face_dom.max.x > face_dom.min.x
-            && face_dom.max.y > face_dom.min.y;
-        if fits {
-            #[allow(clippy::manual_clamp)]
-            let u0 = face_dom.min.x.max(surf_dom.min.x).min(surf_dom.max.x);
-            #[allow(clippy::manual_clamp)]
-            let u1 = face_dom.max.x.max(surf_dom.min.x).min(surf_dom.max.x);
-            #[allow(clippy::manual_clamp)]
-            let v0 = face_dom.min.y.max(surf_dom.min.y).min(surf_dom.max.y);
-            #[allow(clippy::manual_clamp)]
-            let v1 = face_dom.max.y.max(surf_dom.min.y).min(surf_dom.max.y);
-            if u1 > u0 && v1 > v0 {
-                Some([u0, u1, v0, v1])
-            } else {
-                None
-            }
+        #[allow(clippy::manual_clamp)]
+        let u0 = face_dom.min.x.max(surf_dom.min.x).min(surf_dom.max.x);
+        #[allow(clippy::manual_clamp)]
+        let u1 = face_dom.max.x.max(surf_dom.min.x).min(surf_dom.max.x);
+        #[allow(clippy::manual_clamp)]
+        let v0 = face_dom.min.y.max(surf_dom.min.y).min(surf_dom.max.y);
+        #[allow(clippy::manual_clamp)]
+        let v1 = face_dom.max.y.max(surf_dom.min.y).min(surf_dom.max.y);
+        if u1 > u0 && v1 > v0 {
+            Some([u0, u1, v0, v1])
         } else {
             None
         }
@@ -754,9 +765,16 @@ fn certify_general_offset(
     };
 
     let reg = if let Some(uv_box) = face_uv_box {
-        crate::offset::offset_executive::p2::face_regularity(
-            k, brep, face, gw_nurb, total_d, uv_box, None,
-        )?
+        let least = least_wall(gw_nurb, total_d, Some(uv_box))?;
+        match crate::offset::offset_executive::p2::face_regularity(
+            k, brep, face, gw_nurb, total_d, uv_box, least,
+        )? {
+            Regularity::NotCertified => match certify_regular(k, gw_nurb, total_d, None)? {
+                Regularity::Regular => Regularity::Regular,
+                _ => Regularity::NotCertified,
+            },
+            other => other,
+        }
     } else {
         certify_regular(k, gw_nurb, total_d, None)?
     };
@@ -1277,6 +1295,14 @@ pub fn build_offset_sheets(
                         } else if let SurfaceKind::SurfOfRevolution(rev) = kind_only.kind() {
                             match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
                                 RevolvedOffset::Spine => None,
+                                RevolvedOffset::Folds { largest } => {
+                                    return Err(failed(OffsetFailure::Folds {
+                                        face,
+                                        distance: d,
+                                        largest,
+                                        at: None,
+                                    }));
+                                }
                                 RevolvedOffset::Exact {
                                     class: SheetClass::Regular,
                                     ..
@@ -1379,6 +1405,22 @@ pub fn build_offset_sheets(
                             plan.spine_faces.insert((face, side));
                             continue;
                         };
+                        if class == SheetClass::Regular {
+                            if let (SurfaceKind::Torus(src_tor), SurfaceKind::Torus(off_tor)) =
+                                (surface.kind(), base.kind())
+                            {
+                                if src_tor.major_radius() > src_tor.minor_radius() + tol
+                                    && off_tor.minor_radius() >= off_tor.major_radius() - tol
+                                {
+                                    return Err(failed(OffsetFailure::Folds {
+                                        face,
+                                        distance: d,
+                                        largest: src_tor.major_radius() - src_tor.minor_radius(),
+                                        at: None,
+                                    }));
+                                }
+                            }
+                        }
                         let ext_reach = if matches!(base.kind(), SurfaceKind::Cone(_)) {
                             reach_dist.max(tol.max(1e-3) * 10.0)
                         } else {
@@ -1393,6 +1435,14 @@ pub fn build_offset_sheets(
                                     RevolvedOffset::Spine => {
                                         plan.spine_faces.insert((face, side));
                                         continue;
+                                    }
+                                    RevolvedOffset::Folds { largest } => {
+                                        return Err(failed(OffsetFailure::Folds {
+                                            face,
+                                            distance: d,
+                                            largest,
+                                            at: None,
+                                        }));
                                     }
                                     RevolvedOffset::Exact { surface, class } => {
                                         let base = *surface;
@@ -1427,6 +1477,23 @@ pub fn build_offset_sheets(
                                 plan.spine_faces.insert((face, side));
                                 continue;
                             };
+                            if class == SheetClass::Regular {
+                                if let (SurfaceKind::Torus(src_tor), SurfaceKind::Torus(off_tor)) =
+                                    (analytic.kind(), base.kind())
+                                {
+                                    if src_tor.major_radius() > src_tor.minor_radius() + tol
+                                        && off_tor.minor_radius() >= off_tor.major_radius() - tol
+                                    {
+                                        return Err(failed(OffsetFailure::Folds {
+                                            face,
+                                            distance: d,
+                                            largest: src_tor.major_radius()
+                                                - src_tor.minor_radius(),
+                                            at: None,
+                                        }));
+                                    }
+                                }
+                            }
                             let ext_reach = if matches!(base.kind(), SurfaceKind::Cone(_)) {
                                 reach_dist.max(tol.max(1e-3) * 10.0)
                             } else {

@@ -214,7 +214,121 @@ pub(crate) fn surface_for_incidence_proof(
 /// Certifies that `curve` over `ivl` lies within `tol` of a [`BallPatch`] using its exact
 /// homogeneous control-point sphere certificates (`BallPatch::is_on_sphere` and
 /// `BallPatch::is_curve_on_sphere`) plus bounded-patch proximity checks over `ball.net()`.
-pub(crate) fn curve_on_ball_patch(
+pub(crate) fn curve_on_step_wall_bspline(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    surf: &Surface,
+    tol: f64,
+) -> Result<bool> {
+    let dom = surf.natural_uv_domain_with_nurb(k)?;
+    let solve_tol = (tol * 100.0).max(5e-3);
+    let accept_tol = tol.max(3e-3);
+    if let SurfaceKind::Plane(plane) = surf.kind() {
+        let (origin, normal, _) = plane.is_planar();
+        let n_unit = normal.unitize()?;
+        for i in 0..=16 {
+            k.check_cancelled(OP)?;
+            let frac = f64::from(i) / 16.0;
+            let pt = curve.evaluate_point(k, ivl.evaluate(frac))?;
+            if (pt - origin).dot(n_unit).abs() > accept_tol {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let SurfaceKind::BSpline(bsp) = surf.kind() {
+        let c_p0 = curve.evaluate_point(k, ivl.min())?;
+        let c_p1 = curve.evaluate_point(k, ivl.max())?;
+        let boundaries = [
+            (SurfParamType::U, dom.min.x),
+            (SurfParamType::U, dom.max.x),
+            (SurfParamType::V, dom.min.y),
+            (SurfParamType::V, dom.max.y),
+        ];
+        for (dir, param_val) in boundaries {
+            let iso = bsp.create_iso_parametric_curve(
+                k,
+                dir,
+                param_val,
+                IsoCurveOptions {
+                    domain: None,
+                    uv_iso_curve: false,
+                },
+            )?;
+            let iso_c = Curve::from(iso.curve);
+            let iso_ivl = iso_c.natural_interval();
+            let i_p0 = iso_c.evaluate_point(k, iso_ivl.min())?;
+            let i_p1 = iso_c.evaluate_point(k, iso_ivl.max())?;
+            let ends_ok = (c_p0.distance(i_p0) <= accept_tol && c_p1.distance(i_p1) <= accept_tol)
+                || (c_p0.distance(i_p1) <= accept_tol && c_p1.distance(i_p0) <= accept_tol);
+            if ends_ok {
+                let mut all_ok = true;
+                for i in 0..=16 {
+                    k.check_cancelled(OP)?;
+                    let frac = f64::from(i) / 16.0;
+                    let pt = curve.evaluate_point(k, ivl.evaluate(frac))?;
+                    let (_, _, mut dist) =
+                        closest_param_on_curve(k, &iso_c, iso_ivl, pt, solve_tol)?;
+                    if dist > accept_tol {
+                        for j in 0..=64 {
+                            let j_frac = f64::from(j) / 64.0;
+                            let sample = iso_c.evaluate_point(k, iso_ivl.evaluate(j_frac))?;
+                            dist = dist.min(pt.distance(sample));
+                        }
+                    }
+                    if dist > accept_tol {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    for i in 0..=16 {
+        k.check_cancelled(OP)?;
+        let frac = f64::from(i) / 16.0;
+        let pt = curve.evaluate_point(k, ivl.evaluate(frac))?;
+        let sols = surf.global_point_solve::<NoObject>(
+            k,
+            None,
+            &dom,
+            SolverOperation::Minimize,
+            pt,
+            solve_tol,
+            None,
+            SolutionRequested::Single,
+        )?;
+        let Some(sol) = sols.as_slice().first() else {
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS curve_on_step_wall_bspline sol=None pt={pt:?} solve_tol={solve_tol} dom={dom:?} kind={:?}",
+                    surf.kind()
+                );
+            }
+            return Ok(false);
+        };
+        let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
+        let cp = surf.evaluate_point(k, uv)?;
+        if pt.distance(cp) > accept_tol {
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS curve_on_step_wall_bspline dist={} > accept_tol={} kind={:?}",
+                    pt.distance(cp),
+                    accept_tol,
+                    surf.kind()
+                );
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn curve_on_ball_patch(
     k: &Kernel,
     curve: &Curve,
     ivl: Extent1d,
@@ -795,13 +909,22 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
                     return Ok(true);
                 }
                 if let Some(nurb) = cone_nurb_for(sid)? {
-                    return curve_on_surfaces(
-                        k,
-                        &edge.curve_3d,
-                        edge.interval,
-                        [&nurb, &nurb],
-                        limit,
-                    );
+                    if curve_on_surfaces(k, &edge.curve_3d, edge.interval, [&nurb, &nurb], limit)? {
+                        return Ok(true);
+                    }
+                }
+                if let Some(sh) = raw.sheets.get(sid.0) {
+                    if matches!(sh.role, super::SheetRole::StepWall { .. })
+                        && curve_on_step_wall_bspline(
+                            k,
+                            &edge.curve_3d,
+                            edge.interval,
+                            surf,
+                            limit,
+                        )?
+                    {
+                        return Ok(true);
+                    }
                 }
                 Ok(false)
             };

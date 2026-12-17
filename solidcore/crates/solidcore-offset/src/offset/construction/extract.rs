@@ -23,7 +23,7 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
 };
-use solidcore_kernel::geom::attribute::AttributeStore;
+use solidcore_kernel::geom::attribute::{ids, Attribute, AttributeStore, Behavior};
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::object::NotifyOperation;
 use solidcore_kernel::geom::vector2d::Vec2;
@@ -56,6 +56,7 @@ use super::arrangement::{build_arrangement, Arrangement, ArrangementOptions};
 use super::labels::{label_arrangement, CellLabel, LabelledArrangement};
 use super::mitres::{
     build_raw_offset_surface, MitreOptions, OffsetSpec, RawOffsetSurface, SheetId, SheetRole,
+    SheetSide,
 };
 
 const OP: &str = "offset::construction::extract";
@@ -277,8 +278,21 @@ fn copy_provenance(
         piece_by_face.insert(piece.face, idx);
     }
 
+    let mut thickened_sources: BTreeSet<FaceId> = BTreeSet::new();
+    for sheet in &raw.sheets {
+        if let SheetRole::OffsetFace {
+            source,
+            side: SheetSide::Reversed,
+            ..
+        } = sheet.role
+        {
+            thickened_sources.insert(source);
+        }
+    }
+
     let mut face_source: BTreeMap<FaceId, FaceId> = BTreeMap::new();
     let mut step_wall_edge: BTreeMap<FaceId, EdgeId> = BTreeMap::new();
+    let mut offset_roles: BTreeMap<FaceId, i64> = BTreeMap::new();
     for copy_f in bp1::faces(brep, None)? {
         let Some(EntityRef::Face(orig_f)) = copy_map.get_at(Some(EntityRef::Face(copy_f)))? else {
             continue;
@@ -293,13 +307,22 @@ fn copy_provenance(
             face_source.insert(copy_f, src_f);
             continue;
         }
+        let mut role_set = false;
         for &(sid, _) in &piece.sources_sigma {
             let Some(sheet) = raw.sheets.get(sid.0) else {
                 continue;
             };
             match sheet.role {
-                SheetRole::OffsetFace { source, .. } => {
+                SheetRole::OffsetFace {
+                    source,
+                    displacement,
+                    ..
+                } => {
                     face_source.insert(copy_f, source);
+                    if !(thickened_sources.contains(&source) && displacement == 0.0) {
+                        offset_roles.insert(copy_f, ids::OFFSET_ROLE_COPY);
+                    }
+                    role_set = true;
                     break;
                 }
                 SheetRole::StepWall { edge, .. } => {
@@ -307,6 +330,9 @@ fn copy_provenance(
                 }
                 SheetRole::ApexCap { .. } => {}
             }
+        }
+        if !role_set && step_wall_edge.contains_key(&copy_f) {
+            offset_roles.insert(copy_f, ids::OFFSET_ROLE_EDGE);
         }
     }
 
@@ -417,6 +443,12 @@ fn copy_provenance(
                 }
             }
         }
+    }
+    for (copy_f, role) in offset_roles {
+        let key = (notifications.result_key_of)(EntityRef::Face(copy_f)).key;
+        let attr = Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy);
+        let handle = notifications.attributes.insert(attr)?;
+        notifications.attributes.add_attribute(key, handle)?;
     }
     Ok(())
 }
@@ -739,8 +771,47 @@ fn run_post_extract_pass(
 
         if options.merge_redundant_splits {
             let restrict_step_walls = options.merge_step_walls_only && !step_wall_faces.is_empty();
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS post_extract start: faces={} edges={} restrict_step_walls={} manifold={:?}",
+                    bp1::faces(brep, None)?.len(),
+                    bp1::edges(brep, None)?.len(),
+                    restrict_step_walls,
+                    brep_is_manifold_solid(brep)
+                );
+                for f in bp1::faces(brep, None)? {
+                    let kind_name = brep.face(f)?.surface.as_ref().map(|s| match s.kind() {
+                        SurfaceKind::Sphere(_) => "Sphere",
+                        SurfaceKind::Cone(_) => "Cone",
+                        SurfaceKind::Torus(_) => "Torus",
+                        SurfaceKind::BSpline(_) => "BSpline",
+                        SurfaceKind::Plane(_) => "Plane",
+                        _ => "Other",
+                    });
+                    if let Some(kind_name) = kind_name {
+                        if kind_name != "Plane" {
+                            let mut has_seam = false;
+                            for fe in face4::edges(brep, f, None, false, None)? {
+                                if edge::is_seam_of_surface(k, brep, fe, f)? {
+                                    has_seam = true;
+                                }
+                            }
+                            eprintln!(
+                                "DIAG_OPS non-plane face {f:?}: kind={kind_name} has_seam={has_seam}"
+                            );
+                        }
+                    }
+                }
+            }
             if !restrict_step_walls {
                 join_same_source_seam_splits(k, brep, face_prov)?;
+            }
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS post_extract after join_seam: faces={} edges={}",
+                    bp1::faces(brep, None)?.len(),
+                    bp1::edges(brep, None)?.len()
+                );
             }
             let mut keep_edges = Vec::new();
             let mut keep_vertices = Vec::new();
@@ -785,6 +856,30 @@ fn run_post_extract_pass(
                         .collect();
                 }
             }
+            let mut seam_edges: Vec<EdgeId> = Vec::new();
+            for e in bp1::edges(brep, None)? {
+                let e_faces = edge::faces(brep, e, None)?;
+                let mut is_seam = e_faces.len() == 1 || edge::is_seam(k, brep, e)?;
+                if !is_seam {
+                    for f in e_faces {
+                        if edge::is_seam_of_surface(k, brep, e, f)? {
+                            is_seam = true;
+                            break;
+                        }
+                    }
+                }
+                if is_seam {
+                    seam_edges.push(e);
+                }
+            }
+            for se in &seam_edges {
+                if !keep_edges.contains(se) {
+                    keep_edges.push(*se);
+                }
+                if !keep_distinct_edges.contains(se) {
+                    keep_distinct_edges.push(*se);
+                }
+            }
             let prev_edit = brep.editing_enabled();
             brep.set_editing_enabled(true);
             let merge_res = NotifyState::from_kernel_stores(stores).with_kernel_env(k, |k, env| {
@@ -806,15 +901,32 @@ fn run_post_extract_pass(
                             Some(env),
                         )?;
                     }
-                    bp5::remove_topological_with_notifications(k, brep, None, None, Some(env))
+                    let keep_seams = (!seam_edges.is_empty()).then_some(seam_edges.as_slice());
+                    bp5::remove_topological_with_notifications(k, brep, keep_seams, None, Some(env))
                 }
             });
             brep.set_editing_enabled(prev_edit);
             merge_res?;
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS post_extract after merge: faces={} edges={} manifold={:?}",
+                    bp1::faces(brep, None)?.len(),
+                    bp1::edges(brep, None)?.len(),
+                    brep_is_manifold_solid(brep)
+                );
+            }
         }
 
         if options.make_analytic_edges_exact {
             make_edges_on_analytics_exact(k, brep, stores)?;
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS post_extract after make_analytic_exact: faces={} edges={} manifold={:?}",
+                    bp1::faces(brep, None)?.len(),
+                    bp1::edges(brep, None)?.len(),
+                    brep_is_manifold_solid(brep)
+                );
+            }
         }
         Ok(())
     };

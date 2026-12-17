@@ -801,6 +801,7 @@ fn settle_planar_trims(
 /// A bilinear net with one repeated side has three control points and lies
 /// in their plane. Give these walls planar charts and remove redundant planar joins
 /// from the cavity's source. The outer operand keeps its original faces.
+#[allow(dead_code)]
 fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
     use crate::surface::surface::SurfaceKind;
 
@@ -1979,7 +1980,16 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell = run_shell_offset(kernel, source, options, faces, notifications)?;
+            let mut shell = {
+                let mut executive = configured_shell_executive(source, options, faces);
+                executive.use_creator_tangency_tol(kernel);
+                executive.do_solid_offset(
+                    kernel,
+                    Some(source),
+                    SolidOffsetOptions::default(),
+                    notifications,
+                )?
+            };
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
             // whose offset leaves nothing has no cavity to take away (the difference would
             // hand the input back unhollowed). Its non-empty non-manifold case is the shell
@@ -5316,62 +5326,6 @@ pub(super) fn configured_shell_executive(
     executive
 }
 
-fn run_shell_offset(
-    kernel: &mut Kernel,
-    original: &mut Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-    notifications: &mut OffsetNotifications<'_>,
-) -> Result<Brep> {
-    // Both a consumed protrusion and a chart seam crossed by an expanding bore
-    // change the cavity's boundary, not the skin shell_difference subtracts from.
-    let regularized = if options.offset.distance < 0.0
-        && options.offset.extend_convex_edges
-        && brep_is_manifold_solid(original)?
-    {
-        let t = -options.offset.distance;
-        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
-        attributes::write_back_attributes(
-            &mut attributed,
-            notifications.original_key_of,
-            notifications.attributes,
-        )?;
-        // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
-        // the source is cut at that plane and each side's cavity made on its own
-        if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
-        {
-            return Ok(cavity);
-        }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
-        let was_clipped = clipped.is_some();
-        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
-        let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open, triangles))
-    } else {
-        None
-    };
-    let Some((mut source, open, triangles)) = regularized else {
-        let mut executive = configured_shell_executive(original, options, faces);
-        executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
-            kernel,
-            Some(original),
-            SolidOffsetOptions::default(),
-            notifications,
-        );
-    };
-    super::isolated::shell_offset(
-        kernel,
-        &mut source,
-        options,
-        &open,
-        triangles,
-        notifications,
-    )
-}
-
 fn shell_difference(
     kernel: &mut Kernel,
     original: &mut Option<Brep>,
@@ -7115,20 +7069,26 @@ mod tests {
         assert_status(
             {
                 let mut notifications = NotificationFixture::new(&original);
-                run_shell_offset(
-                    &mut kernel,
-                    &mut original,
-                    // a thickness the input resolves, so the call reaches the shell helper
-                    ShellOptions {
-                        offset: OffsetOptions {
-                            distance: 0.25,
-                            ..OffsetOptions::default()
+                {
+                    let mut exec = configured_shell_executive(
+                        &original,
+                        ShellOptions {
+                            offset: OffsetOptions {
+                                distance: 0.25,
+                                ..OffsetOptions::default()
+                            },
+                            ..ShellOptions::default()
                         },
-                        ..ShellOptions::default()
-                    },
-                    &[],
-                    &mut notifications.context(),
-                )
+                        &[],
+                    );
+                    exec.use_creator_tangency_tol(&kernel);
+                    exec.do_solid_offset(
+                        &mut kernel,
+                        Some(&mut original),
+                        SolidOffsetOptions::default(),
+                        &mut notifications.context(),
+                    )
+                }
             },
             SM_ERR_NULL_POINTER,
         );
