@@ -519,7 +519,11 @@ pub struct ExportMjcfParams {
 }
 
 fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"anyOf": [{"type": "null"}, {"type": "boolean"}, {"type": "array", "items": {"type": "string", "minLength": 1}}]})
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": not_blank_pattern()}}
+    ]})
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the

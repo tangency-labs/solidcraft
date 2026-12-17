@@ -507,6 +507,22 @@ fn checker_a_route_is_a_tendon_through_sites_on_its_parts() {
     let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Nothing".into()]), ..Default::default() };
     let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
     assert!(p.warnings.iter().any(|w| w.contains("`Nothing`")), "{:?}", p.warnings);
+    // An anchor whose linked source changed under it is broken, as `route.list` says: the route
+    // is left out, with a warning.
+    let source = solidcraft_doc::routes::RouteSource {
+        link: 999,
+        fingerprint: Some("gone".into()),
+        configuration: None,
+        configuration_identity: None,
+        records_sha256: Some("gone".into()),
+        payload_is_file: false,
+    };
+    let route = s.doc_mut().cable_routes.iter_mut().find(|r| r.name == "Tendon").unwrap();
+    route.anchors[1].sources = vec![source];
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert_eq!(Model::read(&p.xml).all("spatial").count(), 0, "{}", p.xml);
+    assert!(p.warnings.iter().any(|w| w.contains("`Tendon`") && w.contains("broken")), "{:?}", p.warnings);
 }
 
 #[test]

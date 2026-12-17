@@ -444,9 +444,9 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
 /// The chosen routes of `doc` (`wanted`: by name, every route when empty, none when `None`) as
 /// sites on the links of `model` and spatial tendons through them. An anchor's site sits in the
 /// body of the placement it is on, at its point in that link's frame, so at the pose written
-/// each tendon's length is the route's polyline through its anchors. A route with an anchor on
-/// no written link, or fewer than two anchors, is left out with a warning; a name that matches
-/// no route is a warning.
+/// each tendon's length is the route's polyline through its anchors. A route with a broken anchor
+/// (its linked source changed under it, as `route.list` reports), an anchor on no written link, or
+/// fewer than two anchors, is left out with a warning; a name that matches no route is a warning.
 fn route_sites(
     doc: &Document,
     model: &UrdfModel,
@@ -465,13 +465,21 @@ fn route_sites(
             .anchors
             .iter()
             .map(|a| {
+                // An anchor whose linked source changed under it is broken, as `route.list` says.
+                let sources = doc.route_sources(&a.occurrence);
+                if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
+                    return None;
+                }
                 let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
                 let origin = model.links.get(link)?.mesh_origin;
                 Some((link, apply_point(&origin, a.point)))
             })
             .collect();
         let Some(on) = on.filter(|on| on.len() >= 2) else {
-            warnings.push(format!("route `{}`: an anchor is on no part of the model, or it has fewer than two: not written as a tendon", route.name));
+            warnings.push(format!(
+                "route `{}`: an anchor is broken or on no part of the model, or it has fewer than two: not written as a tendon",
+                route.name
+            ));
             continue;
         };
         let tendon = names.take(&sanitise(&route.name, false));
