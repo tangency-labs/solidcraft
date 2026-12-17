@@ -1,1 +1,0 @@
-offset: a corner of three curved faces (cylinders, cones, spheres, rings) no two of which are parallel gets a proved extension reach and builds where it was refused (ReachUncertified) (#16449 DM-2.3a)
