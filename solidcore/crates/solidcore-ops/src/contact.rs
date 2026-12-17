@@ -113,6 +113,10 @@ impl Body {
         *remaining = remaining
             .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
         if let Some((spent, limit)) = token.out_of_fuel() {
+            // `within` has restored the caller's token, without the local tank.
+            if matches!(depth, Err(Error::Cancelled)) && crate::cancel::is_cancelled() {
+                return depth;
+            }
             return Err(Error::OutOfFuel {
                 op: CALL,
                 spent,
