@@ -697,7 +697,8 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let points = if surface { form.surface.vertices.clone() } else { form.control_positions() };
     let editable = |id: usize| id < form.logical.points.len() && form.selectable_control(id);
     let weights = args.weights.unwrap_or_else(|| vec![1.0; args.vertices.len()]);
-    if weights.len() != args.vertices.len() {
+    // Checked here, before the mirror sides share the larger weight.
+    if weights.len() != args.vertices.len() || weights.iter().any(|weight| !(0.0..=1.0).contains(weight)) {
         return Err(EngineError::Other("give one weight from 0 to 1 per point".into()));
     }
     let mut moving = std::collections::BTreeMap::new();
@@ -7281,7 +7282,7 @@ mod tests {
             (json!({"vertices":[rim],"strength":1,"iterations":3}), SMOOTH_NOTHING),
             (json!({"vertices":[centre],"weights":[0]}), SMOOTH_NOTHING),
             (json!({"vertices":[centre],"weights":[1,1]}), "give one weight from 0 to 1 per point"),
-            (json!({"vertices":[centre],"weights":[2]}), "subdivision: form cage: invalid input: give each point a weight from 0 to 1"),
+            (json!({"vertices":[centre],"weights":[2]}), "give one weight from 0 to 1 per point"),
             (json!({"vertices":[999_999]}), "point 999999 is not a point of this Form, or is listed twice"),
             (json!({"vertices":[rim,rim]}), &*format!("point {rim} is not a point of this Form, or is listed twice")),
             (json!({"vertices":[centre],"iterations":0}), "subdivision: form cage: invalid input: iterations must be 1 to 100"),
@@ -7346,6 +7347,13 @@ mod tests {
             s.execute("form.prototype.smooth", &json!({"vertices":[left,right],"weights":weights,"points":"control","strength":1})).unwrap();
             assert_eq!([left, right].map(|id| smooth_at(&s, id)), [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]);
             s.execute("form.prototype.undo", &json!({})).unwrap();
+        }
+        // A weight outside 0 to 1 is refused, though the mirror side has a good one.
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        for weights in [[-1.0, 1.0], [0.5, 2.0]] {
+            let request = json!({"vertices":[left,right],"weights":weights,"points":"control","strength":1});
+            assert_eq!(s.execute("form.prototype.smooth", &request).unwrap_err().to_string(), "give one weight from 0 to 1 per point");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
         }
         // The same on a refined Form: a face on each side refined, away from the lifted points.
         // One split shows a control at 9/16 of its own lift plus 3/32 of each edge neighbour's and

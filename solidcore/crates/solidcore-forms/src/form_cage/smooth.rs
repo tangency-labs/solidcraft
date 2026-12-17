@@ -14,9 +14,11 @@ const MAX_ITERATIONS: usize = 100;
 const MAX_LEVELS: usize = 5;
 /// The most face corners one level may have: eight per face of the largest cage.
 const MAX_CORNERS: usize = 8 * MAX_FACES;
-/// The most point reads of all iterations together. The largest quad cage reads 59 168 000
-/// times in 100 iterations of Even out; only cages of faces with many more points reach the
-/// budget. A point on a rim or crease reads none: it looks up its place on the given rim.
+/// The most work of all iterations together: one for each neighbour (one point read) and one
+/// for each face corner (two reads) that an interior point looks at in an iteration. The
+/// largest quad cage counts 59 168 000 in 100 iterations of Even out; only cages of faces with
+/// many more points reach the budget. A point on a rim or crease counts nothing: it looks up
+/// its place on the given rim.
 const MAX_WORK: usize = 100_000_000;
 /// A point has moved when it ends farther than this from where it began.
 const MOVED: f64 = 1e-9;
@@ -110,7 +112,8 @@ fn at(points: &[Vec3], id: usize) -> Result<Vec3> {
 
 /// Each edge of a level, and whether it is sharp: on a rim (not shared by two faces) or creased.
 fn sharp_edges(level: &SmoothLevel<'_>, count: usize) -> Result<BTreeMap<[usize; 2], bool>> {
-    if level.faces.len() > MAX_FACES {
+    // A level has no more edges than face corners, and so no more creases.
+    if level.faces.len() > MAX_FACES || level.creased_edges.len() > MAX_CORNERS {
         return Err(bad("smoothing cage budget exceeded"));
     }
     let mut uses = BTreeMap::new();
@@ -279,12 +282,12 @@ pub fn smooth_points(
             runs.push(run);
         }
     }
-    let mut reads = 0_usize;
+    let mut work = 0_usize;
     for site in &sites {
         let faces = site.faces.iter().map(|face| face.len());
-        reads = faces.fold(reads.saturating_add(site.ring.len()), usize::saturating_add);
+        work = faces.fold(work.saturating_add(site.ring.len()), usize::saturating_add);
     }
-    if reads.saturating_mul(iterations) > MAX_WORK {
+    if work.saturating_mul(iterations) > MAX_WORK {
         return Err(bad(
             "smoothing work budget exceeded; select fewer points or iterations",
         ));
@@ -1085,6 +1088,22 @@ mod tests {
             run(&points, &many, &[(4, 1.0)], 1.0, 1),
             refused("smoothing cage budget exceeded")
         );
+        // As many creases as a level may have face corners, and one more, which is refused
+        // whatever its edges are: here they are no edges of the cage.
+        let creased = |creases: usize| {
+            let level = SmoothLevel {
+                faces: &faces,
+                creased_edges: &vec![[0, 8]; creases],
+                moving: &[(4, 1.0)],
+            };
+            smooth_points(&points, &[level], Smoothing::EvenOut, 1.0, 1)
+                .map_err(|error| error.to_string())
+        };
+        assert!(creased(MAX_CORNERS).is_ok());
+        assert_eq!(
+            creased(MAX_CORNERS + 1),
+            refused("smoothing cage budget exceeded")
+        );
         // 24 faces that go 3 334 times around three points have 240 048 corners, 48 too many.
         let wound: Vec<usize> = [0, 1, 4].into_iter().cycle().take(10_002).collect();
         assert!(run(&points, &vec![wound.clone(); 23], &[(4, 1.0)], 1.0, 1).is_ok());
@@ -1131,7 +1150,7 @@ mod tests {
     #[test]
     fn the_largest_cage_runs_and_larger_work_is_refused() {
         // 173 by 173 quads are 29 929 faces, the most a cage may have, on 30 276 points. An
-        // interior point reads 4 neighbours and 4 faces of 4 corners: 59 168 000 reads in all.
+        // interior point counts 4 neighbours and 4 faces of 4 corners: 59 168 000 in all.
         let (points, faces) = grid(174, 174);
         assert!(faces.len() <= MAX_FACES && faces.len() + 174 > MAX_FACES);
         let moving: Vec<_> = (0..points.len()).map(|id| (id, 1.0)).collect();
@@ -1146,8 +1165,8 @@ mod tests {
             []
         );
         // Faces of 32 points: 1 099 strips between 1 100 columns of 16 points. A point off the
-        // rim reads 2 neighbours and 2 faces of 32 corners, one on the rim none:
-        // 1 098 * 14 * 66 = 1 014 552 reads in each iteration.
+        // rim counts 2 neighbours and 2 faces of 32 corners, one on the rim nothing:
+        // 1 098 * 14 * 66 = 1 014 552 in each iteration.
         let (points, _) = grid(1100, 16);
         let strips: Vec<Vec<usize>> = (0..1099)
             .map(|strip| {

@@ -174,19 +174,24 @@ point moves with it.
 With it off the surface points move, and SolidCraft solves for the control
 points that put them there: 256 at once at most, and fewer at a high display
 level. The same holds for all points of a refined Form. A refusal says how
-many points would move.
+many points would move. A solved edit changes only the control points of the
+points that Smooth moves. The others keep their control values, not always
+their place: the surface beside a moved surface point follows it, and on a
+refined Form the control points beside a moved one go part of the way with it,
+finer ones most.
 
 On a refined Form each control point steps toward the control points of its
 own level, at the positions shown, and every edit is a solved one with the
 limit above. A control point stays where its level shows another rim or crease
 than the Form has. A crease that has faded on the refined Form still guides
 the control points of its own level. Where a rim has control points of two
-levels, each level slides on its own line, so the rim there can change a
-little. A refined Form shows the corner of a sheet inside its control point,
-and so do surface points. The rim points
-beside the corner therefore step toward even spacing on show, and with more
-iterations their neighbours follow: a flat, even sheet stays exactly as it is
-only unrefined and with control points.
+levels, each level slides on its own line and ignores the other: the rim there
+can bend a little, and a point that slides far can pass a neighbour of the
+other level, selected or not. A refined Form
+shows the corner of a sheet inside its control point, and so do surface
+points. The rim points beside the corner therefore step toward even spacing on
+show, and with more iterations their neighbours follow: a flat, even sheet
+stays exactly as it is only unrefined and with control points.
 
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a

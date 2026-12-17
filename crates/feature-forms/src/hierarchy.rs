@@ -452,22 +452,35 @@ impl Hierarchy {
         }
         Ok((cage, tags, counts))
     }
-    /// The faces of the evaluator at `level` of which the Form still has a part.
-    pub(crate) fn level_faces(&self, level: usize) -> Result<Vec<Vec<usize>>> {
+    /// The faces of the evaluator at `level` of which the Form still has a part, and for each
+    /// edge of a coarser level, from either end, the first point of the Form's evaluator along it.
+    pub(crate) fn level_faces(&self, level: usize) -> Result<(Vec<Vec<usize>>, BTreeMap<[usize; 2], usize>)> {
         let (cage, tags, _) = self.tags_at(level)?;
+        // At the Form's own depth that point is the edge's other end: no need to look it up.
+        let locations = if level < self.depth { self.locations()?.0 } else { BTreeMap::new() };
+        // An edge of this level is `finer` edges of the Form's evaluator long.
+        let finer = 1 << self.depth.saturating_sub(level);
+        let toward = |from: [usize; 2], to: [usize; 2]| [0, 1].map(|axis| (from[axis] * (finer - 1) + to[axis]) / finer);
         let mut active: BTreeMap<usize, Vec<[usize; 4]>> = BTreeMap::new();
         for leaf in self.leaves.iter().filter(|leaf| leaf.active) {
             active.entry(leaf.root).or_default().push(leaf.domain);
         }
         let mut faces = Vec::new();
+        let mut first = BTreeMap::new();
         for (face, (root, uv)) in cage.faces.into_iter().zip(tags) {
+            for (corner, (&a, &b)) in face.iter().zip(face.iter().cycle().skip(1)).enumerate() {
+                let (here, next) = (uv[corner % 4], uv[(corner + 1) % 4]);
+                for (edge, [u, v]) in [([a, b], toward(here, next)), ([b, a], toward(next, here))] {
+                    first.extend(locations.get(&(root, u, v)).map(|&point| (edge, point)));
+                }
+            }
             let [u, v] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).min().unwrap_or(0));
             let [x, y] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).max().unwrap_or(0));
             if active.get(&root).into_iter().flatten().any(|&[a, b, c, d]| a < x && u < c && b < y && v < d) {
                 faces.push(face);
             }
         }
-        Ok(faces)
+        Ok((faces, first))
     }
     fn locations(&self) -> Result<(BTreeMap<(usize, usize, usize), usize>, Vec<Tag>, Vec<usize>)> {
         let (cage, tags, counts) = self.tags()?;
