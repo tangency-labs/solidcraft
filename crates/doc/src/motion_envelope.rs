@@ -43,3 +43,29 @@ impl SavedMotionEnvelope {
         !name.is_empty() && name.chars().count() <= MAX_SAVED_MOTION_ENVELOPE_NAME_CHARS
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A batch of renames may hand one body's old name to the next. Each saved reference moves one
+    /// step along it, and a reference to an absent body must not land on the body that takes its name.
+    #[test]
+    fn saved_envelopes_follow_a_chained_batch_of_body_renames() {
+        let body = |name: &str| MotionEnvelopeBodyRef { name: name.into(), feature: 1, path: Vec::new(), missing: false };
+        let mut doc = crate::Document::default();
+        doc.saved_motion_envelopes.push(SavedMotionEnvelope {
+            name: "Travel".into(),
+            body: body("A"),
+            joint: 1,
+            from: 0.0,
+            to: 10.0,
+            against: vec![body("B"), body("C"), body("Other")],
+        });
+        doc.rename_body_keys_batch(&[("B".into(), "C".into()), ("A".into(), "B".into())]);
+
+        let saved = &doc.saved_motion_envelopes[0];
+        let refs: Vec<_> = std::iter::once(&saved.body).chain(&saved.against).map(|b| (b.name.as_str(), b.missing)).collect();
+        assert_eq!(refs, [("B", false), ("C", false), ("C", true), ("Other", false)]);
+    }
+}
