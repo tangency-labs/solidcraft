@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          drives?: [{joint: id|name, index?: 0, profile} or {study: id|name, duration?: s (default the simulated duration)}] (a joint value made to follow \
          a profile; the profile's numbers are degrees for angular values and mm for linear ones, rates per second; profile: {type: constant, value} \
          | {type: linear, value? (default the joint's value now; 0 for a motor), rate} | {type: ramp, from, to, start?, duration} (cycloidal) | {type: harmonic, offset?, amplitude, frequency (Hz), phase? (deg)} \
-         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, two keys at one step are refused; table and study drives change speed abruptly at their points, so the \
+         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, its easings are followed, two keys at one step, a formula segment and a step easing that changes the value are refused, and configuration and parameter keys are not applied (a warning says so); table and study drives change speed abruptly at their points, so the \
          efforts reported miss the impulses there; driving a motion link's follower warns); \
          study?: id|name (as drives: [{study}]); \
          forces?: [{type: motor, joint, index?, effort: profile (N·m on angles, N on lengths)} | {type: joint_spring, joint, index?, stiffness (N·m/rad or N/mm), \
