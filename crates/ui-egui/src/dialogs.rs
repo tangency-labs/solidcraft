@@ -10656,8 +10656,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     // With faces alone picked, the first edge the first face rounds (#34073).
-                    let ends_of =
-                        |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
+                    let ends_of = |body: &str, index: usize| {
+                        st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))))
+                    };
                     let ends = sels(d, 0)
                         .iter()
                         .find_map(|x| match x {
