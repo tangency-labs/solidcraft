@@ -1510,7 +1510,9 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
 /// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
 /// Tokens: the dropdown's.
 fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
-    if ui.is_sizing_pass() || !ui.is_visible() {
+    // A pass that egui draws again hides what follows the request, but lays it out at its real
+    // width: the second pass needs the note as much as the next frame does (#32575).
+    if ui.is_sizing_pass() || !(ui.is_visible() || ui.ctx().will_discard()) {
         return;
     }
     let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
@@ -1627,13 +1629,16 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut picked = false;
-    dropdown_menu(ui, id, text, |ui| {
+    let trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             picked |= response.clicked();
             solidcraft_ui_registry::publish_handle(&format!("dialog:{row}:{option}"), response.rect.center());
         }
     });
+    // The row is a handle as every dropdown's is, so a scenario or the control channel opens it
+    // and picks an option, the same value included.
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), trigger.rect.center());
     picked
 }
 

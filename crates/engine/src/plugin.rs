@@ -1235,7 +1235,11 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
         let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
-        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || s.execute(command, args)).unwrap_or_else(|e| json!({"error": e.to_string()})))
+        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
+            let _frame = crate::frames::host_call();
+            s.execute(command, args)
+        })
+        .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
         self.evaluation = None;
@@ -1347,7 +1351,10 @@ impl PluginHost for SolidCraftHost {
         let link_scope = scope.clone();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || {
             crate::cmd::reading_links_in(reads, || {
-                let mut reply = s.execute(name, params)?;
+                let mut reply = {
+                    let _frame = crate::frames::host_call();
+                    s.execute(name, params)?
+                };
                 if undoable && !std::sync::Arc::ptr_eq(&before, &s.doc) {
                     s.follow_links(&mut reply)?;
                 }

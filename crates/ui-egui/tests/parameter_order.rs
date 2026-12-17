@@ -40,3 +40,127 @@ fn arrows_move_user_parameters_up_and_down() {
     h.app.run("edit.redo", json!({})).unwrap();
     assert_eq!(order(&mut h), ["b", "c", "a"]);
 }
+
+#[test]
+fn grouped_parameters_keep_favorites_and_collapse_through_a_rename() {
+    use solidcraft_ui_egui::scenario::{count_of, handle_at};
+
+    let mut h = Harness::new();
+    for (name, expression, unit, favorite) in [("span", "20 mm", "mm", false), ("tag", "Servo", "text", true)] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression, "unit": unit, "favorite": favorite})).unwrap();
+    }
+    let group = h.app.run("parameters.group.create", json!({"name": "Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+    let empty = h.app.run("parameters.group.create", json!({"name": "Empty"})).unwrap()["group"]["id"].as_u64().unwrap();
+    for name in ["span", "tag"] {
+        h.app.run("parameters.group.assign", json!({"name": name, "group": group})).unwrap();
+    }
+
+    h.call("ui.start", json!({"command": "parameters.change"}));
+    h.frames(6);
+    let band = format!("params:user-group:{group}");
+    let members = format!("dialog:table:parameters:group:user-group:{group}:count");
+    let empty_members = format!("dialog:table:parameters:group:user-group:{empty}:count");
+    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(1.0));
+    assert_eq!(count_of(&members), Some(1.0));
+    assert_eq!(count_of(&empty_members), Some(0.0));
+    assert!(handle_at("param:span").is_some());
+
+    h.step(&json!({"click": {"handle": band}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_none());
+    h.app.run("parameters.group.rename", json!({"group": group, "name": "Board"})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_none());
+    h.step(&json!({"click": {"handle": band}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_some());
+
+    h.app.params.as_mut().unwrap().filter = "span".into();
+    h.frames(3);
+    assert_eq!(count_of(&members), Some(1.0));
+    assert!(handle_at(&format!("params:user-group:{empty}")).is_none());
+    h.app.params.as_mut().unwrap().filter.clear();
+    h.app.run("parameters.favorite", json!({"name": "tag", "favorite": false})).unwrap();
+    h.frames(3);
+    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(0.0));
+    assert_eq!(count_of(&members), Some(2.0));
+}
+
+#[test]
+fn adding_a_parameter_inside_a_group_assigns_it_in_one_undo_step() {
+    use solidcraft_ui_egui::scenario::{count_of, rect_of};
+
+    let mut h = Harness::new();
+    let group = h.app.run("parameters.group.create", json!({"name": "Servo"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.call("ui.start", json!({"command": "parameters.change"}));
+    h.frames(6);
+
+    let add_handle = format!("dialog:table:user-group:{group}:add");
+    h.step(&json!({"click": {"handle": add_handle}})).unwrap();
+    h.frames(3);
+    h.run(&json!([
+        {"text": "servo_width"},
+        {"key": "Enter"},
+        {"text": "25 mm"},
+        {"key": "Enter"}
+    ]))
+    .unwrap();
+    h.frames(4);
+
+    assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo_width"), Some(group));
+    assert_eq!(count_of(&format!("dialog:table:parameters:group:user-group:{group}:count")), Some(1.0));
+
+    let body = rect_of("dialog:body:viewport").expect("body viewport");
+    let header = rect_of(&format!("dialog:table:parameters:group:user-group:{group}")).expect("group header");
+    assert!(body.expand(1.0).contains_rect(header), "group header clipped: {header:?} in {body:?}");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.param("servo_width").is_none());
+    assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo_width"), None);
+}
+
+#[test]
+fn nested_parameter_moves_follow_the_same_favorite_at_both_widths() {
+    use solidcraft_ui_egui::scenario::{count_of, handle_at, rect_of};
+    for width in [420.0_f32, 980.0] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1440,"height":1100}));
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_width"), width));
+        let root = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].clone();
+        let child = h.app.run("parameters.group.create", json!({"name":"mounting","parent":root})).unwrap()["group"]["id"].as_u64().unwrap();
+        let key = "servo.mounting.hole";
+        h.app.run("parameters.add", json!({"name":key,"expression":"3 mm"})).unwrap();
+        h.call("ui.start", json!({"command":"parameters.change"}));
+        h.frames(6);
+
+        let body = rect_of("dialog:body:viewport").unwrap();
+        let band = format!("dialog:table:parameters:group:user-group:{child}");
+        assert_eq!(count_of(&format!("{band}:count")), Some(1.0));
+        let header = rect_of(&band).unwrap();
+        let cell = rect_of(&format!("param:{key}")).unwrap();
+        let add = rect_of(&format!("dialog:table:user-group:{child}:add")).unwrap();
+        for rect in [header, cell, add] {
+            assert!(body.expand(1.0).contains_rect(rect), "{width} {rect:?} clipped by {body:?}");
+        }
+        assert!(header.bottom() <= cell.top() && cell.bottom() <= add.top());
+
+        h.app.run("parameters.favorite", json!({"name":key,"favorite":true})).unwrap();
+        h.frames(4);
+        assert!(handle_at(&format!("param:favorite:{key}")).is_some());
+        h.app.run("parameters.group.rename", json!({"group":child,"name":"drill","parent":null})).unwrap();
+        h.frames(4);
+        assert!(handle_at(&format!("param:favorite:{key}")).is_none());
+        assert!(handle_at("param:favorite:drill.hole").is_some());
+        h.run(&json!([
+            {"click":{"handle":"param:drill.hole"}}, {"key":"A","cmd":true}, {"text":"4 mm"}, {"key":"Enter"}
+        ]))
+        .unwrap();
+        h.frames(4);
+        h.app.run("parameters.favorite", json!({"name":"drill.hole","favorite":false})).unwrap();
+        h.frames(4);
+        assert!(handle_at("param:drill.hole").is_some());
+        assert_eq!(h.app.session.doc.param("drill.hole").unwrap().expr, "4 mm");
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("drill.hole"), Some(child));
+        assert_eq!(count_of(&format!("{band}:count")), Some(1.0));
+    }
+}
