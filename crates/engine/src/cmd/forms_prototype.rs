@@ -326,9 +326,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if s.forms_prototype.as_ref().is_some_and(|f| f.tool_original.is_some()) {
         return Err(EngineError::Other("apply or cancel the active Form tool first".into()));
     }
-    if s.forms_prototype.as_ref().and_then(|form| form.editing_feature).is_some_and(|id| refined_weld::attached(&s.doc, id)) {
-        return Err(EngineError::Other("remove the refined Weld before replacing its Form source".into()));
-    }
+    refined_weld::check_replace(s)?;
     let p: params::Create = parse(p)?;
     if s.active_sketch.is_some() {
         return Err(EngineError::Other("finish the active sketch before starting a Form".into()));
@@ -3924,6 +3922,30 @@ mod tests {
         let error = s.execute("form.refined_weld.remove", &json!({"feature":joined})).unwrap_err().to_string();
         assert!(error.contains("dependency"), "{error}");
         assert_eq!(s.doc.to_json(), consumed);
+    }
+
+    #[test]
+    fn form_extrude_and_pipe_refuse_to_replace_the_source_of_a_refined_weld_before_they_edit() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile before both Forms on the timeline, where the edited Form may follow it.
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":sketch,"position":0})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for (command, request) in [("form.extrude", json!({"sketch":sketch})), ("form.extrude", json!({})), ("form.pipe", json!({"sketch":sketch}))] {
+            let error = s.execute(command, &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{command} {request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
+        assert_eq!(s.doc.to_json(), welded);
+        // The source still finishes as it was opened.
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), welded);
     }
 
     #[test]

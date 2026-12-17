@@ -859,6 +859,15 @@ mod tests {
         });
         assert_eq!(saved, expected);
         assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), round);
+        // Only a generator may leave the pipe settings out: a pipe's record without them is not read,
+        // and neither is one with a key that is not a pipe's. A generator's record may still have them.
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["rim"]});
+        let bare = serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true}));
+        assert!(bare.unwrap_err().to_string().contains("missing field `settings`"));
+        let extra = serde_json::from_value::<Pipe>(json!({"source": source, "settings": {}, "follow_path": true, "spacing": 1}));
+        assert!(extra.unwrap_err().to_string().contains("unknown field `spacing`"));
+        let both = json!({"source": source, "settings": {"diameter": 2.0}, "follow_path": true, "generator": {"extrude": {"distance": -4.0}}});
+        assert_eq!(serde_json::from_value::<Pipe>(both).unwrap(), Pipe { settings: round.settings.clone(), ..pipe.clone() });
         // Settings out of range are refused before anything is built, and an unknown generator is not read.
         let wrong = Pipe { generator: Some(Generator::Extrude(ExtrudeSettings { segments: 2, ..settings })), ..pipe.clone() };
         assert!(wrong.validate().unwrap_err().to_string().contains("3 to 256 segments"));

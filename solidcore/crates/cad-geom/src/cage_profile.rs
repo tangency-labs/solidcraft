@@ -164,14 +164,23 @@ impl Sampled {
             if samples.iter().any(|sample| !sample.is_finite()) {
                 return None;
             }
-            // A span whose derivative vanishes at an end takes its chord's direction there.
-            let tangents = span.tangents().map_or([Vec3::ZERO; 2], |(a, b)| [a, b]);
+            // A span whose derivative vanishes at an end takes its chord's direction there. An
+            // arc that turns by a negative angle runs against the directions it is given.
+            let back = matches!(*span, PathSpan::Arc { angle, .. } if angle < 0.0);
+            let along = |(a, b): (Vec3, Vec3)| if back { [-a, -b] } else { [a, b] };
+            let tangents = span.tangents().map_or([Vec3::ZERO; 2], along);
             out.push(samples, tangents);
             if bent {
                 out.tolerance = out.tolerance.max(tolerance);
             }
         }
         (out.points.len() <= limit).then_some(out)
+    }
+
+    /// Whether its chords add up to less than [`JOIN_TOLERANCE`]: a curve that short is none.
+    #[must_use]
+    pub fn is_short(&self) -> bool {
+        length(&self.points) < JOIN_TOLERANCE
     }
 
     /// Adds the sketch segment `seg` on `plane` as a piece, in equal steps of its parameter.
@@ -191,6 +200,31 @@ impl Sampled {
         }
         Some(())
     }
+}
+
+/// Whether one of `points` is no point, or lies further than [`REACH`] from the origin.
+#[must_use]
+pub fn out_of_reach(points: impl IntoIterator<Item = Vec3>) -> bool {
+    points
+        .into_iter()
+        .any(|point| !point.is_finite() || point.len() > REACH)
+}
+
+/// How many ends of `curves` meet where the most of them do: the ends within
+/// [`JOIN_TOLERANCE`] of one of them, itself among them. Curves that join into loops have 2,
+/// and 0 is no curve at all.
+#[must_use]
+pub fn ends_meeting<'a>(curves: impl IntoIterator<Item = &'a Sampled>) -> usize {
+    let ends: Vec<Vec3> = curves
+        .into_iter()
+        .flat_map(|curve| curve.points.first().into_iter().chain(curve.points.last()))
+        .copied()
+        .collect();
+    let near = |end: &Vec3| {
+        let close = |other: &&Vec3| other.dist(*end) <= JOIN_TOLERANCE;
+        ends.iter().filter(close).count()
+    };
+    ends.iter().map(near).max().unwrap_or(0)
 }
 
 /// Adds to `out` the points of the Bezier span over `ctrl` after its first, every chord within
@@ -337,6 +371,8 @@ pub enum Refused {
     Corners(usize),
     /// Two neighbouring stations fall on one point.
     Crowded,
+    /// The stations lie in one line, so the ring of their controls encloses no area.
+    Collapsed,
     /// With closed ends: a sharp corner of the profile turns inward.
     InwardCorner,
     /// With closed ends: no grid of quads fills an end without folding.
@@ -470,7 +506,7 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>), Refused> {
                 };
             let before = out.len().max(1);
             for (index, &point) in oriented.enumerate() {
-                if !point.is_finite() || point.len() > REACH {
+                if out_of_reach([point]) {
                     return Err(Refused::Source);
                 }
                 match out.last() {
@@ -511,6 +547,15 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>), Refused> {
     Ok((out, turns))
 }
 
+/// The vector area of the closed chain `points`; `None` when it is far below the square of the
+/// chain's length, as that of a chain that only goes out and back.
+fn enclosed(points: &[Vec3]) -> Option<Vec3> {
+    let ring = Ring::new(points.to_vec());
+    let length = ring.edges().map(|(a, b)| a.dist(*b)).sum::<f64>();
+    let area = ring.area_vector();
+    (area.len() > 1e-9 * length * length).then_some(area)
+}
+
 /// The chain running anticlockwise about the unit normal of its plane, with its turns, and that
 /// normal: the one along `toward`, when given.
 fn flat(
@@ -518,14 +563,9 @@ fn flat(
     mut turns: Vec<f64>,
     toward: Option<Vec3>,
 ) -> Result<(Vec<Vec3>, Vec<f64>, Vec3), Refused> {
-    let ring = Ring::new(chain.clone());
-    let area = ring.area_vector();
-    let length = ring.edges().map(|(a, b)| a.dist(*b)).sum::<f64>();
     let origin = chain.first().copied().ok_or(Refused::Source)?;
-    // A chain that only goes out and back encloses an area far below the square of its length.
-    let mut normal = area
-        .normalized()
-        .filter(|_| area.len() > 1e-9 * length * length)
+    let mut normal = enclosed(&chain)
+        .and_then(Vec3::normalized)
         .ok_or(Refused::NotFlat)?;
     let reach = chain
         .iter()
@@ -727,6 +767,10 @@ impl Section {
         };
         if stations.len() != segments || crowded(&stations) || crowded(&controls) {
             return Err(Refused::Crowded);
+        }
+        // Stations in one line have their controls in it too.
+        if enclosed(&controls).is_none() {
+            return Err(Refused::Collapsed);
         }
         Ok(Self { controls, sharp })
     }

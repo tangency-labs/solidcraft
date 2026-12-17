@@ -1712,6 +1712,40 @@ mod tests {
         assert!(!matching(&app));
     }
     #[test]
+    fn extrude_settings_reopened_on_a_sculpted_form_keep_the_corner_angle_they_did_not_change() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        // A script gives the corner angle more digits than the nine a typed angle is rounded to.
+        app.session.execute("form.extrude", &json!({"sketch":sketch,"corner_angle":30.123456789123})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let moved = form.control_positions()[0] + Vec3::Z * -1.0;
+        app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[moved.x,moved.y,moved.z]]})).unwrap();
+        let sculpted = app.session.forms_prototype.as_ref().unwrap().definition();
+        assert!(!sculpted.pipe.as_ref().unwrap().follow_path);
+        start(&mut app, Mode::Extrude);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["extrude"]["corner_angle"], 30.123456789123);
+        // The sculpted cage takes the settings it already has, and keeps its shape.
+        let mut scratch = app.session.scratch();
+        scratch.forms_prototype = app.session.forms_prototype.clone();
+        scratch.execute("form.prototype.tool.preview", &given).unwrap();
+        assert_eq!(scratch.forms_prototype.as_ref().unwrap().definition(), sculpted);
+        // A typed angle is degrees, rounded to nine places: 30 is 30, and 30.1234567894 is 30.123456789.
+        for (typed, degrees) in [("30", 30.0), ("30.1234567894", 30.123456789), ("30.123456789123 deg", 30.123456789)] {
+            pipe_panel::set_extrude_corner_angle_for_test(&mut state, typed);
+            assert_eq!(params(&app, &state).unwrap()["extrude"]["corner_angle"], degrees, "{typed}");
+        }
+        // Typed back as it was shown, it is the Form's own angle again.
+        pipe_panel::set_extrude_corner_angle_for_test(&mut state, "30.123456789123");
+        assert_eq!(params(&app, &state).unwrap()["extrude"]["corner_angle"], 30.123456789123);
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
+    }
+    #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
         use solidcraft_feature_forms::pipe_network::PipeSettings;

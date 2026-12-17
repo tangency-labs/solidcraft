@@ -14,6 +14,8 @@ struct Extrude {
     segments: String,
     layers: String,
     corner_angle: String,
+    /// The Form's own corner angle in degrees: kept to its last digit while the field still reads it.
+    opened_angle: f64,
     caps: bool,
 }
 pub(super) struct Inputs {
@@ -73,6 +75,7 @@ impl Inputs {
                 segments: settings.segments.to_string(),
                 layers: settings.layers.to_string(),
                 corner_angle: settings.corner_angle.to_string(),
+                opened_angle: settings.corner_angle,
                 caps: settings.caps,
             }
         });
@@ -141,6 +144,10 @@ pub(super) fn set_regenerate_for_test(state: &mut State) {
 pub(super) fn set_extrude_distance_for_test(state: &mut State, distance: &str) {
     state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().distance = distance.into();
 }
+#[cfg(test)]
+pub(super) fn set_extrude_corner_angle_for_test(state: &mut State, corner_angle: &str) {
+    state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().corner_angle = corner_angle.into();
+}
 fn number(app: &SolveApp, text: &str, kind: solidcraft_engine::doc::expr::Kind) -> Result<f64, String> {
     controls::number(app, text, kind).ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())
 }
@@ -161,7 +168,12 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
             segments: integer(app, &e.segments, 3, 256)?,
             layers: integer(app, &e.layers, 1, 64)?,
             // An angle field reads radians and the command takes degrees: rounded, so that 30 stays 30.
-            corner_angle: (number(app, &e.corner_angle, Kind::Angle)?.to_degrees() * 1e9).round() / 1e9,
+            // A field left as it opened is the Form's own angle, which may have more digits.
+            corner_angle: if e.corner_angle == e.opened_angle.to_string() {
+                e.opened_angle
+            } else {
+                (number(app, &e.corner_angle, Kind::Angle)?.to_degrees() * 1e9).round() / 1e9
+            },
             caps: e.caps,
         };
         settings.validate().map_err(|_| tr!(app, "forms.prototype.invalid_number").to_owned())?;

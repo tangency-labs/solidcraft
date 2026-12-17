@@ -1080,3 +1080,140 @@ fn a_profile_with_too_many_sides_close_together_is_refused_and_not_searched() {
     let turned: Vec<Vec3> = comb.iter().map(|corner| p(corner.y, corner.x)).collect();
     assert_eq!(around(&turned), Err(Refused::Corners(8003)));
 }
+
+#[test]
+fn an_arc_turning_by_a_negative_angle_leaves_and_arrives_the_way_it_runs() {
+    use crate::path::PathSpan;
+    // A line from (0, 0) to (10, 0), then the half circle of radius 5 about (10, -5) down to
+    // (10, -10), clockwise seen from +Z: a turn of -pi about +Z, or of +pi about -Z. Either way
+    // it leaves (10, 0) heading right, as the line arrives there, and arrives heading left.
+    let line = PathSpan::Line {
+        a: p(0.0, 0.0),
+        b: p(10.0, 0.0),
+    };
+    let half = |axis: Vec3, angle: f64| PathSpan::Arc {
+        a: p(10.0, 0.0),
+        center: p(10.0, -5.0),
+        axis,
+        angle,
+    };
+    let pi = std::f64::consts::PI;
+    let (right, left) = (p(1.0, 0.0), p(-1.0, 0.0));
+    // The outline is closed through (0, -10): its corners are there and at (0, 0), of 90
+    // degrees each. From (0, 0) round to (0, -10) it is 10 + 5 pi + 10 = 35.7 mm, and back
+    // 10 mm: of sixteen segments 12 of 2.98 mm and 4 of 2.5 mm, so the columns of the first
+    // ring that stay sharp are its controls 0 and 12, over two layers.
+    let back = [p(10.0, -10.0), p(0.0, -10.0), p(0.0, 0.0)];
+    for (axis, angle) in [(Vec3::Z, -pi), (-Vec3::Z, pi)] {
+        let curve = Sampled::along(&[line, half(axis, angle)], 0.001, MAX_SOURCE_POINTS).unwrap();
+        // It is the right-hand half of the circle, down to (10, -10).
+        for sample in &curve.points[1..] {
+            assert!(sample.x > 10.0 - 1e-9 && (sample.dist(p(10.0, -5.0)) - 5.0).abs() < 1e-9);
+        }
+        assert!(near(curve.points[curve.points.len() - 1], p(10.0, -10.0)));
+        let [leaves, arrives] = curve.pieces[1].tangents;
+        assert!(
+            near(leaves, right) && near(arrives, left),
+            "{leaves:?} {arrives:?}"
+        );
+        let paths = [
+            Path {
+                points: &curve.points,
+                pieces: &curve.pieces,
+                tolerance: curve.tolerance,
+                forward: true,
+            },
+            Path {
+                points: &back,
+                pieces: &[],
+                tolerance: 0.0,
+                forward: true,
+            },
+        ];
+        let cage = extruded(&paths, None, &settings(16, 30.0, false)).unwrap();
+        assert_eq!(cage.creases, [[0, 16], [12, 28], [16, 32], [28, 44]]);
+    }
+}
+
+#[test]
+fn stations_that_lie_in_one_line_make_no_ring_and_are_refused() {
+    let open = |outline: &[(f64, f64)], segments: usize| {
+        let paths = sides(&outline.iter().map(|&(x, y)| p(x, y)).collect::<Vec<_>>());
+        extruded(&forward(&paths), None, &settings(segments, 180.0, false))
+            .map(|cage| cage.points[..cage.around].to_vec())
+    };
+    // A W under the x axis, closed over (2, 1): six sides of sqrt 5 each. Read without corners,
+    // three stations a third of the outline apart are (0, 0), (2, 0) and (4, 0), in one line.
+    // The controls of a ring of three add up to its stations, so each is twice its station
+    // less a third of that sum: (-2, 0), (2, 0) and (6, 0), whose side quads lie in one plane.
+    let w = [
+        (0.0, 0.0),
+        (1.0, -2.0),
+        (2.0, 0.0),
+        (3.0, -2.0),
+        (4.0, 0.0),
+        (2.0, 1.0),
+    ];
+    assert_eq!(open(&w, 3), Err(Refused::Collapsed));
+    // With (2, 0) a billionth of a millimetre higher the stations lie that close to one line,
+    // and their controls enclose 8e-9 mm2 inside 16 mm of ring: still none.
+    let mut nearly = w;
+    nearly[2].1 = 1e-9;
+    assert_eq!(open(&nearly, 3), Err(Refused::Collapsed));
+    // Four stations of it, 1.5 sides apart, are (0, 0), (1.5, -1), (3, -2) and (3, 0.5): a
+    // ring round an area.
+    assert_eq!(open(&w, 4).map(|ring| ring.len()), Ok(4));
+    // Three stations that are not in one line, the corners of a triangle with sides of 2, are
+    // a ring: its controls are twice each corner less their centre (1, sqrt 3 / 3).
+    let height = 3.0_f64.sqrt();
+    let ring = open(&[(0.0, 0.0), (2.0, 0.0), (1.0, height)], 3).unwrap();
+    let expected = [
+        p(-1.0, -height / 3.0),
+        p(3.0, -height / 3.0),
+        p(1.0, 5.0 * height / 3.0),
+    ];
+    for (control, expected) in ring.iter().zip(expected) {
+        assert!(near(*control, expected), "{control:?} {expected:?}");
+    }
+}
+
+#[test]
+fn a_source_curve_is_measured_for_its_reach_its_length_and_the_ends_it_shares() {
+    // 60000 and 80000 mm along two axes are 100000 mm from the origin, which is in reach; a
+    // millimetre along the third is beyond it, and so is what is no point.
+    assert!(!out_of_reach([p(0.0, 0.0), p(60_000.0, 80_000.0)]));
+    assert!(!out_of_reach([]));
+    assert!(out_of_reach([
+        p(0.0, 0.0),
+        Vec3::new(60_000.0, 80_000.0, 1.0)
+    ]));
+    assert!(out_of_reach([p(100_000.1, 0.0)]));
+    assert!(out_of_reach([p(f64::NAN, 0.0)]) && out_of_reach([p(0.0, f64::INFINITY)]));
+    // Two chords of 4e-8 mm are shorter than two curves that join may be apart, 1e-7 mm. Two
+    // of 6e-8 mm are not, though their ends are 8.5e-8 mm apart.
+    let curve = |points: &[Vec3]| Sampled {
+        points: points.to_vec(),
+        ..Sampled::default()
+    };
+    assert!(curve(&[p(0.0, 0.0), p(4e-8, 0.0), p(4e-8, 4e-8)]).is_short());
+    assert!(!curve(&[p(0.0, 0.0), p(6e-8, 0.0), p(6e-8, 6e-8)]).is_short());
+    assert!(Sampled::default().is_short() && !curve(&[p(0.0, 0.0), p(1.0, 0.0)]).is_short());
+    // The four sides of a rectangle meet two by two, and so do the two ends of one closed
+    // curve. A fifth curve from a corner is a third end there, and a sixth that stops 5e-8 mm
+    // from that corner a fourth; one that stops 2e-7 mm from it is not.
+    let sides: Vec<Sampled> = rectangle().iter().map(|side| curve(side)).collect();
+    assert_eq!(ends_meeting(&sides), 2);
+    assert_eq!(
+        ends_meeting(&[curve(&[p(0.0, 0.0), p(1.0, 0.0), p(0.0, 0.0)])]),
+        2
+    );
+    assert_eq!(ends_meeting(&[] as &[Sampled]), 0);
+    assert_eq!(ends_meeting(&[curve(&[p(0.0, 0.0), p(1.0, 0.0)])]), 1);
+    let mut branching = sides.clone();
+    branching.push(curve(&[p(40.0, 30.0), p(50.0, 40.0)]));
+    assert_eq!(ends_meeting(&branching), 3);
+    branching.push(curve(&[p(60.0, 30.0), p(40.0 + 5e-8, 30.0)]));
+    assert_eq!(ends_meeting(&branching), 4);
+    branching.push(curve(&[p(60.0, 50.0), p(40.0, 30.0 + 2e-7)]));
+    assert_eq!(ends_meeting(&branching), 4);
+}

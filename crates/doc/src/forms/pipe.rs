@@ -2,7 +2,7 @@
 //! closed profile extruded. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
-use cad_geom::cage_profile::{JOIN_TOLERANCE, MAX_SOURCE_POINTS, Piece, REACH, Sampled};
+use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
@@ -38,21 +38,41 @@ pub enum Generator {
     Extrude(ExtrudeSettings),
 }
 /// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
-/// `Serialize`): a Form with a generator saves no pipe settings.
+/// `Serialize`): a Form with a generator saves no pipe settings. Read through `PipeRecord`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PipeRecord")]
 pub struct Pipe {
     pub source: PipeSource,
     /// The pipe's diameter, density and overrides. A generator does not read them and saves
     /// none, so such a Form reads the defaults.
-    #[serde(default)]
     pub settings: PipeSettings,
     /// Regenerate from the source until the user sculpts this cage. The path
     /// association and overrides remain available for an explicit regeneration.
     pub follow_path: bool,
     /// Absent for a pipe.
-    #[serde(default)]
     pub generator: Option<Generator>,
+}
+/// A [`Pipe`] as a design has it: a pipe's record has its settings, and only one with a
+/// generator may leave them out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipeRecord {
+    source: PipeSource,
+    settings: Option<PipeSettings>,
+    follow_path: bool,
+    generator: Option<Generator>,
+}
+impl TryFrom<PipeRecord> for Pipe {
+    type Error = &'static str;
+    fn try_from(record: PipeRecord) -> std::result::Result<Self, Self::Error> {
+        let PipeRecord { source, settings, follow_path, generator } = record;
+        let settings = match settings {
+            Some(settings) => settings,
+            None if generator.is_some() => PipeSettings::default(),
+            None => return Err("missing field `settings`"),
+        };
+        Ok(Self { source, settings, follow_path, generator })
+    }
 }
 impl Serialize for Pipe {
     /// The source, the pipe settings unless a generator makes the cage, whether the cage follows
@@ -230,10 +250,10 @@ impl PipeSource {
         // Takes the curve `name` under its key, unless it is out of reach or has no length.
         let mut take = |room: &mut usize, key: String, name: &str, sampled: Option<Sampled>| {
             let sampled = sampled.filter(|sampled| sampled.points.len() <= *room).ok_or_else(too_fine)?;
-            if beyond(sampled.points.iter().copied()) {
+            if out_of_reach(sampled.points.iter().copied()) {
                 return Err(too_far(name));
             }
-            if sampled.points.windows(2).map(|pair| pair[0].dist(pair[1])).sum::<f64>() < JOIN_TOLERANCE {
+            if sampled.is_short() {
                 return Err(invalid(format!("the profile's curve `{name}` has no length")));
             }
             *room -= sampled.points.len();
@@ -254,7 +274,8 @@ impl PipeSource {
                                  draw it as a spline through points, or as a control point spline of at most degree 9 without weights"
                             ))
                         })?;
-                        if beyond(segs.iter().flat_map(|seg| [seg.point_at(0.0), seg.point_at(1.0)]).map(|point| solved.plane.to_world(point))) {
+                        if out_of_reach(segs.iter().flat_map(|seg| [seg.point_at(0.0), seg.point_at(1.0)]).map(|point| solved.plane.to_world(point)))
+                        {
                             return Err(too_far(id));
                         }
                         Sampled::on_plane(&segs, &solved.plane, SAMPLE_TOLERANCE, room)
@@ -292,9 +313,8 @@ impl PipeSource {
             }
         }
         // A profile is one loop: two ends of its curves meet in a point, and no more.
-        let ends = || read.iter().flat_map(|(_, sampled)| sampled.points.first().into_iter().chain(sampled.points.last()));
-        let meeting = ends().map(|end| ends().filter(|other| other.dist(*end) <= JOIN_TOLERANCE).count()).max();
-        if let Some(meeting) = meeting.filter(|&meeting| meeting > 2) {
+        let meeting = ends_meeting(read.iter().map(|(_, sampled)| sampled));
+        if meeting > 2 {
             return Err(invalid(format!(
                 "a Form Extrude profile is one closed loop, and {meeting} ends of these curves meet in one point: select the curves of one outline"
             )));
@@ -319,14 +339,10 @@ impl PipeSource {
 }
 /// The curve `name` of `spans` sampled into at most `room` points, when its spans end in reach.
 fn along(name: &str, spans: &[kernel::PathSeg], room: usize) -> Result<Option<Sampled>> {
-    if beyond(spans.iter().flat_map(|span| [span.start(), span.end()])) {
+    if out_of_reach(spans.iter().flat_map(|span| [span.start(), span.end()])) {
         return Err(too_far(name));
     }
     Ok(Sampled::along(spans, SAMPLE_TOLERANCE, room))
-}
-/// Whether one of `points` is no point, or further from the origin than a Form's source reaches.
-fn beyond(mut points: impl Iterator<Item = kernel::api::Vec3>) -> bool {
-    points.any(|point| !point.is_finite() || point.len() > REACH)
 }
 fn too_far(name: &str) -> DocError {
     invalid(format!("the profile's curve `{name}` lies further than 100000 mm from the origin, and Form Extrude takes curves within that"))

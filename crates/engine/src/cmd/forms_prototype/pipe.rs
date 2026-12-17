@@ -61,6 +61,7 @@ pub(super) fn authoring(s: &Session, wording: &Wording) -> Result<Authoring> {
     if s.forms_prototype.as_ref().is_some_and(|f| f.tool_original.is_some()) {
         return Err(error("apply or cancel the active Form tool first"));
     }
+    refined_weld::check_replace(s)?;
     let current = s.forms_prototype.as_ref();
     if current.is_some_and(|f| !f.parts.is_empty() || f.consumed_features().next().is_some()) {
         return Err(error(format!("finish staged Forms before creating {}", wording.made)));

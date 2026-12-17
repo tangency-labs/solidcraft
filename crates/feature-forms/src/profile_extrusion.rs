@@ -115,6 +115,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
             "the profile has {corners} sharp corners and each takes a segment: use at least {corners} segments, or a larger corner angle"
         )),
         Refused::Crowded => bad("two neighbouring points of the extruded profile fall together: use fewer segments"),
+        Refused::Collapsed => bad("the points of the extruded profile fall in one line at this number of segments: use more segments"),
         Refused::InwardCorner => {
             bad("closed ends need a profile without a sharp corner that turns inward: turn Close ends off and close the Form with Fill Hole")
         }
@@ -199,6 +200,12 @@ mod tests {
         let dart = edge("dart", &[[0.0, 0.0], [10.0, 5.0], [0.0, 10.0], [3.0, 5.0], [0.0, 0.0]]);
         let smooth = ExtrudeSettings { segments: 4, corner_angle: 180.0, ..Default::default() };
         assert!(message(smooth.build(&[dart], &[whole], &polylines(), 0.0, None)).contains("without folding"));
+        // A W closed over (2, 1), read without corners: its three stations are (0, 0), (2, 0) and (4, 0).
+        let w = edge("w", &[[0.0, 0.0], [1.0, -2.0], [2.0, 0.0], [3.0, -2.0], [4.0, 0.0], [2.0, 1.0], [0.0, 0.0]]);
+        let whole = chain(&[(0, true)], true);
+        let three = ExtrudeSettings { segments: 3, corner_angle: 180.0, caps: false, ..Default::default() };
+        let refused = message(three.build(&[w], &[whole], &polylines(), 0.0, None));
+        assert!(refused.contains("fall in one line") && refused.contains("use more segments"), "{refused}");
         assert!(settings.validate().is_ok());
         // A bow tie: its second and fourth sides cross.
         let bow_tie = edge("bow", &[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0], [30.0, 20.0], [0.0, 0.0]]);
