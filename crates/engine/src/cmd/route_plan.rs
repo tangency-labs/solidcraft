@@ -20,6 +20,7 @@
 //! Everything here is plain arithmetic on the spec: no kernel, no session. `route.rs` turns the
 //! pieces into components, bodies and joints.
 
+use cad_geom::det::DetMath;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -864,7 +865,7 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
             if (dot(d1, d2) + 1.0).abs() < 1e-9 {
                 continue;
             }
-            let turn = (-dot(d1, d2)).clamp(-1.0, 1.0).acos();
+            let turn = (-dot(d1, d2)).clamp(-1.0, 1.0).det_acos();
             if !turn.is_finite() || turn <= 1e-6 || turn >= std::f64::consts::PI - 1e-6 {
                 return Err(format!("the corner at {p:?} has no bend angle (cos {:.4})", dot(d1, d2)));
             }
@@ -876,7 +877,7 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
             // The bend's ends sit at its tangent points: t = R tan(A/2) from the corner. For a
             // 90 deg elbow t = R, the B16.9 centre-to-end; a sloped leg takes the same bend cut
             // to its own angle.
-            let t = r * (turn / 2.0).tan();
+            let t = r * (turn / 2.0).det_tan();
             if !t.is_finite() || t < 0.0 {
                 return Err(format!("the bend at {p:?} needs a tangent length beyond the library's {r} mm radius"));
             }

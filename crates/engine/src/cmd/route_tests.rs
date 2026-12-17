@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use std::f64::consts::PI;
 
@@ -194,10 +195,10 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
     // A 1 in Sch 40 line whose second leg turns 92.86 deg: the bend is cut to the turn it makes.
     let a: f64 = 92.86_f64.to_radians();
     let corner = [500.0, 0.0, 0.0];
-    let end = [corner[0] + 400.0 * a.cos(), 400.0 * a.sin(), 0.0];
+    let end = [corner[0] + 400.0 * a.det_cos(), 400.0 * a.det_sin(), 0.0];
     let mut s = Session::default();
     let r = run(&mut s, "pipe_route.create", json!({"name": "B", "nps": 1.0, "schedule": "40", "points": [[0, 0, 0], corner, end]}));
-    let t = 38.1 * (a / 2.0).tan();
+    let t = 38.1 * (a / 2.0).det_tan();
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert!((cut[0] - (500.0 - t)).abs() < 1e-4, "{cut:?}");
     assert!((cut[1] - (400.0 - t)).abs() < 1e-4, "{cut:?}");
@@ -306,7 +307,7 @@ fn a_sch_10s_route_reports_its_schedule_and_its_b36_19_wall() {
     let m = run(&mut s, "inspect.measure", json!({}));
     let pipe = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "S_pipe_1_5_1").unwrap();
     // 48.26 mm OD, 2.77 mm Sch 10S wall, 442.8 mm cut.
-    let ring: f64 = PI / 4.0 * (48.26 * 48.26 - (48.26_f64 - 2.0 * 2.77).powi(2));
+    let ring: f64 = PI / 4.0 * (48.26 * 48.26 - (48.26_f64 - 2.0 * 2.77).det_powi(2));
     assert!(rel(f(&pipe["volume_mm3"]), ring * 442.8) < 1e-3, "{pipe}");
 }
 
