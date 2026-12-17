@@ -92,21 +92,17 @@ pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> R
     );
     match all {
         Ok(made) => Ok(made),
-        Err(_) => flat_walls_one_by_one(k, b, planes),
+        Err(_) => Ok(flat_walls_one_by_one(k, b, planes)),
     }
 }
 
 /// [`flat_walls_as_planes`] one face at a time: each replacement on its own snapshot, rolled
 /// back when it fails.
-///
-/// # Errors
-///
-/// Those of [`Brep::snapshot`] only.
 fn flat_walls_one_by_one(
     k: &mut Kernel,
     b: &mut Brep,
     planes: Vec<(FaceId, Surface)>,
-) -> Result<Vec<FaceId>> {
+) -> Vec<FaceId> {
     let mut made = Vec::new();
     for (f, plane) in planes {
         k.work_counters.add_flat_wall_snapshot();
@@ -116,7 +112,7 @@ fn flat_walls_one_by_one(
             made.push(f);
         }
     }
-    Ok(made)
+    made
 }
 
 /// The plane face `f` of `b` lies in, when its surface is a flat B-spline within `flat`
