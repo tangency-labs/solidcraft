@@ -1,0 +1,1 @@
+blend: with Certify geometry off, an edited trim seen past half its edge's tolerance raises the tolerance to twice the gap seen (the trim before seen covered the same way) instead of to an interval proof's bound

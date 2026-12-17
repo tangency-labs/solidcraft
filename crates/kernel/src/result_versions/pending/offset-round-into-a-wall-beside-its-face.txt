@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a convex round running into a wall standing on its flat face reaches the same fillet session as a fillet does (tangency-labs/solidcore#3466)
