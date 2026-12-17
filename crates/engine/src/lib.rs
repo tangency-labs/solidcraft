@@ -4811,10 +4811,12 @@ impl Session {
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
             }
-            // The pieces a cut first gave its split bodies' names to, by size: they keep them
-            // from now on (#29302).
-            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty) && !r.state.name_kept_by(f.id).is_empty() {
-                piece_pins.push((f.id, r.state.name_kept_by(f.id).to_vec()));
+            // What a cut decided the first time it split bodies, the piece that kept the name or
+            // the face order: it holds from now on (#29302).
+            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty)
+                && let Some(kept_by) = r.state.name_kept_by(f.id)
+            {
+                piece_pins.push((f.id, kept_by.to_vec()));
             }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
@@ -4902,9 +4904,10 @@ impl Session {
                 f.kept_names = names;
             }
         }
-        for (id, keys) in piece_pins {
+        for (id, kept_by) in piece_pins {
             if let Some(f) = doc.feature_mut(id) {
-                f.name_kept_by = Some(keys);
+                // Nothing kept: the face order, as older cuts have it.
+                f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
             }
         }
         doc.reserved_body_names.extend(reserve);

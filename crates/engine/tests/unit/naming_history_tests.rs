@@ -2161,14 +2161,15 @@ fn the_piece_a_cut_gave_the_name_keeps_it_when_its_cut_face_is_named_anew() {
     let [(_, key)] = record.as_slice() else { panic!("{record:?}") };
     assert!(key.contains("#["), "{key}");
     run(&mut s, "timeline.edit", json!({"feature": "Post1", "set": {"height": "1"}}));
-    let now = s.model.state().name_kept_by(slab).to_vec();
+    let now = s.model.state().name_kept_by(slab).unwrap_or_default().to_vec();
     assert!(now.len() == 1 && !now[0].1.contains("#[") && solidcraft_doc::naming::strip_piece(key) == now[0].1, "{key} {now:?}");
     assert!(has_volume(&s, "Plate", 802.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Plate (1)", 16.0), "{}", volume_of(&s, "Plate (1)"));
 }
 
-/// #29302: a cut's record holds one key for each body it split, and a body is matched against its
-/// own key only. The slab splits one plate (`Plate`, two posts, so its key has a `#[...]`) and records its piece. A second
+/// #29302: a cut's record holds the key of the one body it first split, and only that body is
+/// matched against it. The slab splits one plate (`Plate`, two posts, so its key has a `#[...]`)
+/// and records its piece. A second
 /// plate (`Other`) is split by the same slab only once its post is raised, after the record was
 /// stored: its pieces are of the same slab face as the first plate's, so the recorded key's stem
 /// is on one of them too, but the record says nothing of `Other`. It names its pieces by their
@@ -2210,7 +2211,7 @@ fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another
     assert!(has_volume(&s, "Other", 800.0 + 4.0 * 0.2), "{}", volume_of(&s, "Other"));
     // The second plate's post now reaches through the slab.
     run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "6"}}));
-    let now = s.model.state().name_kept_by(slab).to_vec();
+    let now = s.model.state().name_kept_by(slab).unwrap_or_default().to_vec();
     assert_eq!(now, record.as_slice(), "the record of the cut is the first plate's alone: {key} {now:?}");
     let faces = |name: &str| -> Vec<String> { solidcraft_doc::naming::face_names(s.model.state().body(name).unwrap()).iter().cloned().collect() };
     let stem = solidcraft_doc::naming::strip_piece(key);
@@ -2222,13 +2223,13 @@ fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another
     assert!(has_volume(&s, "Other (1)", 802.0), "{}", volume_of(&s, "Other (1)"));
 }
 
-/// #29302: one cut through two bodies records a piece for each, and each body is matched against
-/// its own entry only. Box `A` (x -10 to 4) and box `B` (x -4 to 10) are cut at x 0 to 1: `A`'s
-/// larger piece is its left one (10 x 10 x 10 = 1,000 mm³ against 300), `B`'s its right one (900
-/// against 400). The faces the cut made carry no `#[...]`, so `A`'s offcut holds the key recorded
-/// for `B`'s piece: matched against the whole record, `A`'s name went to its offcut.
+/// #29302: a cut that first splits two bodies keeps the face order for good, as cuts did before:
+/// box `A` (x -10 to 4) and box `B` (x -4 to 10) cut at x 0 to 1. Each keeps its name on the piece
+/// whose cut face sorts first (`+x`, the right one): `A` on its 3 x 10 x 10 = 300 mm³ offcut, `B` on
+/// its 900 mm³ part. The record is dropped, and the names stay after an upstream edit, evaluated
+/// again without the cache and reopened.
 #[test]
-fn a_cut_through_two_bodies_keeps_each_name_on_its_own_larger_piece() {
+fn a_cut_that_first_splits_two_bodies_keeps_the_face_order() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 14, "width": 10, "height": 10, "body_name": "A", "name": "A"}));
     run(
@@ -2241,46 +2242,30 @@ fn a_cut_through_two_bodies_keeps_each_name_on_its_own_larger_piece() {
         "solid.box",
         json!({"corner": [0, -5, -5], "length": 1, "width": 20, "height": 20, "operation": "cut", "targets": ["A", "B"], "name": "Slab"}),
     );
-    assert!(has_volume(&s, "A", 1000.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
-    let id = |name: &str| s.doc.features.iter().find(|f| f.name == name).map(|f| f.id);
-    let (a, b) = (id("A").unwrap(), id("B").unwrap());
-    let record = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone()).unwrap_or_default();
-    let mut ids: Vec<u64> = record.iter().map(|(id, _)| *id).collect();
-    ids.sort();
-    assert_eq!(ids, [a.min(b), a.max(b)], "{record:?}");
-    assert!(record.iter().all(|(_, key)| !key.contains("#[")), "{record:?}");
-    // The two keys differ, and each body's pieces hold both: matched against the whole record,
-    // either body could take the other's key.
-    let [(_, first), (_, second)] = record.as_slice() else { panic!("{record:?}") };
-    assert_ne!(first, second);
-    let faces = |names: [&str; 2]| -> Vec<String> {
-        names.iter().flat_map(|n| solidcraft_doc::naming::face_names(s.model.state().body(n).unwrap()).iter().cloned().collect::<Vec<_>>()).collect()
-    };
-    for family in [["A", "A (1)"], ["B", "B (1)"]] {
-        let held = faces(family);
-        assert!(held.contains(first) && held.contains(second), "{family:?}: {record:?} {held:?}");
-    }
-    // `A` made 12 tall: the cut is evaluated again from its record.
+    assert!(has_volume(&s, "A", 300.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Slab").map(|f| f.name_kept_by.clone()), Some(None));
+    // `A` made 12 tall: 3 x 10 x 12 = 360 mm³.
     run(&mut s, "timeline.edit", json!({"feature": "A", "set": {"height": "12"}}));
-    assert!(has_volume(&s, "A", 1200.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
+    assert!(has_volume(&s, "A", 360.0) && has_volume(&s, "B", 900.0), "{} {}", volume_of(&s, "A"), volume_of(&s, "B"));
     let mut again = solidcraft_doc::Model::new();
     again.no_cache = true;
     again.evaluate(&s.doc);
-    assert!((model_volume(&again, "A") - 1200.0).abs() < 1e-6, "{}", model_volume(&again, "A"));
+    assert!((model_volume(&again, "A") - 360.0).abs() < 1e-6, "{}", model_volume(&again, "A"));
     assert!((model_volume(&again, "B") - 900.0).abs() < 1e-6, "{}", model_volume(&again, "B"));
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert!(has_volume(&reopened, "A", 1200.0) && has_volume(&reopened, "B", 900.0), "{} {}", volume_of(&reopened, "A"), volume_of(&reopened, "B"));
+    assert!(has_volume(&reopened, "A", 360.0) && has_volume(&reopened, "B", 900.0), "{} {}", volume_of(&reopened, "A"), volume_of(&reopened, "B"));
 }
 
-/// #29302: two bodies one feature made, cut alike, cannot be told apart by the record. A first cut
-/// (`Slab1`, z 5 to 6) takes the tops off a plate's two posts, so `Plate (1)` and `Plate (2)` are
-/// both its bodies; a second cut (`Slab2`, z 17 to 18) splits each top into a 6 x 10 x 11 = 660 mm³
-/// piece and a 6 x 10 x 2 = 120 mm³ one, and the faces it made on the two tops have the same
-/// names. Both tops keep the face order (the 120 mm³ piece, `+z` before `-z`) and record nothing,
-/// so the names stay where they are after an upstream edit and evaluated again without the cache.
-/// Choosing by size first, the next evaluation fell back to the face order and moved the names.
+/// #29302: two bodies one feature made, cut alike, keep the face order. A first cut (`Slab1`, z 5
+/// to 6) takes the tops off a plate's two posts, so `Plate (1)` and `Plate (2)` are both its
+/// bodies; a second cut (`Slab2`, z 17 to 18) splits each top into a 6 x 10 x 11 = 660 mm³ piece
+/// and a 6 x 10 x 2 = 120 mm³ one. It first splits two bodies, so both tops keep their names on
+/// the piece whose cut face sorts first (the 120 mm³ one, `+z` before `-z`) and the record is
+/// dropped. The names stay put when the second post is made too short to reach the cut and then
+/// tall again (only the first top split in between), after an upstream edit, evaluated again
+/// without the cache and reopened.
 #[test]
-fn bodies_a_cut_cannot_tell_apart_by_its_record_keep_the_face_order() {
+fn bodies_a_cut_first_splits_together_keep_the_face_order() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 10, "height": 2, "body_name": "Plate", "name": "Plate"}));
     for (k, x) in [2, 22].into_iter().enumerate() {
@@ -2303,8 +2288,18 @@ fn bodies_a_cut_cannot_tell_apart_by_its_record_keep_the_face_order() {
     // 30 x 10 x 2 + 2 x (6 x 10 x 3) = 960 mm³.
     assert!(has_volume(&s, "Plate", 960.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Plate (1)", 120.0) && has_volume(&s, "Plate (2)", 120.0), "{:?}", tops(&s));
-    let record = s.doc.features.iter().find(|f| f.name == "Slab2").and_then(|f| f.name_kept_by.clone());
-    assert_eq!(record, Some(vec![]));
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Slab2").map(|f| f.name_kept_by.clone()), Some(None));
+    // The names on the two tops' upper pieces (x 5 and x 25).
+    let (first, second) = (body_at(&s, [5.0, 5.0, 19.0]), body_at(&s, [25.0, 5.0, 19.0]));
+    assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
+    // The second post ends below the cut (z 16): only the first top is split, and keeps its name
+    // on the same piece; the second top (6 x 10 x 10 = 600 mm³) keeps its own.
+    run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "15"}}));
+    assert_eq!(body_at(&s, [5.0, 5.0, 19.0]), first, "{:?}", tops(&s));
+    assert_eq!(body_at(&s, [25.0, 5.0, 10.0]), second, "{:?}", tops(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "19"}}));
+    assert_eq!((body_at(&s, [5.0, 5.0, 19.0]), body_at(&s, [25.0, 5.0, 19.0])), (first, second), "{:?}", tops(&s));
+    assert!(has_volume(&s, "Plate (1)", 120.0) && has_volume(&s, "Plate (2)", 120.0), "{:?}", tops(&s));
     // The plate made 3 thick: 900 + 2 x (6 x 10 x 2) = 1,140 mm³; both cuts are evaluated again.
     run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"height": "3"}}));
     assert!(has_volume(&s, "Plate", 1140.0), "{}", volume_of(&s, "Plate"));

@@ -1779,11 +1779,11 @@ impl ModelState {
         self.pattern_left_out.get(&feature).map_or(&[], Vec::as_slice)
     }
 
-    /// The keys of the pieces cut `feature` gave its split bodies' names to, each with the id of
-    /// the feature that made the body, as [`crate::Feature::name_kept_by`] stores them; empty when
-    /// it split none.
-    pub fn name_kept_by(&self, feature: u64) -> &[(u64, String)] {
-        self.name_kept_by.get(&feature).map_or(&[], Vec::as_slice)
+    /// What cut `feature` decided about the piece that keeps a split body's name, as
+    /// [`crate::Feature::name_kept_by`] stores it: the body's feature and the piece's key, or
+    /// nothing for the face order. `None` when it split no body it could decide for.
+    pub fn name_kept_by(&self, feature: u64) -> Option<&[(u64, String)]> {
+        self.name_kept_by.get(&feature).map(Vec::as_slice)
     }
 
     pub fn pattern_body_layout(&self, feature: u64) -> Option<&PatternBodyLayout> {
@@ -1991,10 +1991,9 @@ pub struct ModelState {
     /// picks its pieces were named by (by feature id, see [`crate::lineage::order_legacy_lumps`]):
     /// the state stands for the feature only while those picks are the same.
     legacy_picks: BTreeMap<u64, u64>,
-    /// For each cut that split a body and gave its name to a piece by size or by its record
-    /// (by feature id), the keys of those pieces with the bodies' features
-    /// ([`crate::lineage::order_lumps`]): the session stores them in a cut whose record is empty
-    /// ([`crate::Feature::name_kept_by`]).
+    /// For each cut that split bodies (by feature id), which piece kept the name: the body's
+    /// feature and the piece's key, or nothing for the face order ([`crate::lineage::order_lumps`]).
+    /// The session stores it in a cut whose record is empty ([`crate::Feature::name_kept_by`]).
     pub(crate) name_kept_by: BTreeMap<u64, Vec<(u64, String)>>,
     /// Each extrude that cut or intersected a sheet made from surfaces, as drawn (by feature id):
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
@@ -2342,7 +2341,7 @@ impl ModelState {
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
-        let mut kept_by = Vec::new();
+        let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
                 kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin);
@@ -2350,9 +2349,9 @@ impl ModelState {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
         }
-        match kept_by.is_empty() {
-            true => self.name_kept_by.remove(&f.id),
-            false => self.name_kept_by.insert(f.id, kept_by),
+        match kept_by {
+            None => self.name_kept_by.remove(&f.id),
+            Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
         };
         // What a cut that split a body says, with the pieces named as they are now (#29302).
         let names_before: Option<Vec<String>> =

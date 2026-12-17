@@ -6425,14 +6425,14 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
-    /// Which piece keeps a body's name when this cut splits it (#29302): per body split, the id of
-    /// the feature that made the body and the least name of the faces the cut made on that piece
-    /// (`lineage::order_lumps`), saved as `[id, name]`. `Some([])` on a cut made since then until it
-    /// first splits a body: the largest piece keeps the name, and the next command that pins body
-    /// names (not a drag or deferred evaluation) stores its key here, after which the name stays on
-    /// that piece. `None` on older cuts and other features, and for a body split only after the
-    /// record was stored: their pieces are ordered by their faces alone. So are those of a body
-    /// whose entry the record could not tell apart from another body's.
+    /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
+    /// made the body and the least name of the faces the cut made on that piece
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
+    /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
+    /// after which the name stays on that piece. If it first splits several bodies, the record
+    /// becomes `None`. `None` on those cuts, older cuts and other features, and for a body split
+    /// only after the record was stored: their pieces are ordered by their faces alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
