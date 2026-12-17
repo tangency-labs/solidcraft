@@ -588,6 +588,37 @@ fn wedge_samples(
     Ok(out)
 }
 
+/// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
+/// the chain's edges has: another blend of the call shares a face with the chain.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn shares_a_face_with_another(
+    b: &crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+) -> Result<bool> {
+    let mut chain_faces = Vec::new();
+    for &i in on_chain {
+        if let Some(&id) = edges.get(i) {
+            chain_faces.extend(edge::faces(b, id, None)?);
+        }
+    }
+    for (i, &id) in edges.iter().enumerate() {
+        if on_chain.contains(&i) {
+            continue;
+        }
+        if edge::faces(b, id, None)?
+            .iter()
+            .any(|f| chain_faces.contains(f))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether both faces of edge `id` are of a kind a chamfer held station by station is built
 /// between (`LinearCrossSectionFsg::definition_surface`'s supports: planes, B-splines,
 /// revolved and extruded surfaces, cones, spheres and tori). A face with no surface is not.
@@ -1258,7 +1289,19 @@ impl FilletSession<'_> {
                 // the offsets' meeting point lies on a face (#31223: no ball touches both feet).
                 // The chain keeps its one offset there, as before.
                 let mut runs_out = false;
+                // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
+                // keeps its one offset, as before. The check that bands sharing a face stay
+                // apart (`BandsClearOtherRails`) does not yet see a band held station by
+                // station reach into another's (fillets/18823-…-s1p9-top4p98-d0p4: the chain's
+                // band, 0.4 off its straight edge, reaches 0.010 into the window chamfer's, and
+                // it built)
+                if shares_a_face_with_another(target, edges, &on_chain)? {
+                    runs_out = true;
+                }
                 for &other in &on_chain {
+                    if runs_out {
+                        break;
+                    }
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
