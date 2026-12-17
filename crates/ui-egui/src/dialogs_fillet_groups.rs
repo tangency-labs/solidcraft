@@ -341,7 +341,7 @@ pub(crate) fn from_saved(d: &mut Dialog, edges: &[(Sel, String)], saved_radius: 
     if let Some(radius) = radius_mut(&mut d.kind) {
         *radius = shown(texts[0]);
     }
-    d.fillet_groups = FilletGroups { groups, active: 0, assigned, nominal };
+    d.fillet_groups = FilletGroups { groups, active: 0, assigned, nominal, chain_before: None };
 }
 
 /// What each group's radius is sent as: the text as typed, made a length of the design's unit; the
