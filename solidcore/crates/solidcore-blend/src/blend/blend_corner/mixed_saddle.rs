@@ -220,6 +220,7 @@ fn curved_rim_plan(
     for f in edge::faces(b, *e, None)? {
         if let Some(SurfaceKind::Plane(p)) = face2::surface(b, f)?.map(Surface::kind) {
             let rim = crate::topology::face::p4::edges(b, f, None, false, None)?;
+            k.check_cancelled(OP)?;
             if rim.len() == first.len() && first.iter().all(|&(_, e, _)| rim.contains(&e)) {
                 plane = Some((f, p.is_planar().1));
                 break;
@@ -258,10 +259,11 @@ fn curved_rim_plan(
                 let Some(SurfaceKind::Cone(c)) = face2::surface(b, f)?.map(Surface::kind) else {
                     return Ok(MixedSaddlePlan::NotApplicable);
                 };
+                // As square as the mitre's own section construction needs.
                 if !(c.is_cylinder()
                     && c.semi_angle_deg() == 0.0
                     && c.rev().position().z_axis().cross(normal).length()
-                        <= super::tight_spec::ORTHO_TOL * normal.length())
+                        <= super::section_mitre::AGREE * normal.length())
                 {
                     return Ok(MixedSaddlePlan::NotApplicable);
                 }
