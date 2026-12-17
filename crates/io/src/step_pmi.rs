@@ -338,9 +338,11 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
     // data, so they are not written; the report says how many were left out instead of dropping
     // them silently (#34415).
     if notes > 0 {
-        report
-            .not_written
-            .push(format!("{} model note{} not written to STEP: notes are personal documentation, not manufacturing data", notes, if notes == 1 { "" } else { "s" }));
+        report.not_written.push(format!(
+            "{} model note{} not written to STEP: notes are personal documentation, not manufacturing data",
+            notes,
+            if notes == 1 { "" } else { "s" }
+        ));
     }
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
     // carries them, as one size with datum feature.
