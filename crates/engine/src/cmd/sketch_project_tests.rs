@@ -8221,8 +8221,9 @@ fn a_tie_goes_when_the_face_it_met_is_gone_from_a_cut_section_line() {
         run(&mut s, "solid.extrude", json!({"sketch": format!("w {from}"), "distance": depth, "operation": "cut"}));
         let made = s.doc.features.len();
         let extrude = s.doc.features[made - 1].id;
-        let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
         for name in [format!("at {from}"), format!("w {from}")] {
+            // Where the tied sketch is now: each move before it shifts it one place on.
+            let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
             let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
             run(&mut s, "timeline.reorder", json!({"feature": id, "position": at}));
         }
