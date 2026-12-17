@@ -5773,7 +5773,7 @@ fn an_angle_has_no_snaps() {
 
 /// On a flat pattern view, at 1:1 and 1:2, the part offset a dragged dimension snaps to is where
 /// placing it puts it ([`a_flat_dimension_goes_outside_the_flat`]): 10 mm on paper past the flat's
-/// outline. Its bend lines, drawn across the flat, are not part of the outline.
+/// outline, on the side placing chose.
 #[test]
 fn on_a_flat_pattern_the_part_offset_snap_is_where_placing_puts_it() {
     for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
