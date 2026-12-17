@@ -7,8 +7,10 @@ use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use solidcore_faceted::mesh_reduce::nesting::met_shells;
 use solidcore_kernel::curve::curve::Curve;
 use solidcore_kernel::curve::line::Line;
+use solidcore_kernel::geom::assert_array::labels;
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::mass::integrator::properties::no_unsure_region;
 use solidcore_kernel::math::Vec3;
@@ -23,6 +25,9 @@ use super::topology::{self, Face, Region, Side};
 use super::{ReconstructionError, TriMesh, invalid, native};
 
 const COPLANAR: f64 = 1e-7;
+const INVALID_GEOMETRY: &str = "faceted solid failed geometry validation";
+/// The body check's test that an inner shell lies inside its outer shell, in [`labels::BREP`].
+const INNER_SHELL_INSIDE: usize = 12;
 type Owners = BTreeMap<(u32, u32), usize>;
 type SourceShells = (Vec<Vec<usize>>, Vec<f64>, Vec<Vec<usize>>);
 
@@ -164,6 +169,7 @@ pub(super) fn build(
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
+    check_crossings(k, mesh, &outer, &volumes, &triangles)?;
     let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles)?;
     let mut regions = vec![Region {
         void: true,
@@ -202,6 +208,82 @@ pub(super) fn build(
     Ok(body)
 }
 
+/// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
+/// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
+/// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
+/// only when that solid's shell does not cross it.
+fn check_crossings(
+    k: &Kernel,
+    mesh: &TriMesh,
+    outer: &[usize],
+    volumes: &[f64],
+    triangles: &[Vec<usize>],
+) -> std::result::Result<(), ReconstructionError> {
+    let cavities: Vec<_> = volumes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (v < 0.).then_some(i))
+        .collect();
+    // A file in single precision (a binary STL) rounds each coordinate by at most half a unit in
+    // its last place, so a corner moves by at most the root of 3 times that, and two facets that
+    // touched pass through each other by at most twice as much.
+    let largest = mesh
+        .positions
+        .iter()
+        .flat_map(|p| p.to_array())
+        .fold(0f64, |m, c| m.max(c.abs()));
+    let rounding = 3f64.sqrt() * f64::from(f32::EPSILON) * largest;
+    let met = met_shells(
+        &mesh.positions,
+        &mesh.triangles,
+        triangles,
+        &cavities,
+        outer,
+        rounding,
+        || k.check_cancelled("reconstruct mesh").is_err(),
+    )?;
+    for (&cavity, met) in cavities.iter().zip(&met) {
+        if !met.values().any(|beside| beside.crosses()) {
+            continue;
+        }
+        // Whether another solid holds it: the side it is on where the two meet says so, or else
+        // the side of its first corner.
+        let mut held = false;
+        for &o in outer {
+            k.check_cancelled("reconstruct mesh")?;
+            held |= if let Some(beside) = met.get(&o) {
+                !beside.outside
+            } else {
+                let shell = triangles.get(o).map_or(&[][..], Vec::as_slice);
+                winding(mesh, shell, first_corner(mesh, triangles, cavity)?)?.abs() > 0.5
+            };
+        }
+        if !held {
+            let label = labels::BREP
+                .get(INNER_SHELL_INSIDE)
+                .ok_or_else(|| invalid("missing check label"))?;
+            let message = label.message.unwrap_or_default();
+            return Err(ReconstructionError::FacetedValidity {
+                check: INVALID_GEOMETRY,
+                detail: Some(format!("{}: {message}: the two shells cross", label.name)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The point that speaks for a shell: the first corner of its first triangle.
+fn first_corner(mesh: &TriMesh, triangles: &[Vec<usize>], shell: usize) -> Result<Vec3> {
+    let i = triangles
+        .get(shell)
+        .and_then(|ts| ts.first())
+        .and_then(|t| mesh.triangles.get(*t))
+        .and_then(|t| t.first())
+        .copied()
+        .ok_or_else(|| invalid("empty cavity"))?;
+    point(mesh, i)
+}
+
 fn validate(k: &mut Kernel, body: &mut Brep) -> std::result::Result<(), ReconstructionError> {
     let check = check_brep(k, body, CheckLevel::Level0)?;
     if !is_manifold_solid(body)? {
@@ -216,7 +298,7 @@ fn validate(k: &mut Kernel, body: &mut Brep) -> std::result::Result<(), Reconstr
             &check.pointer_reports,
         )
     } else if check.assert_valid == Some(false) {
-        ("faceted solid failed geometry validation", &check.reports)
+        (INVALID_GEOMETRY, &check.reports)
     } else {
         return Ok(());
     };
@@ -420,14 +502,7 @@ fn assign_cavities(
         if v >= 0. {
             continue;
         }
-        let q = triangles
-            .get(i)
-            .and_then(|ts| ts.first())
-            .and_then(|t| mesh.triangles.get(*t))
-            .and_then(|t| t.first())
-            .copied()
-            .ok_or_else(|| invalid("empty cavity"))?;
-        let q = point(mesh, q)?;
+        let q = first_corner(mesh, triangles, i)?;
         let mut found = None;
         for (visited, (&o, shell_box)) in order.iter().zip(&boxes).enumerate() {
             k.check_cancelled("reconstruct mesh")?;

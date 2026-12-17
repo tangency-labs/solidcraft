@@ -321,3 +321,140 @@ fn bench_cavity_assignment_counts() {
         r.new_counts.0, r.new_counts.1
     );
 }
+
+/// A 10 x 10 x 10 prism with a 6 x 6 notch: 640 mm3.
+fn notched_prism() -> TriMesh {
+    let ring = [
+        (0., 0.),
+        (10., 0.),
+        (10., 4.),
+        (4., 4.),
+        (4., 10.),
+        (0., 10.),
+    ];
+    let mut mesh = TriMesh::default();
+    for z in [0., 10.] {
+        mesh.positions
+            .extend(ring.iter().map(|&(x, y)| Vec3::new(x, y, z)));
+    }
+    for i in 1..5 {
+        mesh.triangles.extend([[0, i + 1, i], [6, 6 + i, 7 + i]]);
+    }
+    for i in 0..6 {
+        let j = (i + 1) % 6;
+        mesh.triangles.extend([[i, j, 6 + j], [i, 6 + j, 6 + i]]);
+    }
+    mesh
+}
+
+/// The mesh with the last `count` triangles starting at each of them in turn.
+fn facet_orders(mesh: &TriMesh, count: usize) -> Vec<TriMesh> {
+    (0..count)
+        .map(|start| {
+            let mut turned = mesh.clone();
+            let first = turned.triangles.len() - count;
+            turned.triangles[first..].rotate_left(start);
+            turned
+        })
+        .collect()
+}
+
+fn converted(mesh: &TriMesh) -> std::result::Result<f64, String> {
+    let mut k = Kernel::default();
+    let made =
+        super::super::reconstruct_with_diagnostics(&mut k, &mesh.positions, &mesh.triangles, 0.05);
+    match made {
+        Ok(mut made) => Ok(native::volume(&mut k, &mut made.body).unwrap().unwrap()),
+        Err(ReconstructionError::FacetedValidity { check, detail }) => {
+            Err(format!("{check}: {}", detail.unwrap_or_default()))
+        }
+        Err(ReconstructionError::Kernel(error)) => Err(error.to_string()),
+    }
+}
+
+/// A cuboid cavity with one part in the prism and one in its notch is no cavity of it: one point
+/// of it is inside and another is not, so the facet that came first chose the answer (#27351).
+#[test]
+fn a_cavity_that_crosses_its_solid_is_refused_in_every_facet_order() {
+    let mut notch = notched_prism();
+    add_box(&mut notch, [1., 1., 4.], [7., 7., 6.], false);
+    // With a second solid, the one point also chose which of the two the cavity is in.
+    let mut beside = TriMesh::default();
+    add_box(&mut beside, [20.; 3], [30.; 3], true);
+    beside.triangles.extend(
+        notch
+            .triangles
+            .iter()
+            .map(|t| t.map(|i| i + beside.positions.len() as u32)),
+    );
+    beside.positions.extend(notch.positions.iter().copied());
+    for (name, mesh) in [("notch", notch), ("two solids", beside)] {
+        for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
+            let refusal = converted(mesh).expect_err(&format!("{name}, start {start}"));
+            assert_eq!(
+                refusal,
+                "faceted solid failed geometry validation: Bad Inner shells: NonInfiniteRegion \
+                 Inner shell is not geometrically inside its containing outerShell: the two \
+                 shells cross",
+                "{name}, start {start}"
+            );
+        }
+    }
+}
+
+/// Cavities inside the prism, clear of it and touching it, are cavities: 640 mm3 less theirs.
+/// The facet that comes first is one off the contact: what the body check says of a ray that
+/// starts on both shells is its own matter.
+#[test]
+fn a_cavity_that_touches_its_solid_keeps_its_material() {
+    for (name, lo, hi) in [
+        ("clear of it", [1., 1., 4.], [3., 3., 6.]),
+        ("on a face", [1., 1., 4.], [3., 3., 10.]),
+        ("along an edge of the notch", [1., 1., 4.], [4., 4., 6.]),
+        ("against a wall of the notch", [1., 5., 4.], [4., 7., 6.]),
+    ] {
+        let mut mesh = notched_prism();
+        add_box(&mut mesh, lo, hi, false);
+        let expected = 640. - (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+        let volume = converted(&mesh).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!((volume - expected).abs() < 1e-6, "{name}: {volume}");
+    }
+}
+
+/// A bar through the wall of a hollow block, as two parts in one file overlap. The cavity lies
+/// whole in the block, so the bar that crosses it is no reason to refuse it. The two are one
+/// solid: the block's 8000 - 1000, the bar's 40 outside and its 20 in the cavity. As facets each
+/// keeps its shell, and the 20 in the wall count twice.
+#[test]
+fn a_bar_through_the_wall_of_a_hollow_block_is_not_a_cavity_that_crosses_its_solid() {
+    let mut mesh = TriMesh::default();
+    add_box(&mut mesh, [0.; 3], [20.; 3], true);
+    add_box(&mut mesh, [10., 9., 9.], [30., 11., 11.], true);
+    add_box(&mut mesh, [5.; 3], [15.; 3], false);
+    let volume = converted(&mesh).unwrap();
+    assert!((volume - 7060.).abs() < 1e-6, "{volume}");
+    let mut k = Kernel::default();
+    let mut facets = build(&mut k, &mesh).unwrap();
+    let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
+    assert!((volume - 7080.).abs() < 1e-6, "{volume}");
+}
+
+/// The same cavity on a wall of the notch, turned and written in single precision: as written
+/// its corners pass through the wall by up to a few millionths of a millimetre, the rounding of
+/// the file, and the cavity still only touches it.
+#[test]
+fn a_cavity_that_touched_its_solid_before_the_file_was_rounded_is_not_a_crossing() {
+    let mut mesh = notched_prism();
+    add_box(&mut mesh, [1., 5., 4.], [4., 7., 6.], false);
+    for step in 1..12 {
+        let angle = f64::from(step) * 0.5;
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let mut turned = mesh.clone();
+        for p in &mut turned.positions {
+            let [x, y, z] = [cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z];
+            *p = Vec3::new(f64::from(x as f32), f64::from(y as f32), z);
+        }
+        let volume = converted(&turned).unwrap_or_else(|e| panic!("angle {angle}: {e}"));
+        assert!((volume - 628.).abs() < 1e-4, "angle {angle}: {volume}");
+    }
+}
