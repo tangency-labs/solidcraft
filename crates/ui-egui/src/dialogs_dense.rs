@@ -456,15 +456,19 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let distance = pattern_distance(&d.extra, index);
         let references = !d.pattern_uses_components();
         let had_reference = d.pattern_reference_input(index).is_some();
-        let reference_choice = PATTERN_DISTANCES.len();
+        let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
             reference_choice
         } else {
-            PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
+            SOLID_PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
         };
-        let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
-        let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
-        let options = if references { &labels[..] } else { &labels[..reference_choice] };
+        let [first, second, total, third, fourth] = SOLID_PATTERN_DISTANCES.map(|(_, label)| label);
+        let labels = [first, second, total, third, fourth, "ui.pattern_up_to_reference"];
+        let component_labels = [first, second, third, fourth];
+        if !references && chosen >= 2 {
+            chosen = chosen.saturating_sub(1);
+        }
+        let options = if references { &labels[..] } else { &component_labels[..] };
         render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
@@ -490,7 +494,8 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
-        let distance = PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        let chosen = if !references && chosen >= 2 { chosen + 1 } else { chosen };
+        let distance = SOLID_PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
         } else {
@@ -511,7 +516,15 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [field]);
             }
             if distance.uses_extent() {
-                enter |= render(host, [Field::positive(extent_label, extent_label, extent, "")]);
+                let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
+                let field = Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "");
+                // Both total-length rows share a label; publish separate automation targets.
+                let field = if distance == PatternDistance::CountTotal {
+                    field.target(if index == 0 { "dialog:extent1" } else { "dialog:extent2" })
+                } else {
+                    field
+                };
+                enter |= render(host, [field]);
             }
             if distance.uses_list() {
                 enter |=
@@ -2521,6 +2534,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
+        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
@@ -2530,6 +2544,20 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
+                }
+                // The deleted section's planes left the section with it (#32599). A dialog that
+                // was editing one of them, or the section itself, goes on as a new plane: Done
+                // would otherwise replace a plane that is gone, and save the deleted name back.
+                if let Some(name) = deleted {
+                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
+                        d.extra.remove("saved");
+                    }
+                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
+                        && edit.is_some_and(|id| !here(id))
+                    {
+                        *edit = None;
+                    }
                 }
             }
             Err(e) => draft.error = e,
