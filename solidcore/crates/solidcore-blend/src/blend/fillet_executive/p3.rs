@@ -4455,17 +4455,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if !access.geometry_bands_clear_other_rails(k, &self.solvers)? {
             let solvers = self.solvers.clone();
             let mut site = None;
-            // the event only where every meeting of bands is on a curved face
-            let (mut met, mut all_curved) = (false, true);
+            // the event wherever bands meet, on a curved face or a plane: blends on the two
+            // edges of a narrow flat face, each fitting alone, meet in a ridge as a disc's two
+            // rims do (the plane case of #2784); the refusal and its size stand otherwise
+            let mut met = false;
             for fit in access.creation_bands_meet(k, &solvers)? {
                 met = true;
-                all_curved &= fit.curved;
                 if self.fit_radius < 0.0 || fit.size < self.fit_radius {
                     self.note_fit_radius(fit.size, Some(fit.edge), fit.kind);
                     site = Some(fit);
                 }
             }
-            self.bands_meet_apart = met && all_curved && self.blends_take_material(k, access)?;
+            self.bands_meet_apart = met && self.blends_take_material(k, access)?;
             let refused = self.record_no_room(
                 NoRoomReason::BandsOverlap,
                 "Fillet Error: a blend's rail runs inside the band another blend takes off a face they share (the blends are larger than the face allows)",
