@@ -478,13 +478,20 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// rational point one more for its weight. 64 of each covers them with room to spare.
 /// Whether every sample of `crease` lies within `tol` of one of the sheet's `edges`: the crease
 /// runs along those edges (a rail the face it crosses holds), crossing nothing.
-fn runs_along_edges(k: &Kernel, sheet: &Brep, edges: &[EdgeId], crease: &Curve, tol: f64) -> Result<bool> {
+fn runs_along_edges(
+    k: &Kernel,
+    sheet: &Brep,
+    edges: &[EdgeId],
+    crease: &Curve,
+    tol: f64,
+) -> Result<bool> {
     let ivl = crease.natural_interval();
     for i in 0..=4_u32 {
         let p = crease.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
         let mut near = false;
         for &e in edges {
-            if crate::query::edge::closest_point(k, sheet, e, p)?.is_some_and(|c| c.distance <= tol) {
+            if crate::query::edge::closest_point(k, sheet, e, p)?.is_some_and(|c| c.distance <= tol)
+            {
                 near = true;
                 break;
             }
