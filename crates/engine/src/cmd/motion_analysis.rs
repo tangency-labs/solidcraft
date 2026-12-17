@@ -649,6 +649,16 @@ mod tests {
         assert!(cut["collisions"] == json!([]) && cut["clear"] == false, "{cut}");
     }
 
+    #[test]
+    fn a_disjoint_motion_sample_charges_two_placements_and_one_pair() {
+        let mut s = touching();
+        let p = json!({"study": "Push", "occurrences": ["A", "B"]});
+        let r = interference_within(&mut s, &p, 3, None).unwrap();
+        assert_eq!(r["samples"], 1, "{r}");
+        assert_eq!(r["truncated"], true, "{r}");
+        assert_eq!(r["collisions"], json!([]), "{r}");
+    }
+
     /// #7855: given `budget_s`, the time is the budget, not the work: the smallest work budget,
     /// which stops a check before its first step, no longer stops it.
     #[test]
