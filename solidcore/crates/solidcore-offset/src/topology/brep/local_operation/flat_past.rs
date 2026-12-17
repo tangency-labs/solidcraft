@@ -926,6 +926,20 @@ fn nearest<'a>(
     same.min_by(|a, b| off(a).total_cmp(&off(b)))
 }
 
+/// Whether the point `p` lies on the line between the two points `ends`, to `tol`, as seen
+/// along the unit vector `n`: a line seen end on is its one point.
+fn seen_on(n: Vec3, tol: f64, p: Point3, [a, b]: [Point3; 2]) -> bool {
+    let flat = |v: Vec3| v - n * v.dot(n);
+    let (along, to) = (flat(b - a), flat(p - a));
+    let square = along.dot(along);
+    let at = if square > 0.0 {
+        (to.dot(along) / square).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (to - along * at).length() <= tol
+}
+
 /// The edges of the body (`before`) that the edge `new` of the result stands in for: the one
 /// between the same two faces, moved; else, where the two did not meet before, the edges it
 /// passed on its way from one to the other, over faces that are `gone` (a flat's edge on a bar
@@ -947,12 +961,7 @@ fn stood_for(
     // whether an old edge and the new one touch, as seen along the move, on the lines between
     // their ends
     let reaches = |old: &Meeting| {
-        let flat = |v: Vec3| v - m.n * v.dot(m.n);
-        let on = |p: Point3, [a, b]: [Point3; 2]| {
-            let (along, to) = (flat(b - a), flat(p - a));
-            let at = (to.dot(along) / along.dot(along)).clamp(0.0, 1.0);
-            (to - along * at).length() <= m.tol
-        };
+        let on = |p: Point3, ends: [Point3; 2]| seen_on(m.n, m.tol, p, ends);
         old.ends.iter().any(|&p| on(p, new.ends)) || new.ends.iter().any(|&p| on(p, old.ends))
     };
     let between = |x: i64, y: i64| nearest(m, before, [x.min(y), x.max(y)], new.at);
@@ -1354,5 +1363,18 @@ mod tests {
         }
         let none = Extent3d::from_point(Point3::new(f64::NAN, 0.0, 0.0));
         assert_eq!(round.side_of(&none, 1e-6), None);
+    }
+
+    /// (review of #33705) An edge along the move is seen end on, as its one point: a point seen
+    /// on it is on it, one beside it is not. An edge across the move is seen as its line.
+    #[test]
+    fn an_edge_along_the_move_is_seen_as_its_point() {
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let up = [Point3::new(1.0, 2.0, 0.0), Point3::new(1.0, 2.0, 5.0)];
+        assert!(seen_on(n, 1e-6, Point3::new(1.0, 2.0, 9.0), up));
+        assert!(!seen_on(n, 1e-6, Point3::new(1.1, 2.0, 0.0), up));
+        let across = [Point3::new(0.0, 0.0, 0.0), Point3::new(4.0, 0.0, 3.0)];
+        assert!(seen_on(n, 1e-6, Point3::new(2.0, 0.0, -7.0), across));
+        assert!(!seen_on(n, 1e-6, Point3::new(5.0, 0.0, 0.0), across));
     }
 }

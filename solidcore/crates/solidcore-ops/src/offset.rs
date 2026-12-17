@@ -573,18 +573,23 @@ fn room_answer(room: WallRoom, wall: f64) -> Result<()> {
 }
 
 /// Why flat faces that pass `event` (#33705) were not moved past it: `answer`, what the layer's
-/// Booleans found, `room`, the room test's. Where nothing of them is left, the largest move that
-/// leaves some, where known; no room behind them stays no room.
+/// Booleans found, `room`, the room test's, for a move of `distance`. Where nothing of them is
+/// left, the largest move that leaves some, where known, else inward no room; no room behind
+/// them stays no room.
 fn event_refused(
     event: FlatEvent,
     answer: Option<FlatPast>,
     room: Result<()>,
     face: Option<usize>,
+    distance: f64,
 ) -> Error {
     if let Err(e) = room {
         return e;
     }
     let why = match (answer, event) {
+        (Some(FlatPast::NothingLeft { largest: None }), _) if distance < 0.0 => {
+            return Error::NoRoom
+        }
         (Some(FlatPast::NothingLeft { largest: None }), _) => {
             return Error::Unsupported("a face moved so far that nothing of it is left on the body")
         }
@@ -796,7 +801,9 @@ pub fn offset_faces_with(
         // (#33705) Flat faces that pass a place where the faces of the body no longer meet as
         // they did (one beside them ends, two of their edges meet) move by Booleans with the
         // layer they sweep; all others move the general way. Which it is the shape says, before
-        // either is begun: neither is tried after the other.
+        // either is begun: the general move is not tried after the layer's Booleans, nor they
+        // after it, and what they refuse with is the call's answer. (The ring below, #27064,
+        // still gives way to the general move where it fails once built, as it did before.)
         let event = if only == 0 {
             flat_event(k, b, &picked, distance, room.is_ok())?
         } else {
@@ -804,14 +811,13 @@ pub fn offset_faces_with(
         };
         let past = event.is_some();
         if let Some(event) = event {
-            let why = match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
-                Ok(Some(FlatPast::Moved)) => None,
-                Ok(answer) => Some((answer, None)),
-                Err(e) => Some((None, ring_failed(status(e, &in_order(order))))),
+            let answer = match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
+                Ok(answer) => answer,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
-            if let Some((answer, stop)) = why {
-                let refused = || event_refused(event, answer, room, faces.first().copied());
-                return Ok(Err(stop.unwrap_or_else(refused)));
+            if !matches!(answer, Some(FlatPast::Moved)) {
+                let face = faces.first().copied();
+                return Ok(Err(event_refused(event, answer, room, face, distance)));
             }
         } else if let Err(e) = room {
             return Ok(Err(e));

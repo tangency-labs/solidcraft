@@ -30,19 +30,20 @@
 //!
 //! **Where it declines** (no event: the general move builds, or refuses and says why). The
 //! faces are not on one plane, or face two ways. Inward: a face beside them rises from them (a
-//! pocket's floor: its walls bound the move, not the body's end); another plane face of the body
-//! lies in the new plane (a square hole's far side: nothing of it is left behind, but the layer
-//! ends on it); or a part of the body joined to the far side of a face they lie wholly behind
-//! reaches the layer (a flat on a bolt's head alone, moved in past the top of the shaft: the
-//! shaft is not behind the flat, and stays). Outward: a wall of another kind, or one askew to
-//! the plane, a round the faces run into tangentially (a blend on their edge), two walls that
-//! touch at a corner, or sides that only touch at the new plane, though one closes there.
+//! pocket's floor: its walls bound the move, not the body's end); a plane face at the faces
+//! beside them (one of them, or one with an edge on one) lies in the new plane (a square hole's
+//! far side: nothing of it is left behind, but the layer ends on it); or a part of the body
+//! joined to the far side of a face they lie wholly behind reaches the layer (a flat on a bolt's
+//! head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
+//! stays). Outward: a wall of another kind, or one askew to the plane, a round the faces run
+//! into tangentially (a blend on their edge), two walls that touch at a corner, or sides that
+//! only touch at the new plane, though one closes there.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
 
 use super::{moved_faces, outward, same_surface, Moved};
-use crate::error::{Result, SolidError};
+use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec2, Vec3};
@@ -56,9 +57,15 @@ use crate::topology::face::p4 as face4;
 use crate::topology::{Brep, EdgeId, FaceId, LoopuseId};
 use std::f64::consts::TAU;
 
-/// The sine under which a direction counts as square to another: what a unit vector's rounding
-/// leaves of 0.
+/// The cosine under which a direction counts as square to another (the sine of its tilt from
+/// square): of the cosine 0 the rounding of two unit vectors leaves a few 1e-16; 1e-12 leaves
+/// room for the transforms that made them, and takes a tilt of 1e-12 rad.
 const SQUARE: f64 = 1e-12;
+/// What the cosine of two directions may lack of 1 for them to count as along each other. It
+/// is not a sine: 1 - cos t is t² / 2, and a rounded cosine near 1 resolves 1.1e-16 at best (a
+/// tilt of 1.5e-8 rad), so no limit in it can be as fine as [`SQUARE`]; 1e-12 takes a tilt of
+/// 1.4e-6 rad.
+const ALONG: f64 = 1e-12;
 /// The sine under which two directions count as parallel: two such lines have no point that
 /// means anything where they meet.
 const PARALLEL: f64 = 1e-9;
@@ -85,7 +92,8 @@ pub enum FlatEvent {
 ///
 /// # Errors
 ///
-/// A cancelled call, or one out of fuel; a dangling id.
+/// A cancelled call, or one out of fuel; a dangling id; a curve or surface of the faces beside
+/// them whose points, ends or normals the kernel cannot give.
 pub fn flat_event(
     k: &Kernel,
     b: &mut Brep,
@@ -100,15 +108,10 @@ pub fn flat_event(
         return Ok(Some(FlatEvent::NoRoom));
     }
     let depth = distance.abs();
-    let told = if m.adds {
+    if m.adds {
         passed(k, b, &m, depth)
     } else {
         behind(k, b, &m, depth)
-    };
-    match told {
-        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        // (a curve or surface whose points or normals are not to be had tells nothing)
-        told => Ok(told.unwrap_or(None)),
     }
 }
 
@@ -206,9 +209,19 @@ fn behind(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<Option<
     })
 }
 
-/// Whether a plane face of the body lies in the new plane, `depth` behind the moved ones.
+/// Whether a plane face of the body at the faces beside the moved ones (one of them, or one
+/// with an edge on one) lies in the new plane, `depth` behind the moved ones.
 fn lies_in(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
-    for &f in &m.faces {
+    let mut near: Vec<FaceId> = Vec::new();
+    for &g in &m.beside {
+        for e in face4::edges(b, g, None, false, None)? {
+            near.extend(edge::faces(b, e, None)?);
+        }
+    }
+    near.sort_unstable();
+    near.dedup();
+    near.retain(|f| !m.picked.contains(f));
+    for &f in &near {
         if let Some(AnalyticSupport::Plane { placement, .. }) =
             face_ops::surface(b, f)?.and_then(AnalyticSupport::of)
         {
@@ -309,7 +322,7 @@ impl Wall {
             AnalyticSupport::Cylinder { placement, radius } => {
                 let centre = flat(placement.origin() - plane.origin());
                 let along = placement.z_axis().dot(z).abs();
-                if along >= 1.0 - SQUARE {
+                if along >= 1.0 - ALONG {
                     return Some(Self::Upright {
                         centre,
                         radius: *radius,

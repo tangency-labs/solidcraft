@@ -18782,9 +18782,12 @@ fn the_way_a_flat_moves_is_told_by_what_it_passes() {
 }
 
 /// (#33705) An upright hole beside a bar's slanted side: the top, raised, narrows until the
-/// side runs into the hole, which it did not touch before. Told as two edges that cross, and
-/// not moved the general way; and a pocket's floor, or a flat on a bolt's head alone moved in
-/// past the top of the shaft, pass nothing the body ends at, and move the general way.
+/// side runs into the hole (r 2, at 8), which it did not touch before. Told as two edges that
+/// cross, and not moved the general way; a hole of r 0.5 that the side has passed whole (at
+/// 10.5) lies no more inside the top, and is told so too. Either way the body is the bar built
+/// from the new plane, with the same cuts; and a pocket's floor, or a flat on a bolt's head
+/// alone moved in past the top of the shaft, pass nothing the body ends at, and move the
+/// general way.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
@@ -18792,14 +18795,15 @@ fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
     all_fixes();
     let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     // (the moved face looks along -y; the side x = 10 leans in by one for one)
-    let holed = || {
-        let bar = make_box([-10.0, 0.0, 0.0], [40.0, 10.0, 20.0]).unwrap();
+    // (the bar from y = `from`, the hole of radius `r`)
+    let holed = |from: f64, r: f64| {
+        let bar = make_box([-10.0, from, 0.0], [40.0, 10.0 - from, 20.0]).unwrap();
         let off = make_box([0.0, -40.0, -1.0], [40.0, 80.0, 22.0]).unwrap();
         off.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -PI / 4.0).unwrap())
             .unwrap();
         off.transform(&crate::affine::translation([10.0, 0.0, 0.0]).unwrap())
             .unwrap();
-        let hole = make_cylinder([0.0, 0.0, 10.0], 2.0, 40.0).unwrap();
+        let hole = make_cylinder([0.0, 0.0, 10.0], r, 40.0).unwrap();
         hole.transform(
             &crate::affine::rotation([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], PI / 2.0).unwrap(),
         )
@@ -18809,10 +18813,19 @@ fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
         let bar = op(bar, off, crate::BooleanOp::Subtract);
         op(bar, hole, crate::BooleanOp::Subtract)
     };
-    for (d, past) in [(7.99, false), (8.01, true)] {
-        let event = flat_passes(&holed(), 0.0, d);
+    for (r, d, past) in [
+        (2.0, 7.99, false),
+        (2.0, 8.01, true),
+        (0.5, 9.0, false),
+        (0.5, 11.0, true),
+    ] {
+        let event = flat_passes(&holed(0.0, r), 0.0, d);
         let told = event == past.then_some(FlatEvent::EdgesCross);
-        assert!(told, "hole at the side, moved {d}: {event:?}");
+        let (got, want) = (flat_moved(&holed(0.0, r), 0.0, d), volume(&holed(-d, r)));
+        assert!(
+            told && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "hole r {r} at the side, moved {d}: {event:?}, {got:?}, expected {want}"
+        );
     }
     let pocket = op(
         make_box([-20.0, 0.0, -20.0], [40.0, 10.0, 40.0]).unwrap(),
@@ -18847,26 +18860,47 @@ fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
 }
 
 /// (#33705) A flat moved past an event keeps what names its edges: each edge of the result is
-/// one of the body's, or stands in for those it passed. Moved in past the seam at a bolt's
-/// widest place, and past a hexagonal shaft's corners, every edge of the result still comes
-/// from an edge, as it does moved short of them.
+/// one of the body's, or stands in for those it passed, and the flat's edge on each side of the
+/// bolt comes from its edge on that side (with what it passed, as the seam), never from the one
+/// on the other. The bolt's flat (y = -2.1) moved in short of the seam at the widest place (2),
+/// past it (4) and past the shaft's end (8, the head alone left): its edges with the shaft (r 5,
+/// at z = 15) and with the head (r 7.5, at z = -5) at x = ±sqrt(r² - y²) come from those at
+/// y = -2.1 on the same side, with a bore along the axis or without.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_moved_past_an_event_carries_the_edges_it_passed() {
     all_fixes();
-    for (make, y, d) in [
-        (flat_bolt as fn(Option<f64>) -> Body, -2.1, -2.0),
-        (flat_bolt, -2.1, -4.0),
-        (flat_bolt, -2.1, -8.0),
-    ] {
+    let at = |r: f64, y: f64, side: f64, z: f64| [side * (r * r - y * y).sqrt(), y, z];
+    for d in [-2.0, -4.0, -8.0] {
         for bore in [None, Some(2.95)] {
-            let b = make(bore);
+            let b = flat_bolt(bore);
             let o = order(&b);
-            let faces = faces_at_y(&b, &o, y);
+            let faces = faces_at_y(&b, &o, -2.1);
             let made = crate::history::Made::Local { moved: &faces };
             let h =
                 crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, d)).unwrap();
             let bare = h.edges.iter().filter(|from| from.is_empty()).count();
             assert_eq!(bare, 0, "bore {bore:?} moved {d}: {:?}", h.edges);
+            let before = flat_bolt(bore);
+            let new = order(&b);
+            let walls: &[(f64, f64)] = if d < -7.1 {
+                &[(7.5, -5.0)]
+            } else {
+                &[(5.0, 15.0), (7.5, -5.0)]
+            };
+            for &(r, z) in walls {
+                for side in [-1.0, 1.0] {
+                    let old = edge_through(&before, &o, at(r, -2.1, side, z));
+                    let now = edge_through(&b, &new, at(r, -2.1 - d, side, z));
+                    let other = edge_through(&before, &o, at(r, -2.1, -side, z));
+                    let from = &h.edges[now];
+                    assert!(
+                        from.contains(&old) && !from.contains(&other),
+                        "bore {bore:?} moved {d}, r {r} side {side}: {:?}",
+                        h.edges
+                    );
+                }
+            }
         }
     }
 }
@@ -18910,3 +18944,160 @@ fn two_flats_parted_by_a_bore_close_up_into_one_past_it() {
         assert!(named, "turned {turn}, moved {d}: {:?}", h.edges);
     }
 }
+
+/// (#33705, review) A box 20 x 10 x 20 with a round of 2 on its edge x = 20, y = 10, its top
+/// y = 10 moved in 3 and 5, and out 3: the round is tangent to the top and follows it, as the
+/// general move carries a tangent blend, so nothing of the body ends on the way. The section
+/// is 20 by the new height less (1 - pi/4) 2², along 20; the faces and edges stay.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_tangent_to_a_flat_follows_it_in_and_out() {
+    all_fixes();
+    let rounded = || {
+        let b = make_box([0.0; 3], [20.0, 10.0, 20.0]).unwrap();
+        let edge = edge_at(&b, [20.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let counts = rounded().counts().unwrap();
+    for d in [-3.0, -5.0, 3.0] {
+        let event = flat_passes(&rounded(), 10.0, d);
+        let want = 20.0 * (20.0 * (10.0 + d) - (1.0 - PI / 4.0) * 4.0);
+        let b = rounded();
+        let got = flat_moved(&b, 10.0, d);
+        assert!(
+            event.is_none() && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "moved {d}: {event:?}, {got:?}, expected {want}"
+        );
+        assert_eq!(b.counts().unwrap(), counts, "moved {d}");
+    }
+}
+
+/// (#33705, review) A plane face of the body in the new plane far from the layer does not
+/// change what the flat passes. The hexagonal bar of
+/// [`the_way_a_flat_moves_is_told_by_what_it_passes`], its flat y = -3.5 moved in 0.26 past
+/// the head's lower corners (0.25 behind it), with a lug 20 x 7.24 x 10 (z 41 to 51) whose
+/// underside lies at y = -3.24, in the new plane, held by an arm 2 x 4 x 11 off the shaft's
+/// end (y 0 to 4): the corners are passed as without the lug, and the volume is the bar's
+/// closed form plus the arm's and the lug's.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_face_in_the_new_plane_far_from_the_layer_leaves_the_event() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let lugged = || {
+        let b = op(
+            hexagon_bar(5.0, 0.0, 30.0),
+            hexagon_bar(6.5, -10.0, 10.0),
+            crate::BooleanOp::Union,
+        );
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
+        let b = op(b, under, crate::BooleanOp::Subtract);
+        let arm = make_box([-1.0, 0.0, 30.0], [2.0, 4.0, 11.0]).unwrap();
+        let lug = make_box([-10.0, -3.24, 41.0], [20.0, 7.24, 10.0]).unwrap();
+        op(
+            op(b, arm, crate::BooleanOp::Union),
+            lug,
+            crate::BooleanOp::Union,
+        )
+    };
+    let (y, d) = (-3.5, -0.26);
+    let event = flat_passes(&lugged(), y, d);
+    let want = 30.0 * hexagon_beyond(5.0, y - d)
+        + 10.0 * hexagon_beyond(6.5, y - d)
+        + 2.0 * 4.0 * 11.0
+        + 20.0 * 7.24 * 10.0;
+    let got = flat_moved(&lugged(), y, d);
+    assert!(
+        event == Some(FlatEvent::EdgeEnds) && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+        "{event:?}, {got:?}, expected {want}"
+    );
+}
+
+/// (#33705, review) An edge of the flat that is gone stands only for what it passed, not for the
+/// flat's edge on the other side of the body. A cylinder r 5 along z, cut off at x = 4.8 and
+/// flat at y = -2.1, both its edges with the flat on the round (x = ±4.54); moved in 1.6, the
+/// flat (y = -0.5) meets the cut (x = 4.8, at |y| < 1.4) on the one side and the round (x =
+/// -4.97) on the other. That one comes from the round's edge on its side alone; the one on the
+/// cut from the round's edge on its side and the edge of round and cut it passed (y = -1.4).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_s_edge_that_is_gone_stays_on_its_own_side() {
+    all_fixes();
+    let op = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let cut = || {
+        let round = make_cylinder([0.0; 3], 5.0, 30.0).unwrap();
+        let side = make_box([4.8, -10.0, -1.0], [10.0, 20.0, 32.0]).unwrap();
+        let under = make_box([-20.0, -40.0, -1.0], [40.0, 37.9, 32.0]).unwrap();
+        op(op(round, side), under)
+    };
+    let x = |y: f64| (25.0 - y * y).sqrt();
+    let b = cut();
+    let o = order(&b);
+    let faces = faces_at_y(&b, &o, -2.1);
+    let made = crate::history::Made::Local { moved: &faces };
+    let h = crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, -1.6)).unwrap();
+    let before = cut();
+    let new = order(&b);
+    let old = |side: f64| edge_through(&before, &o, [side * x(-2.1), -2.1, 15.0]);
+    let on_round = edge_through(&b, &new, [-x(-0.5), -0.5, 15.0]);
+    let on_cut = edge_through(&b, &new, [4.8, -0.5, 15.0]);
+    let mut passed = vec![old(1.0), edge_through(&before, &o, [4.8, -x(4.8), 15.0])];
+    passed.sort_unstable();
+    assert_eq!(
+        (&h.edges[on_round], &h.edges[on_cut]),
+        (&vec![old(-1.0)], &passed),
+        "{:?}",
+        h.edges
+    );
+}
+
+/// The record index (through `o`) of the edge of `b` through `p`.
+fn edge_through(b: &Body, o: &Order, p: [f64; 3]) -> usize {
+    let k = Kernel::default();
+    let brep = b.lock();
+    let p = Point3::new(p[0], p[1], p[2]);
+    let near =
+        |&e: &_| edge_closest_point(&k, &brep, e, p).is_ok_and(|c| c.closest.distance < 1e-6);
+    o.edges.iter().position(near).unwrap()
+}
+
+/// (#33705, review) What a flat move past an event is refused with where the layer's Booleans
+/// did not build it: two edges that cross, loops that cross and were not merged; an edge that
+/// ends, one that vanishes; a wall that ends, the side passed at its distance. Where nothing of
+/// the flats is left and no largest move is known, inward there is no room, outward the move is
+/// not supported; and the room test's refusal stands as it is.
+#[test]
+fn a_flat_move_past_an_event_not_built_says_why() {
+    use super::{FlatEvent, FlatPast, LoopCrossing};
+    use crate::OffsetRefusal;
+    let refused = |event, answer, d| super::event_refused(event, answer, Ok(()), Some(3), d);
+    let why = |why| Error::OffsetRefused { face: Some(3), why };
+    let crossing = LoopCrossing::Unmerged;
+    let cases = [
+        (
+            FlatEvent::EdgesCross,
+            why(OffsetRefusal::LoopsCross { crossing }),
+        ),
+        (FlatEvent::EdgeEnds, why(OffsetRefusal::EdgeVanishes)),
+        (
+            FlatEvent::WallEnds { largest: 2.9 },
+            why(OffsetRefusal::PastSide { largest: 2.9 }),
+        ),
+    ];
+    for (event, want) in cases {
+        assert_eq!(refused(event, None, 4.0), want, "{event:?}");
+    }
+    let nothing = Some(FlatPast::NothingLeft { largest: None });
+    assert_eq!(refused(FlatEvent::EdgeEnds, nothing, -12.0), Error::NoRoom);
+    let out = refused(FlatEvent::EdgeEnds, nothing, 12.0);
+    assert!(matches!(out, Error::Unsupported(_)), "{out:?}");
+    let room = super::event_refused(FlatEvent::NoRoom, None, Err(Error::NoRoom), None, -2.0);
+    assert_eq!(room, Error::NoRoom);
+}
+
