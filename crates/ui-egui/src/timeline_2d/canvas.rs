@@ -1249,30 +1249,47 @@ fn build_visual_columns(doc: &Document, folded_groups: &BTreeSet<ObjectId>) -> V
 /// folders nested in it as well as its own, as the 1D timeline does (#24364); an open folder's
 /// columns name the innermost folder each feature is in.
 fn visual_columns_for(features: &[u64], groups: &[solidcraft_engine::doc::TimelineGroup], folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
-    // Each feature's folders, outermost first; empty for a feature in no folder.
-    let group_paths: std::collections::BTreeMap<ObjectId, Vec<ObjectId>> =
-        groups.iter().map(|g| (g.id, crate::timeline_left::group_path(groups, g.id))).collect();
-    let paths: Vec<&[ObjectId]> = features
-        .iter()
-        .map(|id| groups.iter().find(|g| g.features.contains(id)).and_then(|g| group_paths.get(&g.id)).map_or(&[][..], Vec::as_slice))
-        .collect();
+    let parent_of: HashMap<ObjectId, Option<ObjectId>> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    let mut outermost_folded: HashMap<ObjectId, Option<ObjectId>> = HashMap::with_capacity(groups.len());
+    if !folded_groups.is_empty() {
+        for g in groups {
+            let mut outermost = None;
+            let mut current = Some(g.id);
+            for _ in 0..groups.len() {
+                let Some(id) = current else { break };
+                if folded_groups.contains(&id) {
+                    outermost = Some(id);
+                }
+                current = parent_of.get(&id).copied().flatten();
+            }
+            outermost_folded.insert(g.id, outermost);
+        }
+    }
+    let mut feature_group: HashMap<u64, ObjectId> = HashMap::new();
+    for g in groups {
+        for &fid in &g.features {
+            feature_group.entry(fid).or_insert(g.id);
+        }
+    }
+
+    let folded_owner = |fid: u64| feature_group.get(&fid).and_then(|gid| outermost_folded.get(gid).copied().flatten());
+
     let mut columns = Vec::new();
     let mut i = 0;
-    while let (Some(&id), Some(path)) = (features.get(i), paths.get(i)) {
-        // The outermost folded folder holds this feature, with every other feature inside it.
-        if let Some(&folded) = path.iter().find(|g| folded_groups.contains(g)) {
+    while let Some(&id) = features.get(i) {
+        if let Some(folded) = folded_owner(id) {
             let mut grp_features = Vec::new();
-            while let (Some(&id), Some(path)) = (features.get(i), paths.get(i)) {
-                if !path.contains(&folded) {
+            while let Some(&fid) = features.get(i) {
+                if folded_owner(fid) != Some(folded) {
                     break;
                 }
-                grp_features.push(id);
+                grp_features.push(fid);
                 i += 1;
             }
             columns.push(VisualColumn::FoldedGroup { group_id: folded, features: grp_features });
             continue;
         }
-        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![id], open_group: path.last().copied() });
+        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![id], open_group: feature_group.get(&id).copied() });
         i += 1;
     }
     columns
