@@ -1001,10 +1001,12 @@ fn follow_round(
     // the tip faces away from the walls
     let e1 = if s1 < 0.0 { pull } else { pull * -1.0 };
     let e2 = axis.cross(e1);
-    // each drafted wall's normal facing away from the axis, and its row of the system
-    let away = |o: Point3, n: Vec3| if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
+    // each drafted wall's normal facing away from the axis as its wall did (`d`, its direction
+    // from the axis), not by the side of the drafted plane the axis lies on, which flips once the
+    // wall is drafted past the axis; and its row of the system
+    let away = |d: Vec3, n: Vec3| if n.dot(d) < 0.0 { n * -1.0 } else { n };
     let row = |o: Point3, n: Vec3| ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n));
-    let (m1, m2) = (away(o1, n1), away(o2, n2));
+    let (m1, m2) = (away(d1, n1), away(d2, n2));
     let (r1, b1) = row(o1, m1);
     let (r2, b2) = row(o2, m2);
     let m = [r1, r2, [1.0, 0.0, 1.0]];

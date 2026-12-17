@@ -817,17 +817,20 @@ walls lean toward or away from each other. It follows them (`full_round_follower
 `offset/draft.rs`): its new cylinder keeps the axis direction, is tangent to both drafted planes,
 and keeps its tip, its farthest point along the pull away from the walls. With the axis moved by x
 along the tip direction and y across it, and the radius r', each plane gives x (e₁·n) + y (e₂·n) +
-r' = (o − a)·n and the tip x + r' = r: three linear equations. Each face of the round takes that
-cylinder made from its own surface (offset to r', then moved), keeping its parameters, and goes to
-the local operation with the drafted walls. The new circle touches the old one at the tip, inside it
-where the walls lean in and around it where they lean out, and along its arc the surface leans at
-least the draft angle from the pull. Every "along the axis" test counts the tilt over the round's
-length against a tolerance of the body (the face's, or the shared edges'), and a drafted plane that
-leaves the axis (a neutral plane slanted to it) leaves the round as it is. Where no positive radius
-solves the equations (the walls meet before the tip) the round is no follower, and the draft is
-refused as before; where the new tangent line falls past a wall's far end, the local operation
-refuses the wall's vanishing edge (`OffsetRefusal::EdgeVanishes`). A round that grows past its old
-half turn is extended by its own net, on its cylinder, and carried as a B-spline.
+r' = (o − a)·n, its normal n facing away from the axis as its wall did before the draft, and the tip
+x + r' = r: three linear equations. Each face of the round takes that cylinder made from its own
+surface (offset to r', then moved), keeping its parameters, and goes to the local operation with the
+drafted walls. The new circle touches the old one at the tip, inside it where the walls lean in and
+around it where they lean out, and along its arc the surface leans at least the draft angle from the
+pull. Every "along the axis" test counts the tilt over the round's length against a tolerance of the
+body (the face's, or the shared edges'), and a drafted plane that leaves the axis (a neutral plane
+slanted to it) leaves the round as it is. Where no positive radius solves the equations (the walls
+meet before the tip) the round is no follower, and the draft is refused as before; where the new
+tangent line falls past a wall's far end, the local operation refuses the wall's vanishing edge
+(`OffsetRefusal::EdgeVanishes`). A hole through the tip along the pull (a cylinder or cone across
+one of the round's edges) must stay between the new tangent lines: where it is wider, the round is
+no follower and the draft builds as it would without it (`holes_fit`). A round that grows past its
+old half turn is extended by its own net, on its cylinder, and carried as a B-spline.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one

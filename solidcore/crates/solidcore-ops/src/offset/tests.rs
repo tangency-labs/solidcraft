@@ -18218,6 +18218,62 @@ mod full_round_follow {
         assert!(rel(volume(&b), before) < 1e-12);
     }
 
+    /// 40 degrees, radians.
+    const FORTY: f64 = 0.698_131_700_797_731_8;
+
+    /// The half pad's walls drafted 40° about its back x = 0 (pull +x) meet at x = 6 / tan 40° =
+    /// 7.151, short of the tip at 15, and past atan(6 / 9) = 33.7° they cross the round's old axis
+    /// x = 9. Each drafted wall still faces away from the axis as its wall did, so no positive
+    /// radius solves the equations (r' (1 − sin 40°) = 6 cos 40° − 15 sin 40° < 0): the round is
+    /// no follower, and the draft refuses the walls' vanishing edges as it does without it, the
+    /// body untouched. (Oriented by the side of each drafted plane the old axis lies on, both
+    /// normals flipped here and the round followed on a radius 3.07, refused by the body check.)
+    #[test]
+    fn a_full_round_whose_walls_are_drafted_past_its_axis_is_no_follower() {
+        use solidcore::offset::draft::full_round_followers;
+        all_fixes();
+        let b = half_pad();
+        let o = order(&b);
+        let picked: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        let walls: Vec<FaceId> = picked.iter().map(|&i| o.faces[i]).collect();
+        let draft = Draft::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::X, FORTY).unwrap();
+        let mut found = None;
+        with_body("LocalOperation", &b, |k, brep| {
+            let drafted: Vec<Surface> = walls
+                .iter()
+                .map(|&f| draft_surface(k, brep, f, &draft).unwrap().unwrap())
+                .collect();
+            found = Some(
+                full_round_followers(k, brep, &walls, &drafted, &draft)
+                    .unwrap()
+                    .len(),
+            );
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(found, Some(0));
+        let before = volume(&b);
+        match crate::offset::draft(
+            &b,
+            &o,
+            &picked,
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            FORTY,
+        ) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::EdgeVanishes,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(rel(volume(&b), before) < 1e-12);
+    }
+
     /// A pad whose flats are 1 long (x 0 to 1, a round r 6 about (1, 0) to the tip x = 7), its
     /// walls drafted 30° about x = 0 with the pull −x, so they widen toward the round. The round
     /// that keeps its tip (r 5.797, axis x 1.203) touches them at x = −1.696, behind the walls'
