@@ -2723,6 +2723,24 @@ impl StampedBy {
     }
 }
 
+/// For an evaluation under [`kernel::Validation::Off`] (a live preview's), the result the same
+/// feature built on the same inputs under a mode that checks, when it built: the same bodies,
+/// checked besides, so a preview opened on a feature the window has already built takes it rather
+/// than building it again (opening a cut's or a round's window built it, and every feature
+/// before it whose result the window had, once more unchecked). Only that way round: an
+/// unchecked result never stands for a checked one, and a checked refusal is not the unchecked
+/// build's (the check may be what refused it).
+fn checked_build(cache: &mut EvalCache, key: &EvalKey, f: &Feature, ctx: u64, validation: kernel::Validation) -> Option<CachedEval<Arc<ModelState>>> {
+    if validation != kernel::Validation::Off {
+        return None;
+    }
+    let off = validation_digest(kernel::Validation::Off);
+    [kernel::Validation::EachFeature, kernel::Validation::EachStep]
+        .into_iter()
+        .find_map(|checked| cache.state(key.whole_in(f, ctx ^ off ^ validation_digest(checked))))
+        .filter(|c| c.error.is_none())
+}
+
 /// Features whose recorded preview build an `each_feature` evaluation can check and adopt
 /// ([`UncheckedBuild`]): rounds, chamfers and face offsets.
 fn takes_unchecked_build(f: &Feature) -> bool {
@@ -6674,6 +6692,9 @@ struct EvalKey {
     /// From what it reads alone, without the names of the bodies it does not read: the key of a
     /// change that holds whatever those bodies are ([`Relative`]). Set with `reads`.
     relative: Option<u64>,
+    /// What `whole` was made of besides the context: its chain fingerprint, local digest,
+    /// reached components and input state ([`EvalKey::whole_in`]).
+    parts: (u64, u64, u64, u64),
 }
 
 /// A straight extrusion of an exact whole boundary uses the selected regions for its solid,
@@ -6844,6 +6865,7 @@ impl EvalKey {
             ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
+        let parts = (fp, local, reached, st_digest);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
         let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
         let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
@@ -6944,7 +6966,13 @@ impl EvalKey {
             thread_count.hash(&mut h);
             h.finish()
         });
-        EvalKey { whole, reached, reads, relative }
+        EvalKey { whole, reached, reads, relative, parts }
+    }
+
+    /// [`EvalKey::whole`] of the same feature on the same inputs in context `ctx` instead.
+    fn whole_in(&self, f: &Feature, ctx: u64) -> u64 {
+        let (fp, local, reached, st_digest) = self.parts;
+        cache_key(f, fp, local, ctx ^ reached, st_digest)
     }
 }
 
@@ -11459,7 +11487,7 @@ impl Model {
                         .cache
                         .lock()
                         .ok()
-                        .and_then(|mut m| m.state(key.whole))
+                        .and_then(|mut m| m.state(key.whole).or_else(|| checked_build(&mut m, &key, f, ctx, validation)))
                         .or_else(|| kept.and_then(|k| k.get(key.whole)))
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {

@@ -19399,6 +19399,52 @@ fn cam_profile_uses_retained_curves() {
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }
 
+/// A live preview (unchecked, [`kernel::Validation::Off`]) of a design the window has built,
+/// checked, takes the window's results rather than building them again: opening a round's
+/// window rebuilt the round, and every feature before it, unchecked. Never the other way round:
+/// a checked evaluation sharing the cache of an unchecked one builds every feature itself.
+#[test]
+fn a_preview_takes_checked_builds_and_a_checked_evaluation_never_takes_unchecked_ones() {
+    let mut block = Document::new("rounded block");
+    block
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+            )
+            .unwrap(),
+            Some("Block"),
+        )
+        .unwrap();
+    let (rounded, round) = with_feature(&block, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+    for checked in [kernel::Validation::EachFeature, kernel::Validation::EachStep] {
+        let mut window = Model::new();
+        window.set_validation(checked);
+        window.evaluate(&rounded);
+        assert!(window.result(round).unwrap().error.is_none());
+        // A fresh model on the window's cache alone: a copy of the window would carry its
+        // results, which a model reuses before it asks the cache.
+        let mut preview = Model::new();
+        preview.cache = window.cache.clone();
+        preview.set_preview(true);
+        preview.set_validation(kernel::Validation::Off);
+        preview.set_records_unchecked(true);
+        let work = counted(|| preview.evaluate(&rounded));
+        assert_eq!((work.blends, preview.last_recomputed), (0, 0), "{checked:?}: the preview built again what the window built");
+        assert_eq!(preview.state().digest(), window.state().digest(), "{checked:?}");
+
+        // The other way round: unchecked first, then a checked model sharing its cache (a model
+        // keeps its own results when its mode changes, so another model asks the cache).
+        let mut unchecked = Model::new();
+        unchecked.set_validation(kernel::Validation::Off);
+        unchecked.evaluate(&rounded);
+        let mut later = Model::new();
+        later.cache = unchecked.cache.clone();
+        later.set_validation(checked);
+        let work = counted(|| later.evaluate(&rounded));
+        assert_eq!((work.blends, later.last_recomputed), (1, 2), "{checked:?}: a checked evaluation took an unchecked build");
+    }
+}
+
 /// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a
 /// hole, the same solid as its flanks in half turns: the joined flank walls meet the shaft's and
 /// the hole's cylinders where the Boolean reads them right, and the screw-wall rule
