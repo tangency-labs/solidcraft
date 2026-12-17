@@ -165,16 +165,15 @@ fn round_hole(shown: &ModelState, pick: &crate::HoleSeriesFace, n: usize) -> Res
         };
         let reach = b.body.size() * 1e-3 + 1e-6;
         let Ok(Some(face)) = b.body.face_within(p, reach) else { continue };
-        let Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) = kernel::face_surface(&b.body, face) else { continue };
-        let (origin, axis, along, internal) = match kernel::cylinder_between_rims(&b.body, face) {
-            Some(c) => (c.axis_point, c.axis.vec(), (c.start + c.end) * 0.5, c.internal),
-            None => (origin, axis.vec(), 0.0, true),
+        let Some(c) = kernel::cylinder_between_rims(&b.body, face).or_else(|| kernel::exact_cylinder_face(&b.body, face)) else {
+            continue;
         };
-        if !internal {
+        if !c.internal {
             shaft = Some(b.name.clone());
             continue;
         }
-        return Ok((origin + axis * along, axis, b.name.clone()));
+        let axis = c.axis.vec();
+        return Ok((c.axis_point + axis * ((c.start + c.end) * 0.5), axis, b.name.clone()));
     }
     Err(DocError::Invalid(match shaft {
         Some(body) => format!("round face {} of `{body}` is the outside of a shaft, not a hole: pick the wall of a hole", n + 1),

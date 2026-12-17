@@ -301,6 +301,48 @@ fn two_tilted_holes_within_1e_4_at_pick_stay_two_axes_over_stage_span() {
 }
 
 #[test]
+fn an_oblique_end_shaft_is_refused_as_a_shaft() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 20], "length": 20, "width": 20, "height": 10, "body_name": "StageBlock", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1, 10, -7], "axis": [0.6, 0, 0.8], "radius": 3, "height": 30, "body_name": "ObliqueShaft", "operation": "new"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "operation": "intersect", "targets": ["ObliqueShaft"]}),
+    );
+    let err = s
+        .execute(
+            "solid.hole_series",
+            &json!({"faces": [{"point": [10, 13, 5], "body": "ObliqueShaft"}], "stages": [{"body": "StageBlock", "diameter": 4}]}),
+        )
+        .expect_err("expected oblique-end shaft outside face to be refused")
+        .to_string();
+    assert!(err.contains("outside of a shaft"), "{err}");
+}
+
+#[test]
+fn a_tilted_hole_is_followed_along_its_tilted_axis() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 40], "length": 60, "width": 20, "height": 6, "body_name": "Rail", "operation": "new"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, 46], "direction": [0.6, 0, -0.8], "diameter": 6, "targets": ["Rail"]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 20, "height": 10, "body_name": "Plate", "operation": "new"}));
+
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({"faces": [{"point": [32.25, 13.0, 43.0], "body": "Rail"}], "stages": [{"body": "Plate", "diameter": 4}]}),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    close(volume(&s, "Plate"), 16000.0 - 50.0 * PI, "Plate");
+    assert_eq!(class(&s, "Plate", 60.75, 10.0, 5.0), PointClass::Outside);
+    assert_eq!(class(&s, "Plate", 32.25, 10.0, 5.0), PointClass::Inside);
+}
+
+#[test]
 fn timeline_edit_hole_series_with_marker_before_stage_body_edits_diameter_and_refuses_new_body() {
     let mut s = stack(0.0, 0.0);
     let reply = run(
