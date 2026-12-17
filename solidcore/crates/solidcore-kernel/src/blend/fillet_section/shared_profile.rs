@@ -218,8 +218,11 @@ impl SharedProfile {
             let (Some(p0), Some(p1)) = (Profile::of(&n0, d0, n), Profile::of(&n1, d1, n)) else {
                 continue;
             };
+            // the branch the feet run on, where only one of the two maps holds at them all
+            // (on a profile short enough in its parameter both may: the branch is then not
+            // known from the feet)
             let maps = [false, true].map(|reversed| p0.onto(&p1, reversed));
-            let Some(shared) = maps.into_iter().flatten().find_map(|(slope, shift)| {
+            let mut fits = maps.into_iter().flatten().filter_map(|(slope, shift)| {
                 let shared = Self {
                     across: across(n).map(|e| [e.x, e.y, e.z]),
                     at: [d0, 2 + d1],
@@ -230,7 +233,8 @@ impl SharedProfile {
                 feet.iter()
                     .all(|x| shared.holds_at(x, tol))
                     .then_some(shared)
-            }) else {
+            });
+            let (Some(shared), None) = (fits.next(), fits.next()) else {
                 continue;
             };
             // the second support is proved on a tube of the first's plane and radius
