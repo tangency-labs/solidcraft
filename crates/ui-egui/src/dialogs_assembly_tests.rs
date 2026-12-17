@@ -5676,6 +5676,34 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     assert!(app.session.doc.assembly.joints[0].dynamics.is_empty());
 }
 
+/// The armature and drive `joint.dynamics` saves have no fields in Edit Joint, so OK keeps
+/// them, whatever it changes of the fields it shows.
+#[test]
+fn the_edit_dialog_keeps_a_joints_armature_and_drive() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run(
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+    )
+    .unwrap();
+    app.run("joint.dynamics", json!({"joint": "J", "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2})).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    for effort in ["", "3"] {
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.dynamics[0][0] = effort.into();
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let saved = app.session.doc.assembly.joints[0].dynamics[0].unwrap();
+        assert_eq!(saved.armature, Some(0.002), "{effort}");
+        let drive = saved.drive.unwrap_or_else(|| panic!("the drive is gone ({effort})"));
+        assert_eq!((drive.stiffness, drive.damping, drive.target), (6.0, 0.1, 0.2));
+    }
+}
+
 #[test]
 fn find_limits_leaves_the_dynamics_out() {
     let mut app = two_boxes();

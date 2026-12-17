@@ -940,8 +940,9 @@ fn body_of(s: &Session, name: &str) -> String {
 
 /// What a simulator needs of a servo joint and the links: `joint.dynamics`' position drive
 /// (stiffness, damping and target, its force limited by the effort) is a `UsdPhysics` angular
-/// drive, per degree as USD's angular drives are; its armature, friction and speed limit are
-/// `PhysxJointAPI`'s (the speed in degrees per second); `self_collision: false` turns the
+/// drive, per degree as USD's angular drives are; its armature and speed limit are
+/// `PhysxJointAPI`'s (the speed in degrees per second) and its friction torque
+/// `PhysxJointAxisAPI`'s static and dynamic friction effort; `self_collision: false` turns the
 /// articulation's self-collision off; and each body collides as `body.collision` says: `auto`
 /// as its mesh's convex hull, `box` and `sphere` as its bounding shapes, `none` not at all. MJCF
 /// writes the armature too.
@@ -967,7 +968,9 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "self_collision": false}));
     let text = std::fs::read_to_string(&path).unwrap();
     let joint = prim_block(&text, "PhysicsRevoluteJoint", "J_K1");
-    assert!(joint.contains("PhysicsDriveAPI:angular") && joint.contains("PhysxJointAPI"), "{joint}");
+    assert!(joint.contains("PhysicsDriveAPI:angular") && joint.contains("PhysxJointAPI") && joint.contains("PhysxJointAxisAPI:angular"), "{joint}");
+    // The saved friction is a torque, never PhysX's friction coefficient.
+    assert!(!joint.contains("jointFriction"), "{joint}");
     let per_degree = std::f64::consts::PI / 180.0;
     for (line, want) in [
         ("float drive:angular:physics:stiffness = ", 3.0 * per_degree),
@@ -975,7 +978,8 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
         ("float drive:angular:physics:maxForce = ", 0.5),
         ("float drive:angular:physics:targetPosition = ", 0.1 / per_degree),
         ("float physxJoint:armature = ", 2e-5),
-        ("float physxJoint:jointFriction = ", 0.01),
+        ("float physxJointAxis:angular:staticFrictionEffort = ", 0.01),
+        ("float physxJointAxis:angular:dynamicFrictionEffort = ", 0.01),
         ("float physxJoint:maxJointVelocity = ", 6.0 / per_degree),
     ] {
         let got = value_after(joint, 0, line);

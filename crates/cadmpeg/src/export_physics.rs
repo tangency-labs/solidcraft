@@ -168,33 +168,56 @@ fn drive(d: &JointDynamics, turns: bool) -> Option<JointDrive> {
     })
 }
 
-/// The `PhysxJointAPI` settings of a revolute (`turns`) or slider joint's saved dynamics `d`
-/// on its written joint `joint`: armature, friction and speed limit, in canonical units from SI.
-/// `None` when it saves none of them.
-fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool) -> Result<Option<SolverSettings>, String> {
+/// The PhysX settings of a revolute (`turns`) or slider joint's saved dynamics `d` on its written
+/// joint `joint`, in canonical units from SI: `PhysxJointAPI`'s armature and speed limit, and the
+/// saved friction (a torque or a force) as `PhysxJointAxisAPI`'s static and dynamic friction
+/// effort, which carry an effort, unlike `PhysxJointAPI`'s friction coefficient. Empty when it
+/// saves none of them.
+fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool) -> Result<Vec<SolverSettings>, String> {
     let real = |value: f64, dimension: Quantity| FiniteReal::new(value).map(|value| SolverValue::Real { value, dimension });
-    let (armature, speed) = if turns {
-        (d.armature.and_then(|a| real(a * 1e6, Quantity::of(2, 1, 0, 0))), d.velocity.and_then(|v| real(v, Quantity::of(0, 0, 1, -1))))
+    let (armature, speed, friction) = if turns {
+        (
+            d.armature.and_then(|a| real(a * 1e6, Quantity::of(2, 1, 0, 0))),
+            d.velocity.and_then(|v| real(v, Quantity::of(0, 0, 1, -1))),
+            d.friction.and_then(|f| real(f * 1e6, Quantity::of(2, 1, 0, -2))),
+        )
     } else {
-        (d.armature.and_then(|a| real(a, Quantity::of(0, 1, 0, 0))), d.velocity.and_then(|v| real(v * 1e3, Quantity::of(1, 0, 0, -1))))
+        (
+            d.armature.and_then(|a| real(a, Quantity::of(0, 1, 0, 0))),
+            d.velocity.and_then(|v| real(v * 1e3, Quantity::of(1, 0, 0, -1))),
+            d.friction.and_then(|f| real(f * 1e3, Quantity::of(1, 1, 0, -2))),
+        )
     };
-    // PhysX's joint friction is a coefficient; the saved friction (N m or N) is written as it is.
-    let friction = d.friction.and_then(|f| real(f, Quantity::REAL));
-    let values: BTreeMap<String, SolverValue> =
-        [("physxJoint:armature", armature), ("physxJoint:jointFriction", friction), ("physxJoint:maxJointVelocity", speed)]
-            .into_iter()
-            .filter_map(|(k, v)| Some((k.to_string(), v?)))
-            .collect();
-    if values.is_empty() {
-        return Ok(None);
+    let values = |pairs: Vec<(String, Option<SolverValue>)>| -> BTreeMap<String, SolverValue> {
+        pairs.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+    };
+    let target = InstanceTarget::new(SolverTarget::Joint { joint: joint.clone() });
+    let mut out = Vec::new();
+    let joint_values = values(vec![("physxJoint:armature".into(), armature), ("physxJoint:maxJointVelocity".into(), speed)]);
+    if !joint_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-settings", key)?,
+            solver: "physx".into(),
+            schema: "PhysxJointAPI".into(),
+            target: target.clone(),
+            values: joint_values,
+        });
     }
-    Ok(Some(SolverSettings {
-        id: id::<SolverSettingsId>("joint-settings", key)?,
-        solver: "physx".into(),
-        schema: "PhysxJointAPI".into(),
-        target: InstanceTarget::new(SolverTarget::Joint { joint: joint.clone() }),
-        values,
-    }))
+    let axis = if turns { "angular" } else { "linear" };
+    let axis_values = values(vec![
+        (format!("physxJointAxis:{axis}:staticFrictionEffort"), friction.clone()),
+        (format!("physxJointAxis:{axis}:dynamicFrictionEffort"), friction),
+    ]);
+    if !axis_values.is_empty() {
+        out.push(SolverSettings {
+            id: id::<SolverSettingsId>("joint-axis-settings", key)?,
+            solver: "physx".into(),
+            schema: format!("PhysxJointAxisAPI:{axis}"),
+            target,
+            values: axis_values,
+        });
+    }
+    Ok(out)
 }
 
 /// `min..max` as limits of quantities `value` makes, when both are finite and in order.
@@ -278,9 +301,7 @@ pub(crate) fn build(
         let joint = feature(out.joints.len(), root, j.name.clone(), kind, connectors)?;
         if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
             let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
-            if let Some(settings) = joint_settings(out.joints.len(), &joint.id, &dynamics, j.kind == JointKind::Revolute)? {
-                out.settings.push(settings);
-            }
+            out.settings.extend(joint_settings(out.joints.len(), &joint.id, &dynamics, j.kind == JointKind::Revolute)?);
         }
         written.insert(j.id, (joint.id.clone(), j.kind));
         out.joints.push(joint);
