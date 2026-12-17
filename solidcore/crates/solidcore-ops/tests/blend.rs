@@ -14803,11 +14803,9 @@ fn tilt_cylinder(record: &mut Record, f: usize, angle: f64) {
         ];
         [0, 1, 2].map(|i| o[i] + v[i] * c + k[i] * s + x[i] * d * (1.0 - c))
     };
-    let dir = |v: [f64; 3]| {
-        let p = turn([o[0] + v[0], o[1] + v[1], o[2] + v[2]]);
-        [p[0] - o[0], p[1] - o[1], p[2] - o[2]]
-    };
-    frame.y_axis = dir(frame.y_axis);
+    let y = frame.y_axis;
+    let p = turn([o[0] + y[0], o[1] + y[1], o[2] + y[2]]);
+    frame.y_axis = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
     match &mut face.nurbs {
         Some(S::Spline { points, .. }) => {
             for p in points.iter_mut().flatten() {
