@@ -3068,9 +3068,9 @@ fn apply_feature_body_renames(
     let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, ..)| member_pins(s, *id)).collect();
     let own_pins = member_pins(s, fid).and_then(|mut pins| {
         let mut any = false;
-        for (old, target) in pairs {
-            if let Some(line) = pins.iter().find(|(_, n)| **n == *old).map(|(line, _)| line.clone()) {
-                pins.insert(line, target.clone());
+        for name in pins.values_mut() {
+            if let Some(target) = renames.get(name.as_str()) {
+                name.clone_from(target);
                 any = true;
             }
         }
@@ -3217,21 +3217,31 @@ fn apply_feature_body_renames(
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
-        for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
-            if !*named_elsewhere
-                && unbuilt.contains(&f.id)
-                && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
-            {
-                let new_names: Vec<String> = f
-                    .body_names
-                    .iter()
-                    .map(|stored| copy_number(stored, derived).map(|number| format!("{target} ({number})")).unwrap_or_else(|| stored.clone()))
-                    .collect();
-                if new_names.iter().zip(&f.body_names).all(|(new, stored)| new == stored || !taken.contains(new)) {
-                    renamed_copies.extend(
-                        f.body_names.iter().zip(&new_names).filter(|(stored, new)| stored != new).map(|(stored, new)| (stored.clone(), new.clone())),
-                    );
-                    f.body_names = new_names;
+        if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
+            // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
+            // own source once, from the name it had before, so a copy of A ends as B's, not C's.
+            let before = f.body_names.clone();
+            for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
+                if !*named_elsewhere
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+                {
+                    let renamed: Vec<(usize, String)> = before
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
+                        .collect();
+                    if renamed.iter().all(|(i, new)| before.get(*i) == Some(new) || !taken.contains(new)) {
+                        for (i, new) in renamed {
+                            if let Some(name) = f.body_names.get_mut(i) {
+                                *name = new;
+                            }
+                        }
+                    }
+                }
+            }
+            for (orig, final_name) in before.iter().zip(&f.body_names) {
+                if orig != final_name {
+                    renamed_copies.push((orig.clone(), final_name.clone()));
                 }
             }
         }
@@ -3258,14 +3268,14 @@ fn apply_feature_body_renames(
         }
     }
     d.rename_body_keys_batch(pairs);
-    for (stored, new) in &renamed_copies {
-        d.rename_body_keys(stored, new);
-    }
+    d.rename_body_keys_batch(&renamed_copies);
     if !d.canvases.is_empty() {
-        for (old, target) in pairs {
-            d.rename_canvas_body(old, target, st);
-        }
+        d.rename_canvas_bodies_batch(pairs, st);
     }
+    let mut logged: Vec<(String, String)> = Vec::with_capacity(pairs.len() + renamed_copies.len());
+    logged.extend(pairs.iter().cloned());
+    logged.extend(renamed_copies);
+    d.note_body_renames(logged);
     Ok(())
 }
 
@@ -3341,57 +3351,129 @@ pub(super) fn rename_import_bodies_batch(
     }
 
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
-    // name a body renamed before it frees (a source whose names shift along its bodies). Only when
-    // every body left wants a name another body keeps (or a Remove feature) does the first of them
-    // take the first free `name (2)`, `name (3)`… as Insert Design names it, which may free a name
-    // another one waits for. Keeping its old name would give it the name of the part the relink
-    // replaced. A numbered name is none of the names the batch asks for, so it can't take a later
-    // body's name.
+    // name a body renamed before it frees (a source whose names shift along its bodies). Next,
+    // any body whose target is genuinely blocked outside the remaining batch (another body outside
+    // this batch, an already-planned target, or a Remove feature) takes the first free `name (2)`,
+    // `name (3)`… as Insert Design names it (or keeps its own numbered name), which may free its
+    // old name for a body waiting on it. Only when every remaining body wants a name held by
+    // another remaining body (a pure permutation cycle such as `A <-> B` or `A -> B -> C -> A`)
+    // is that cycle accepted simultaneously with no collision warning. A numbered name is none of
+    // the names the batch asks for, so it can't take a later body's name.
     let wanted: HashSet<&str> = candidates.iter().map(|(_, _, target)| target.as_str()).collect();
     // `(old, name, target, why)`: the renames to make, with why a body takes a numbered name.
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        let at = pending
-            .iter()
-            .position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-            .unwrap_or(0);
-        let (old, _slot, target) = pending.remove(at);
-        let clash = if live_names.contains(target.as_str()) {
-            Some(format!("another body is called `{target}`"))
-        } else {
-            remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
-        };
-        let name = match clash.as_deref() {
-            None => target.clone(),
-            Some(why) => {
-                let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
-                // Every taken name can rule out one candidate at most.
-                let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
-                match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
-                    // Already the numbered name an earlier sync gave it.
-                    Some(name) if name == *old => {
-                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
-                        continue;
-                    }
-                    Some(name) => name,
-                    None => {
-                        warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
-                        continue;
-                    }
-                }
+        if let Some(at) =
+            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
+        {
+            let (old, _slot, target) = pending.remove(at);
+            if let Err(e) =
+                validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
+            {
+                warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+                continue;
             }
-        };
-        if let Err(e) = validate_body_rename(s, cmd, old, &name, |n| live_names.contains(n), remove_targets.get(name.as_str()).map(String::as_str)) {
-            warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+            live_names.remove(old.as_str());
+            live_names.insert(target.clone());
+            if let Some(remove) = remove_targets.remove(old.as_str()) {
+                remove_targets.entry(target.clone()).or_insert(remove);
+            }
+            planned.push((old.clone(), target.clone(), target.clone(), None));
             continue;
         }
-        live_names.remove(old.as_str());
-        live_names.insert(name.clone());
-        if let Some(remove) = remove_targets.remove(old.as_str()) {
-            remove_targets.entry(name.clone()).or_insert(remove);
+
+        let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
+        if let Some(at) =
+            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
+        {
+            let (old, _slot, target) = pending.remove(at);
+            let clash = if live_names.contains(target.as_str()) {
+                Some(format!("another body is called `{target}`"))
+            } else {
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+            };
+            let why = clash.as_deref().unwrap_or("");
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            // Every taken name can rule out one candidate at most.
+            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
+                // Already the numbered name an earlier sync gave it.
+                Some(name) if name == *old => {
+                    warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                    continue;
+                }
+                Some(name) => name,
+                None => {
+                    warnings.push(format!("body {old} keeps its name instead of {target}: {why}"));
+                    continue;
+                }
+            };
+            if let Err(e) =
+                validate_body_rename(s, cmd, old, &name, |n| live_names.contains(n), remove_targets.get(name.as_str()).map(String::as_str))
+            {
+                warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+                continue;
+            }
+            live_names.remove(old.as_str());
+            live_names.insert(name.clone());
+            if let Some(remove) = remove_targets.remove(old.as_str()) {
+                remove_targets.entry(name.clone()).or_insert(remove);
+            }
+            planned.push((old.clone(), name, target.clone(), clash));
+            continue;
         }
-        planned.push((old.clone(), name, target.clone(), clash));
+
+        // Every remaining pending candidate wants a name held by another pending candidate (and
+        // not by any Remove feature), so following `old -> target` reaches a pure cycle.
+        let by_old: std::collections::HashMap<&str, usize> = pending.iter().enumerate().map(|(i, (old, _, _))| (old.as_str(), i)).collect();
+        let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut path: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        let cycle_start = loop {
+            if let Some(&pos) = seen.get(&cur) {
+                break pos;
+            }
+            seen.insert(cur, path.len());
+            path.push(cur);
+            cur = by_old[pending[cur].2.as_str()];
+        };
+        let mut cycle_indices: Vec<usize> = path[cycle_start..].to_vec();
+        cycle_indices.sort_unstable();
+        let cycle_olds: HashSet<&str> = cycle_indices.iter().map(|&i| pending[i].0.as_str()).collect();
+        let mut invalid: Option<(usize, String)> = None;
+        for &i in &cycle_indices {
+            let (old, _slot, target) = pending[i];
+            if let Err(e) = validate_body_rename(
+                s,
+                cmd,
+                old,
+                target,
+                |n| live_names.contains(n) && (n == old || !cycle_olds.contains(n)),
+                remove_targets.get(target.as_str()).map(String::as_str),
+            ) {
+                invalid = Some((i, e.to_string()));
+                break;
+            }
+        }
+        if let Some((bad_idx, err)) = invalid {
+            let (old, _slot, target) = pending.remove(bad_idx);
+            warnings.push(format!("body {old} keeps its name instead of {target}: {err}"));
+            continue;
+        }
+        let mut cycle_items: Vec<&(String, usize, String)> = Vec::with_capacity(cycle_indices.len());
+        for &i in cycle_indices.iter().rev() {
+            cycle_items.push(pending.remove(i));
+        }
+        cycle_items.reverse();
+        let moved_removes: Vec<(String, String)> =
+            cycle_items.iter().filter_map(|(old, _, target)| remove_targets.remove(old.as_str()).map(|rem| (target.clone(), rem))).collect();
+        for (target, rem) in moved_removes {
+            remove_targets.entry(target).or_insert(rem);
+        }
+        for (old, _slot, target) in cycle_items {
+            planned.push((old.clone(), target.clone(), target.clone(), None));
+        }
     }
 
     if planned.is_empty() {
@@ -3433,9 +3515,7 @@ pub(super) fn rename_import_bodies_batch(
             warnings.push(numbered_note(old, name, target, why));
         }
     }
-    for (old, target) in &pairs {
-        s.remember_body_rename(&before_doc, old, target);
-    }
+    s.follow_body_renames_batch(&before_doc, &st, &renames_btree);
     s.refresh();
     // Resolve placed-body projection/tool renames against the post-batch model state so a name
     // freed by an earlier rename in this batch does not collide under WorldNames.
@@ -8103,5 +8183,44 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-9 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    #[test]
+    fn unbuilt_pattern_chain_and_swap_preserve_copy_overrides() {
+        // A -> B with B -> C, then A <-> B, over an unbuilt pattern of both: each copy follows its
+        // own source once, and the overrides kept under its name go with it.
+        for (second, names) in [("C", ["B (2)", "C (3)"]), ("A", ["B (2)", "A (3)"])] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "name": "BaseExt"}));
+            run(&mut s, "body.rename", json!({"body": "Body1", "name": "A"}));
+            run(&mut s, "body.rename", json!({"body": "Body2", "name": "B"}));
+            let ext_id = s.doc.find_feature("BaseExt").unwrap().id;
+
+            run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Pat"}));
+            let pat_id = s.doc.find_feature("Pat").unwrap().id;
+            assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["A (2)"]);
+
+            // Roll back so `Pat` is unbuilt, add `"B"` as a source with a copy of its own, and set an
+            // override on each copy.
+            run(&mut s, "timeline.rollback", json!({"position": 2}));
+            if let solidcraft_doc::FeatureKind::Pattern { bodies, .. } = &mut s.doc_mut().feature_mut(pat_id).unwrap().kind {
+                bodies.push(solidcraft_doc::BodyName::from("B"));
+            }
+            s.doc_mut().feature_mut(pat_id).unwrap().body_names.push("B (3)".into());
+            s.doc_mut().materials.insert("A (2)".into(), "Aluminum".into());
+            s.doc_mut().materials.insert("B (3)".into(), "Copper".into());
+            let st = s.model.state();
+            let pairs = vec![("A".to_string(), "B".to_string()), ("B".to_string(), second.to_string())];
+            let renames: std::collections::BTreeMap<String, String> = pairs.iter().cloned().collect();
+            super::apply_feature_body_renames(&mut s, "body.rename", ext_id, &pairs, &renames, &st).unwrap();
+            assert_eq!(s.doc.feature(pat_id).unwrap().body_names, names, "each copy follows its own source once");
+            assert_eq!(s.doc.materials.get(names[0]).map(String::as_str), Some("Aluminum"));
+            assert_eq!(s.doc.materials.get(names[1]).map(String::as_str), Some("Copper"));
+            assert!(!s.doc.materials.contains_key("A (2)") && !s.doc.materials.contains_key("B (3)"));
+        }
     }
 }

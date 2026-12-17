@@ -217,13 +217,32 @@ impl crate::Document {
     /// join split off is named after the body, so its canvas is renamed too; a piece another
     /// feature made (a cut's) keeps its name, and its canvas stays as it was.
     pub fn rename_canvas_body(&mut self, old: &str, new: &str, state: &crate::ModelState) {
-        let Some(own) = state.body(old) else { return };
+        self.rename_canvas_bodies_slice(&[(old, new)], state);
+    }
+
+    /// Simultaneous batch variant of [`Document::rename_canvas_body`] (safe for chains and cycles).
+    pub fn rename_canvas_bodies_batch(&mut self, pairs: &[(String, String)], state: &crate::ModelState) {
+        if self.canvases.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        self.rename_canvas_bodies_slice(&refs, state);
+    }
+
+    fn rename_canvas_bodies_slice(&mut self, pairs: &[(&str, &str)], state: &crate::ModelState) {
+        if self.canvases.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
         let renamed: Vec<Option<PlaneRef>> = self
             .canvases
             .iter()
             .map(|c| {
-                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
                 let anchor = crate::face_anchor::plane_face_anchor(&c.plane)?;
+                let old = anchor.target.body.as_str();
+                let &new = renames.get(old)?;
+                let own = state.body(old)?;
+                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
                 self.anchored_body(state, &anchor.target).is_some_and(|body| body.feature == own.feature).then_some(plane)
             })
             .collect();

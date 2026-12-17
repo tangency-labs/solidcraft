@@ -551,15 +551,22 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // And the step's own, offered to the evaluation that takes the session there (`execute`
     // takes the offer back once it has run).
     let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
+    let is_model_step = snap.part.is_none();
+    let old_s_doc = s.doc.clone();
+    let explicit_renames = match snap.part {
+        Some(_) => snap.doc.body_renames_to(&s.doc),
+        None => s.doc.body_renames_to(&snap.doc),
+    };
+    let explicit_refs: Vec<(&str, &str)> = explicit_renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id),
+            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
         },
         // A sheet sketch being edited stays as it is: the model's steps never end or start one.
-        None => Snapshot { doc: drawings_from(snap.doc, &s.doc), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
+        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
     };
     snap.sketching_view = s.historical_sketch_owner(snap.active_sketch, snap.sketching_view);
     if s.checked_sheet_sketch_owner(&s.view_context, snap.active_sheet_sketch.as_deref(), &snap.doc).is_err() {
@@ -594,6 +601,10 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    if is_model_step {
+        let before_model = s.model.state();
+        s.remap_control_nets(&old_s_doc, &before_model, &explicit_renames);
+    }
     s.active_sketch = snap.active_sketch;
     s.sketching_view = snap.sketching_view;
     // Keep the current edit's boundary while Undo stays in that sketch. An
@@ -628,11 +639,11 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 }
 
 /// `doc` with its drawing `id` as `step` has it.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
+fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)]) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
         // Bodies renamed since the step keep their references.
-        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -642,10 +653,10 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> 
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
 /// step does.
-fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
+fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &str)]) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        match now.drawing_as_named_in(n, &step) {
+        match now.drawing_as_named_in_with(n, &step, explicit) {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
