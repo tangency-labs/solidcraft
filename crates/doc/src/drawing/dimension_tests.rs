@@ -479,6 +479,8 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
         text_height: None,
         text_direction: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -515,6 +517,8 @@ fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing()
         text_height: None,
         text_direction: Some(TextDirection::Unidirectional),
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let key = ids::encode(id);
