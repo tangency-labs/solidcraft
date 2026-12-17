@@ -48,6 +48,7 @@ const PROFILE_OPS: usize = 64;
 /// How a station closes the ball's centre on its two supports, where the general system
 /// (offsets of fixed lengths, `V1 - V2 = 0`) is not the one to solve.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum StationRule {
     /// Equal setbacks measured at the current oriented normals, instead of fixed offsets or
     /// a radius prescribed along the leader.
