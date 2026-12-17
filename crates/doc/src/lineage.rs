@@ -1626,7 +1626,7 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 ///
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
-/// first splits several bodies keeps the face order. Returns what the session stores in a record
+/// first splits several bodies, or one of several bodies one feature made, keeps the face order. Returns what the session stores in a record
 /// still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
 /// `origin` is the feature that made them, for naming their faces.
@@ -1673,12 +1673,18 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
     let eligible: Vec<usize> = prepared.iter().enumerate().filter(|(_, p)| p.eligible()).map(|(f, _)| f).collect();
     let face_order = match record {
         Some([]) => match eligible.as_slice() {
-            [f] => {
-                if let (Some(slot), Some(p)) = (chosen.get_mut(*f), prepared.get(*f)) {
-                    *slot = largest_piece(bodies, &p.keys, &origin.feature.name);
+            [f] => match prepared.get(*f) {
+                // A body of a feature that made others too: a later split of one of those would
+                // carry the same keys, so the record could not tell them apart.
+                Some(p) if origin.before.bodies.iter().filter(|b| Some(b.feature) == p.source).count() > 1 => true,
+                Some(p) => {
+                    if let Some(slot) = chosen.get_mut(*f) {
+                        *slot = largest_piece(bodies, &p.keys, &origin.feature.name);
+                    }
+                    false
                 }
-                false
-            }
+                None => false,
+            },
             several => several.len() > 1,
         },
         Some([entry]) => {

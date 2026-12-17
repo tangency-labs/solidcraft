@@ -2314,6 +2314,45 @@ fn bodies_a_cut_first_splits_together_keep_the_face_order() {
     assert!(has_volume(&reopened, "Plate (1)", 120.0) && has_volume(&reopened, "Plate (2)", 120.0), "{:?}", tops(&reopened));
 }
 
+/// #29302: a cut that first splits one of several bodies one feature made keeps the face order.
+/// The plate, posts and cuts as above, but the second post ends at z 16 when `Slab2` is added, so
+/// it splits only the first top. That top's sibling, the second top, is `Slab1`'s too, and a later
+/// split of it would carry the same keys: the record is dropped. Every name stays on its piece as
+/// the second post is made tall enough to be split (its name on the face order's piece) and short
+/// again.
+#[test]
+fn a_cut_that_first_splits_one_of_a_features_bodies_keeps_the_face_order() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 10, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    for (k, (x, height)) in [(2, 19), (22, 15)].into_iter().enumerate() {
+        let name = format!("Post{}", k + 1);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x, 0, 1], "length": 6, "width": 10, "height": height, "operation": "join", "targets": ["Plate"], "name": name}),
+        );
+    }
+    for (name, z) in [("Slab1", 5), ("Slab2", 17)] {
+        let targets = if name == "Slab1" { json!(["Plate"]) } else { json!(["Plate (1)", "Plate (2)"]) };
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-5, -5, z], "length": 40, "width": 20, "height": 1, "operation": "cut", "targets": targets, "name": name}),
+        );
+    }
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Slab2").map(|f| f.name_kept_by.clone()), Some(None));
+    // The first top's upper (6 x 10 x 2 = 120 mm³) and lower (660 mm³) pieces, and the second top.
+    let names = |s: &Session| [body_at(s, [5.0, 5.0, 19.0]), body_at(s, [5.0, 5.0, 10.0]), body_at(s, [25.0, 5.0, 10.0])];
+    let at_15 = names(&s);
+    assert!(at_15.iter().all(Option::is_some), "{at_15:?}");
+    assert!(has_volume(&s, at_15[0].as_deref().unwrap_or_default(), 120.0), "{at_15:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "19"}}));
+    assert_eq!(names(&s)[..2], at_15[..2]);
+    assert_eq!(body_at(&s, [25.0, 5.0, 19.0]), at_15[2], "the second top's name on its piece in the face order");
+    run(&mut s, "timeline.edit", json!({"feature": "Post2", "set": {"height": "15"}}));
+    assert_eq!(names(&s), at_15);
+}
+
 /// #29302: a design saved rolled back to before a cut whose record is still empty, with a body
 /// past the marker whose name was never pinned, stores the cut's piece as it opens, with the names
 /// it pins from the whole timeline: the plate's piece (802 mm³).
