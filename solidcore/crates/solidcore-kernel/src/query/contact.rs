@@ -2448,7 +2448,36 @@ fn analytic_separating_cylinder_certifies_disjoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn a_shallow_taper_does_not_have_a_constant_radial_depth() {
+        let mut k = Kernel::default();
+        let base = 4.0;
+        let top = base - 1e-7;
+        let height = 1e7;
+        let body = create_cone(&mut k, Point3::ZERO, base, top, height).unwrap();
+        let prepared = Prepared::new(&k, &body, Point3::ZERO).unwrap();
+        let face = prepared
+            .faces
+            .iter()
+            .find(|f| matches!(f.surface.kind(), SurfaceKind::Cone(c) if c.is_cylinder() && c.semi_angle_deg() != 0.0))
+            .unwrap();
+        assert_eq!(body.face_list().len(), 3);
+        assert_eq!(body.edge_list().len(), 3);
+        assert_eq!(body.vertex_list().len(), 2);
+        assert_eq!(body.shells().len(), 2);
+        let outer = CylSpec {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            u: Vec3::X,
+            v: Vec3::Y,
+            radius: base + 1.0,
+            eps: 0.0,
+        };
+        // The narrow end is farther inside the enclosing cylinder than the base.
+        assert!(cylindrical_depth(face, &[outer]) >= outer.radius - top);
+    }
 
     #[test]
     fn thin_projected_ellipse_keeps_its_minor_radius_in_the_bound() {
