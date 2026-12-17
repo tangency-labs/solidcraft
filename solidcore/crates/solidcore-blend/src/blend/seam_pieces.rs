@@ -24,6 +24,8 @@
 //! |---------------------------------|--------------------------------------------------------|
 //! | [`chain_off_short_seam_pieces`] | each such face's seam moved into the widest gap the chain leaves on it, the pieces joined |
 //! | [`short_seam_piece_faces`]      | the faces it would turn or join, `b` not edited (for a caller that turns on a copy) |
+//! | [`chain_off_missed_seam_at`]    | a face's seam or seam split at a Join vertex whose rail missed it moved off the chain |
+//! | [`has_chain_seam_vertex`]       | whether any vertex of the chain meets a seam edge or cone/sphere side edge |
 //!
 //! **The face and its seam.** The seam's face is closed in u. Its seam is moved into the middle
 //! of the widest gap the chain's edges on it leave in u, by [`turn_seam`]: the face keeps its
@@ -224,23 +226,7 @@ pub fn chain_off_short_seam_pieces(
     {
         return Ok(None);
     }
-    // each chain edge's faces, middle, and original trimmed curve, for the edge(s) that take its place
-    let mut marks = Vec::new();
-    for &e in edges {
-        let mut on = edge::faces(b, e, None)?;
-        on.sort();
-        let geom = edge::curve(b, e)?.map(|c| (c.clone(), b.edge(e).map(|ed| ed.interval)));
-        let curve = match geom {
-            Some((c, Ok(ivl))) => Some((c, ivl)),
-            Some((_, Err(err))) => return Err(err),
-            None => None,
-        };
-        marks.push(EdgeMark {
-            faces: on,
-            mid: middle(k, b, e)?,
-            curve,
-        });
-    }
+    let marks = edge_marks(k, b, edges)?;
     let mut moved = false;
     // each face a join took out, and the face it is part of now
     let mut joined: Vec<(FaceId, FaceId)> = Vec::new();
@@ -381,6 +367,352 @@ pub fn chain_off_short_seam_pieces(
         return Ok(None);
     }
     Ok(Some(on_b_now(k, b, edges, &marks, &joined)?))
+}
+
+/// Whether any vertex of `edges` has an incident edge not in `edges` that is a single-face seam
+/// edge or lies on cones or spheres (a candidate seam split). Used as a cheap pre-check so passes
+/// with no seam touching the chain pay no rollback copy.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+pub fn has_chain_seam_vertex(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<bool> {
+    let mut vertices = Vec::new();
+    for &e in edges {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            if !vertices.contains(&v) {
+                vertices.push(v);
+            }
+        }
+    }
+    for v in vertices {
+        for x in vertex::edges(b, v, None)? {
+            if edges.contains(&x) {
+                continue;
+            }
+            if (edge::faces(b, x, None)?.len() == 1 && edge::is_seam(k, b, x)?)
+                || on_cones_or_spheres(b, x)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The chain `edges` of a blend taken off the seam (or seam split) at `vertex` in `b`, after a
+/// Join corner at `vertex` failed because the blend's rail missed the seam edge
+/// (`NoRoomReason::JoinRailMissesSideEdge`: the seam lies inside the blend's band even though the
+/// chain pieces on either side are longer than `reach`, tangency-labs/solidcraft#34107).
+///
+/// `reach` and `along` follow [`chain_off_short_seam_pieces`]. Returns `Some` with the remapped
+/// chain `(index_in_edges, edge_id)` when a seam or seam split at `vertex` was moved off the
+/// chain, or `None` (leaving `b` untouched) when `vertex` is not a single-size, single-side seam
+/// vertex of `edges` or no face could be turned without joining pieces asked at different sizes
+/// or sides.
+///
+/// # Errors
+/// As [`chain_off_short_seam_pieces`].
+pub fn chain_off_missed_seam_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    reach: &[f64],
+    along: &[FaceId],
+    vertex: VertexId,
+) -> Result<Option<Vec<(usize, EdgeId)>>> {
+    validate_reach_and_along(edges, reach, along)?;
+    if !b.vertex_list().contains(&vertex) {
+        return Ok(None);
+    }
+    let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    let tol_deg = k.tolerances.ang_tol_deg;
+    let mut faces: Vec<FaceId> = Vec::new();
+    let mut splits: Vec<SeamSplit> = Vec::new();
+    let mut run_on: Vec<EdgeId> = Vec::new();
+    let mut run_ons: Option<Vec<RunOn<EdgeId>>> = None;
+
+    for (i, &e) in edges.iter().enumerate() {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        if s != Some(vertex) && z != Some(vertex) {
+            continue;
+        }
+        // Closed chain edge meeting itself at `vertex` where every other incident edge is a seam
+        // of one of its faces.
+        if edge::is_closed(b, e)? {
+            let on_e = edge::faces(b, e, None)?;
+            let at_edges = vertex::edges(b, vertex, None)?;
+            let mut seam_count = 0_usize;
+            let mut closed_faces = Vec::new();
+            for &x in &at_edges {
+                if x == e {
+                    continue;
+                }
+                let on_x = edge::faces(b, x, None)?;
+                if let [f] = on_x.as_slice() {
+                    if on_e.contains(f) && edge::is_seam(k, b, x)? {
+                        seam_count += 1;
+                        if !closed_faces.contains(f) {
+                            closed_faces.push(*f);
+                        }
+                    }
+                }
+            }
+            if seam_count > 0 && seam_count + 1 == at_edges.len() {
+                for f in closed_faces {
+                    if !faces.contains(&f) {
+                        faces.push(f);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(&eu) = edge::edgeuses(b, e, None, None)?.first() else {
+            continue;
+        };
+        let (n, split) = match side_edgeuse_across_seam_vertex(k, b, eu, vertex, tol_deg)? {
+            Some(next) => match eu1::edge(b, next)? {
+                Some(n) => (n, None),
+                None => continue,
+            },
+            None => match across_seams(k, b, e, vertex, tol_deg)? {
+                Some(n) => (n, None),
+                None => match across_seam_split(k, b, e, vertex, tol_deg)? {
+                    Some((n, split)) => (n, Some(split)),
+                    None => continue,
+                },
+            },
+        };
+        let j = if let Some(j) = edges.iter().position(|&x| x == n) {
+            j
+        } else {
+            if run_ons.is_none() {
+                run_ons = Some(runs_on_across_seams(k, b, edges, tol_deg)?);
+            }
+            if let Some(r) = run_ons.iter().flatten().find(|r| r.edge == n) {
+                if !run_on.contains(&n) {
+                    run_on.push(n);
+                }
+                r.source
+            } else {
+                if let Some(split) = split {
+                    if asked_at_one_size(b, &split, edges, reach)?
+                        && !splits.iter().any(|s| s.edge == split.edge)
+                    {
+                        splits.push(split);
+                    }
+                }
+                continue;
+            }
+        };
+        let one_size =
+            reach_of(j).is_some_and(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()));
+        let one_side = match (along.get(i), along.get(j)) {
+            (Some(p), Some(q)) => {
+                p == q
+                    || split
+                        .as_ref()
+                        .is_some_and(|s| s.faces.contains(p) && s.faces.contains(q))
+            }
+            _ => true,
+        };
+        if !(one_size && one_side) {
+            continue;
+        }
+        if let Some(split) = split {
+            if asked_at_one_size(b, &split, edges, reach)?
+                && !splits.iter().any(|s| s.edge == split.edge)
+            {
+                splits.push(split);
+            }
+            continue;
+        }
+        for f in seam_faces_at(k, b, vertex, e, n)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
+
+    // Turning a face's seam joins split pieces at every vertex of its old seam: leave alone any
+    // face whose old seam meets two chain edges asked at different sizes or along different sides.
+    let mut keep_faces = Vec::new();
+    for f in faces {
+        if seam_vertices_consistent(k, b, f, edges, reach, along)? {
+            keep_faces.push(f);
+        }
+    }
+    let faces = keep_faces;
+    if faces.is_empty() && splits.is_empty() {
+        return Ok(None);
+    }
+
+    let marks = edge_marks(k, b, edges)?;
+    let mut moved = false;
+    let mut joined: Vec<(FaceId, FaceId)> = Vec::new();
+    for found in splits {
+        k.check_cancelled(OP)?;
+        if b.edge(found.edge).is_err() {
+            continue;
+        }
+        let split = match split_of(k, b, found.edge) {
+            Ok(Some(split)) => split,
+            Err(c) if c.is_cancelled() => return Err(c),
+            Ok(None) | Err(_) => continue,
+        };
+        let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+        let into = match join_across_seam(
+            k,
+            &mut trial,
+            split.edge,
+            split.faces,
+            split.ends,
+            &split.turned,
+        ) {
+            Ok(into) => into,
+            Err(c) if c.is_cancelled() => return Err(c),
+            Err(_) => continue,
+        };
+        *b = trial;
+        for f in split.faces {
+            if f != into {
+                joined.push((f, into));
+            }
+        }
+        moved = true;
+    }
+
+    let mut live: Vec<EdgeId> = if moved {
+        on_b_now(k, b, edges, &marks, &joined)?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect()
+    } else {
+        edges.to_vec()
+    };
+    for n in run_on {
+        if b.edge(n).is_ok() && !live.contains(&n) {
+            live.push(n);
+        }
+    }
+
+    for f in faces {
+        let f = joined_into(&joined, f);
+        let Some(surface) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
+            turned_about_axis_off_seam(k, b, f, &live)?
+        } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+            ball_turned_mid_chain(k, b, f, &live)?
+        } else {
+            let present: Vec<EdgeId> = live
+                .iter()
+                .copied()
+                .filter(|&e| b.edge(e).is_ok())
+                .collect();
+            spline_seam_in_gap(k, b, f, &present)?
+        };
+        let Some(turned) = turned else {
+            continue;
+        };
+        turn_seam(k, b, f, turned)?;
+        moved = true;
+    }
+
+    if !moved {
+        return Ok(None);
+    }
+    Ok(Some(on_b_now(k, b, edges, &marks, &joined)?))
+}
+
+/// Whether every vertex of face `f`'s seam edges where two chain edges of `edges` meet has those
+/// two edges asked at the same `reach` and along the same `along` side.
+fn seam_vertices_consistent(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    reach: &[f64],
+    along: &[FaceId],
+) -> Result<bool> {
+    let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    let mut seam_verts = Vec::new();
+    for x in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        if edge::faces(b, x, None)?.as_slice() == [f] && edge::is_seam(k, b, x)? {
+            let (s, z) = edge::start_end_vertices(b, x)?;
+            for v in [s, z].into_iter().flatten() {
+                if !seam_verts.contains(&v) {
+                    seam_verts.push(v);
+                }
+            }
+        }
+    }
+    for v in seam_verts {
+        let mut incident: Vec<usize> = Vec::new();
+        for x in vertex::edges(b, v, None)? {
+            if let Some(i) = edges.iter().position(|&y| y == x) {
+                incident.push(i);
+            }
+        }
+        if let Some(&first) = incident.first() {
+            let first_reach = reach_of(first).map(f64::to_bits);
+            let first_along = along.get(first).copied();
+            for &idx in incident.iter().skip(1) {
+                if reach_of(idx).map(f64::to_bits) != first_reach
+                    || along.get(idx).copied() != first_along
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Saved pre-turn metadata for every edge in `edges`, for [`on_b_now`].
+fn edge_marks(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<EdgeMark>> {
+    let mut marks = Vec::new();
+    for &e in edges {
+        let mut on = edge::faces(b, e, None)?;
+        on.sort();
+        let geom = edge::curve(b, e)?.map(|c| (c.clone(), b.edge(e).map(|ed| ed.interval)));
+        let curve = match geom {
+            Some((c, Ok(ivl))) => Some((c, ivl)),
+            Some((_, Err(err))) => return Err(err),
+            None => None,
+        };
+        marks.push(EdgeMark {
+            faces: on,
+            mid: middle(k, b, e)?,
+            curve,
+        });
+    }
+    Ok(marks)
+}
+
+/// Validates `reach` and `along` lengths and finiteness for [`chain_off_short_seam_pieces`] and
+/// [`chain_off_missed_seam_at`].
+fn validate_reach_and_along(edges: &[EdgeId], reach: &[f64], along: &[FaceId]) -> Result<()> {
+    if !(reach.len() == 1 || reach.len() == edges.len()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "reach neither one nor one an edge",
+        ));
+    }
+    if !(along.is_empty() || along.len() == edges.len()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "along neither empty nor one an edge",
+        ));
+    }
+    if !reach.iter().all(|r| r.is_finite() && *r > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "reach not finite and positive",
+        ));
+    }
+    Ok(())
 }
 
 /// Split point `v` of `b` ([`across_split_point`]), between two edges of the two faces `on`,
@@ -611,24 +943,7 @@ fn pieces(
     reach: &[f64],
     along: &[FaceId],
 ) -> Result<Pieces> {
-    if !(reach.len() == 1 || reach.len() == edges.len()) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "reach neither one nor one an edge",
-        ));
-    }
-    if !(along.is_empty() || along.len() == edges.len()) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "along neither empty nor one an edge",
-        ));
-    }
-    if !reach.iter().all(|r| r.is_finite() && *r > 0.0) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "reach not finite and positive",
-        ));
-    }
+    validate_reach_and_along(edges, reach, along)?;
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
     // every edge's size: the name reach is one edge's size further down
     let reaches = reach;
@@ -1913,6 +2228,34 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     cone_seam_in_vertex_gap(k, b, &[f], &surface)
 }
 
+/// [`turned_about_axis`] for [`chain_off_missed_seam_at`]: requires a non-trivial turn away from
+/// the current seam, and falls back to [`cone_seam_in_vertex_gap`] even when the chain's only edge
+/// on `f` is closed.
+fn turned_about_axis_off_seam(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+) -> Result<Option<Surface>> {
+    let mut arcs = Vec::new();
+    for &e in edges {
+        if edge::faces(b, e, None)?.contains(&f) && !edge::is_closed(b, e)? {
+            arcs.push(e);
+        }
+    }
+    if !arcs.is_empty() {
+        if let Some((turned, by)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+            if by.min(360.0 - by) > k.tolerances.ang_tol_deg {
+                return Ok(Some(turned));
+            }
+        }
+    }
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    cone_seam_in_vertex_gap(k, b, &[f], &surface)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2001,6 +2344,125 @@ mod tests {
         assert!(
             (wide_unblended - 1.0).abs() < 1e-9,
             "expected 1.0 when unblended angle >= 45°, got {wide_unblended}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chain_off_missed_seam_at_moves_cylinder_seam_into_gap_and_guards_unequal_sizes() -> Result<()>
+    {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{
+            create_cylinder, create_cylinder_on, create_sphere,
+        };
+
+        let mut kernel = Kernel::default();
+
+        // 1. Plain wedge without seams returns false for `has_chain_seam_vertex` and None for turn.
+        let mut wedge = create_wedge(
+            &mut kernel,
+            Point3::ZERO,
+            [3.0, 1.0, 2.0],
+            [3.0, 3.0],
+            [0.0, 2.0],
+        )?;
+        let wedge_edges = wedge.edge_list().to_vec();
+        let wedge_v = wedge.vertex_list()[0];
+        assert!(!has_chain_seam_vertex(&kernel, &mut wedge, &wedge_edges)?);
+        assert!(chain_off_missed_seam_at(
+            &mut kernel,
+            &mut wedge,
+            &wedge_edges,
+            &[0.5],
+            &[],
+            wedge_v
+        )?
+        .is_none());
+
+        // 2. Closed chain edge meeting a single-face cylinder seam at its vertex: turning moves
+        //    the seam away from `seam_v` (180 degrees opposite via `cone_seam_in_vertex_gap`).
+        let mut cyl = create_cylinder(&mut kernel, Point3::ZERO, 15.0, 40.0)?;
+        cyl.set_editing_enabled(true);
+        let seam_e = cyl
+            .edge_list()
+            .to_vec()
+            .into_iter()
+            .find(|&e| edge::is_seam(&kernel, &mut cyl, e).unwrap_or(false))
+            .expect("cylinder seam edge");
+        let seam_v = edge::start_vertex(&cyl, seam_e)?.expect("cylinder seam vertex");
+        let rim_e = vertex::edges(&cyl, seam_v, None)?
+            .into_iter()
+            .find(|&e| e != seam_e)
+            .expect("closed circular rim edge");
+        assert!(has_chain_seam_vertex(&kernel, &mut cyl, &[rim_e])?);
+        let kept_closed =
+            chain_off_missed_seam_at(&mut kernel, &mut cyl, &[rim_e], &[2.0], &[], seam_v)?
+                .expect("expected closed-edge cylinder seam turn");
+        assert_eq!(kept_closed.len(), 1);
+        assert!(
+            !cyl.vertex_list().contains(&seam_v),
+            "old seam vertex should be moved away after turning"
+        );
+
+        // 3. Seam split (`SeamSplit` between two half-cylinder faces on the #34107 sphere minus
+        //    cylinder body): unequal sizes are refused, while equal sizes join across the split
+        //    and merge the split rim pieces.
+        let sphere = create_sphere(&mut kernel, Point3::ZERO, 25.0)?;
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, -30.0, 10.1),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        let cutter = create_cylinder_on(&mut kernel, &frame, 15.0, 60.0)?;
+        let mut body = boolean_difference(&mut kernel, sphere, cutter)?;
+        body.set_editing_enabled(true);
+
+        let mut split_edge = None;
+        let mut rim_edges = Vec::new();
+        for &e in &body.edge_list().to_vec() {
+            if edge::is_seam(&kernel, &mut body, e)? {
+                continue;
+            }
+            let fs = edge::faces(&body, e, None)?;
+            if fs.len() == 2 && on_cones_or_spheres(&body, e)? {
+                split_edge = Some(e);
+            } else if fs.len() == 2 {
+                rim_edges.push(e);
+            }
+        }
+        let split_e = split_edge.expect("cylinder seam-split edge");
+        let split_v = edge::start_vertex(&body, split_e)?.expect("seam-split vertex");
+        assert!(has_chain_seam_vertex(&kernel, &mut body, &rim_edges)?);
+
+        // Unequal sizes on the rim pieces meeting at `split_v` must not be merged.
+        let mut mixed_body = body.clone_standing_for_self_keeping_definitions()?;
+        let mixed_reach: Vec<f64> = (0..rim_edges.len()).map(|i| 1.0 + i as f64).collect();
+        assert!(
+            chain_off_missed_seam_at(
+                &mut kernel,
+                &mut mixed_body,
+                &rim_edges,
+                &mixed_reach,
+                &[],
+                split_v,
+            )?
+            .is_none(),
+            "must refuse joining a seam split whose pieces ask for different sizes"
+        );
+
+        let kept_split =
+            chain_off_missed_seam_at(&mut kernel, &mut body, &rim_edges, &[6.0], &[], split_v)?
+                .expect("expected seam-split join at missed Join vertex");
+        assert!(
+            !body.vertex_list().contains(&split_v),
+            "seam-split vertex should be removed after joining"
+        );
+        assert!(
+            kept_split.len() < rim_edges.len(),
+            "rim edges should merge across joined seam split ({} -> {})",
+            rim_edges.len(),
+            kept_split.len()
         );
         Ok(())
     }

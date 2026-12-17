@@ -64,6 +64,7 @@ use solidcore::blend::chamfer_side::{
     faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_classification::FilletBody;
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
@@ -78,7 +79,10 @@ use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
+use solidcore::blend::seam_pieces::{
+    chain_off_missed_seam_at, chain_off_short_seam_pieces, has_chain_seam_vertex,
+    short_seam_piece_faces,
+};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -572,6 +576,9 @@ struct Stopped {
     crossing: Vec<EdgeId>,
     /// The kernel's `FilletSession::bands_meeting_at_free_ends` (#19967), for chamfers.
     meeting: Vec<EdgeId>,
+    /// The vertex where a Join failed because its rail missed a side edge
+    /// (`NoRoomReason::JoinRailMissesSideEdge`), when that was the pass's refusal.
+    missed_join_vertex: Option<VertexId>,
 }
 
 /// The kernel's reason for a blend too large, as ops names it; `None` for the reasons it does
@@ -1403,7 +1410,310 @@ struct Made {
 /// across its seam, after the first pass fails so ([`side_face_across_seam`], #25576), and that
 /// pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
+/// Maximum number of missed-seam Join turns [`pass`] attempts on a single pass.
+const MAX_MISSED_SEAM_TURNS: usize = 3;
+
+/// One pass of the session on `b`, retrying once a Join fails because its rail missed a seam
+/// edge (`NoRoomReason::JoinRailMissesSideEdge`, tangency-labs/solidcraft#34107) by moving that
+/// seam off the chain ([`chain_off_missed_seam_at`]) and checking that the result is as sound as
+/// the input. Passes with no seam vertex touching the chain pay no rollback copy.
 fn pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    if !p.laws.is_empty() || !has_chain_seam_vertex(k, b, p.edges)? {
+        return pass_raw(k, b, p, stopped);
+    }
+    let given_stopped = stopped.clone();
+    let given_log = k.blend_face_log.clone();
+    let given_note = crate::session::note();
+    let (first, missed) = b.with_rollback(
+        |b| {
+            let r = pass_raw(k, b, p.clone(), stopped)?;
+            Ok((r, stopped.missed_join_vertex))
+        },
+        |r| !matches!(r, Ok((Err(_), Some(_)))),
+    )?;
+    let Some(vertex) = missed else {
+        return Ok(first);
+    };
+    if first.is_ok() {
+        return Ok(first);
+    }
+    let first_stopped = stopped.clone();
+    let first_log = k.blend_face_log.clone();
+    let first_note = crate::session::note();
+    *stopped = given_stopped;
+    k.blend_face_log = given_log;
+    crate::session::note_back(given_note);
+    if let Ok(made) = crate::attempts::run_nested("ops.pass.turning_missed_seam", || {
+        pass_turning_missed_seam(k, b, &p, stopped, vertex)
+    })? {
+        return Ok(Ok(made));
+    }
+    *stopped = first_stopped;
+    k.blend_face_log = first_log;
+    crate::session::note_back(first_note);
+    Ok(first)
+}
+
+/// Owned copy of [`Section`] for remapping per-edge slices after [`chain_off_missed_seam_at`].
+enum OwnedSection {
+    Round(Vec<f64>),
+    Curvature(Vec<f64>),
+    Chord(Vec<f64>),
+    Conic {
+        sizes: Vec<ChamferSize>,
+        along: Vec<FaceId>,
+    },
+    Chamfer {
+        sizes: Vec<ChamferSize>,
+        along: Vec<FaceId>,
+    },
+}
+
+impl OwnedSection {
+    fn from_section(section: Section<'_>) -> Option<Self> {
+        Some(match section {
+            Section::Round(s) => Self::Round(s.to_vec()),
+            Section::Curvature(s) => Self::Curvature(s.to_vec()),
+            Section::Chord(s) => Self::Chord(s.to_vec()),
+            Section::Variable(_) => return None,
+            Section::Conic { sizes, along } => Self::Conic {
+                sizes: sizes.to_vec(),
+                along: along.to_vec(),
+            },
+            Section::Chamfer { sizes, along } => Self::Chamfer {
+                sizes: sizes.to_vec(),
+                along: along.to_vec(),
+            },
+        })
+    }
+
+    fn as_section(&self) -> Section<'_> {
+        match self {
+            Self::Round(s) => Section::Round(s),
+            Self::Curvature(s) => Section::Curvature(s),
+            Self::Chord(s) => Section::Chord(s),
+            Self::Conic { sizes, along } => Section::Conic { sizes, along },
+            Self::Chamfer { sizes, along } => Section::Chamfer { sizes, along },
+        }
+    }
+
+    fn reach_and_along(&self) -> Option<(Vec<f64>, &[FaceId])> {
+        match self {
+            Self::Round(s) | Self::Curvature(s) | Self::Chord(s) => Some((s.clone(), &[])),
+            Self::Conic { sizes, along } | Self::Chamfer { sizes, along } => {
+                // Multi-size chamfers/conics with distinct ChamferSize shapes (e.g. unequal
+                // asymmetric distances sharing the same max reach) must not be merged blindly.
+                if sizes.len() > 1 && !sizes.iter().all(|s| sizes.first() == Some(s)) {
+                    return None;
+                }
+                let reach = sizes.iter().map(ChamferSize::right_wedge_reach).collect();
+                Some((reach, along.as_slice()))
+            }
+        }
+    }
+
+    fn remap(
+        self,
+        b: &Brep,
+        kept: &[(usize, EdgeId)],
+        across: &[Option<FaceId>],
+    ) -> solidcore::Result<Option<Self>> {
+        let remap_f64 = |sizes: Vec<f64>| -> Option<Vec<f64>> {
+            if sizes.len() <= 1 {
+                Some(sizes)
+            } else {
+                kept.iter().map(|&(i, _)| sizes.get(i).copied()).collect()
+            }
+        };
+        let remap_chamfer = |sizes: Vec<ChamferSize>,
+                             along: Vec<FaceId>|
+         -> solidcore::Result<Option<(Vec<ChamferSize>, Vec<FaceId>)>> {
+            let new_sizes = if sizes.len() <= 1 {
+                sizes
+            } else {
+                let Some(mapped) = kept
+                    .iter()
+                    .map(|&(i, _)| sizes.get(i).copied())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(None);
+                };
+                mapped
+            };
+            if along.is_empty() {
+                return Ok(Some((new_sizes, along)));
+            }
+            let mut new_along = Vec::new();
+            for &(i, e) in kept {
+                let Some(&f) = along.get(i) else {
+                    return Ok(None);
+                };
+                if b.face(f).is_ok() {
+                    new_along.push(f);
+                } else {
+                    let other = across.get(i).copied().flatten();
+                    let Some(joined) = edge::faces(b, e, None)?
+                        .into_iter()
+                        .find(|&x| Some(x) != other)
+                    else {
+                        return Ok(None);
+                    };
+                    new_along.push(joined);
+                }
+            }
+            Ok(Some((new_sizes, new_along)))
+        };
+        Ok(match self {
+            Self::Round(s) => remap_f64(s).map(Self::Round),
+            Self::Curvature(s) => remap_f64(s).map(Self::Curvature),
+            Self::Chord(s) => remap_f64(s).map(Self::Chord),
+            Self::Conic { sizes, along } => {
+                remap_chamfer(sizes, along)?.map(|(sizes, along)| Self::Conic { sizes, along })
+            }
+            Self::Chamfer { sizes, along } => {
+                remap_chamfer(sizes, along)?.map(|(sizes, along)| Self::Chamfer { sizes, along })
+            }
+        })
+    }
+}
+
+/// Retries a pass after a Join failed with `NoRoomReason::JoinRailMissesSideEdge` at `vertex`,
+/// moving the missed seam (or seam split) off the chain via [`chain_off_missed_seam_at`] up to
+/// [`MAX_MISSED_SEAM_TURNS`] times. Keeps the result only when it builds and is as sound as the
+/// input (`validation::standing`); otherwise leaves `b` untouched and returns `Ok(None)`.
+fn pass_turning_missed_seam(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    stopped: &mut Stopped,
+    vertex: VertexId,
+) -> solidcore::Result<std::result::Result<Made, ()>> {
+    use solidcore::topology::brep::validation;
+    let Some(mut cur_section) = OwnedSection::from_section(p.section) else {
+        return Ok(Err(()));
+    };
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    b.with_rollback(
+        |b| {
+            let mut cur_edges = p.edges.to_vec();
+            let mut cur_edge_turns = p.edge_turns.to_vec();
+            let mut cur_vertex = vertex;
+            for _ in 0..MAX_MISSED_SEAM_TURNS {
+                let Some((reach, along)) = cur_section.reach_and_along() else {
+                    return Ok(Err(()));
+                };
+                if !reach.iter().all(|&r| size_ok(r)) {
+                    return Ok(Err(()));
+                }
+                if !cur_edge_turns.is_empty() {
+                    // Turning a face's seam joins split pieces at every vertex of its old seam:
+                    // only retry when every edge in the pass shares the same per-edge turn.
+                    let turn_of = |e: EdgeId| {
+                        cur_edge_turns
+                            .iter()
+                            .find(|&&(x, _)| x == e)
+                            .map(|&(_, et)| et)
+                    };
+                    let first_et = cur_edges.first().copied().and_then(turn_of);
+                    if cur_edges.iter().skip(1).any(|&e| turn_of(e) != first_et) {
+                        return Ok(Err(()));
+                    }
+                }
+                let mut across = Vec::new();
+                if !along.is_empty() {
+                    for (&e, &f) in cur_edges.iter().zip(along) {
+                        let on = edge::faces(b, e, None)?;
+                        across.push(
+                            on.contains(&f)
+                                .then(|| on.into_iter().find(|&x| x != f))
+                                .flatten(),
+                        );
+                    }
+                }
+                let kept =
+                    match chain_off_missed_seam_at(k, b, &cur_edges, &reach, along, cur_vertex) {
+                        Ok(Some(kept)) if !kept.is_empty() => kept,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Ok(_) | Err(_) => return Ok(Err(())),
+                    };
+                let Some(next_section) = cur_section.remap(b, &kept, &across)? else {
+                    return Ok(Err(()));
+                };
+                cur_section = next_section;
+                let next_edge_turns = if cur_edge_turns.is_empty() {
+                    Vec::new()
+                } else {
+                    kept.iter()
+                        .filter_map(|&(i, new_e)| {
+                            let old_e = *cur_edges.get(i)?;
+                            let (_, et) = cur_edge_turns.iter().find(|&&(x, _)| x == old_e)?;
+                            Some((new_e, *et))
+                        })
+                        .collect()
+                };
+                cur_edge_turns = next_edge_turns;
+                cur_edges = kept.into_iter().map(|(_, e)| e).collect();
+                if !p.setbacks.iter().all(|(v, _)| b.vertex_list().contains(v)) {
+                    return Ok(Err(()));
+                }
+                let earlier: Vec<FaceId> = p
+                    .earlier
+                    .iter()
+                    .copied()
+                    .filter(|&f| b.face(f).is_ok())
+                    .collect();
+                let mut iter_stopped = Stopped::default();
+                let (res, next_missed) = b.with_rollback(
+                    |b| {
+                        let trial_p = Pass {
+                            edges: &cur_edges,
+                            section: cur_section.as_section(),
+                            laws: Vec::new(),
+                            setbacks: p.setbacks,
+                            earlier: &earlier,
+                            patches: p.patches,
+                            overflow: p.overflow,
+                            turn: p.turn,
+                            edge_turns: &cur_edge_turns,
+                            chamfer_corner: p.chamfer_corner,
+                            roll_over: p.roll_over,
+                            contract: p.contract,
+                            trim: p.trim,
+                        };
+                        let r = pass_raw(k, b, trial_p, &mut iter_stopped)?;
+                        Ok((r, iter_stopped.missed_join_vertex))
+                    },
+                    |r| matches!(r, Ok((Ok(_), _))),
+                )?;
+                match res {
+                    Ok(made) => {
+                        let now = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                        if now.check.failures_beyond(&input.check).is_empty()
+                            && (!input.manifold || now.manifold)
+                        {
+                            *stopped = iter_stopped;
+                            return Ok(Ok(made));
+                        }
+                        return Ok(Err(()));
+                    }
+                    Err(_) => match next_missed {
+                        Some(next_v) => cur_vertex = next_v,
+                        None => return Ok(Err(())),
+                    },
+                }
+            }
+            Ok(Err(()))
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
+
+fn pass_raw(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -1683,6 +1993,18 @@ fn pass_on(
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
                     stopped.meeting = s.bands_meeting_at_free_ends().to_vec();
+                    stopped.missed_join_vertex =
+                        if s.error_info().no_room == Some(NoRoomReason::JoinRailMissesSideEdge) {
+                            match s.error_info().vertex {
+                                Some(FilletObject::Topology(
+                                    FilletBody::Target,
+                                    EntityRef::Vertex(v),
+                                )) => Some(v),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                     // (#24996) rounds on one surface whose run-ons the merge could not take
                     // together, built in turns as crossing bands are
                     for pair in s.run_ons_along_rails().chunks(2) {

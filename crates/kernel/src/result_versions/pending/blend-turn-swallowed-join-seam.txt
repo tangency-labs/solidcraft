@@ -1,0 +1,1 @@
+blend: a Join whose rail misses a seam edge on a face beside the chain retries with that seam moved off the chain (#34107)
