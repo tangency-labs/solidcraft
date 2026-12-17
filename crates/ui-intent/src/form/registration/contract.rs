@@ -16,11 +16,11 @@ impl Contract {
     pub fn from_schema(root: &Value) -> Result<Self, String> {
         let mut result = Self::default();
         let mut remaining = 8192;
-        result.visit(root, root, "", 0, &mut remaining)?;
+        result.modes = result.visit(root, root, "", 0, &mut remaining)?;
         Ok(result)
     }
 
-    fn visit(&mut self, root: &Value, schema: &Value, path: &str, depth: usize, remaining: &mut usize) -> Result<(), String> {
+    fn visit(&mut self, root: &Value, schema: &Value, path: &str, depth: usize, remaining: &mut usize) -> Result<BTreeSet<NodeId>, String> {
         if depth > 32 || *remaining == 0 || path.len() > 1024 {
             return Err(format!("recursive or oversized input schema at {path}"));
         }
@@ -36,11 +36,15 @@ impl Contract {
 
         // Only a finite, top-level mode discriminator is authoritative.
         // Never derive modes from captions or the current selection.
+        let mut modes = BTreeSet::new();
         if path == "mode" {
-            let variants = schema["enum"].as_array().into_iter().flatten().chain(schema.get("const"));
-            for value in variants.filter(|v| !v.is_null()) {
-                let mode = value.as_str().ok_or("mode keys must be strings")?;
-                self.modes.insert(NodeId::new(mode).map_err(|e| format!("invalid mode {mode}: {e}"))?);
+            for variants in [schema["enum"].as_array().map(Vec::as_slice), schema.get("const").map(std::slice::from_ref)].into_iter().flatten() {
+                let mut constraint = BTreeSet::new();
+                for value in variants.iter().filter(|v| !v.is_null()) {
+                    let mode = value.as_str().ok_or("mode keys must be strings")?;
+                    constraint.insert(NodeId::new(mode).map_err(|e| format!("invalid mode {mode}: {e}"))?);
+                }
+                intersect(&mut modes, constraint)?;
             }
         }
 
@@ -51,14 +55,21 @@ impl Contract {
                 .and_then(|r| r.strip_prefix('#'))
                 .and_then(|pointer| root.pointer(pointer))
                 .ok_or_else(|| format!("unresolved input reference {reference} at {path}"))?;
-            self.visit(root, target, path, depth + 1, remaining)?;
+            intersect(&mut modes, self.visit(root, target, path, depth + 1, remaining)?)?;
             nested = true;
         }
         for kind in ["allOf", "anyOf", "oneOf"] {
             if let Some(branches) = schema.get(kind) {
+                let mut alternatives = BTreeSet::new();
                 for branch in branches.as_array().filter(|v| !v.is_empty()).ok_or_else(|| format!("invalid {kind} at {path}"))? {
-                    self.visit(root, branch, path, depth + 1, remaining)?;
+                    let branch_modes = self.visit(root, branch, path, depth + 1, remaining)?;
+                    if kind == "allOf" {
+                        intersect(&mut modes, branch_modes)?;
+                    } else {
+                        alternatives.extend(branch_modes);
+                    }
                 }
+                intersect(&mut modes, alternatives)?;
                 nested = true;
             }
         }
@@ -68,7 +79,7 @@ impl Contract {
                     return Err(format!("ambiguous input name {name:?} at {path}"));
                 }
                 let key = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                self.visit(root, child, &key, depth + 1, remaining)?;
+                intersect(&mut modes, self.visit(root, child, &key, depth + 1, remaining)?)?;
             }
             nested = true;
         }
@@ -94,6 +105,21 @@ impl Contract {
             }
             self.parameters.insert(path.to_owned());
         }
-        Ok(())
+        Ok(modes)
     }
+}
+
+// An empty set carries no finite string discriminator, for example a
+// sibling that only declares other fields. Never erase a finite constraint
+// by treating disjoint enums as an unconstrained command.
+fn intersect(modes: &mut BTreeSet<NodeId>, constraint: BTreeSet<NodeId>) -> Result<(), String> {
+    if modes.is_empty() {
+        *modes = constraint;
+    } else if !constraint.is_empty() {
+        modes.retain(|mode| constraint.contains(mode));
+        if modes.is_empty() {
+            return Err("disjoint mode constraints".into());
+        }
+    }
+    Ok(())
 }
