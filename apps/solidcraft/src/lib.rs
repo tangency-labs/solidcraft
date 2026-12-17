@@ -2415,6 +2415,13 @@ pub fn run() -> eframe::Result {
         .unwrap_or_default();
     // The recovery folder also holds the reopen guard marker (#5064); read once, reused below.
     let recovery_dir = solidcraft_engine::recovery::default_dir();
+    #[cfg(target_os = "macos")]
+    if after_loss
+        && unkept.is_some()
+        && let Some(dir) = &recovery_dir
+    {
+        device_lost::wait_for_recovery(dir);
+    }
     // A crash in native code (a graphics driver) says where it happened: the exception or signal
     // and the module on Windows and macOS, and on every system the startup step the app was in.
     #[cfg(target_os = "windows")]

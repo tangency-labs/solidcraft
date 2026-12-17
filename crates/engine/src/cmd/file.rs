@@ -4967,12 +4967,10 @@ fn export_to_stamped(
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
-        (bytes, warnings) = solidcraft_io::step_assembly_with_options(
-            &s.doc,
-            &s.doc.painted(&s.model.state()),
-            &name,
-            solidcraft_io::StepAssemblyOptions { instance_suffix },
-        )?;
+        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            solidcraft_io::step_assembly_with_options(&s.doc, &painted, &name, solidcraft_io::StepAssemblyOptions { instance_suffix })
+        })?;
         if s.moved_uncaptured() {
             warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
         }
@@ -4981,16 +4979,12 @@ fn export_to_stamped(
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
         let bytes;
-        (bytes, warnings) = solidcraft_io::export_with_parts_noted(
-            &s.doc.painted(&*s.world_state()?),
-            bodies,
-            parts,
-            format,
-            &name,
-            &s.doc.metadata,
-            quality,
-            export_thumbnail(s, format, bodies).as_deref(),
-        )?;
+        let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
+        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let thumbnail = export_thumbnail(s, format, bodies);
+        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
+        })?;
         bytes
     };
     let (bytes, stamped) = if stamp && format == Format::Step { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
@@ -5042,6 +5036,7 @@ fn make_export_folder(path: &str) -> Result<()> {
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
@@ -5076,6 +5071,7 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
     if !s.doc.certify_geometry {
         return Ok(Vec::new());
     }
+    let _span = solidcraft_profile::span("export", "prove");
     let state = s.model.state();
     let mut notes = Vec::new();
     for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {

@@ -479,6 +479,39 @@ impl Run {
     }
 }
 
+/// Before a lost-device restart's first recovery scan, give the previous process one
+/// shared grace period to release its entries. Other processes never delay startup.
+#[cfg(any(target_os = "macos", test))]
+pub fn wait_for_writers(dir: &Path, pid: u32, limit: Duration) -> bool {
+    let started = Instant::now();
+    let previous = Run { pid, from: 0, to: unix_now() };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".lock")) else { continue };
+        if !is_recovery_lock_id(id) || !previous.wrote(id) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(lock) = File::open(path) else { continue };
+        loop {
+            match lock.try_lock() {
+                Ok(()) => {
+                    let _ = lock.unlock();
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    true
+}
+
 /// When this process started recording its open designs: part of its record's name, so two runs
 /// with the same process id never share one.
 fn record_stamp() -> u128 {
@@ -1629,6 +1662,25 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(load(&d, &found[0].id).unwrap().0, *s.doc, "dropping the autosaver lets its write end");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_restart_waits_only_for_the_previous_process_to_release_its_writer() {
+        let d = dir("restart-writer");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        a.save(&s).unwrap();
+        let writer = a.lock.clone();
+        drop(a);
+        let pid = std::process::id();
+        assert!(wait_for_writers(&d, pid.wrapping_add(1), Duration::ZERO));
+        assert!(!wait_for_writers(&d, pid, Duration::ZERO));
+        assert!(orphans(&d).is_empty());
+        drop(writer);
+        assert!(wait_for_writers(&d, pid, Duration::ZERO));
+        assert_eq!(orphans(&d).len(), 1);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
