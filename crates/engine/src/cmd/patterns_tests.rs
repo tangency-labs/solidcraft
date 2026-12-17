@@ -8140,6 +8140,90 @@ fn renaming_a_body_to_a_name_a_dormant_copy_holds_claims_it_and_another_name_doe
 }
 
 #[test]
+fn a_claim_on_a_skipped_instance_takes_no_name_from_the_copy_that_holds_it() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let made =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":3,"spacing1":"3 mm","dir1":[0,1,0],"skip":[2],"body_name":"Top"}))
+            ["feature"]
+            .as_u64()
+            .unwrap();
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 10, 0).as_deref(), Some("Top"), "the copy that is made keeps its name");
+    assert!(warning_of(&s, made).is_none_or(|w| !w.contains("went to this step")), "{:?}", warning_of(&s, made));
+}
+
+#[test]
+fn redefining_a_step_to_a_name_a_dormant_copy_holds_claims_it() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let made = run(&mut s, "solid.cylinder", json!({"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Lid"}))["feature"]
+        .as_u64()
+        .unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":made,"command":"solid.cylinder","params":{"base":[30,4,-2],"diameter":1.5,"height":8,"operation":"new","body_name":"Top"}}),
+    );
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 30, 4).as_deref(), Some("Top"), "the step keeps the name it was redefined to");
+}
+
+#[test]
+fn a_claim_follows_its_name_when_a_patterns_sources_swap() {
+    let mut s = pin_rows("3");
+    run(&mut s, "body.rename", json!({"body":"peg (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    let id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies":["pin","peg"],"count1":2,"spacing1":"3 mm","dir1":[0,1,0],"body_names":["Front","Top"]}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(name_at(&s, 0, -1).as_deref(), Some("Top"));
+    run(&mut s, "timeline.edit", json!({"feature":id,"set":{"bodies":["peg","pin"]}}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 0, -1).as_deref(), Some("Top"), "the copy of the same source keeps the name");
+    assert!(name_at(&s, 10, -4).is_some_and(|n| n.starts_with("peg (")), "{:?}", name_at(&s, 10, -4));
+}
+
+#[test]
+fn a_claim_beats_a_numbered_sibling_in_a_feature_pattern() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"mounts","expression":"3","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"axis":"Z","radius":10,"height":5,"operation":"new","body_name":"mount","name":"Mount"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Mount"],"dir1":[1,0,0],"count1":"mounts","spacing1":40}));
+    run(&mut s, "body.rename", json!({"body":"mount (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"mounts","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[100,100,0],"axis":"Z","radius":10,"height":5,"operation":"new","body_name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"mounts","expression":"3"}));
+    assert_eq!(name_at(&s, 100, 100).as_deref(), Some("Top"), "the step keeps the name it asked for");
+    assert!(name_at(&s, 80, 0).is_some_and(|n| n.starts_with("mount (")), "{:?}", name_at(&s, 80, 0));
+}
+
+#[test]
+fn a_name_that_changes_hands_takes_the_threads_of_its_body_along() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"k","expression":"3","unit":""}));
+    run(&mut s, "solid.cylinder", json!({"radius":3,"height":10,"body_name":"pin"}));
+    run(&mut s, "solid.thread", json!({"face":[3,0,5],"designation":"M6","length":5,"from":[3,0,0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["pin"],"count1":"k","spacing1":20,"dir1":[1,0,0]}));
+    run(&mut s, "body.rename", json!({"body":"pin (3)","name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"2"}));
+    run(&mut s, "solid.cylinder", json!({"base":[60,30,0],"radius":3,"height":10,"operation":"new","body_name":"Top"}));
+    run(&mut s, "parameters.change", json!({"name":"k","expression":"3"}));
+    assert_eq!(name_at(&s, 60, 30).as_deref(), Some("Top"));
+    let state = s.model.state();
+    let on_top = state.threads.iter().filter(|t| t.body == "Top").count();
+    assert_eq!(on_top, 0, "the unthreaded body has no thread; the displaced copy's follows it");
+    let displaced = name_at(&s, 40, 0).unwrap_or_default();
+    assert!(state.threads.iter().any(|t| t.body == displaced), "the displaced copy {displaced} keeps its thread");
+}
+
+#[test]
 fn pattern_member_numbers_start_with_two_in_every_command() {
     for (command, params) in [
         ("solid.pattern.rectangular", json!({"features":["Seed"],"dir1":[1,0,0],"count1":2,"spacing1":30})),
