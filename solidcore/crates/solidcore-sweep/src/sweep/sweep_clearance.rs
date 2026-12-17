@@ -10,7 +10,7 @@
 //! | [`an_edge_pierces_a_face`] | (none) |
 //!
 //! Deviations: none (new code). Only edge and face pairs whose boxes overlap are solved
-//! ([`crate::intersect::api_intersectors::intersect_curve_face`]).
+//! (`intersect::api_intersectors::intersect_curve_face`).
 
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -75,11 +75,12 @@ fn edge_pierces(
             c.evaluate_point(k, interval.min())?,
             c.evaluate_point(k, interval.max())?,
         ];
-        let hits = match crate::intersect::api_intersectors::intersect_curve_face(k, c, b, f) {
-            Ok(h) => h,
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => continue,
-        };
+        let hits =
+            match solidcore_kernel::intersect::api_intersectors::intersect_curve_face(k, c, b, f) {
+                Ok(h) => h,
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Err(_) => continue,
+            };
         let away = |p: crate::math::Point3| ends.iter().all(|q| (p - *q).length() > near);
         if hits.points.iter().any(|&p| away(p))
             || hits.curves.iter().any(|o| {
