@@ -92,6 +92,8 @@ enum K {
     /// whose move is not captured goes from where the part is shown to where the design has it
     /// ([`pending_pick_frame`]).
     PendingPicks,
+    /// Ordered trim planes, each authored in the active component's frame.
+    HerePlanes,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -246,9 +248,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => {
-            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
-        }
+        "solid.split_body" => &[
+            ("plane", Plane),
+            ("trim_planes", HerePlanes),
+            ("tool", Picks),
+            ("tool_faces", ToolPicks),
+            ("bodies", Body),
+            ("body", Body),
+            ("keep_name_at", BodyPoint),
+        ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -1663,7 +1671,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2417,6 +2425,23 @@ fn map_local_with_input(
                     m.f.sketch = keep;
                     r
                 }
+                HerePlanes => v.as_array().map(|planes| {
+                    Value::Array(
+                        planes
+                            .iter()
+                            .map(|plane| {
+                                let Some(fields) = plane.as_object() else { return plane.clone() };
+                                if fields.contains_key("saved_plane") {
+                                    return plane.clone();
+                                }
+                                let mut fields = fields.clone();
+                                fields.entry("origin").or_insert_with(|| pt(Vec3::ZERO));
+                                let explicit = Value::Object(fields);
+                                m.active_plane(&explicit).unwrap_or(explicit)
+                            })
+                            .collect(),
+                    )
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;

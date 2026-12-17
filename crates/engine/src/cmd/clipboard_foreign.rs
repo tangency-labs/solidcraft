@@ -348,7 +348,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            // A copy in the root reads its sources live, like any root sketch.
+            if component == 0 {
+                // Every source is copied with it, so no link names a placement of the other design.
+                solidcraft_doc::project::release_link_sketch_placements(sketch, transform, |_| true);
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            }
             solidcraft_doc::reframe_plane_placements(plane, transform, source)?;
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;

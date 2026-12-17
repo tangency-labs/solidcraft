@@ -1,1 +1,0 @@
-split: a split whose Boolean merge meets a face lying in the other plane over its whole extent keeps their crossing, closing loops it left open
