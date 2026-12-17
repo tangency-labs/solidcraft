@@ -13,7 +13,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::Vec3;
 
-use crate::path::{rotate_about, PathSpan};
+use crate::path::{PathSpan, rotate_about};
 use crate::sketch::{cross3, len3, unit3};
 
 /// Where a ribbon's roll is held along its path.
@@ -116,11 +116,7 @@ fn dot3(a: Vec3, b: Vec3) -> f64 {
 /// `angle` wrapped into (-π, π].
 fn wrapped(angle: f64) -> f64 {
     let a = angle.rem_euclid(TAU);
-    if a > PI {
-        a - TAU
-    } else {
-        a
-    }
+    if a > PI { a - TAU } else { a }
 }
 
 /// The roll of `normal` about `tangent` from the frame's reference `u`; `None` when the normal
