@@ -428,6 +428,7 @@ fn warms_multi_wave_diamond_hierarchy_in_parallel_waves() {
     assert_eq!(reopened.model.last_recomputed, 0);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn warms_linked_design_with_embedded_step_import_after_settling_import_checks() {
     let dir = tempfile::tempdir().unwrap();
@@ -546,6 +547,7 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
 ///
 /// Run in release mode:
 /// `cargo test -p solidcraft-engine --release --offline bench_warm_caches_three_level_assembly_reopen -- --ignored --nocapture`
+#[cfg(feature = "solidcore")]
 #[test]
 #[ignore]
 fn bench_warm_caches_three_level_assembly_reopen() {
