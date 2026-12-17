@@ -403,9 +403,10 @@ mod tests {
         let reply = s.execute("weld.status", &json!({})).unwrap();
         let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
         assert_eq!(built, ["built", "built", "built"], "{reply}");
-        let world = s.world_state().unwrap();
+        // beads are for display only (#29046): read from the drawn beads, not the model
+        let beads = s.weld_beads();
         for bead in ["W1 bead", "W2 bead", "W3 bead"] {
-            let volume = world.body(bead).unwrap_or_else(|| panic!("{bead}")).body.volume_at(1e-9).unwrap();
+            let volume = beads.iter().find(|b| b.name == bead).unwrap_or_else(|| panic!("{bead}")).body.volume_at(1e-9).unwrap();
             assert!((volume - 320.0).abs() < 1e-6, "{bead}: {volume}");
         }
         let copied = |n: usize| s.doc.welds[n].settings.picks["line"].iter().map(|p| p.body.clone().unwrap_or_default()).collect::<Vec<_>>();
@@ -421,7 +422,36 @@ mod tests {
         assert!(twice.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{twice:?}");
         let both = s.execute("weld.copy", &json!({"id":id,"offset":[1,0,0],"mirror":{"point":[0,0,0],"normal":[1,0,0]}}));
         assert!(both.is_err(), "{both:?}");
+        // a zero offset, or a part map naming the same parts, leaves every pick where it is
+        for in_place in [json!({"id":id,"offset":[0,0,0]}), json!({"id":id,"parts":{"Web":"Web"}})] {
+            let got = s.execute("weld.copy", &in_place);
+            assert!(got.as_ref().is_err_and(|e| e.to_string().contains("twice")), "{in_place}: {got:?}");
+        }
+        let flat = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[0,0,0]}}));
+        assert!(flat.as_ref().is_err_and(|e| e.to_string().contains("no length")), "{flat:?}");
         assert_eq!(s.doc, before, "nothing saved");
+
+        // review on #32707: the copy starts from where the weld is now. Web made 10 long, its side
+        // face moves from x = 4 to x = 6; mirrored about x = 26 it lands on Web 3's face at x = 46 (W2
+        // welds Web 2's at x = 36)
+        // picks made in the panel carry their names; these, made without, are named on the parts as
+        // they are (a pick with no name is found again only where it was picked, #27177)
+        let named = {
+            let state = s.world_state().unwrap();
+            let parts: Vec<_> = state.bodies.iter().collect();
+            solidcraft_doc::weld_follow::follow_picks(&s.doc.welds[0].settings, &parts).unwrap()
+        };
+        s.doc_mut().welds[0].settings = named;
+        let web_box = s.doc.features[1].id;
+        s.execute("timeline.edit", &json!({"feature": web_box.to_string(), "set": {"length": 10}})).unwrap();
+        let after = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 3"},"mirror":{"point":[26,0,0],"normal":[1,0,0]}})).unwrap();
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let built: Vec<&str> = reply["welds"].as_array().unwrap().iter().filter_map(|w| w["status"].as_str()).collect();
+        assert_eq!(built, ["built", "built", "built"], "{reply}");
+        let copy = s.doc.welds.iter().find(|w| Some(w.id) == after["id"].as_u64()).unwrap();
+        let on_web = copy.settings.picks["line"].iter().find(|p| p.body.as_deref() == Some("Web 3")).unwrap();
+        assert!(on_web.face.is_some_and(|q| (q[0] - 46.0).abs() < 1e-6), "{on_web:?}");
+        assert!(s.doc.welds[0].settings.picks["line"][0].face.is_some_and(|q| (q[0] - 4.0).abs() < 1e-6), "the source weld is not written");
     }
     /// #24180 W19 item 2: a hole through the base under the fillet's leg (x from 5 to 9, y from 5
     /// to 13), not crossing the joint: the weld is built over it and its note names the part.

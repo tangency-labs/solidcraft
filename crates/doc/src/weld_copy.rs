@@ -1,8 +1,10 @@
 //! A weld copied moved or mirrored, onto the same or other parts (#24180 W59, `weld.copy`).
 //!
-//! The copy keeps the weld's settings. Each pick's point is moved (or mirrored) and its part
-//! renamed as asked; the face or edge it names is then found again on that part where the point
-//! lands, within the weld tolerance, by the exact geometry. A fixed point is moved alone. What a
+//! The copy keeps the weld's settings and starts from where the weld is now: its picks are first
+//! found again on the current parts by their names ([`crate::weld_follow::follow_picks`]; nothing
+//! is written back to the weld). Each pick's point is then moved (or mirrored) and its part
+//! renamed as asked; the face or edge it names is found again on that part where the point lands,
+//! within the weld tolerance, by the exact geometry. A fixed point is moved alone. What a
 //! pick kept to find itself again after its part changed (its persistent name, its distances from
 //! two edges) and a spot's id from another system are left off: the copy names its picks the
 //! first time it follows its parts, and an id names one spot only.
@@ -11,9 +13,12 @@ use std::collections::BTreeMap;
 
 use solidcraft_kernel::Body;
 
-use crate::ModelState;
+use cad_geom::symmetry::MirrorPlane;
+
 use crate::weld::WeldSettings;
 use crate::weld_build::TOUCH;
+use crate::weld_follow::{WeldStatus, follow_picks};
+use crate::{ModelBody, ModelState};
 
 /// How a copy is placed: moved by an offset, or mirrored about the plane through a point square
 /// to a normal.
@@ -24,17 +29,18 @@ pub enum Placing {
 }
 
 impl Placing {
-    /// `p` placed. A mirror's normal is taken as a direction: its length does not matter.
-    fn place(&self, p: [f64; 3]) -> [f64; 3] {
+    /// `p` placed, by the kernel's move and solidcore's mirror plane. A mirror's normal is taken
+    /// as a direction: its length does not matter. `None` for a normal of no length.
+    fn place(&self, p: [f64; 3]) -> Option<[f64; 3]> {
         match *self {
-            Placing::Offset(d) => std::array::from_fn(|i| p[i] + d[i]),
-            Placing::Mirror { point, normal } => {
-                let length = (0..3).map(|i| normal[i] * normal[i]).sum::<f64>().sqrt();
-                let n: [f64; 3] = std::array::from_fn(|i| normal[i] / length);
-                let off: f64 = (0..3).map(|i| (p[i] - point[i]) * n[i]).sum();
-                std::array::from_fn(|i| p[i] - 2.0 * off * n[i])
-            }
+            Placing::Offset(d) => Some(solidcraft_kernel::affine::translated_point(p, d)),
+            Placing::Mirror { point, normal } => MirrorPlane::through(point.into(), normal.into()).map(|plane| plane.reflect(p.into()).into()),
         }
+    }
+
+    /// Whether it leaves every point where it is: no offset at all.
+    fn in_place(&self) -> bool {
+        matches!(self, Placing::Offset(d) if d.iter().all(|x| *x == 0.0))
     }
 
     /// Why it cannot place anything: a number that is not finite, a mirror normal of no length.
@@ -43,29 +49,41 @@ impl Placing {
         match self {
             Placing::Offset(d) if !finite(d) => Some("the offset is not three finite numbers"),
             Placing::Mirror { point, normal } if !finite(point) || !finite(normal) => Some("the mirror plane is not given in finite numbers"),
-            Placing::Mirror { normal, .. } if normal.iter().all(|x| x.abs() < 1e-12) => Some("the mirror plane's normal has no length"),
+            Placing::Mirror { point, normal } if MirrorPlane::through((*point).into(), (*normal).into()).is_none() => {
+                Some("the mirror plane's normal has no length")
+            }
             _ => None,
         }
     }
 }
 
 /// `settings` copied placed by `placing`, its parts renamed by `parts` (a part not named keeps its
-/// name), each face and edge pick found again on its part in `state`.
+/// name), each face and edge pick found again on its part in `state`. The weld's picks are first
+/// followed to where its parts are now in `state`.
 ///
 /// # Errors
-/// The placing refused, a part that is not in `state` or not exact, a pick with no point to find
-/// it again by, a point that lands on no face or edge of its part.
+/// The placing refused, the weld's picks not found on the current parts, a copy that leaves every
+/// pick where it is (no offset and no part renamed: it would weld the joint twice), a part that
+/// is not in `state` or not exact, a pick with no point to find it again by, a point that lands on
+/// no face or edge of its part.
 pub fn copied(settings: &WeldSettings, parts: &BTreeMap<String, String>, placing: Placing, state: &ModelState) -> Result<WeldSettings, String> {
     if let Some(why) = placing.refusal() {
         return Err(why.into());
     }
-    let mut copy = settings.clone();
+    let current: Vec<&ModelBody> = state.bodies.iter().collect();
+    let mut copy =
+        follow_picks(settings, &current).map_err(|status| format!("the weld is not where its picks were made: {}", not_followed(status)))?;
+    let renamed = copy.picks.values().flatten().filter_map(|p| p.body.as_ref()).any(|b| parts.get(b).is_some_and(|to| to != b));
+    if placing.in_place() && !renamed {
+        return Err("a copy in place on its own parts welds the joint twice: give an offset, a mirror plane or other parts".into());
+    }
+    let place = |p: [f64; 3]| placing.place(p).ok_or_else(|| String::from("the mirror plane's normal has no length"));
     for (group, picks) in &mut copy.picks {
         for pick in picks.iter_mut() {
             pick.name = None;
             pick.from_edges = None;
             pick.source = None;
-            pick.point = pick.point.map(|p| placing.place(p));
+            pick.point = pick.point.map(place).transpose()?;
             let Some(old) = pick.body.clone() else {
                 continue;
             };
@@ -76,12 +94,12 @@ pub fn copied(settings: &WeldSettings, parts: &BTreeMap<String, String>, placing
             }
             match (pick.edge, pick.face) {
                 (Some(q), _) => {
-                    let q = placing.place(q);
+                    let q = place(q)?;
                     pick.edge = Some(q);
                     pick.index = Some(edge_at(&body.body, q).ok_or_else(|| format!("a `{group}` pick lands on no edge of {name}"))?);
                 }
                 (None, Some(q)) => {
-                    let q = placing.place(q);
+                    let q = place(q)?;
                     pick.face = Some(q);
                     let face = body.body.face_within(q.into(), TOUCH).ok().flatten();
                     pick.index = Some(face.ok_or_else(|| format!("a `{group}` pick lands on no face of {name}"))?);
@@ -93,6 +111,15 @@ pub fn copied(settings: &WeldSettings, parts: &BTreeMap<String, String>, placing
     }
     copy.validate()?;
     Ok(copy)
+}
+
+/// Why a weld's picks were not followed, in the follower's words.
+fn not_followed(status: WeldStatus) -> String {
+    match status {
+        WeldStatus::Lost(why) | WeldStatus::Failed(why) | WeldStatus::Suppressed(why) => why,
+        WeldStatus::Ambiguous { why, .. } | WeldStatus::NoLongerFits { why, .. } => why,
+        WeldStatus::Built => "it does not build".into(),
+    }
 }
 
 /// The edge of `body` nearest `q`, within the weld tolerance.
