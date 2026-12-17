@@ -431,17 +431,6 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
             K::Distance,
             [0.0, 5.0],
         ),
-        // the rail on the top, a circle of radius 7 - r, reaches the boss at r = 4.3
-        (
-            "boss",
-            union(Shape::Cylinder([0.0; 3], 7.0, 48.2), Shape::Cylinder([0.0, 0.0, 48.2], 2.7, 2.0)),
-            Blend::Round,
-            vec![rim(7.0, 48.2)],
-            6.9,
-            R::RunsIntoMaterial,
-            K::Radius,
-            [4.28, 4.3],
-        ),
         // the bands meet at 7.5, a full round of the 15 wide end
         (
             "narrow_end",
@@ -472,6 +461,23 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
         assert_eq!((why, kind), (reason, fit), "{name}");
         assert!(size > lo && size < hi, "{name}: {size} outside ({lo}, {hi})");
     }
+    // The bossed can's rim, which ran into the boss (`RunsIntoMaterial`, fit 4.3), builds since
+    // tangency-labs/solidcore#3466: the round keeps its radius and the boss's wall, carried on
+    // down, cuts it off. The cylinder (r 7, 48.2 tall) and boss (r 2.7, 2 tall) less, outside
+    // the boss's column, the R6.9 round's depth 6.9 - sqrt(6.9^2 - (rho - 0.1)^2) at the
+    // distance rho from the axis (midpoint, 400000 points over rho in [2.7, 7]).
+    let bossed = union(Shape::Cylinder([0.0; 3], 7.0, 48.2), Shape::Cylinder([0.0, 0.0, 48.2], 2.7, 2.0));
+    let built = timed("boss", move || blend(&bossed, Blend::Round, &[rim(7.0, 48.2)], &[6.9], TOL, &[], &[], Corners::Filled).unwrap());
+    let n = 400_000_u32;
+    let mut taken = 0.0;
+    for i in 0..n {
+        let rho = 2.7 + 4.3 * (f64::from(i) + 0.5) / f64::from(n);
+        taken += rho * (6.9 - (6.9 * 6.9 - (rho - 0.1) * (rho - 0.1)).sqrt());
+    }
+    taken *= 2.0 * PI * 4.3 / f64::from(n);
+    let expected = PI * 49.0 * 48.2 + PI * 2.7 * 2.7 * 2.0 - taken;
+    let v = volume(&built, 1e-10).unwrap();
+    assert!((v - expected).abs() <= 1e-6 * expected, "boss: {v}, expected {expected}");
 }
 
 /// The 4 mm rib's two top edges chamfered 3 mm along the top at 45 degrees (`chamfer_sides`):

@@ -1260,7 +1260,7 @@ pub enum ParamUser {
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
-    Canvas { canvas: u64, name: String, input: String },
+    Canvas { canvas: crate::ids::ObjectId, name: String, input: String },
     /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).

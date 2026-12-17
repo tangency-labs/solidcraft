@@ -2172,7 +2172,7 @@ mod imp {
     /// as the exact cylinder: a profile of such circles alone is swept untwisted, and such holes
     /// in another outer loop are cut from the sweep of the rest. Other loops are skinned, and an
     /// arc centred on the line within a loop of other curves still is.
-    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
         let pieces = pieces(region.loops());
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
@@ -2246,7 +2246,7 @@ mod imp {
     /// and its length, when the sweep's laws only turn the profile about that line through the
     /// path's start (no end scale, no rails): each station is then the profile turned about the
     /// axis and moved along it.
-    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepControl, start: Vec3) -> Option<(Vec3, f64)> {
+    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepOptions, start: Vec3) -> Option<(Vec3, f64)> {
         if ctl.scale != 1.0 || !ctl.rails.is_empty() {
             return None;
         }
@@ -2300,7 +2300,7 @@ mod imp {
         plane: &Plane,
         region: &NumberedRegion,
         path: &[crate::PathSeg],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         start: Vec3,
         bores: &[(Vec3, f64)],
         straight: Option<(Vec3, f64)>,
@@ -2400,7 +2400,7 @@ mod imp {
         region: &NumberedRegion,
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
     ) -> Result<Body> {
         let translate = ctl.orientation == crate::SweepOrientation::Parallel;
         let pieces = pieces(region.loops());
@@ -2459,7 +2459,7 @@ mod imp {
                 crate::SweepOrientation::Direction(_) if ri > 0 => direction_offset(plane, start, first_t, a0, t0, u0, ctl, &at_start)?,
                 _ => 0.0,
             };
-            let run_ctl = crate::SweepControl {
+            let run_ctl = crate::SweepOptions {
                 orientation: ctl.orientation,
                 twist: ctl.twist * (u1 - u0) - back,
                 scale: law(u1) / law(u0),
@@ -2565,10 +2565,10 @@ mod imp {
         a0: Vec3,
         t0: Vec3,
         u0: f64,
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         at_start: &Affine,
     ) -> Result<f64> {
-        let law = crate::SweepControl { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
+        let law = crate::SweepOptions { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
         // A two-station path from the start to here with the two directions: the law's section here.
         let st = crate::sweep_path::controlled_stations(plane, &[start, a0], &[first_t, t0], &[], &law)?;
         let want = st.last().map(|s| s.apply(plane.x)).ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
