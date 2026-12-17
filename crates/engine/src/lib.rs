@@ -8066,7 +8066,8 @@ pub fn step_params(step: &Value) -> Result<Value> {
 /// Step `step` of `script`'s `params`, as [`step_params`] reads them, with what the script's
 /// `about` says about its steps: a `timeline.add` step that names no `format` gets the script's
 /// `about.format` (and `about.format_pending`), so its feature gets the format steps a design of
-/// that format gets as it opens (#34235). Every runner of a script reads its steps' parameters here.
+/// that format gets as it opens (#34235). The engine's and the app's `engine.script` read their
+/// steps' parameters here; a batch has no `about`, so it reads them as [`step_params`] does.
 pub fn script_step_params(script: &Value, step: &Value) -> Result<Value> {
     let mut params = step_params(step)?;
     if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {

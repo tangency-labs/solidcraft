@@ -336,7 +336,10 @@ fn add_and_export_replies_match_the_output_schema() {
     assert_eq!(exported["steps"].as_u64(), exported["script"]["commands"].as_array().map(|c| c.len() as u64), "{exported}");
     let mut about: Vec<_> = exported["script"]["about"].as_object().into_iter().flat_map(|o| o.keys().cloned()).collect();
     about.sort();
-    assert_eq!(about, ["design", "format", "replay", "version"], "{exported}");
+    // `format_pending` only while this build has pending format changes (#34235).
+    let pending = !solidcraft_doc::format::pending_names().is_empty();
+    let expected: Vec<&str> = ["design", "format"].into_iter().chain(pending.then_some("format_pending")).chain(["replay", "version"]).collect();
+    assert_eq!(about, expected, "{exported}");
     assert!(exported["script"]["commands"].as_array().is_some_and(|c| c.iter().all(|c| c["command"].is_string() && c.get("params").is_some())));
 
     let mut t = warn_session();

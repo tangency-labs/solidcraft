@@ -68,21 +68,28 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
     let format = recorded_format(cmd, p)?;
     let params = step_params(cmd, p.get("params"))?;
-    let ((mut feature, params), step_raw) = {
-        let unwrapped = step_feature(raw, true, &s.doc, &format);
-        match recorded_feature(cmd, &unwrapped, &format, &params) {
-            Ok(f) => (f, unwrapped),
+    let read = |format: &RecordedFormat| -> Result<Option<((Feature, Vec<Param>), Map<String, Value>)>> {
+        let unwrapped = step_feature(raw, true, &s.doc, format);
+        match recorded_feature(cmd, &unwrapped, format, &params) {
+            Ok(f) => Ok(f.map(|f| (f, unwrapped))),
             Err(e) => {
-                let verbatim = step_feature(raw, false, &s.doc, &format);
-                match recorded_feature(cmd, &verbatim, &format, &params) {
-                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
-                        (f, verbatim)
+                let verbatim = step_feature(raw, false, &s.doc, format);
+                match recorded_feature(cmd, &verbatim, format, &params) {
+                    Ok(Some(f)) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
+                        Ok(Some((f, verbatim)))
                     }
-                    _ => return Err(e),
+                    _ => Err(e),
                 }
             }
         }
     };
+    // A step whose format's steps leave a name they could not resolve is read as this build's
+    // format, as every step was before #34235 (`recorded_feature`).
+    let read = match read(&format)? {
+        Some(read) => read,
+        None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
+    };
+    let ((mut feature, params), step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
@@ -117,9 +124,9 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document, format: 
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
-    // A step of an older format gets the format's own step instead (`recorded_feature`); this
-    // one stands in for it where no format step runs.
-    if !format.upgrades {
+    // A step of a format before `v85/extrude-reference-points-name-no-face.rs` gets that step
+    // itself (`recorded_feature`); this stands in for it where it doesn't run.
+    if format.version >= REFERENCE_POINTS_NAME_NO_FACE {
         drop_legacy_reference_point_names(&mut raw);
     }
     raw
@@ -207,6 +214,11 @@ fn resolve_plane_refs(v: &mut Value, doc: &Document) {
     }
 }
 
+/// The format whose step takes the names of extrude reference points out
+/// (`format/v85/extrude-reference-points-name-no-face.rs`), which
+/// [`drop_legacy_reference_point_names`] does for a step that doesn't run it.
+const REFERENCE_POINTS_NAME_NO_FACE: u32 = 85;
+
 /// The design format a `timeline.add` step's feature is written in (#34235): the header of the
 /// one-feature design [`recorded_feature`] reads it through.
 struct RecordedFormat {
@@ -214,6 +226,16 @@ struct RecordedFormat {
     header: Map<String, Value>,
     /// Whether reading a design with this header runs format steps (`Family::needs_upgrade`).
     upgrades: bool,
+    /// The format number the header says, this build's when the step says none or a newer one.
+    version: u32,
+}
+
+impl RecordedFormat {
+    /// This build's format: what a step that says none is read as.
+    fn current() -> Self {
+        use solidcraft_doc::format::{FORMAT, format_string};
+        RecordedFormat { header: Map::from_iter([("format".to_string(), json!(format_string(FORMAT)))]), upgrades: false, version: FORMAT }
+    }
 }
 
 /// The step's `format` and `format_pending`, read by the design reader's own
@@ -224,14 +246,13 @@ struct RecordedFormat {
 /// feature this build can't read as a placeholder that fails later, where the step is refused
 /// now, as it always was.
 fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
-    use solidcraft_doc::format::{DESIGN, FORMAT, format_string};
+    use solidcraft_doc::format::DESIGN;
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
-    let current = || Map::from_iter([("format".to_string(), json!(format_string(FORMAT)))]);
     let Some(format) = given("format") else {
         if given("format_pending").is_some() {
             return Err(bad(cmd, "`format_pending` needs the `format` it belongs to"));
         }
-        return Ok(RecordedFormat { header: current(), upgrades: false });
+        return Ok(RecordedFormat::current());
     };
     let mut header = Map::from_iter([("format".to_string(), format.clone())]);
     if let Some(pending) = given("format_pending") {
@@ -241,12 +262,11 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
     let (version, applied) = DESIGN
         .take_version(&mut said)
         .map_err(|e| bad(cmd, format!("`format` and `format_pending` must name a design format as a design file does: {e}")))?;
-    let newer = DESIGN.newer(version, applied.as_deref()).is_some();
-    if newer {
-        header = current();
+    if DESIGN.newer(version, applied.as_deref()).is_some() {
+        return Ok(RecordedFormat::current());
     }
-    let upgrades = !newer && DESIGN.needs_upgrade(version, applied.as_deref());
-    Ok(RecordedFormat { header, upgrades })
+    let upgrades = DESIGN.needs_upgrade(version, applied.as_deref());
+    Ok(RecordedFormat { header, upgrades, version })
 }
 
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
@@ -255,7 +275,8 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
 /// format gets as it opens (`DESIGN.upgrade`), so it keeps the result it was recorded with. The
 /// model parameters the step brings (`params`) are that design's then, and come back as the
 /// steps left them, so a parameter a step renames is renamed where the feature uses it too.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<(Feature, Vec<Param>)> {
+/// `None` when the steps leave a name they could not resolve: see below.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<(Feature, Vec<Param>)>> {
     let mut raw = raw.clone();
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
@@ -275,11 +296,12 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
     design.extend([("name".into(), json!("")), ("params".into(), brought), ("features".into(), json!([Value::Object(raw)]))]);
     let design = Value::Object(design);
     let mut d = Document::from_json(&design.to_string()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
-    // A name an older format kept where this one keeps a feature id resolves against the design
-    // being read; this one-feature design has none, so the reference is refused, as a step at this
-    // build's format holding the name always was.
-    if let Some(name) = d.deleted_feature_names.values().next() {
-        return Err(bad(cmd, format!("invalid feature: it names `{name}`, where this format refers to a feature by id")));
+    // A name an older format kept where this one keeps a feature id (`v85/construction-refs-by-id.rs`)
+    // resolves against the design being read. This one-feature design has no other feature, so
+    // the step gives the name an id no feature here has, which a feature of the replayed design may
+    // have. The caller reads such a step as it always did instead.
+    if !d.deleted_feature_names.is_empty() {
+        return Ok(None);
     }
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
     // An input the step names keeps the name the steps gave it; one it leaves unnamed is named
@@ -293,7 +315,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
-    Ok((f, params))
+    Ok(Some((f, params)))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {
@@ -433,7 +455,8 @@ pub(crate) fn recorded_step_params(script: &Value, id: &str, params: &mut Value)
         return;
     }
     p.insert("format".into(), format.clone());
-    if let Some(pending) = about.get("format_pending").filter(|v| !v.is_null()) {
+    // As for `about.format`: a list that is no list of names is left out, as `about` was before.
+    if let Some(pending) = about.get("format_pending").filter(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
         p.insert("format_pending".into(), pending.clone());
     }
 }

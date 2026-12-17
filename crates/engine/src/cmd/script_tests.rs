@@ -696,7 +696,8 @@ fn add_resolves_legacy_seed_and_plane_names() {
 /// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
 /// as opening a saved design does, so the From face keeps its own name; a step this build records
 /// replays unchanged. A script that says it is of a format before the change (84) gets the
-/// format's own step instead, and the name is taken out once (#34235).
+/// format's own step instead, and the name is taken out once; one of a later format that still
+/// runs other steps (86) has it taken out as a script of this build's has (#34235).
 #[test]
 fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     let mut s = Session::default();
@@ -715,10 +716,14 @@ fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
     let recorded = script(&mut s);
-    let older = solidcraft_doc::format::format_string(84);
-    for (old, kept, format) in
-        [(json!(["F2:x0", names[0]]), &names, None), (json!(names), &names, None), (json!(["F2:x0", names[0]]), &names, Some(&older))]
-    {
+    let (older, later) = (solidcraft_doc::format::format_string(84), solidcraft_doc::format::format_string(86));
+    let cases = [
+        (json!(["F2:x0", names[0]]), &names, None),
+        (json!(names), &names, None),
+        (json!(["F2:x0", names[0]]), &names, Some(&older)),
+        (json!(["F2:x0", names[0]]), &names, Some(&later)),
+    ];
+    for (old, kept, format) in cases {
         let mut script = recorded.clone();
         if let Some(format) = format {
             script["about"]["format"] = json!(format);
@@ -1625,11 +1630,11 @@ fn a_step_names_its_own_format() {
 }
 
 /// A name an older format kept where this one keeps a feature id (a revolve's construction axis,
-/// before #28953) has no design to resolve against in a replayed step: the step is refused, as a
-/// step at this build's format holding the name is, rather than given an id some other feature of
-/// the design may have.
+/// before #28953) has no design to resolve against in a replayed step. The step is read as this
+/// build's format, as before #34235, rather than given an id another feature of the replayed
+/// design may have: this build refuses a revolve axis by name, at either format.
 #[test]
-fn a_name_only_the_recorded_design_could_resolve_is_refused() {
+fn a_step_with_a_name_only_the_recorded_design_could_resolve_is_read_as_before() {
     use solidcraft_doc::format::{FORMAT, format_string};
     let (mut s, _) = g1_loft();
     run(&mut s, "solid.revolve", json!({"sketch": "A", "axis": "Y", "angle": "90 deg", "body_name": "Turned", "name": "Turn"}));
@@ -1640,8 +1645,7 @@ fn a_name_only_the_recorded_design_could_resolve_is_refused() {
         let before = s.doc.features.len();
         let e = s.execute("timeline.add", &json!({"feature": turn, "format": format})).unwrap_err().to_string();
         assert_eq!(s.doc.features.len(), before, "{e}");
-        if format != format_string(FORMAT) {
-            assert!(e.contains("names `Spine`"), "{e}");
-        }
+        let now = s.execute("timeline.add", &json!({"feature": turn})).unwrap_err().to_string();
+        assert_eq!(e, now, "refused as a step that says no format is");
     }
 }
