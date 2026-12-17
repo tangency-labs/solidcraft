@@ -92,6 +92,8 @@ enum K {
     /// whose move is not captured goes from where the part is shown to where the design has it
     /// ([`pending_pick_frame`]).
     PendingPicks,
+    /// Ordered trim planes, each authored in the active component's frame.
+    HerePlanes,
     /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
@@ -144,6 +146,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "bodies",
     "body",
     "exclude_pairs",
+    "face_bodies",
     "face_body",
     "ignore",
     "keep_body",
@@ -216,7 +219,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // faces (a tool on a part placed apart is refused, as it was, rather than cutting where
         // that part was made). The sketch it may split with is read in the sketch's own
         // component.
-        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)],
+        "solid.split_face" => {
+            &[("faces", Picks), ("face_bodies", Body), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)]
+        }
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -246,9 +251,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => {
-            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
-        }
+        "solid.split_body" => &[
+            ("plane", Plane),
+            ("trim_planes", HerePlanes),
+            ("tool", Picks),
+            ("tool_faces", ToolPicks),
+            ("bodies", Body),
+            ("body", Body),
+            ("keep_name_at", BodyPoint),
+        ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -1457,6 +1468,51 @@ pub fn inner_undoable() -> bool {
     INNER_UNDOABLE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Only the next host command maps world picks; its own nested calls use local picks.
+    static HOST_WORLD_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn take_host_world_picks() -> bool {
+    HOST_WORLD_PICKS.with(|v| v.replace(false))
+}
+
+/// A host call supplies fresh world coordinates even inside `plugin.run`.
+/// Keep its mapping state separate from the command that invoked the guest.
+pub(crate) fn host_call() -> HostCall {
+    HostCall {
+        world_picks: HOST_WORLD_PICKS.with(|v| v.replace(true)),
+        mapped: MAPPED.with(|v| v.replace(false)),
+        outer_move: OUTER_MOVE.with(|v| v.replace(false)),
+        refusal: REFUSAL.with(|v| v.take()),
+        picks: PICKS.with(|v| v.take()),
+        box_names: BOX_NAMES.with(|v| v.take()),
+        copy_frames: COPY_FRAMES.with(|v| v.take()),
+    }
+}
+
+pub(crate) struct HostCall {
+    world_picks: bool,
+    mapped: bool,
+    outer_move: bool,
+    refusal: Option<String>,
+    picks: Vec<Pick>,
+    box_names: Vec<(usize, String, String)>,
+    copy_frames: Option<Value>,
+}
+
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        HOST_WORLD_PICKS.with(|v| v.set(self.world_picks));
+        MAPPED.with(|v| v.set(self.mapped));
+        OUTER_MOVE.with(|v| v.set(self.outer_move));
+        REFUSAL.with(|v| v.replace(self.refusal.take()));
+        PICKS.with(|v| v.replace(std::mem::take(&mut self.picks)));
+        BOX_NAMES.with(|v| v.replace(std::mem::take(&mut self.box_names)));
+        COPY_FRAMES.with(|v| v.replace(self.copy_frames.take()));
+    }
+}
+
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
@@ -1474,7 +1530,7 @@ impl Nested {
             d.set(n + 1);
             n == 0
         });
-        if outer {
+        if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
             MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
@@ -1663,7 +1719,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2249,6 +2305,30 @@ fn map_local_with_input(
             m.changed = true;
         }
     }
+    let split_face_bodies = (id == "solid.split_face").then(|| obj.get("face_bodies")?.as_array()).flatten().filter(|bodies| !bodies.is_empty());
+    if let Some(targets) = split_face_bodies {
+        if obj.get("faces").and_then(Value::as_array).is_some_and(|faces| {
+            faces
+                .iter()
+                .zip(targets)
+                .any(|(face, target)| face.get("body").and_then(Value::as_str).is_some_and(|embedded| Some(embedded) != target.as_str()))
+        }) {
+            refuse("a face pick's body must match its entry in `face_bodies`");
+            return None;
+        }
+        let cutter = obj.get("tool").and_then(|tool| tool.get("body")).and_then(Value::as_str);
+        let bodies = m.f.bodies(s);
+        for name in targets.iter().filter_map(Value::as_str).chain(cutter) {
+            // Only the canonical placement uses the definition's name. Tree traversal can
+            // enumerate a nested copy first, while evaluation still uses the canonical path.
+            if let Some((world, definition, _)) = bodies.iter().find(|(world, _, _)| world == name)
+                && world != definition
+            {
+                refuse(format!("Split Face on several bodies cannot use `{name}`: select `{definition}` instead"));
+                return None;
+            }
+        }
+    }
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
@@ -2300,6 +2380,15 @@ fn map_local_with_input(
                     local
                 }
                 Pick => m.pick(v, body.as_deref()),
+                Picks
+                    if let Some(bodies) = split_face_bodies
+                        && let Some(faces) = v.as_array()
+                        && faces.len() == bodies.len() =>
+                {
+                    Some(Value::Array(
+                        faces.iter().zip(bodies).map(|(face, name)| m.picks(face, name.as_str()).unwrap_or_else(|| face.clone())).collect(),
+                    ))
+                }
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
                 ActiveTool => m.active_tool(v),
@@ -2392,6 +2481,20 @@ fn map_local_with_input(
                         None
                     }
                 }
+                // A shared plane is authored once, in the feature frame. A shared tool-face
+                // point is likewise kept in its own body's frame for each target's evaluation.
+                Plane if split_face_bodies.is_some() => {
+                    let first = m.first.replace(m.f.active);
+                    let plane = m.limit(v, None);
+                    m.first = first;
+                    plane
+                }
+                ToolFace if split_face_bodies.is_some() => {
+                    let first = m.first.take();
+                    let tool = m.tool_face(v, v.get("body").and_then(Value::as_str));
+                    m.first = first;
+                    tool
+                }
                 Plane => m.limit(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
@@ -2417,6 +2520,23 @@ fn map_local_with_input(
                     m.f.sketch = keep;
                     r
                 }
+                HerePlanes => v.as_array().map(|planes| {
+                    Value::Array(
+                        planes
+                            .iter()
+                            .map(|plane| {
+                                let Some(fields) = plane.as_object() else { return plane.clone() };
+                                if fields.contains_key("saved_plane") {
+                                    return plane.clone();
+                                }
+                                let mut fields = fields.clone();
+                                fields.entry("origin").or_insert_with(|| pt(Vec3::ZERO));
+                                let explicit = Value::Object(fields);
+                                m.active_plane(&explicit).unwrap_or(explicit)
+                            })
+                            .collect(),
+                    )
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;
