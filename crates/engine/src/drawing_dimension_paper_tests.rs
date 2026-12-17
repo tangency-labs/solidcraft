@@ -309,6 +309,188 @@ fn a_radial_dimensions_arrows_sit_on_its_rim() {
     assert!(close(back[0].x, m) && close(back[0].y, m), "{back:?}");
 }
 
+/// The visible round runs from south to east. Its radius must point at the part
+/// even when the same leader on an ordinary arc would need an extension (#33836).
+#[test]
+fn a_turned_parts_radius_points_at_the_round_whichever_side_the_text_is_on() {
+    let m = 3.0 * FRAC_1_SQRT_2;
+    let resolved = read(&[[0.0, 0.0], [0.0, -3.0], [m, -m], [3.0, 0.0]], "R3.00");
+    let frame = view_at("1:1");
+    let draw = |kind, at| laid(&dimension(kind, 10.0, TextPlace::At(at)), &resolved, &frame).unwrap();
+    let round = |at| draw(DimensionKind::Torus { face: face() }, at);
+    let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false }, at);
+
+    // At 315 degrees the leader already lands on the round.
+    let clear = [22.0 * FRAC_1_SQRT_2, -22.0 * FRAC_1_SQRT_2];
+    assert_eq!(round(clear).layout, arc(clear).layout);
+    // A pick at the start can round just past it. Drop only the extension, keeping the hit.
+    let start = [-1e-10, -22.0];
+    let mut expected = arc(start).layout;
+    expected.lines.retain(|(role, _)| *role != LineRole::Extension);
+    assert_eq!(round(start).layout, expected);
+    let inside = [0.001, -22.0];
+    assert_eq!(round(inside).layout, arc(inside).layout);
+    // At 225 degrees both rays miss. From (-16, 12) the opposite ray hits at (2.4, -1.8).
+    for (at, expected) in [([-clear[0], clear[1]], Vec2::new(m, -m)), ([-16.0, 12.0], Vec2::new(2.4, -1.8))] {
+        let paper = round(at);
+        let layout = &paper.layout;
+        let ordinary = arc(at).layout;
+        assert_eq!(layout.text_boxes, ordinary.text_boxes);
+        assert_eq!(lines_as(&ordinary, LineRole::Extension).len(), 1);
+        assert!(lines_as(layout, LineRole::Extension).is_empty(), "{layout:?}");
+        let (lines, tips) = parts(&paper.group);
+        assert!(same_points(&tips, &[expected]), "{tips:?}");
+        // On an R3 round at 1:1 the 3 mm arrowhead starts at the centre.
+        assert!(lines.len() == 1 && lines[0].iter().any(|p| p.dist(Vec2::ZERO) < 1e-9), "{lines:?}");
+        let [(tip, dir)] = layout.arrows.as_slice() else { panic!("{layout:?}") };
+        assert!(same_points(&[*tip, *dir], &[expected, expected / 3.0]));
+    }
+
+    // Text at the centre leaves only the outside leg. Do not run back through the head.
+    let centred = |kind| laid(&dimension(kind, -3.0, TextPlace::At([0.0, 0.0])), &resolved, &frame).unwrap();
+    let paper = centred(DimensionKind::Torus { face: face() });
+    let ordinary = centred(DimensionKind::Radial { edge: edge(), diameter: false });
+    assert_eq!(paper.layout.text_boxes, ordinary.layout.text_boxes);
+    let (lines, tips) = parts(&paper.group);
+    let [line] = lines.as_slice() else { panic!("{lines:?}") };
+    let [from, to] = line.as_slice() else { panic!("{line:?}") };
+    assert!(close(from.dist(*to), GAP_MM) && close(to.dist(tips[0]), ARROW_LEN_MM));
+}
+
+/// A 1 mm round on paper is shorter than the arrow. The printed stroke must still join the
+/// text to the arrow base, even when the text end lies close to the tip (#33836).
+#[test]
+fn a_small_round_keeps_its_printed_leader() {
+    for (r, scale, label) in [(1.0, "1:1", "R1.00"), (2.0, "1:2", "R2.00")] {
+        let m = r * FRAC_1_SQRT_2;
+        let resolved = read(&[[0.0, 0.0], [0.0, r], [-m, m], [-r, 0.0]], label);
+        let draw = |kind, at| laid(&dimension(kind, 10.0, TextPlace::At(at)), &resolved, &view_at(scale)).unwrap();
+        let round = |at| draw(DimensionKind::Torus { face: face() }, at);
+        let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false }, at);
+        let clear = [-15.0, 15.0];
+        assert_eq!(round(clear).layout, arc(clear).layout);
+
+        // The text is just below the left end of the arc. Neither ray meets the round.
+        let at = [-20.0, -7.0];
+        let paper = round(at);
+        let ordinary = arc(at).layout;
+        assert_eq!(paper.layout.text_boxes, ordinary.text_boxes);
+        assert!(lines_as(&paper.layout, LineRole::Extension).is_empty());
+        let (lines, tips) = parts(&paper.group);
+        let tip = Vec2::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+        assert!(same_points(&tips, &[tip]), "{tips:?}");
+        // The base is 3 mm back from the tip, 2 mm beyond the centre.
+        let text_end = lines_as(&ordinary, LineRole::Dimension)[0][1];
+        assert!(lines.len() == 1 && same_points(&lines[0], &[text_end, tip * -2.0]), "{lines:?}");
+        // Inspection and attached marks use the complete line, including the radial leg.
+        let path = lines_as(&paper.layout, LineRole::Dimension)[0];
+        assert!(same_points(path, &[text_end, tip * -2.0, tip]), "{path:?}");
+    }
+}
+
+/// The shoulder's text sits above and left of its centre. At one millimetre on paper, a
+/// 3 mm arrow pointing straight through the centre can cover the last digit (#33836).
+#[test]
+fn a_rounds_arrow_clears_its_own_text_without_moving_it() {
+    for (r, scale, label, height, pick, offset) in [
+        (3.0, "1:3", "R3.00", 5.0, [-(2.0 + 3.0_f64.sqrt()), 1.0], 10.0),
+        (1.0, "1:1", "R1.00", TEXT_MM, [-7.75, 2.125], Vec2::new(-7.75, 2.125).len() - 1.0),
+        (1.0, "1:1", "R1.00", TEXT_MM, [-8.0, 2.75], Vec2::new(-8.0, 2.75).len() - 1.0),
+        (1.0, "1:1", "R1.00", TEXT_MM, [-9.5, 2.5], Vec2::new(-9.5, 2.5).len() - 1.0),
+    ] {
+        let m = r * FRAC_1_SQRT_2;
+        let resolved = read(&[[0.0, 0.0], [0.0, -r], [m, -m], [r, 0.0]], label);
+        let draw = |kind, at| {
+            paper_group(
+                &dimension(kind, offset, TextPlace::At(at)),
+                &resolved,
+                &view_at(scale),
+                0.0,
+                None,
+                LineGroup::DEFAULT,
+                TextDirection::Aligned,
+                &PaperFonts::new("", "en", true),
+                ViewShape::default(),
+                height,
+            )
+            .unwrap()
+        };
+        let round = |at| draw(DimensionKind::Torus { face: face() }, at);
+        let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false }, at);
+        let clear = [1.0, -1.0];
+        assert_eq!(round(clear).layout, arc(clear).layout);
+
+        let paper = round(pick);
+        let layout = &paper.layout;
+        assert_eq!(layout.text_boxes, arc(pick).layout.text_boxes);
+        assert!(lines_as(layout, LineRole::Extension).is_empty());
+        let text = layout.text_boxes[0].into_iter().collect::<Aabb2>();
+        let head = paper.group.items.iter().find(|item| matches!(item, Item::Fill { .. })).unwrap();
+        assert!(!fill_box(head).meets(&text), "{layout:?}");
+        let [(tip, dir)] = layout.arrows.as_slice() else { panic!("{layout:?}") };
+        assert!(close(tip.len(), 1.0) && tip.x >= -1e-9 && tip.y <= 1e-9);
+        let path = lines_as(layout, LineRole::Dimension)[0];
+        let [.., bend, end] = path.as_slice() else { panic!("{path:?}") };
+        assert!(end.dist(*tip) < 1e-9 && close((*end - *bend).normalized().unwrap().dot(*dir), 1.0));
+        let (lines, _) = parts(&paper.group);
+        let base = *tip - *dir * ARROW_LEN_MM;
+        assert!(lines.len() == 1 && lines[0].last().unwrap().dist(base) < 1e-9, "{lines:?}");
+    }
+}
+
+/// On an enlarged shoulder the centre can lie under the last zero while the arrow is well clear.
+/// Only the printed stroke needs a break.
+#[test]
+fn a_rounds_leader_starts_clear_of_its_text() {
+    let m = 3.0 * FRAC_1_SQRT_2;
+    let resolved = read(&[[0.0, 0.0], [0.0, -3.0], [m, -m], [3.0, 0.0]], "R3.00");
+    let frame = view_at("5:1");
+    // At y = 2.25 the capitals clear the centre by just 0.5 mm. Keep that stroke intact.
+    for y in [2.25, 1.0] {
+        let at = Vec2::new(-3.5, y);
+        let draw = |kind| laid(&dimension(kind, at.len() - 15.0, TextPlace::At([at.x, at.y])), &resolved, &frame).unwrap();
+        let paper = draw(DimensionKind::Torus { face: face() });
+        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false });
+        assert_eq!(paper.layout.text_boxes, ordinary.layout.text_boxes);
+        let dir = -at.normalized().unwrap();
+        let tip = dir * 15.0;
+        let logical = lines_as(&paper.layout, LineRole::Dimension);
+        assert!(logical.len() == 1 && same_points(logical[0], &[Vec2::ZERO, tip]), "{logical:?}");
+        let (lines, tips) = parts(&paper.group);
+        assert!(same_points(&tips, &[tip]));
+        let right = paper.layout.text_boxes[0][1].x;
+        let start = if y == 1.0 { dir * ((right + GAP_MM) / dir.x) } else { Vec2::ZERO };
+        assert!(lines.len() == 1 && same_points(&lines[0], &[start, tip - dir * ARROW_LEN_MM]), "{lines:?}");
+    }
+}
+
+/// At 225 degrees the redirected leader can cross the last zero with both ends clear.
+/// A little farther out the same leader misses the text, even though it enters the gap.
+#[test]
+fn a_rounds_leader_breaks_only_where_it_crosses_the_text() {
+    let m = 3.0 * FRAC_1_SQRT_2;
+    let resolved = read(&[[0.0, 0.0], [0.0, -3.0], [m, -m], [3.0, 0.0]], "R3.00");
+    let frame = view_at("5:1");
+    let dir = Vec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
+    let tip = dir * 15.0;
+    let base = tip - dir * ARROW_LEN_MM;
+    for (at, crosses) in [(-5.0, false), (-3.0, true)] {
+        let draw = |kind| laid(&dimension(kind, Vec2::new(at, at).len() - 15.0, TextPlace::At([at, at])), &resolved, &frame).unwrap();
+        let paper = draw(DimensionKind::Torus { face: face() });
+        assert_eq!(paper.layout.text_boxes, draw(DimensionKind::Radial { edge: edge(), diameter: false }).layout.text_boxes);
+        let rect = paper.layout.text_boxes[0];
+        let top = rect[2].y + GAP_MM;
+        let right = rect[1].x + GAP_MM;
+        let from = Vec2::new(top, top);
+        let logical = lines_as(&paper.layout, LineRole::Dimension);
+        assert!(logical.len() == 1 && same_points(logical[0], &[from, Vec2::ZERO, tip]), "{logical:?}");
+        let (lines, tips) = parts(&paper.group);
+        assert!(same_points(&tips, &[tip]));
+        let expected = if crosses { vec![Vec2::new(right, -right), base] } else { vec![from, Vec2::ZERO, base] };
+        assert!(lines.len() == 1 && same_points(&lines[0], &expected), "{lines:?}");
+    }
+}
+
 /// A sphere is drawn as its label says: SÃ˜ as a whole circle's diameter, an arrow each side of its
 /// contour; SR as a radius, one arrow on the middle of the arc it reads on.
 #[test]

@@ -27,7 +27,7 @@ use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
-use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
+use solidcraft_sketch::{DimFrame, DimLayout, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
@@ -196,7 +196,7 @@ pub enum LineRole {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub lines: Vec<(LineRole, Vec<Vec2>)>,
-    /// Painted dimension lines after trimming for arrows and angular text, in the same local coordinates.
+    /// Painted dimension lines after trimming for arrows and text, in the same local coordinates.
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
@@ -298,6 +298,7 @@ pub fn paper_group(
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
     // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
     let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
+    let mut round_stroke = None;
     let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, text_mm: text_height_mm, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         let outline = Outline::of(shape, turn);
@@ -305,7 +306,10 @@ pub fn paper_group(
     } else {
         for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
-            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
+            let mut layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
+            if matches!(dimension.kind, DimensionKind::Torus { .. }) && layout.extensions != 0 {
+                round_stroke = point_at_round(piece.frame, &mut layout, piece.text.half, line_mm);
+            }
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
@@ -313,10 +317,14 @@ pub fn paper_group(
             drawn.arrows(layout.arrows);
         }
     }
-    let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
+    let Drawn { turn, mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
     laid.arrows.clone_from(&arrows);
-    for (tip, dir) in &arrows {
-        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
+    if let (Some(stroke), [line]) = (round_stroke, lines.as_mut_slice()) {
+        *line = stroke.into_iter().map(|p| turn.on(p)).collect();
+    } else {
+        for (tip, dir) in &arrows {
+            lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
+        }
     }
     // Keep an angle's complete arc for inspection and dragging. Break only the printed
     // strokes, including a run-on beyond either arrow, at the final, turned text box.
@@ -1108,6 +1116,80 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         reach: [None, None],
         text,
     })
+}
+
+/// Point at the round itself, never at an extension of its circle (#33836). Keep a hit at an
+/// end even if rounding gave it an extension. Otherwise try straight through the centre, then
+/// the middle of the round. Return the printed stroke when it needs its own trimming.
+fn point_at_round(frame: DimFrame, layout: &mut DimLayout, half: Vec2, line_mm: f64) -> Option<Vec<Vec2>> {
+    let DimFrame::Radial { center, radius, arc: Some((start, sweep)), .. } = frame else { return None };
+    let [(tip, dir)] = layout.arrows.as_mut_slice() else { return None };
+    let arc = Seg2::Arc { center, radius, start, sweep };
+    let hit = |p| {
+        let nearest = arc.point_at(arc.closest_param(p));
+        (nearest.dist(p) <= SAME_POINT_MM).then_some(nearest)
+    };
+    layout.lines.drain(..layout.extensions);
+    layout.extensions = 0;
+    if hit(*tip).is_some() {
+        return None;
+    }
+    let opposite = cad_geom::sketch::line_meets_circle(center, *dir, center, radius).and_then(|[back, _]| hit(back));
+    let target = opposite.unwrap_or_else(|| arc.mid());
+    let rect = text_box(layout.text, layout.text_dir, half);
+    let text = rect.into_iter().collect::<Aabb2>();
+    let arrow = |at, from| {
+        let (items, base) = ARROW.place(at, from, line_mm).ok()?;
+        let [Item::Fill { region }] = items.as_slice() else { return None };
+        let bounds = region.outer.segs.iter().map(|s| s.start()).collect::<Aabb2>();
+        Some((base, bounds.meets(&text)))
+    };
+    let (mut base, covered) = arrow(target, center)?;
+    let mut end = layout.lines.first().and_then(|line| line.last()).copied().filter(|p| p.dist(center) > radius + SAME_POINT_MM);
+    let mut bend = if radius < ARROW_LEN_MM { base } else { center };
+    *tip = target;
+    // When the head covers the text or the straight leader would double back, approach
+    // from outside. Turn beyond the base so there is a visible radial stroke.
+    let hidden = match end {
+        Some(p) => opposite.is_some() && p.dist(target) <= ARROW_LEN_MM,
+        None => text.inflated(GAP_MM).contains(base),
+    };
+    if covered || hidden {
+        for at in [arc.point_at(arc.closest_param(layout.text)), arc.mid()] {
+            if let Some(([_, knee], _)) = cad_geom::circle_points::radial_through(center, at, ARROW_LEN_MM + GAP_MM)
+                && let Some((outside, false)) = arrow(at, knee)
+            {
+                *tip = at;
+                bend = knee;
+                base = outside;
+                end = None;
+                break;
+            }
+        }
+    }
+    *dir = Seg2::Line { a: bend, b: *tip }.start_tangent();
+    let mut line = match end {
+        Some(p) => vec![p, bend],
+        None => cad_geom::vec_geom::polyline_outside_rect(&[layout.text, bend], rect, GAP_MM).pop().unwrap_or_else(|| vec![bend]),
+    };
+    // With text at the centre the radial leg can already cover the whole incoming stroke.
+    if covers(&line, &[bend, *tip], SAME_POINT_MM) {
+        line = vec![bend];
+    }
+    // Inspection and attached marks need the full path to the tip. Two runs outside
+    // the text mean the radial leg crosses it even with both ends clear. Apply the
+    // gap only for a hit and keep the run that reaches the arrow base.
+    let outside = |gap| cad_geom::vec_geom::polyline_outside_rect(&[bend, base], rect, gap);
+    let stroke = if bend.dist(base) <= SAME_POINT_MM {
+        Some(line.clone())
+    } else if text.contains(bend) || outside(0.0).len() == 2 {
+        Some(outside(GAP_MM).pop().unwrap_or_default())
+    } else {
+        None
+    };
+    line.push(*tip);
+    layout.lines = vec![line];
+    stroke
 }
 
 /// A text's place on paper, when it has its own.
