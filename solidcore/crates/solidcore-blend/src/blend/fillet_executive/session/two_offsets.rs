@@ -1006,6 +1006,8 @@ impl FilletSession<'_> {
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
         let chains = chains_among(k, target, edges, TANGENCY)?;
+        // Preserve the picked sections before closed chains select narrower wedges.
+        let midpoint_wedges = wedges.clone();
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -1101,7 +1103,7 @@ impl FilletSession<'_> {
             // that pick's parameter midpoint, never a traversal-chosen planar wall.
             if uniform && matches!(size, ChamferSize::DistanceAngle { .. }) {
                 if let Some(&reference) = on_chain.first() {
-                    wedge = wedges
+                    wedge = midpoint_wedges
                         .get(reference)
                         .copied()
                         .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;

@@ -1121,6 +1121,7 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
     });
 }
 
+#[cfg(feature = "solidcore")]
 /// The slanted pocket mouth has smooth joins between walls with different wedges.
 /// The angle is measured at the picked straight edge; the propagated rails must meet.
 #[test]
