@@ -300,6 +300,76 @@ fn loops_by_uv(
     Ok(Some(loops))
 }
 
+/// The UV points of `slots` (a closed loop, each slot with its UV curve) in loop order,
+/// sampled `PER_SLOT` times each.
+fn uv_polygon(k: &Kernel, slots: &[Slot]) -> Result<Vec<Point3>> {
+    const PER_SLOT: u32 = 16;
+    let mut points = Vec::new();
+    for slot in slots {
+        let uv = slot
+            .uv
+            .as_ref()
+            .ok_or_else(|| missing("slot without UV curve"))?;
+        let ivl = uv.natural_interval();
+        for i in 0..PER_SLOT {
+            let f = f64::from(i) / f64::from(PER_SLOT);
+            let f = if slot.orientation == OrientType::Same {
+                f
+            } else {
+                1.0 - f
+            };
+            points.push(uv.evaluate_point(k, ivl.evaluate(f))?);
+        }
+    }
+    Ok(points)
+}
+
+/// Whether `p` lies inside the closed polygon `poly` (even-odd rule, in x and y).
+fn inside(poly: &[Point3], p: Point3) -> bool {
+    let mut inside = false;
+    let count = poly.len();
+    for (i, a) in poly.iter().enumerate() {
+        let Some(b) = poly.get((i + 1) % count.max(1)) else {
+            continue;
+        };
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if p.x < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// The faces of a cut loop's `pieces` (each its outer loop), each with the `holes` (whole
+/// loops of the face that was cut, with their UV curves) that lie in it. `None` where a
+/// hole lies in no piece.
+fn with_holes(
+    k: &Kernel,
+    pieces: Vec<Vec<Slot>>,
+    holes: Vec<Vec<Slot>>,
+) -> Result<Option<Vec<Vec<Vec<Slot>>>>> {
+    let mut polygons = Vec::new();
+    for piece in &pieces {
+        polygons.push(uv_polygon(k, piece)?);
+    }
+    let mut faces: Vec<Vec<Vec<Slot>>> = pieces.into_iter().map(|p| vec![p]).collect();
+    for hole in holes {
+        let Some(at) = uv_polygon(k, &hole)?.first().copied() else {
+            return Ok(None);
+        };
+        let Some(i) = polygons.iter().position(|poly| inside(poly, at)) else {
+            return Ok(None);
+        };
+        let Some(face) = faces.get_mut(i) else {
+            return Ok(None);
+        };
+        face.push(hole);
+    }
+    Ok(Some(faces))
+}
+
 impl OffsetExecutive {
     /// Not upstream (#33621): rebuilds the offsets round every step up to an open face that
     /// a face's offset runs on through (see the module notes). Run once every edge is mated,
@@ -465,6 +535,27 @@ impl OffsetExecutive {
                 .ok_or_else(|| missing("offset face without surface"))?
                 .copy(kernel)?;
             n1_domain = b.face(n1_face)?.uv_domain;
+        }
+        // N1's other loops (holes in it) are kept as they are, each in the piece it lies in
+        let mut n1_holes: Vec<Vec<Slot>> = Vec::new();
+        for (li, l) in n1_loops.iter().enumerate() {
+            if li == cross_li {
+                continue;
+            }
+            let mut hole = Vec::new();
+            for (slot, _) in l {
+                hole.push(Slot {
+                    curve: slot.curve.copy(kernel)?,
+                    uv: slot.uv.as_ref().map(|u| u.copy(kernel)).transpose()?,
+                    orientation: slot.orientation,
+                    sources: slot.sources.clone(),
+                    chain: false,
+                    near: None,
+                    whole: None,
+                    vertices: None,
+                });
+            }
+            n1_holes.push(hole);
         }
         let mut n1_loop = Vec::new();
         let mut parts = Some((before, foot_pieces, after));
@@ -677,7 +768,10 @@ impl OffsetExecutive {
         let mut natural = n2_surface.natural_uv_domain_with_nurb(kernel)?;
         natural.add_point(n2_box.min);
         natural.add_point(n2_box.max);
-        n2_surface.adjust_step_uv_domain(kernel, &natural)?;
+        // a surface that cannot take the larger box leaves the faces as they were
+        if n2_surface.adjust_step_uv_domain(kernel, &natural).is_err() {
+            return Ok(());
+        }
         // every slot dropped onto it afresh, in the grown box
         let n2_flat: Vec<Slot> = n2_new
             .into_iter()
@@ -699,7 +793,9 @@ impl OffsetExecutive {
         };
 
         // every face's loops are known: rebuild them
-        let n1_pieces: Vec<Vec<Vec<Slot>>> = n1_loops_new.into_iter().map(|l| vec![l]).collect();
+        let Some(n1_pieces) = with_holes(kernel, n1_loops_new, n1_holes)? else {
+            return Ok(());
+        };
         self.split_offset_face_on(kernel, n1_face, None, n1_pieces, notifications)?;
         let step_pieces: Vec<Vec<Vec<Slot>>> =
             step_loops_new.into_iter().map(|l| vec![l]).collect();
