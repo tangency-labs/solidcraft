@@ -5089,13 +5089,14 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if d.editing.is_none() && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
-    // Placements that are not a component's first one are placed once, with no timeline feature.
+    // Placements in a subassembly, or placed by another pattern, are placed once, with no
+    // timeline feature. Two placements of one component give one (#34451).
     if components
         && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
-        && !placements_are_first_of_their_components(s, &inp.items)
+        && !placements_are_kept_as_a_pattern(s, &inp.items)
     {
         host.show([crate::tool_form::Field::hint("component_once_note", tr!("pattern.components_placed_once"))]);
     }
@@ -12194,6 +12195,28 @@ fn placements_are_first_of_their_components(s: &Session, objects: &[Sel]) -> boo
     !seen.is_empty()
 }
 
+/// Whether a new pattern of the picked objects is kept as a timeline feature, as the engine's
+/// `root_placements` decides: every pick is a placement at the root, none a copy a pattern
+/// places. Two placements of one component are, and so is a component's later placement.
+fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
+    let copies: std::collections::HashSet<u64> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    !objects.is_empty()
+        && objects.iter().all(|x| {
+            let Sel::Occurrence { path } = x else { return false };
+            let [id] = path.as_slice() else { return false };
+            s.doc.occurrences.iter().any(|o| o.id == *id && o.parent == 0) && !copies.contains(id)
+        })
+}
+
 fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
     let Some(index) = d.pattern_reference_input(direction) else { return Ok(false) };
     let key = PATTERN_REFERENCES[direction];
@@ -14638,9 +14661,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 };
                 copied.iter().enumerate().map(|(k, name)| Sel::Body { name: world(k, name) }).collect()
             };
-            // Each component as the placement the pattern copies it from.
-            let component_sels: Vec<Sel> =
-                components.iter().filter_map(|id| s.doc.pattern_seed(*id, seeds).map(|o| Sel::Occurrence { path: vec![o.id] })).collect();
+            // Each component as the placement the pattern copies it from (each of a component's,
+            // when it copies two of them, #34451).
+            let component_sels: Vec<Sel> = (0..components.len())
+                .filter_map(|listing| s.doc.pattern_seed_at(components, seeds, listing).map(|o| Sel::Occurrence { path: vec![o.id] }))
+                .collect();
             let mut d = match pattern {
                 PatternKind::Rectangular {
                     dir1,

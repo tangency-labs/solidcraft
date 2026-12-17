@@ -5124,13 +5124,26 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
-    // each old seed whose component stays in the new list.
-    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+    // each old seed whose component stays in the new list. A component it copied from two of its
+    // placements (#34451) is named once, and stays listed once for each of them.
+    if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
+        (&old.kind, &mut new.kind)
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
     {
         copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+        let mut listed = Vec::with_capacity(after.len());
+        for &component in after.iter() {
+            let times = before.iter().filter(|c| **c == component).count();
+            let named = after.iter().filter(|c| **c == component).count();
+            let placed = copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
+            listed.push(component);
+            if named == 1 && times > 1 {
+                listed.extend(std::iter::repeat_n(component, times.min(placed).saturating_sub(1)));
+            }
+        }
+        *after = listed;
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.

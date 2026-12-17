@@ -985,6 +985,28 @@ impl Document {
         seeded.or_else(|| self.occurrence_of(component))
     }
 
+    /// The placement a pattern of `components` copies its `index`th listed component from. A
+    /// component listed once is copied from [`Document::pattern_seed`]'s. One listed more than once
+    /// (two placements of it picked for one pattern, #34451) has every picked placement in `seeds`,
+    /// in the order it is listed: its `k`th listing copies the `k`th of those still placed, the
+    /// first listing its first placement when none is.
+    pub fn pattern_seed_at(&self, components: &[u64], seeds: &[u64], index: usize) -> Option<&Occurrence> {
+        let component = *components.get(index)?;
+        let before = components.iter().take(index).filter(|c| **c == component).count();
+        let after = components.iter().skip(index.saturating_add(1)).any(|c| *c == component);
+        if before == 0 && !after {
+            return self.pattern_seed(component, seeds);
+        }
+        let mut picked = seeds.iter().filter_map(|id| self.occurrences.iter().find(|o| o.id == *id && o.component == component));
+        picked.nth(before).or_else(|| if before == 0 { self.occurrence_of(component) } else { None })
+    }
+
+    /// Whether a pattern of `components` lists one of them more than once (#34451): its copies are
+    /// then told apart by their block, not by their component.
+    pub fn lists_a_component_twice(components: &[u64]) -> bool {
+        components.iter().enumerate().any(|(i, c)| components.iter().skip(i.saturating_add(1)).any(|d| d == c))
+    }
+
     /// The placement a chained pattern (a pattern of the component patterns `features`) copies
     /// `component` from, when the first of those patterns that places it names one in its
     /// `seeds`: the lineage its copies' origin is read through. `None` when that pattern copies
@@ -1037,6 +1059,20 @@ impl Document {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
+                continue;
+            }
+            // One that lists a component twice copies each listing from its own placement: its
+            // copies are a block per listing, in the order of `components` (as reconcile stores them).
+            if Self::lists_a_component_twice(components) {
+                let per = occurrences.len().checked_div(components.len()).unwrap_or(0);
+                let listed: Vec<Option<(u64, u64)>> =
+                    (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
+                for (i, &copy_id) in occurrences.iter().enumerate() {
+                    let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
+                    if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
+                        out.entry(copy_id).or_insert(seed_id);
+                    }
+                }
                 continue;
             }
             // A chained pattern's lineage is walked once per component, not once per copy.
