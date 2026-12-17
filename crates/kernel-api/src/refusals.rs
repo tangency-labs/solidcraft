@@ -7,6 +7,8 @@
 
 pub use cad_refusals::{DomeRefusal, DomeShape};
 
+use crate::KernelError;
+
 /// Why an emboss on a freeform face has no slab of only the part of the face under its profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCroppedSlab {
@@ -186,6 +188,88 @@ mod tests {
         ];
         for (said, text) in words {
             assert_eq!(said, text);
+        }
+    }
+}
+
+/// What SMLib's check of a body found (the adapter's `failing_check`): it passed,
+/// it failed, or it did not run on the body at all. A check that did not run says nothing for
+/// or against the body: a step that keeps a result only once its check passes takes
+/// [`Checked::NotChecked`] as not verified ([`Checked::gate`]), and what reports the check says
+/// "not checked" (or "not applicable"), never "valid".
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    /// The check ran and passed.
+    Passed,
+    /// The check ran and failed: what it found.
+    Failed(CheckFailure),
+    /// The check did not run on the body: why.
+    NotChecked(NotChecked),
+}
+
+/// Why SMLib's check did not run on a body ([`Checked::NotChecked`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NotChecked {
+    /// A mesh body: SMLib's check is of a B-rep, and does not apply.
+    Mesh,
+    /// SMLib refuses the body outright (the adapter's `Body::smlib_refusal`): why, as it words it. The body
+    /// may still be a valid solidcore body that SMLib cannot take.
+    Refused(String),
+}
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotChecked::Mesh => write!(f, "not applicable: a mesh body has no B-rep for SMLib's check"),
+            NotChecked::Refused(why) => write!(f, "not checked: SMLib refuses the body ({why})"),
+        }
+    }
+}
+
+impl std::fmt::Display for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Checked::Passed => write!(f, "SMLib's check passes it"),
+            Checked::Failed(failure) => write!(f, "SMLib's check fails it: {failure}"),
+            Checked::NotChecked(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl Checked {
+    /// The check's failure, when it ran and failed.
+    pub fn failure(&self) -> Option<&CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// [`Checked::failure`], taken.
+    pub fn into_failure(self) -> Option<CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// Whether the check ran and passed. A check that did not run did not pass.
+    pub fn passed(&self) -> bool {
+        matches!(self, Checked::Passed)
+    }
+
+    /// The check as a step that keeps a result only once it passes reads it: `None` when it
+    /// passed, the failure when it failed, and the error why when it did not run on a B-rep
+    /// (SMLib refuses the body), so the step does not take an unchecked result as verified. A
+    /// mesh body reads as it always has, `None`: SMLib's check does not apply to it.
+    ///
+    /// # Errors
+    /// SMLib refuses the body, so its check did not run.
+    pub fn gate(self) -> Result<Option<CheckFailure>, KernelError> {
+        match self {
+            Checked::Passed | Checked::NotChecked(NotChecked::Mesh) => Ok(None),
+            Checked::Failed(failure) => Ok(Some(failure)),
+            Checked::NotChecked(why @ NotChecked::Refused(_)) => Err(KernelError::Failed(format!("SMLib's check did not run: {why}"))),
         }
     }
 }
