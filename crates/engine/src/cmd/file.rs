@@ -6751,7 +6751,11 @@ mod tests {
     fn open_zip_single_step_uses_existing_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part.zip");
-        let bytes = solidcraft_io::safe_zip::write(&[("part.step", solidcraft_kernel::STEP_PLATE_100_HOLES.as_bytes())]).unwrap();
+        let bytes = solidcraft_io::safe_zip::write(&[(
+            "part.step",
+            std::fs::read_to_string(solidcraft_kernel::STEP_PLATE_100_HOLES_PATH).unwrap().as_bytes(),
+        )])
+        .unwrap();
         std::fs::write(&path, bytes).unwrap();
         let mut session = Session::default();
         session.execute("doc.open", &json!({"path": path})).unwrap();
@@ -6766,7 +6770,11 @@ mod tests {
         session.execute("doc.open", &json!({"path": native})).unwrap();
         assert_eq!(session.doc.name, "Native");
         let path = dir.path().join("part.zip");
-        let bytes = solidcraft_io::safe_zip::write(&[("part.step", solidcraft_kernel::STEP_PLATE_100_HOLES.as_bytes())]).unwrap();
+        let bytes = solidcraft_io::safe_zip::write(&[(
+            "part.step",
+            std::fs::read_to_string(solidcraft_kernel::STEP_PLATE_100_HOLES_PATH).unwrap().as_bytes(),
+        )])
+        .unwrap();
         std::fs::write(&path, bytes).unwrap();
         let outside = tempfile::tempdir().unwrap();
         solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([dir.path().to_path_buf()])), || {
