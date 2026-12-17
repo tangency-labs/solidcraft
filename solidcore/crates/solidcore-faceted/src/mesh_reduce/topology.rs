@@ -764,10 +764,12 @@ fn retile_split_seals(
             let first = slot
                 .checked_mul(3)
                 .ok_or_else(|| invariant("invalid retiled slot"))?;
-            indices
+            let dest = indices
                 .get_mut(first..first.saturating_add(3))
-                .ok_or_else(|| invariant("invalid retiled slot"))?
-                .copy_from_slice(&tri);
+                .ok_or_else(|| invariant("invalid retiled slot"))?;
+            for (d, s) in dest.iter_mut().zip(tri) {
+                *d = s;
+            }
         }
         if let Some(normals) = normals.as_deref_mut() {
             let corner = |j: usize| {
@@ -787,10 +789,12 @@ fn retile_split_seals(
                 let first = slot
                     .checked_mul(3)
                     .ok_or_else(|| invariant("invalid retiled slot"))?;
-                normals
+                let dest = normals
                     .get_mut(first..first.saturating_add(3))
-                    .ok_or_else(|| invalid("invalid corner normals"))?
-                    .copy_from_slice(&values);
+                    .ok_or_else(|| invalid("invalid corner normals"))?;
+                for (d, s) in dest.iter_mut().zip(values) {
+                    *d = s;
+                }
             }
         }
         uses.replace(
