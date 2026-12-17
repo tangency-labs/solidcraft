@@ -135,6 +135,12 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
         (got - want).abs() <= 1e-12,
         "w = {w}: volume {got:.15} != {want:.15}"
     );
+    // A wall kept: the block (6 faces, 12 edges, 8 vertices) and the pocket's 5 faces, 12 edges
+    // and 8 vertices, its rim an inner loop of the top. Merged into the side: the top a U, the
+    // pocket's 4 faces, its rim's 2 outer corners and floor's 2 on the block's top edge and the
+    // side's (V - E + F = 2). An extra split of an edge adds a vertex and an edge to either.
+    let (kept_counts, merged_counts) = ([11, 24, 16], [10, 24, 16]);
+    let mut counts = vec![(w, cut.counts().unwrap(), kept_counts)];
     for (w, kept) in [
         (0.00001, false),
         (0.000019999, false),
@@ -159,7 +165,13 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
             (got - want).abs() <= 1e-12,
             "w = {w}: volume {got:.15} != {want:.15}"
         );
+        let expected = if kept { kept_counts } else { merged_counts };
+        counts.push((w, cut.counts().unwrap(), expected));
     }
+    assert!(
+        counts.iter().all(|(_, got, want)| got == want),
+        "faces, edges, vertices (got, want): {counts:?}"
+    );
 }
 
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
