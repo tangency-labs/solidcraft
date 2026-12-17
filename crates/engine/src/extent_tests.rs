@@ -1140,20 +1140,25 @@ fn cut_to_a_curved_face_from_inside_the_material_takes_the_material_between() {
 /// post between the profile and that surface: the bar and the post make one body.
 #[test]
 fn join_up_to_a_curved_face_adds_the_material_between() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"base": [-20, 0, 30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, -5], "p1": [4, 5]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [0, 0, 20], "operation": "join"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let joined = body(&mut s, "Bar")["volume_mm3"].as_f64().unwrap_or(0.0);
-    // The bar is 100 pi * 40 = 4000 pi. The post over x in [-4, 4], y in [-5, 5] runs from z = 0 up
-    // to the bar's underside z = 30 - sqrt(100 - y^2): its section is
-    // 300 - (25 sqrt(3) + 50 pi / 3) over y, so 8 * that = 2400 - 200 sqrt(3) - 400 pi / 3 =
-    // 1634.7108 in volume. It lies wholly outside the bar, so the volumes add.
-    let want = 4000.0 * PI + 1634.7108;
-    assert!((joined - want).abs() < want * 1e-3, "joined {joined}, want {want}");
+    // A Through All second side with nothing lying its way (the bar is all above) adds nothing.
+    for extra in [json!({}), json!({"distance2": 1, "through_all2": true})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [-20, 0, 30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, -5], "p1": [4, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut args = json!({"sketch": "P", "to": [0, 0, 20], "operation": "join"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", args);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let joined = body(&mut s, "Bar")["volume_mm3"].as_f64().unwrap_or(0.0);
+        // The bar is 100 pi * 40 = 4000 pi. The post over x in [-4, 4], y in [-5, 5] runs from z = 0 up
+        // to the bar's underside z = 30 - sqrt(100 - y^2): its section is
+        // 300 - (25 sqrt(3) + 50 pi / 3) over y, so 8 * that = 2400 - 200 sqrt(3) - 400 pi / 3 =
+        // 1634.7108 in volume. It lies wholly outside the bar, so the volumes add.
+        let want = 4000.0 * PI + 1634.7108;
+        assert!((joined - want).abs() < want * 1e-3, "joined {joined}, want {want}");
+    }
 }
 
 /// #17339: a Join To Object up to the side of a cone adds the post between the profile and that
@@ -3720,4 +3725,20 @@ fn far_end_through_all_second_side_of_a_join() {
     let (z_min, _) = z_ends(&mut old, "Block");
     let (volume, _) = block_volume_and_z_max(&mut old);
     assert!((z_min + 1.1).abs() < 1e-6 && (volume - 4281.6).abs() < 1e-3, "old: z min {z_min}, volume {volume}");
+    // From z 2, the first side goes up: by To Object, which ignores Direction, and by a zero
+    // distance turned over. Side two goes down and stops on z 0 either way.
+    for extra in [json!({"to": [10, 10, 10], "direction": "negative"}), json!({"distance": 0, "direction": "negative"})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "Low"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [18, 18]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut args = json!({"sketch": "Low", "operation": "join", "distance2": 1, "through_all2": true});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", args);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let (z_min, z_max) = z_ends(&mut s, "Block");
+        let (volume, _) = block_volume_and_z_max(&mut s);
+        assert!(z_min.abs() < 1e-6 && (z_max - 10.0).abs() < 1e-6 && (volume - 4000.0).abs() < 1e-3, "{extra}: z {z_min}..{z_max}, volume {volume}");
+    }
 }
