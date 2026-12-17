@@ -208,7 +208,8 @@ fn add_comes_on_top_of_the_bodies() {
     // The shift is along x: about x nothing is added, about y and z the parallel-axis terms are.
     let own = box_inertia(m, [10.0, 20.0, 30.0]);
     let cx = (5.0 * m + 35.0 * 2.0) / (m + 2.0);
-    let shift = m * (cx - 5.0).powi(2) + 2.0 * (35.0 - cx).powi(2);
+    let (own_arm, added_arm) = (cx - 5.0, 35.0 - cx);
+    let shift = m * own_arm * own_arm + 2.0 * added_arm * added_arm;
     diag(&tensor(&mass["inertia_world_kg_mm2"]), [own[0], own[1] + shift, own[2] + shift], 1e-9);
     assert_eq!(o["mass_override"]["mode"], "add");
     let p = run(&mut s, "component.properties", json!({"component": c, "apply_overrides": true}));
