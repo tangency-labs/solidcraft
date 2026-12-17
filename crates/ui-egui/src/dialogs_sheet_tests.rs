@@ -6,6 +6,14 @@ use super::*;
 use crate::Services;
 use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 
+#[test]
+fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
+    assert_eq!(corner_kind(0, ""), CornerJoinKind::Butt);
+    assert_eq!(corner_kind(1, ""), CornerJoinKind::Miter);
+    assert_eq!(corner_kind(2, ""), CornerJoinKind::FullOverlap);
+    assert_eq!(corner_kind(2, "1 mm"), CornerJoinKind::PartialOverlap);
+}
+
 /// A 100 x 60 base flange on XY (2.5 mm steel).
 fn plate(mode: crate::ui_kit::LayoutMode) -> SolveApp {
     let mut s = solidcraft_engine_app::session();

@@ -219,6 +219,8 @@ pub enum CornerJoinKind {
     /// The panel edges meet with a gap between them.
     #[default]
     Butt,
+    /// Both panels are cut at half the corner angle and meet along the diagonal.
+    Miter,
     /// One panel covers part of the other panel's thickness.
     PartialOverlap,
     /// One panel covers the other panel's whole thickness.
@@ -621,7 +623,7 @@ impl SurfaceSheet {
             return err(format!("the corner gap must be at least {min_gap} mm"));
         }
         let lap = match kind {
-            CornerJoinKind::Butt => Lap::Miter { gap },
+            CornerJoinKind::Butt | CornerJoinKind::Miter => Lap::Miter { gap },
             CornerJoinKind::PartialOverlap => {
                 let Some(amount) = overlap else { return err("partial overlap needs an overlap length") };
                 if !(amount.is_finite() && amount > 0.0 && amount <= self.sheet.thickness) {
@@ -5562,6 +5564,7 @@ mod tests {
         for (value, expected) in [
             (serde_json::Value::Null, CornerJoinKind::Butt),
             (serde_json::json!("butt"), CornerJoinKind::Butt),
+            (serde_json::json!("miter"), CornerJoinKind::Miter),
             (serde_json::json!("partial_overlap"), CornerJoinKind::PartialOverlap),
             (serde_json::json!("full_overlap"), CornerJoinKind::FullOverlap),
         ] {
@@ -5639,7 +5642,7 @@ mod tests {
     fn corner_join_unused_overlap_is_not_evaluated() {
         use crate::walk::Walk;
 
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::FullOverlap] {
             let mut params = source_params();
             params.kind = kind;
             params.overlap = Some(serde_json::from_value(serde_json::json!("unused_length")).unwrap());
@@ -5882,12 +5885,17 @@ mod tests {
 
     #[test]
     fn corner_join_records_all_modes_and_covering_sides_on_the_surface_joint() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [
+            CornerJoinKind::Butt,
+            CornerJoinKind::Miter,
+            CornerJoinKind::PartialOverlap,
+            CornerJoinKind::FullOverlap,
+        ] {
             for covering_joint in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.set_corner_join([0, 1], covering_joint, kind, Some(1.0), None).unwrap();
                 let expected = match kind {
-                    CornerJoinKind::Butt => Lap::Miter { gap: 0.5 },
+                    CornerJoinKind::Butt | CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
                     CornerJoinKind::PartialOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(1.0), gap: 0.5 },
                     CornerJoinKind::FullOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: None, gap: 0.5 },
                 };
@@ -6028,7 +6036,12 @@ mod tests {
 
         let gap = 0.5;
         let chord = 1e-3;
-        for (kind, overlap) in [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
+        for (kind, overlap) in [
+            (CornerJoinKind::Butt, None),
+            (CornerJoinKind::Miter, None),
+            (CornerJoinKind::FullOverlap, None),
+            (CornerJoinKind::PartialOverlap, Some(1.0)),
+        ] {
             let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, std::f64::consts::FRAC_PI_4);
             sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
             let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
@@ -6169,7 +6182,12 @@ mod tests {
 
     #[test]
     fn corner_join_record_survives_body_rebuild_unfold_and_refold() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [
+            CornerJoinKind::Butt,
+            CornerJoinKind::Miter,
+            CornerJoinKind::PartialOverlap,
+            CornerJoinKind::FullOverlap,
+        ] {
             for covering in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.places[0] = Some(Rigid3::IDENTITY);
