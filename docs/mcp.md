@@ -834,7 +834,8 @@ body has its `name` and only the figures that moved, each with its new value and
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
-and `notice`, and the measure's notes on the bodies it touched. When the command adds a solid body
+and `notice`, each feature whose warning a parameter change gave or changed (as `feature: warning`),
+and the measure's notes on the bodies it touched. When the command adds a solid body
 or moves or resizes one in a design of two or more solids, `hint` names the check of those bodies
 against the rest, for example `Box2 was added or moved; pictures cannot show whether parts overlap:
 check fit with inspect.interference {"against":"*","bodies":["Box2"]}` (more than eight bodies: the
