@@ -35,8 +35,8 @@
 //! ends on it); or a part of the body joined to the far side of a face they lie wholly behind
 //! reaches the layer (a flat on a bolt's head alone, moved in past the top of the shaft: the
 //! shaft is not behind the flat, and stays). Outward: a wall of another kind, or one askew to
-//! the plane, two that touch at a corner, or sides that only touch at the new plane, though one
-//! closes there.
+//! the plane, a round the faces run into tangentially (a blend on their edge), two walls that
+//! touch at a corner, or sides that only touch at the new plane, though one closes there.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -809,6 +809,10 @@ fn passed(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<Option<Flat
         }
     }
     let walls = || loops.iter().flatten().map(|s| s.wall);
+    // (a round the faces run into, tangent to them: the general move carries it)
+    if walls().filter_map(|w| w.end()).any(|end| end <= m.tol) {
+        return Ok(None);
+    }
     let end = walls().filter_map(|w| w.end()).min_by(f64::total_cmp);
     if let Some(largest) = end.filter(|&end| end < depth - m.tol) {
         return Ok(Some(FlatEvent::WallEnds { largest }));
