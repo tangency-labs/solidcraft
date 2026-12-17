@@ -1081,6 +1081,17 @@ impl PassJoint {
         Some(Self { frame, root, ring: None })
     }
 
+    /// This ring's joint read `angle` further round its axis; `None` for a straight joint.
+    fn turned(&self, angle: f64) -> Option<Self> {
+        let (axis, out) = self.ring?;
+        let turn = |v: [f64; 3]| rotate_about_m(v, axis, angle);
+        let turn_dir = |v: Vec3| Vec3::from(turn([v.x, v.y, v.z]));
+        let o = self.frame.origin;
+        let centre = [o.x, o.y, o.z];
+        let frame = Plane { origin: o, x: turn_dir(self.frame.x), y: turn_dir(self.frame.y) };
+        Some(Self { frame, root: vadd(centre, turn(vsub(self.root, centre))), ring: Some((axis, turn(out))) })
+    }
+
     /// Bead `bead`'s section read in `frame` (this joint's, or it turned), as this joint runs.
     fn section(&self, bead: &Body, frame: &Plane) -> std::result::Result<Section, PassRefusal> {
         match self.ring {
@@ -1093,6 +1104,10 @@ impl PassJoint {
     }
 }
 
+/// How far round a ring (radians) its section is read again where the first place lies on the
+/// bead's seam: no whole part of a turn, so it meets no seam of a bead made in halves or quarters.
+const OFF_SEAM: f64 = 0.5;
+
 /// The joints a fillet's beads lie along ([`PassJoint`]): each joint its picks name and, for a
 /// weld on the other side, on both sides or all around, each one's far side as well.
 fn pass_joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<PassJoint> {
@@ -1103,7 +1118,11 @@ fn pass_joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<PassJoint> {
         let picks = [Some(pick), if far { far_pick(&pick, parts) } else { None }];
         for pick in picks.iter().flatten() {
             if let Some(joint) = joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)) {
+                // a ring is also read at another place round it: the kernel gives no section in a
+                // plane that runs along the bead's seam
+                let turned = joint.turned(OFF_SEAM);
                 joints.push(joint);
+                joints.extend(turned);
             }
         }
     }

@@ -733,43 +733,6 @@ fn fillets_in_lengths_on_both_sides_or_round_a_rod_are_laid_in_passes() {
     }
 }
 
-/// Temporary probe (17 Dec): why the passes of a ring round a rod are not laid. Prints the joint
-/// its passes are read along, and the bead's section through the axis at several angles.
-#[test]
-#[ignore = "temporary probe, prints only"]
-fn probe_the_section_of_a_ring_round_a_rod() {
-    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 10.0, 30.0).unwrap();
-    let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
-    let side = rod.face_hits_by_ray([30.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
-    let top = [20.0, 0.0, 8.0];
-    let line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
-    let s = saved("fillet", &[("z", 12.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
-    let parts = [("rod", &rod), ("plate", &plate)];
-    let whole = build_weld(&s, &parts).unwrap();
-    let joints = super::pass_joints(&s, &parts);
-    println!("PROBE rod picked at {:?}, joints {}", side.point, joints.len());
-    for j in &joints {
-        println!("PROBE joint ring {:?} root {:?}", j.ring, j.root);
-        for bead in &whole.bodies {
-            println!("PROBE bead faces {} edges {} lumps {:?}", bead.face_count(), bead.edge_count(), bead.lumps().map(|l| l.len()).ok());
-            match j.section(bead, &j.frame) {
-                Ok(section) => println!("PROBE section read, at the joint: {}", section.near(j.root.into(), super::OFF_JOINT + 0.1)),
-                Err(e) => println!("PROBE section refused: {e}"),
-            }
-        }
-    }
-    for degrees in [0.0_f64, 7.0, 45.0, 90.0, 97.0, 180.0, 270.0] {
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let plane = solidcraft_kernel::api::Plane { origin: [0.0, 0.0, 8.0].into(), x: [cos, sin, 0.0].into(), y: UP.into() };
-        for bead in &whole.bodies {
-            match solidcraft_kernel::plane_section_regions(bead, &plane, 1e-6) {
-                Ok(regions) => println!("PROBE plane at {degrees} degrees: {} regions", regions.len()),
-                Err(e) => println!("PROBE plane at {degrees} degrees: {e}"),
-            }
-        }
-    }
-}
-
 /// An 8 x 20 foot from z 8 to 40, its upright edges rounded to `r` (0: sharp); the corner at
 /// +x +y turns about (4 − r, 10 − r).
 fn rounded_box(r: f64) -> Body {
