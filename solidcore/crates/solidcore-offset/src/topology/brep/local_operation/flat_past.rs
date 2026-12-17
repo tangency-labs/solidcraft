@@ -152,7 +152,7 @@ impl Bound {
             Self::Behind { .. } => 0.0,
             Self::Round { at, axis, .. } => {
                 let v = p - at;
-                (v.dot(v) - v.dot(axis) * v.dot(axis)).max(0.0).sqrt()
+                (v - axis * v.dot(axis)).length()
             }
             Self::Ball { at, .. } => (p - at).length(),
         };
@@ -1026,4 +1026,30 @@ fn moved_past(
     b.refresh_cached_topology();
     refuse_unsound(k, b, &mut input)?;
     Ok(Some(FlatPast::Moved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box far along a cylinder's axis is told by its distance from that axis: the corner
+    /// (2, 2) lies 2.83 from it however far up, outside a radius of 1. The difference of the
+    /// squares of the distances there is lost to rounding. A box that is no number is not told.
+    #[test]
+    fn a_box_far_along_an_axis_is_told_by_its_distance_from_it() {
+        let round = Bound::Round {
+            at: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 1.0,
+        };
+        for far in [0.0, 1e3, 1e6, 1e9] {
+            for (from, to, want) in [(2.0, 2.1, Some(false)), (0.1, 0.2, Some(true))] {
+                let extent =
+                    Extent3d::from_points(Point3::new(from, from, far), Point3::new(to, to, far));
+                assert_eq!(round.side_of(&extent, 1e-6), want, "{from} at {far}");
+            }
+        }
+        let none = Extent3d::from_point(Point3::new(f64::NAN, 0.0, 0.0));
+        assert_eq!(round.side_of(&none, 1e-6), None);
+    }
 }
