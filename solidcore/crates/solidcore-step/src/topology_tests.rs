@@ -9793,3 +9793,60 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
 }
+
+/// tangency-labs/solidcraft#34295 (SCX's truth catalogue, `sphere-seam-loop-read-as-slit`): a
+/// ball of radius 5 less the cap past x = 3, its sphere face bounded by the cap's circle (run
+/// clockwise about the outward normal, so the face is the rest of the sphere round it) and by a
+/// meridian from pole to pole through (-5, 0, 0), out and back, a slit of its own. The slit was
+/// left out only after the sphere faces that are the outside of their loops were completed, so
+/// this one, then two loops, was not; bounded by the circle alone it was read as the cap, turned
+/// over, and the solid was the cap, 52π/3. It is the ball less the cap:
+/// `4/3 π 125 − π 2² (3·5 − 2) / 3 = 448π/3`.
+#[test]
+fn a_sphere_face_with_a_cap_hole_and_a_pole_to_pole_seam_slit_is_the_ball_side() {
+    let ex = parse(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SPHERICAL_SURFACE('',#4,5.);
+#6=DIRECTION('',(0.,1.,0.));
+#7=AXIS2_PLACEMENT_3D('',#1,#6,#3);
+#8=CIRCLE('',#7,5.);
+#9=CARTESIAN_POINT('',(3.,0.,0.));
+#10=AXIS2_PLACEMENT_3D('',#9,#3,#6);
+#11=CIRCLE('',#10,4.);
+#12=CARTESIAN_POINT('',(0.,0.,5.));
+#13=CARTESIAN_POINT('',(0.,0.,-5.));
+#14=CARTESIAN_POINT('',(3.,4.,0.));
+#15=VERTEX_POINT('',#12);
+#16=VERTEX_POINT('',#13);
+#17=VERTEX_POINT('',#14);
+#18=EDGE_CURVE('',#16,#15,#8,.T.);
+#19=EDGE_CURVE('',#17,#17,#11,.T.);
+#20=ORIENTED_EDGE('',*,*,#18,.T.);
+#21=ORIENTED_EDGE('',*,*,#18,.F.);
+#22=ORIENTED_EDGE('',*,*,#19,.F.);
+#23=EDGE_LOOP('',(#20,#21));
+#24=EDGE_LOOP('',(#22));
+#25=FACE_BOUND('',#23,.T.);
+#26=FACE_BOUND('',#24,.T.);
+#27=ADVANCED_FACE('',(#25,#26),#5,.T.);
+#28=PLANE('',#10);
+#29=ORIENTED_EDGE('',*,*,#19,.T.);
+#30=EDGE_LOOP('',(#29));
+#31=FACE_OUTER_BOUND('',#30,.T.);
+#32=ADVANCED_FACE('',(#31),#28,.T.);
+#33=CLOSED_SHELL('',(#27,#32));
+#34=MANIFOLD_SOLID_BREP('Ball',#33);
+",
+    );
+    let s = one_solid(&ex);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let mass = body.mass_properties(1e-6).unwrap();
+    let (volume, area) = (448.0 * PI / 3.0, 96.0 * PI);
+    assert!((mass.volume - volume).abs() < 1e-6 * volume, "{} vs {volume}", mass.volume);
+    assert!((mass.area - area).abs() < 1e-6 * area, "{} vs {area}", mass.area);
+}

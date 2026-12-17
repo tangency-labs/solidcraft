@@ -1193,6 +1193,13 @@ impl<'t> Assembly<'t> {
         // (a sphere's frame put on the slit), before anything is measured on the frame or split
         // at its poles.
         self.complete_slits()?;
+        // A slit beside a bound that is not one takes nothing from its face: it is left out before
+        // the faces that are the outside of their loops are completed, which read one loop alone
+        // (#34295: a sphere face round a cap's hole with its seam written as a slit of its own).
+        let slits = self.drop_inner_slits();
+        if slits > 0 {
+            notes.push(format!("{slits} slits of no area left out of the faces they lie in"));
+        }
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
         let outsides = self.complete_outsides(&shells)?;
@@ -1201,10 +1208,6 @@ impl<'t> Assembly<'t> {
         }
         // A torus face's seams where its torus starts, so its (u, v) box is read whole.
         self.seat_torus_seams()?;
-        let slits = self.drop_inner_slits();
-        if slits > 0 {
-            notes.push(format!("{slits} slits of no area left out of the faces they lie in"));
-        }
         let at_poles = self.split_at_poles()?;
         if at_poles > 0 {
             notes.push(format!("{at_poles} edges split where they pass through a face's pole"));
