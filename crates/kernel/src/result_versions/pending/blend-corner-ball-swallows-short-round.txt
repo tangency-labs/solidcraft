@@ -1,0 +1,1 @@
+blend: the rounds of a thin block's corner where the corner's ball swallows the short edge's round (it reaches the floor or past it) build, the short edge first, then the rest over its arc, instead of being refused (tangency-labs/solidcraft#34105)

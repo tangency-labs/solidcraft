@@ -3606,6 +3606,31 @@ fn blend_impl_in(
         other => other,
     };
     match blended {
+        // (#34105) rounds a corner's ball swallows exactly to their open end (a thin block's
+        // upright edge rounded with its top edges at its height: the ball's centre on the floor)
+        // leave the session a round of no length, and its result fails the check: built in
+        // turns as where the ball reaches past that end ([`full_round_in_turns`])
+        Err(Error::NotSolid)
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+            };
+            match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
+                full_round_in_turns(body, asked, options)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+                Ok(None) | Err(_) => Err(Error::NotSolid),
+            }
+        }
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -3708,13 +3733,13 @@ fn blend_impl_in(
                 && kind == Blend::Round
                 && corners == Corners::Filled
                 && !any_swept(turn, edge_turns)
-                && matches!(
+                && (matches!(
                     refused,
                     Error::TooLarge {
-                        why: Some(RoomReason::FaceConsumed),
+                        why: Some(RoomReason::FaceConsumed | RoomReason::CornerNotBuilt),
                         ..
                     }
-                );
+                ) || corner_not_computed(&refused));
             if full_round {
                 let asked = Asked {
                     order,
@@ -4695,8 +4720,20 @@ fn in_turns(
                     ),
                     _ => None,
                 };
+                // (#34105) only a cap that meets an edge this turn rounds: the arc on the cap
+                // the corner's rounds run over, not one on a face no asked edge reaches (the
+                // floor under a swallowed short round)
+                let mut asked_ends = Vec::new();
+                for &p in &at {
+                    if let Some(&a) = edges.get(p) {
+                        asked_ends.extend(edge::start_vertex(b, a)?);
+                        asked_ends.extend(edge::end_vertex(b, a)?);
+                    }
+                }
                 for (place, &e) in edges.iter().enumerate() {
-                    if !at.contains(&place) && sharp_edge_of_made(k, b, e)? {
+                    let meets = edge::start_vertex(b, e)?.is_some_and(|v| asked_ends.contains(&v))
+                        || edge::end_vertex(b, e)?.is_some_and(|v| asked_ends.contains(&v));
+                    if !at.contains(&place) && meets && sharp_edge_of_made(k, b, e)? {
                         at.push(place);
                         sizes.push(r);
                         if let Some(et) = cap_turn {
@@ -4833,8 +4870,11 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// edges square to the planes they end on, corners whose balls coincide) either order takes the
 /// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
-/// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
-/// where the rounds are not such, an asked edge is not found again or a turn is refused.
+/// this is two turns, not one kernel form. (#34105) The same for rounds a corner's ball swallows
+/// past their open end ([`exact_round::swallowed_shorts`]: a thin block's upright edge rounded
+/// with its top edges at its height or more), refused as a corner not built. `body` takes the
+/// result. `None`, `body` untouched, where the rounds are not such, an asked edge is not found
+/// again or a turn is refused.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel.
@@ -4860,12 +4900,17 @@ fn full_round_in_turns(
         let Ok(picked) = each_once(&edge_order, edges) else {
             return Ok(Ok::<_, Error>(None));
         };
-        Ok(Ok(exact_round::full_round_shorts_on(
-            k,
-            b,
-            &picked,
-            &[radius],
-        )?))
+        // (#23551) rounds of no length between two corners; (#34105) rounds a corner's ball
+        // swallows past their open end
+        match exact_round::full_round_shorts_on(k, b, &picked, &[radius])? {
+            Some(shorts) => Ok(Ok(Some(shorts))),
+            None => Ok(Ok(exact_round::swallowed_shorts_on(
+                k,
+                b,
+                &picked,
+                &[radius],
+            )?)),
+        }
     });
     let shorts = match shorts.and_then(|found| found) {
         Ok(Some(shorts)) => shorts,

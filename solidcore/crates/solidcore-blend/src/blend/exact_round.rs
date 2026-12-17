@@ -548,6 +548,22 @@ pub fn same_point(p: V3, q: V3, size: f64) -> bool {
     norm(sub(p, q)) <= 1e-9 * size.max(1.0)
 }
 
+/// (tangency-labs/solidcraft#34105) Whether the corner's ball about `ball` swallows the round
+/// of the straight edge from the corner's vertex `corner` to its other end `other`: the ball's
+/// centre, projected on the edge's line, lies at or past `other` (to the construction's
+/// rounding, `size` its scale). The round between the corner's section and that end then has no
+/// length, or less than none.
+#[must_use]
+pub fn swallowed_by_ball(corner: V3, other: V3, ball: V3, size: f64) -> bool {
+    let dir = sub(other, corner);
+    let l2 = dot(dir, dir);
+    if l2 <= 0.0 {
+        return false;
+    }
+    let reach = dot(sub(ball, corner), dir) / l2.sqrt();
+    reach >= l2.sqrt() - 1e-9 * size.max(1.0)
+}
+
 /// The parameter of the point `p` on the line `line`.
 #[must_use]
 pub fn line_parameter(line: &Curve, p: V3) -> Option<f64> {

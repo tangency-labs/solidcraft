@@ -27726,3 +27726,45 @@ fn a_concave_round_ending_on_a_rim_round_that_runs_into_the_end_face_builds_up_t
     let refused = blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap_err();
     assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
 }
+
+/// tangency-labs/solidcraft#34105: the three edges at a top corner of a 10 x 10 x 3 block (its
+/// two top edges and the upright) rounded at r. Past r = 3 the corner's ball, centred at
+/// (r, r, 3 - r), lies at or below the floor, and the upright's round, from the floor up to the
+/// ball's section, has no length or less: the corner was refused (`CornerNotBuilt`, and
+/// `NotSolid` at r = 3 itself). The solid is the block less, at each point, what lies farther
+/// than r from the balls' centres {x >= r, y >= r, z <= 3 - r}: at height z, with
+/// w = max(0, z - 3 + r) and rho = sqrt(r^2 - w^2), the slice takes
+/// r^2 - pi rho^2 / 4 + 2 (10 - r)(r - rho), integrated in closed form. Up to 2.9 the corner
+/// is as before.
+#[test]
+fn a_thin_blocks_corner_rounded_past_its_height_builds_the_corners_ball_clipped_by_the_floor() {
+    all_fixes();
+    let (side, height) = (10.0_f64, 3.0_f64);
+    let taken = |r: f64| {
+        let below = (height - r).max(0.0);
+        let full = r * r - PI * r * r / 4.0;
+        let (w0, w1) = ((r - height).max(0.0), r);
+        let g = |w: f64| {
+            0.5 * w * (r * r - w * w).max(0.0).sqrt() + 0.5 * r * r * (w / r).min(1.0).asin()
+        };
+        let span = w1 - w0;
+        let rho = g(w1) - g(w0);
+        let rho2 = r * r * span - (w1.powi(3) - w0.powi(3)) / 3.0;
+        below * full + r * r * span - PI / 4.0 * rho2 + 2.0 * (side - r) * (r * span - rho)
+    };
+    for r in [2.0, 2.9, 3.0, 3.05, 3.5, 4.0, 5.0] {
+        let b = make_box([0.0; 3], [side, side, height]).unwrap();
+        let edges = [
+            nearest_edge(&b, [5.0, 0.0, height]),
+            nearest_edge(&b, [0.0, 5.0, height]),
+            nearest_edge(&b, [0.0, 0.0, 1.5]),
+        ];
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, [false; 3], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let (got, want) = (before - volume(&b), taken(r));
+        assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}

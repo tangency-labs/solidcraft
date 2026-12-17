@@ -23,7 +23,8 @@
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
     keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, round_face,
-    same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round, RoundFace, Side,
+    same_point, surface_points, swallowed_by_ball, End, KeptCorner, KeptRound, PlaneEdge, Round,
+    RoundFace, Side,
 };
 use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
@@ -299,6 +300,74 @@ pub(crate) fn full_round_shorts(
         }
     }
     Some(shorts)
+}
+
+/// (tangency-labs/solidcraft#34105) The places in `picked` of the rounds a corner's ball
+/// swallows at `radii`: one end a corner of three rounds of one radius, the other an open end
+/// square on a plane, and the ball's centre, along the edge, at or past that open end (a thin
+/// block's upright edge, rounded with its two top edges at its height or more: the ball dips to
+/// the floor or below it). The round would run from its open end back past the corner's
+/// section, which the corner's rounds do not build. `None` unless every round is one
+/// [`round`] reads, at least one is such, each such is convex, no corner holds two, and each
+/// such edge is square to the plane at its corner that it does not lie on: rounded first alone,
+/// it leaves a cylinder whose axis is square to that cap, so the ball touching the cap and the
+/// cylinder stands still on the axis, and the cap's rounds over the cylinder's arc are that
+/// ball's sphere (as for [`full_round_shorts`]).
+pub(crate) fn swallowed_shorts(rec: &r::Brep, picked: &[u32], radii: &[f64]) -> Option<Vec<usize>> {
+    if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
+        return None;
+    }
+    let input = read(rec)?;
+    let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
+    let (endings, ending_at) = endings(&input, &mut rounds, &round_of, true)?;
+    if rounds.len() != picked.len() {
+        return None;
+    }
+    let end_at = |v: u32| -> Option<&EndAt> {
+        Some(
+            &endings
+                .get(ending_at.get(v as usize).copied().flatten()?)?
+                .end,
+        )
+    };
+    let mut shorts = Vec::new();
+    let mut corners = Vec::new();
+    for (i, rd) in rounds.iter().enumerate() {
+        for (c, w) in [(rd.va, rd.vb), (rd.vb, rd.va)] {
+            let (
+                Some(EndAt::Corner {
+                    rounds: three,
+                    ball,
+                    ..
+                }),
+                Some(EndAt::Open { .. }),
+            ) = (end_at(c), end_at(w))
+            else {
+                continue;
+            };
+            if three.len() != 3
+                || !swallowed_by_ball(input.point(c)?, input.point(w)?, *ball, rd.round.radius())
+            {
+                continue;
+            }
+            if !rd.round.convex() || corners.contains(&c) {
+                return None;
+            }
+            // square to the corner's cap: the plane of the corner it does not lie on
+            let own = rd.uses.map(|u| u.face);
+            let cap = three
+                .iter()
+                .filter_map(|o| rounds.get(*o))
+                .flat_map(|o| o.uses)
+                .map(|u| u.face)
+                .find(|f| !own.contains(f))?;
+            let (plane, outward) = input.plane(cap)?;
+            rd.round.open_end(input.point(c)?, plane, outward)?;
+            corners.push(c);
+            shorts.push(i);
+        }
+    }
+    (!shorts.is_empty()).then_some(shorts)
 }
 
 /// The record read for the rounds, `None` for anything but one solid of faces.
@@ -1500,6 +1569,19 @@ pub(super) fn full_round_shorts_on(
     radii: &[f64],
 ) -> solidcore::Result<Option<Vec<usize>>> {
     Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| full_round_shorts(&rec, &at, radii)))
+}
+
+/// [`swallowed_shorts`] for the kernel's body `b`.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures copying `b`.
+pub(super) fn swallowed_shorts_on(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    radii: &[f64],
+) -> solidcore::Result<Option<Vec<usize>>> {
+    Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| swallowed_shorts(&rec, &at, radii)))
 }
 
 /// The rounds on the kernel's body `b`: the edges `picked` rounded with `radii` (one, or one per

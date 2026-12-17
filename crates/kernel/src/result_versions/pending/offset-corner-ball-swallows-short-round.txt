@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a thin block's corner whose ball swallows its short round builds it in the same turns as a fillet does (tangency-labs/solidcraft#34105)
