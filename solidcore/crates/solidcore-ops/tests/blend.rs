@@ -115,6 +115,31 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
         options,
     )
     .expect("top face round");
+    // Faces on the rim's level (above the walls' straight part at z = 11.5) with
+    // neither an analytic surface nor a blend definition, such as a corner's fill.
+    // The wall rounds run on along the rim's mitres and add none there.
+    let free_faces = |body: &Body| {
+        let (k, brep) = kernel_copy(body);
+        brep.face_list()
+            .iter()
+            .filter(|&&f| {
+                let bounds = face_bounding_box(&k, &brep, f, true).unwrap();
+                let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+                bounds.max().z > 11.5 + brep.tolerance()
+                    && surface.procedural_blend().is_none()
+                    && !matches!(
+                        surface.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                            | SurfaceKind::SurfOfRevolution(_)
+                            | SurfaceKind::SurfOfExtrusion(_)
+                    )
+            })
+            .count()
+    };
+    let rim_only = free_faces(&knob);
 
     // The top round makes two mitre seams reached by the wall picks. The app rebuilds
     // the corner by blending the rim and the five original wall edges together.
@@ -166,6 +191,7 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
         let (record, order) = body.to_record().unwrap();
         assert_eq!(record.shells.len(), 1);
         assert!(volume(&body) < before, "R{radius}");
+        assert_eq!(free_faces(&body), rim_only, "R{radius}");
 
         // Halfway up the straight wall, the ball centre lies on the two offset
         // circles. In the scallop's frame their centres are (0, 0) and (0, 20).
@@ -181,16 +207,32 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
                 "R{radius} at {p:?}: {hit:?}"
             );
         };
-        let (outer, inner) = (20.0 - radius, 8.0 + radius);
-        let y = (400.0 + outer * outer - inner * inner) / 40.0;
+        // Above z = 11.5 the walls' rounds are the rim's tori, of tube 3.5 about
+        // the circles of radius 16.5 and 11.5 at z = 11.5. The ball's centre lies on
+        // their offsets by R, of tube 3.5 - R, at a height s over those circles; with
+        // s = 0 the offsets are the cylinders, and with s = 3.5 - R the ball touches
+        // the top where the rails cross. Both contact normals have length 3.5 - R.
         let (sin, cos) = directions[3];
-        for sign in [-1.0, 1.0] {
+        let tube = 3.5 - radius;
+        let mid_arc = |sign: f64, s: f64, z: f64| {
+            let q = det::sqrt(tube * tube - s * s);
+            let (outer, inner) = (16.5 + q, 11.5 - q);
+            let y = (400.0 + outer * outer - inner * inner) / 40.0;
             let x = sign * det::sqrt(outer * outer - y * y);
-            let nx = x / outer - x / inner;
-            let ny = y / outer + (20.0 - y) / inner;
-            let scale = radius / det::sqrt(nx * nx + ny * ny);
-            let (u, v) = (x + nx * scale, y + ny * scale);
-            on_body([u * cos - v * sin, u * sin + v * cos, 9.25]);
+            let n = [
+                q * x / outer - q * x / inner,
+                q * y / outer + q * (20.0 - y) / inner,
+                2.0 * s,
+            ];
+            let scale = radius / det::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            let (u, v) = (x + n[0] * scale, y + n[1] * scale);
+            [u * cos - v * sin, u * sin + v * cos, z + n[2] * scale]
+        };
+        for sign in [-1.0, 1.0] {
+            on_body(mid_arc(sign, 0.0, 9.25));
+            on_body(mid_arc(sign, 0.0, 11.5));
+            on_body(mid_arc(sign, 0.5 * tube, 11.5 + 0.5 * tube));
+            on_body(mid_arc(sign, tube, 11.5 + tube));
             // The unpicked scallop on +Y still has the sharp R20/R8 crossing.
             on_body([sign * det::sqrt(400.0 - 18.4 * 18.4), 18.4, 9.25]);
         }
