@@ -1073,6 +1073,75 @@ cases!(
     screw_sweep_radial_taper,
 );
 
+/// A straight tooth whose corner sits just off the bore it is cut from, joined over three turns:
+/// 3e-7 (within the tolerance, so its section is the corner's helix) and 2e-6 (past it, so the
+/// flanks cross the bore at an angle just inside the corner's ends). Wherever the closed-form
+/// section takes the pair, the cut is right; wherever it leaves it to the general intersection
+/// (a crossing near the end of a face's range), the joined-wall backstop decides on the same
+/// faces' domains the section was asked on. Either way the cut is right or refused by name,
+/// never wrong: each turn removes the tooth's part beyond the bore turned once (Pappus), the
+/// clipped polygon's first moment about the axis times 2π.
+#[test]
+fn a_joined_tooth_cornered_just_off_the_bore_is_cut_right_or_refused() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    // ∫∫ x dA of a simple polygon in the (x, z) half-plane, by its edges
+    let moment = |pts: &[[f64; 2]]| -> f64 {
+        let n = pts.len();
+        (0..n)
+            .map(|i| {
+                let ([x0, z0], [x1, z1]) = (pts[i], pts[(i + 1) % n]);
+                (x0 * z1 - x1 * z0) * (x0 + x1)
+            })
+            .sum::<f64>()
+            / 6.0
+    };
+    for off in [3e-7, 2e-6] {
+        let c = 4.5 + off;
+        let tooth = polygon(&[
+            [4.4, 0.0, -0.55],
+            [c, 0.0, -0.55],
+            [4.7, 0.0, -0.5],
+            [c, 0.0, -0.45],
+            [4.4, 0.0, -0.45],
+        ]);
+        // the tooth beyond the bore x = 4.5, counter-clockwise in (x, z)
+        let beyond = [
+            [4.5, -0.55],
+            [c, -0.55],
+            [4.7, -0.5],
+            [c, -0.45],
+            [4.5, -0.45],
+        ];
+        let per_turn = TAU * moment(&beyond).abs();
+        let turns = 3.0;
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-6,
+            walls: ScrewWalls::Joined,
+        };
+        let teeth = screw_sweep_with(&tooth, [0.0; 3], Z, 1.0, turns, &options).unwrap();
+        let outer = solidcore_ops::make_cylinder([0.0, 0.0, -2.0], 5.2, turns + 4.0).unwrap();
+        let inner = solidcore_ops::make_cylinder([0.0, 0.0, -3.0], 4.5, turns + 6.0).unwrap();
+        let annulus = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+        let before = annulus.volume(1e-10).unwrap();
+        match boolean(annulus, teeth, BooleanOp::Subtract) {
+            Ok(Some(cut)) => {
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "corner off by {off}: {}", report.text);
+                let removed = before - cut.volume(1e-10).unwrap();
+                let want = per_turn * turns;
+                assert!(
+                    rel(removed, want) < 1e-6,
+                    "corner off by {off}: removed {removed}, want {want}"
+                );
+            }
+            Err(Error::Refused { .. } | Error::ResultBoundsNoMaterial | Error::LoopLeftOpen(_)) => {
+            }
+            other => panic!("corner off by {off}: {other:?}"),
+        }
+    }
+}
+
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
 }

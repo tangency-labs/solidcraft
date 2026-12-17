@@ -969,19 +969,22 @@ fn line_crossings(
     Ok(Some(roots))
 }
 
-/// Whether a screw-swept wall `wall` and a cylinder `cylinder` meet in closed form
-/// ([`intersect`] gives a section over their natural domains at `tolerance`): the Boolean's
+/// Whether a screw-swept wall `wall` over `domain` and a cylinder `cylinder` over
+/// `cylinder_domain` meet in closed form ([`intersect`] gives a section at `tolerance`, as the
+/// face intersection asks it, `wall_first` or not alike: it only swaps the UV curves): the Boolean's
 /// backstop for a joined wall read as coincident (`boolean::screw_edge_run`) passes such a pair,
 /// whose section is the exact one, and refuses the rest, whose section the general intersection
 /// traced.
 ///
 /// # Errors
 ///
-/// Those of [`intersect`] and of the domains' NURBs.
+/// Those of [`intersect`].
 pub(crate) fn takes_closed_form(
     k: &Kernel,
     wall: &Surface,
+    domain: &Extent2d,
     cylinder: &Surface,
+    cylinder_domain: &Extent2d,
     tolerance: f64,
 ) -> Result<bool> {
     let (Some(sweep), SurfaceKind::BSpline(net), SurfaceKind::Cone(cone)) =
@@ -989,14 +992,12 @@ pub(crate) fn takes_closed_form(
     else {
         return Ok(false);
     };
-    let domain = wall.natural_uv_domain_with_nurb(k)?;
-    let other_domain = cylinder.natural_uv_domain_with_nurb(k)?;
     Ok(intersect(
         k,
         (sweep, net),
-        &domain,
+        domain,
         (cone, cylinder),
-        &other_domain,
+        cylinder_domain,
         tolerance,
         SectionOptions {
             wall_first: true,
