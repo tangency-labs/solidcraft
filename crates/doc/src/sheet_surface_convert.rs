@@ -2945,15 +2945,15 @@ fn read_surfaces(
     }
     // A joint or panel the layout refuses is named by where it is on the body and by its faces,
     // never by its index in the sheet (#33844).
-    let faces_of = |panels: &[usize]| -> String {
-        let names: Vec<String> =
-            panels.iter().filter_map(|i| order.get(*i)).filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect();
-        names.join(" and ")
+    let faces_of = |panels: &[usize]| -> Vec<String> {
+        panels.iter().filter_map(|i| order.get(*i)).filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect()
     };
     let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| {
         DocError::Invalid(match e {
             DevelopError::Joint(j, why) => {
-                let panels: Vec<usize> = model.joints.get(j).map(|x| vec![x.a.panel, x.b.panel]).unwrap_or_default();
+                // A rip may part a panel from itself: its face is named once.
+                let mut panels: Vec<usize> = model.joints.get(j).map(|x| vec![x.a.panel, x.b.panel]).unwrap_or_default();
+                panels.dedup();
                 let point = edges.get(j).map(|p| at(*p)).or_else(|| {
                     let f = panels.first().and_then(|i| order.get(*i))?;
                     face_point(&q, *f).map(&at)
@@ -2962,7 +2962,7 @@ fn read_surfaces(
             }
             DevelopError::Panel(i, words) => {
                 let point = order.get(i).and_then(|f| face_point(&q, *f)).map_or_else(String::new, |p| format!(" at {}", at(p)));
-                let names = faces_of(&[i]);
+                let names = faces_of(&[i]).join(", ");
                 let names = if names.is_empty() { names } else { format!(" ({names})") };
                 format!("the panel from the face{point}{names}: {words}; skip that face to leave it out of the sheet")
             }
@@ -3884,12 +3884,16 @@ fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f6
 /// A refused joint in a user's terms (#33844): the edge at `point` (the middle of the body's
 /// edge the joint was read from) between `faces`, what is wrong, and what to change. A rip is an
 /// edge the sheet is cut open along; a bend or seam is laid out across its edge.
-fn refused_joint_words(point: Option<&str>, faces: &str, why: JointRefusal) -> String {
-    let edge = match (point, faces.is_empty()) {
-        (Some(p), false) => format!("the edge at {p} between {faces}"),
-        (Some(p), true) => format!("the edge at {p}"),
-        (None, false) => format!("the edge between {faces}"),
-        (None, true) => "an edge of the sheet".to_string(),
+fn refused_joint_words(point: Option<&str>, faces: &[String], why: JointRefusal) -> String {
+    let faces = match faces {
+        [] => String::new(),
+        [one] => format!(" on {one}"),
+        [rest @ .., last] => format!(" between {} and {last}", rest.join(", ")),
+    };
+    let edge = match point {
+        Some(p) => format!("the edge at {p}{faces}"),
+        None if !faces.is_empty() => format!("the edge{faces}"),
+        None => "an edge of the sheet".to_string(),
     };
     let rip = matches!(
         why,
@@ -6021,16 +6025,25 @@ mod tests {
         use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal};
         let old = DevelopError::Joint(69, JointRefusal::RipAgainstOutline).to_string();
         assert_eq!(old, "joint 69: a rip's edge runs against its panel's outline");
-        let said = super::refused_joint_words(Some("(100.000, 0.000, 20.000)"), "`F1:end` and `F2:side`", JointRefusal::RipAgainstOutline);
+        let said = super::refused_joint_words(
+            Some("(100.000, 0.000, 20.000)"),
+            &["`F1:end`".to_string(), "`F2:side`".to_string()],
+            JointRefusal::RipAgainstOutline,
+        );
         assert_eq!(
             said,
             "the edge at (100.000, 0.000, 20.000) between `F1:end` and `F2:side` can't be cut open: a rip's edge runs against its \
              panel's outline. To convert the body, pick it as a bend, or skip one of the faces beside it"
         );
         assert!(!said.contains("joint"), "{said}");
-        let bend = super::refused_joint_words(Some("(1.000, 2.000, 3.000)"), "", JointRefusal::BendRange);
-        assert!(bend.starts_with("the edge at (1.000, 2.000, 3.000) can't be laid flat: ") && bend.ends_with("skip one of the faces beside it"), "{bend}");
-        let nowhere = super::refused_joint_words(None, "", JointRefusal::RipOffOutline);
+        let bend = super::refused_joint_words(Some("(1.000, 2.000, 3.000)"), &[], JointRefusal::BendRange);
+        assert!(
+            bend.starts_with("the edge at (1.000, 2.000, 3.000) can't be laid flat: ") && bend.ends_with("skip one of the faces beside it"),
+            "{bend}"
+        );
+        let nowhere = super::refused_joint_words(None, &[], JointRefusal::RipOffOutline);
+        let one = super::refused_joint_words(None, &["`F3`".to_string()], JointRefusal::RipOffOutline);
+        assert!(one.starts_with("the edge on `F3` can't be cut open"), "{one}");
         assert!(nowhere.starts_with("an edge of the sheet can't be cut open"), "{nowhere}");
     }
 
