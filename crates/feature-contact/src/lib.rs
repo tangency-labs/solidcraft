@@ -321,8 +321,9 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
     // is read to, and caps further apart than that, but too near to tell apart, leave the body unread:
     // a boss lost between them could be deeper than a touch.
     let same = 1e-9 * body.size().max(1.0);
+    let near = same.min(READ);
     levels.sort_by(f64::total_cmp);
-    levels.dedup_by(|x, y| (*x - *y).abs() <= same.min(READ));
+    levels.dedup_by(|x, y| (*x - *y).abs() <= near);
     if levels.len() > MAX_LEVELS || levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
         return None;
     }
@@ -331,9 +332,9 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
     let mut layers = Vec::new();
     for pair in levels.windows(2) {
         let [lo, hi] = *pair else { continue };
-        let passing: Vec<&Band> = bands.iter().filter(|b| b.lo < hi - same && b.hi > lo + same).collect();
+        let passing: Vec<&Band> = bands.iter().filter(|b| b.lo < hi - near && b.hi > lo + near).collect();
         // A hole is read within one layer.
-        if passing.iter().any(|b| b.lo < lo - same || b.hi > hi + same) {
+        if passing.iter().any(|b| b.lo < lo - near || b.hi > hi + near) {
             return None;
         }
         let level = clear_level(lo, hi, &passing)?;
@@ -483,22 +484,28 @@ fn clear_level(lo: f64, hi: f64, bands: &[&Band]) -> Option<f64> {
 
 /// `layer`, which `bands` pass, cut at each hole's lowest and highest level. Each piece keeps the
 /// layer's section, the most there can be, and where holes pass it the least there is: that section
-/// less each hole's whole band, from side to side.
+/// less each hole's whole band, from side to side. As for a part's caps, `None` where two of those
+/// levels are more than `READ` apart and too near to tell apart (`same`): the end of a hole lost
+/// between them could be deeper than a touch.
 fn holed(layer: &Layer, bands: &[&Band], same: f64) -> Option<Vec<Layer>> {
-    let inside = bands.iter().flat_map(|b| [b.lo, b.hi]).filter(|l| *l > layer.lo + same && *l < layer.hi - same);
+    let near = same.min(READ);
+    let inside = bands.iter().flat_map(|b| [b.lo, b.hi]).filter(|l| *l > layer.lo + near && *l < layer.hi - near);
     let mut levels: Vec<f64> = [layer.lo, layer.hi].into_iter().chain(inside).collect();
     levels.sort_by(f64::total_cmp);
-    levels.dedup_by(|x, y| (*x - *y).abs() <= same);
+    levels.dedup_by(|x, y| (*x - *y).abs() <= near);
+    if levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
+        return None;
+    }
     let mut out = Vec::new();
     for pair in levels.windows(2) {
         let [lo, hi] = *pair else { continue };
         let mut least: Option<Vec<Region2>> = None;
-        for band in bands.iter().filter(|b| b.lo < hi - same && b.hi > lo + same) {
+        for band in bands.iter().filter(|b| b.lo < hi - near && b.hi > lo + near) {
             let from = least.as_deref().unwrap_or(&layer.regions);
             least = Some(planar_regions_boolean(from, std::slice::from_ref(&band.strip), BoolOp::Cut, READ).ok()?);
         }
         // Where every hole passing is known, what the piece has between any two levels is known too.
-        let across = least.as_ref().and_then(|_| bands.iter().filter(|b| b.lo < hi - same && b.hi > lo + same).map(|b| b.exact).collect());
+        let across = least.as_ref().and_then(|_| bands.iter().filter(|b| b.lo < hi - near && b.hi > lo + near).map(|b| b.exact).collect());
         let piece = Layer { least: least.map(|r| Box::new(Layer::new(lo, hi, r))), across, ..Layer::new(lo, hi, layer.regions.clone()) };
         if !piece.is_usable() {
             return None;

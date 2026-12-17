@@ -780,6 +780,21 @@ fn countersunk() -> Body {
     less(&cross_drilled(), &cone[0])
 }
 
+/// On a plate 50 m long, levels up to 0.00005 apart are too near to tell apart, which is more than the
+/// depth of a touch. A hole that ends 0.00004 above where another starts leaves the plate unread along
+/// z, as caps that near do; holes that end at one level, or well apart, are read, and so are the same
+/// two holes in a short plate.
+#[test]
+fn holes_across_a_very_long_plate_ending_too_near_each_other_are_not_read() {
+    let drilled = |long: f64, above: f64| {
+        let body = plate(rect(0.0, 0.0, long, 30.0), Vec::new(), 0.0, 20.0);
+        less(&less(&body, &across_y(10.0, 8.0 + above, 5.0)), &across_y(30.0, 15.0, 2.0))
+    };
+    for (long, above, read) in [(50_000.0, 4e-5, false), (50_000.0, 0.0, true), (50_000.0, 0.5, true), (40.0, 4e-5, true)] {
+        assert_eq!(flat_along_z(&drilled(long, above)), read, "{long} {above}");
+    }
+}
+
 fn flat_along_z(b: &Body) -> bool {
     outlines(b).iter().any(|o| parallel(o.plane.normal(), Vec3::Z))
 }
