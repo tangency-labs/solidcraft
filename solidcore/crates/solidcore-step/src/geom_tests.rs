@@ -316,7 +316,7 @@ fn a_cone_of_zero_or_tiny_semi_angle_reads_as_written() {
         "#10=CONICAL_SURFACE('',#4,1.,-2.);",
         "#10=CONICAL_SURFACE('',#4,1.,1.5707963267948966);",
     ] {
-        let ex = file(c);
+        let ex = file(&format!("{BASE}{c}"));
         assert!(Reader::new(&ex, MM).surface(10).is_err(), "{c}");
     }
 }
