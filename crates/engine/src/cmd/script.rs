@@ -709,7 +709,11 @@ fn timeline_steps(
     let mut known: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
     let mut texts: Vec<&TextParam> = doc.text_params.iter().collect();
-    let flush = |pending: &mut Vec<&Param>, texts: &mut Vec<&TextParam>, known: &mut BTreeSet<String>, namespace_ids: &BTreeMap<u64, u64>, out: &mut Vec<Value>| {
+    let flush = |pending: &mut Vec<&Param>,
+                 texts: &mut Vec<&TextParam>,
+                 known: &mut BTreeSet<String>,
+                 namespace_ids: &BTreeMap<u64, u64>,
+                 out: &mut Vec<Value>| {
         while let Some(i) = pending.iter().position(|p| {
             let ns_ready = doc
                 .user_parameter_groups
