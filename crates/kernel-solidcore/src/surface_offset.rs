@@ -410,14 +410,48 @@ mod tests {
 
     /// The walls `walls`, each extruded from a line out of the origin (so each has an edge on the
     /// z axis, run the same way), as one open sheet whose z-axis edge all of them use. Stitch
-    /// leaves a third face on an edge open, so the record is joined by hand: the walls side by
-    /// side ([`part::compound`]), every z-axis edge and vertex made the first wall's, one shell,
+    /// leaves a third face on an edge open, so the record is joined by hand: the walls' records
+    /// one after another, every z-axis edge and vertex made the first wall's, one shell,
     /// then canonical order (which works each edge's uses out from the loops). A record read
     /// from a file can hold such a sheet.
     fn joined_on_the_z_axis(walls: &[&Body]) -> Body {
-        use solidcore_record::brep::{self as b, part};
-        let records: Vec<&b::Brep> = walls.iter().map(|w| w.record()).collect();
-        let mut r = part::compound(&records).unwrap().brep;
+        use solidcore_record::brep as b;
+        // the walls' records one after another (each wall's items numbered after the last's)
+        let empty = b::Brep {
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: Vec::new(),
+            ..walls[0].record().clone()
+        };
+        let mut r = empty;
+        let mut faces: Vec<b::OrientedFace> = Vec::new();
+        for w in walls {
+            let w = w.record();
+            let n = |len: usize| u32::try_from(len).unwrap();
+            let (f0, e0, v0) = (n(r.faces.len()), n(r.edges.len()), n(r.vertices.len()));
+            for shell in &w.shells {
+                if let b::Shell::Faces { faces: fs, .. } = shell {
+                    faces.extend(fs.iter().map(|f| b::OrientedFace { face: f.face + f0, forward: f.forward }));
+                }
+            }
+            r.faces.extend(w.faces.iter().cloned().map(|mut f| {
+                for l in &mut f.loops {
+                    match l {
+                        b::Loop::Edges { edges } => edges.iter_mut().for_each(|u| u.edge += e0),
+                        b::Loop::Vertex { vertex } => *vertex += v0,
+                    }
+                }
+                f
+            }));
+            r.edges.extend(w.edges.iter().cloned().map(|mut e| {
+                e.vertices = e.vertices.map(|v| v + v0);
+                e.uses.iter_mut().for_each(|u| u.face += f0);
+                e
+            }));
+            r.vertices.extend(w.vertices.iter().cloned());
+        }
         let on_axis = |p: [f64; 3]| p[0].abs() < 1e-9 && p[1].abs() < 1e-9;
         let spines: Vec<usize> = (0..r.edges.len()).filter(|&e| r.edges[e].vertices.iter().all(|&v| on_axis(r.vertices[v as usize].point))).collect();
         assert_eq!(spines.len(), walls.len(), "one z-axis edge per wall");
@@ -448,8 +482,6 @@ mod tests {
                 }
             }
         }
-        let faces: Vec<b::OrientedFace> =
-            r.shells.iter().flat_map(|s| if let b::Shell::Faces { faces, .. } = s { faces.clone() } else { Vec::new() }).collect();
         r.shells = vec![b::Shell::Faces { faces, wires: Vec::new() }];
         r.regions = vec![b::Region { shells: vec![0], void: false }];
         Body::from_record(r.canonical().unwrap().brep).unwrap()
