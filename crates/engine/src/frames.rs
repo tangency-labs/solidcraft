@@ -118,12 +118,14 @@ const PICKED_PLANES: [&str; 4] =
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
-const PICKED_AXES: [&str; 5] = [
+const PICKED_AXES: [&str; 7] = [
     "construct.axis.through_cylinder",
     "construct.axis.normal_to_face",
     "construct.axis.two_planes",
     "construct.axis.two_points",
     "construct.axis.edge",
+    "construct.axis.offset",
+    "construct.axis.at_angle",
 ];
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references

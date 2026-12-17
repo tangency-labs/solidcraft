@@ -373,6 +373,21 @@ construction_axis
     Angle = axis_b.angle (Angle)
     Offset = axis_b.offset (Length)
   expressions: axis_a.angle, axis_a.offset, axis_b.angle, axis_b.offset, 0, 0, 0, 0, 0, 0
+construction_axis_offset
+  inputs:
+    Distance across = axis_o.across (Length)
+    Distance out = axis_o.out (Length)
+    Angle = axis_o.angle (Angle)
+    Offset = axis_o.offset (Length)
+  expressions: axis_o.across, axis_o.out, axis_o.angle, axis_o.offset, 0, 0, 0
+construction_axis_at_angle
+  inputs:
+    Distance = axis_t.distance (Length)
+    Angle = axis_t.tilt (Angle)
+    Turn = axis_t.turn (Angle)
+    Angle = axis_t.angle (Angle)
+    Offset = axis_t.offset (Length)
+  expressions: axis_t.distance, axis_t.tilt, axis_t.turn, axis_t.angle, axis_t.offset, 0, 0, 0
 construction_point_planes
   inputs:
     Angle = pt_a.angle (Angle)

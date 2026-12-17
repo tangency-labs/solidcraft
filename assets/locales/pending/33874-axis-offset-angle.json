@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.construct_axis_at_angle": "Axis at Angle",
+    "cmd.construct_axis_offset": "Offset Axis",
+    "help.construct.axis.at_angle": "Creates a construction axis that crosses another axis, a straight edge or a sketch line at an angle. Use it for a leg, spoke or strut that leans away from a known axis.",
+    "help.construct.axis.offset": "Creates a construction axis parallel to another axis, a straight edge or a sketch line, at two distances from it. Use it for a hinge, bore or pattern axis whose place comes from your parameters.",
+    "ui.axis_distance_from_plane": "Distance from plane",
+    "ui.axis_distance_in_plane": "Distance in plane",
+    "ui.axis_turn": "Turn about axis"
+  },
+  "ar": {
+    "cmd.construct_axis_at_angle": "محور بزاوية",
+    "cmd.construct_axis_offset": "محور مزاح",
+    "help.construct.axis.at_angle": "ينشئ محورًا إنشائيًا يقطع محورًا آخر أو حافة مستقيمة أو خط رسم بزاوية. استخدمه لساق أو ذراع أو دعامة تميل عن محور معروف.",
+    "help.construct.axis.offset": "ينشئ محورًا إنشائيًا موازيًا لمحور آخر أو لحافة مستقيمة أو لخط رسم، على مسافتين منه. استخدمه لمحور مفصلة أو ثقب أو نمط يتحدد موضعه من معاملاتك.",
+    "ui.axis_distance_from_plane": "المسافة من المستوى",
+    "ui.axis_distance_in_plane": "المسافة في المستوى",
+    "ui.axis_turn": "الدوران حول المحور"
+  },
+  "he": {
+    "cmd.construct_axis_at_angle": "ציר בזווית",
+    "cmd.construct_axis_offset": "ציר בהיסט",
+    "help.construct.axis.at_angle": "יצירת ציר עזר שחוצה ציר אחר, מקצוע ישר או קו של סקיצה בזווית. משמש לרגל, לחישור או לתמוכה שנוטים מציר ידוע.",
+    "help.construct.axis.offset": "יצירת ציר עזר מקביל לציר אחר, למקצוע ישר או לקו של סקיצה, בשני מרחקים ממנו. משמש כציר לצירייה, לקדח או לשכפול שמקומו נקבע לפי הפרמטרים.",
+    "ui.axis_distance_from_plane": "מרחק מהמישור",
+    "ui.axis_distance_in_plane": "מרחק במישור",
+    "ui.axis_turn": "סיבוב סביב הציר"
+  },
+  "ja": {
+    "cmd.construct_axis_at_angle": "角度を付けた軸",
+    "cmd.construct_axis_offset": "オフセット軸",
+    "help.construct.axis.at_angle": "別の軸、直線のエッジ、またはスケッチ線と角度を付けて交わる構築軸を作ります。既知の軸から傾いた脚、スポーク、支柱に使います。",
+    "help.construct.axis.offset": "別の軸、直線のエッジ、またはスケッチ線に平行な構築軸を、2 つの距離だけ離して作ります。位置をパラメータで決めるヒンジ、穴、パターンの軸に使います。",
+    "ui.axis_distance_from_plane": "平面からの距離",
+    "ui.axis_distance_in_plane": "平面内の距離",
+    "ui.axis_turn": "軸まわりの回転"
+  },
+  "vi": {
+    "cmd.construct_axis_at_angle": "Trục theo góc",
+    "cmd.construct_axis_offset": "Trục dịch song song",
+    "help.construct.axis.at_angle": "Tạo trục dựng hình cắt một trục khác, một cạnh thẳng hoặc đường phác thảo theo một góc. Dùng cho chân, nan hoặc thanh chống nghiêng khỏi một trục đã biết.",
+    "help.construct.axis.offset": "Tạo trục dựng hình song song với một trục khác, một cạnh thẳng hoặc đường phác thảo, cách nó hai khoảng. Dùng cho trục bản lề, lỗ hoặc mảng có vị trí lấy từ tham số của bạn.",
+    "ui.axis_distance_from_plane": "Khoảng cách từ mặt phẳng",
+    "ui.axis_distance_in_plane": "Khoảng cách trong mặt phẳng",
+    "ui.axis_turn": "Xoay quanh trục"
+  },
+  "zh": {
+    "cmd.construct_axis_at_angle": "成角度的轴",
+    "cmd.construct_axis_offset": "偏移轴",
+    "help.construct.axis.at_angle": "创建与另一条轴、直边或草图线成一定角度相交的构造轴。用于从已知轴倾斜伸出的支腿、辐条或支柱。",
+    "help.construct.axis.offset": "创建与另一条轴、直边或草图线平行的构造轴，并与其相隔两个距离。用于位置由参数决定的铰链、孔或阵列的轴。",
+    "ui.axis_distance_from_plane": "到平面的距离",
+    "ui.axis_distance_in_plane": "平面内距离",
+    "ui.axis_turn": "绕轴转动"
+  },
+  "de": {
+    "cmd.construct_axis_at_angle": "Achse im Winkel",
+    "cmd.construct_axis_offset": "Achse mit Versatz",
+    "help.construct.axis.at_angle": "Erzeugt eine Konstruktionsachse, die eine andere Achse, eine gerade Kante oder eine Skizzenlinie im Winkel kreuzt. Für Beine, Speichen oder Streben, die von einer bekannten Achse weg geneigt sind.",
+    "help.construct.axis.offset": "Erzeugt eine Konstruktionsachse parallel zu einer anderen Achse, einer geraden Kante oder einer Skizzenlinie, in zwei Abständen dazu. Für Scharnier-, Bohrungs- oder Musterachsen, deren Lage aus den Parametern kommt.",
+    "ui.axis_distance_from_plane": "Abstand von der Ebene",
+    "ui.axis_distance_in_plane": "Abstand in der Ebene",
+    "ui.axis_turn": "Drehung um die Achse"
+  },
+  "ko": {
+    "cmd.construct_axis_at_angle": "각도 축",
+    "cmd.construct_axis_offset": "오프셋 축",
+    "help.construct.axis.at_angle": "다른 축, 직선 모서리 또는 스케치 선과 각도를 이루며 만나는 구성 축을 만듭니다. 알려진 축에서 기울어진 다리, 살 또는 버팀대에 사용합니다.",
+    "help.construct.axis.offset": "다른 축, 직선 모서리 또는 스케치 선과 평행한 구성 축을 두 거리만큼 떨어뜨려 만듭니다. 위치가 매개변수로 정해지는 힌지, 구멍 또는 패턴의 축에 사용합니다.",
+    "ui.axis_distance_from_plane": "평면에서의 거리",
+    "ui.axis_distance_in_plane": "평면 내 거리",
+    "ui.axis_turn": "축 둘레 회전"
+  }
+}

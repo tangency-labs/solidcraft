@@ -602,6 +602,91 @@ pub fn plane_at_angle(p: &Plane, axis: &Line, angle: f64) -> Result<Plane> {
     })
 }
 
+/// What a line built from an axis is measured in ([`kd::AxisFrame`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisFrame {
+    /// The axis.
+    pub axis: Line,
+    /// The normal of the plane the directions square to the axis are read from.
+    pub normal: [f64; 3],
+    /// A direction the axis's sense agrees with; `None` keeps its own.
+    pub facing: Option<[f64; 3]>,
+}
+
+fn kframe(f: &AxisFrame) -> solidcore::Result<kd::AxisFrame> {
+    Ok(kd::AxisFrame {
+        axis: kline(&f.axis)?,
+        normal: v(f.normal),
+        facing: f.facing.map(v),
+    })
+}
+
+fn frame_finite(f: &AxisFrame) -> Result<()> {
+    finite(&[f.axis.origin, f.axis.direction, f.normal])?;
+    f.facing.map_or(Ok(()), |d| finite(&[d]))
+}
+
+/// The unit directions of an axis's frame, right-handed: along the axis, across it in the plane,
+/// and out of the plane ([`kd::axis_directions`]).
+///
+/// # Errors
+/// [`DatumRefusal::LineSquareToPlane`] for an axis square to the plane,
+/// [`DatumRefusal::NoDirection`] for an axis or normal with no length, [`Error::Argument`] for a
+/// number not finite.
+pub fn axis_directions(f: &AxisFrame) -> Result<[[f64; 3]; 3]> {
+    frame_finite(f)?;
+    run("datum::axis_directions", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(kd::axis_directions(&kframe(f)?, &tol)?.map(arr))
+    })
+}
+
+/// The axis moved `across` and `out` along those directions of its frame ([`kd::line_offset`]).
+///
+/// # Errors
+/// As [`axis_directions`].
+pub fn line_offset(f: &AxisFrame, across: f64, out: f64) -> Result<Line> {
+    frame_finite(f)?;
+    finite_scalar(across)?;
+    finite_scalar(out)?;
+    run("datum::line_offset", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(oline(kd::line_offset(&kframe(f)?, across, out, &tol)?))
+    })
+}
+
+/// The line that crosses the axis `at` along it from the furthest back of `starts` (the axis's
+/// origin when there is none), tilted `tilt` radians from it towards `across`, that tilt turned
+/// `turn` radians about the axis ([`kd::line_at_angle`]).
+///
+/// # Errors
+/// As [`axis_directions`].
+pub fn line_at_angle(
+    f: &AxisFrame,
+    starts: &[Point],
+    at: f64,
+    tilt: f64,
+    turn: f64,
+) -> Result<Line> {
+    frame_finite(f)?;
+    finite(starts)?;
+    for x in [at, tilt, turn] {
+        finite_scalar(x)?;
+    }
+    let starts: Vec<solidcore::Vec3> = starts.iter().map(|p| v(*p)).collect();
+    run("datum::line_at_angle", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(oline(kd::line_at_angle(
+            &kframe(f)?,
+            &starts,
+            at,
+            tilt,
+            turn,
+            &tol,
+        )?))
+    })
+}
+
 /// A path's unit directions at steps along it, in order, for [`plane_along_path`]
 /// ([`kd::path_directions`]): `direction_at(s)` is the path's direction `s` (0 to 1) of the way
 /// along it, or `None` where it has none. It runs outside a kernel call, so `direction_at` may

@@ -613,3 +613,111 @@ fn a_plane_along_a_slot_faces_out_though_an_end_turns_within_one_step() {
     let cw = along(v(0.0, -1.0, 0.0), -X, &[], |s| Some(-stadium(1.0 - s))).expect("clockwise");
     assert_close(cw.normal, -Y, 1e-12);
 }
+
+/// `axis` read from a plane with normal `normal`.
+fn frame(axis: Line, normal: Vec3) -> AxisFrame {
+    AxisFrame {
+        axis,
+        normal,
+        facing: None,
+    }
+}
+
+#[test]
+fn each_world_axis_has_the_next_two_as_its_directions() {
+    let tol = tol();
+    for (d, normal, across, out) in [(X, Z, Y, Z), (Y, X, Z, X), (Z, Y, X, Y)] {
+        let f = frame(Line::new(ORIGIN, d).expect("an axis"), normal);
+        let [a, u, w] = axis_directions(&f, &tol).expect("directions");
+        assert_close(a, d, 1e-15);
+        assert_close(u, across, 1e-15);
+        assert_close(w, out, 1e-15);
+    }
+}
+
+#[test]
+fn an_offset_line_keeps_its_direction_and_moves_square_to_it() {
+    let axis = Line::new(v(5.0, 1.0, 2.0), X).expect("along X");
+    let moved = line_offset(&frame(axis, Z), 22.0, 3.0, &tol()).expect("an offset line");
+    assert_close(moved.origin, v(5.0, 23.0, 5.0), 1e-13);
+    assert_close(moved.direction, X, 1e-15);
+}
+
+#[test]
+fn a_normal_leaning_along_the_axis_still_gives_square_directions() {
+    let axis = Line::new(ORIGIN, X).expect("along X");
+    let [a, u, w] = axis_directions(&frame(axis, v(3.0, 0.0, 4.0)), &tol()).expect("directions");
+    assert_close(a, X, 1e-15);
+    assert_close(u, Y, 1e-15);
+    assert_close(w, Z, 1e-15);
+}
+
+#[test]
+fn facing_takes_the_sense_of_the_axis_that_goes_its_way() {
+    let tol = tol();
+    let back = Line::new(ORIGIN, v(-1.0, 0.0, 0.0)).expect("against X");
+    let f = AxisFrame {
+        facing: Some(v(1.0, 0.9, 0.0)),
+        ..frame(back, Z)
+    };
+    let moved = line_offset(&f, 2.0, 0.0, &tol).expect("an offset line");
+    assert_close(moved.direction, X, 1e-15);
+    assert_close(moved.origin, v(0.0, 2.0, 0.0), 1e-15);
+}
+
+#[test]
+fn a_line_tilts_towards_across_and_turns_towards_out() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_6};
+    let tol = tol();
+    let f = frame(Line::new(ORIGIN, X).expect("X"), Z);
+    let (s, c) = (0.5, 3f64.sqrt() / 2.0);
+    let tilted = line_at_angle(&f, &[], 10.0, FRAC_PI_6, 0.0, &tol).expect("a tilted line");
+    assert_close(tilted.origin, v(10.0, 0.0, 0.0), 1e-15);
+    assert_close(tilted.direction, v(c, s, 0.0), 1e-15);
+    let turned = line_at_angle(&f, &[], 10.0, FRAC_PI_6, FRAC_PI_2, &tol).expect("a turned line");
+    assert_close(turned.direction, v(c, 0.0, s), 1e-15);
+    let along = line_at_angle(&f, &[], 0.0, 0.0, 1.0, &tol).expect("no tilt");
+    assert_close(along.direction, X, 1e-15);
+}
+
+#[test]
+fn a_tilted_line_is_placed_from_the_start_furthest_back() {
+    let tol = tol();
+    let f = frame(Line::new(v(7.0, 0.0, 0.0), X).expect("X"), Z);
+    let ends = [v(30.0, 0.0, 0.0), v(-10.0, 4.0, 0.0)];
+    let from_end = line_at_angle(&f, &ends, 5.0, 1.0, 0.0, &tol).expect("a tilted line");
+    assert_close(from_end.origin, v(-5.0, 0.0, 0.0), 1e-13);
+    // The other sense starts at the other end.
+    let f = AxisFrame {
+        facing: Some(v(-1.0, 0.0, 0.0)),
+        ..f
+    };
+    let from_end = line_at_angle(&f, &ends, 5.0, 1.0, 0.0, &tol).expect("a tilted line");
+    assert_close(from_end.origin, v(25.0, 0.0, 0.0), 1e-13);
+}
+
+#[test]
+fn an_axis_square_to_its_plane_refuses() {
+    let tol = tol();
+    let f = frame(Line::new(ORIGIN, Z).expect("Z"), Z);
+    assert_refuses(
+        line_offset(&f, 1.0, 1.0, &tol),
+        DatumFailure::LineSquareToPlane,
+    );
+    assert_refuses(
+        line_at_angle(&f, &[], 0.0, 1.0, 0.0, &tol),
+        DatumFailure::LineSquareToPlane,
+    );
+}
+
+#[test]
+fn lines_from_an_axis_refuse_numbers_that_are_not_finite() {
+    let tol = tol();
+    let f = frame(Line::new(ORIGIN, X).expect("X"), Z);
+    assert!(line_offset(&f, f64::NAN, 0.0, &tol).is_err());
+    assert!(line_offset(&f, 0.0, f64::INFINITY, &tol).is_err());
+    assert!(line_at_angle(&f, &[], f64::NAN, 0.0, 0.0, &tol).is_err());
+    assert!(line_at_angle(&f, &[], 0.0, f64::INFINITY, 0.0, &tol).is_err());
+    assert!(line_at_angle(&f, &[], 0.0, 0.0, f64::NAN, &tol).is_err());
+    assert!(line_at_angle(&f, &[v(f64::NAN, 0.0, 0.0)], 0.0, 0.0, 0.0, &tol).is_err());
+}

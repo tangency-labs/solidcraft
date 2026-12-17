@@ -117,6 +117,10 @@ split_line
   remap_bodies: body
 construction_axis
   remap_refs: def.a.plane.base.base.feature, def.b.plane.base.base.feature
+construction_axis_offset
+  remap_refs: def.plane.plane.base.base.feature
+construction_axis_at_angle
+  remap_refs: def.plane.plane.base.base.feature
 construction_point_planes
   remap_refs: def.a.plane.base.base.feature, def.b.plane.base.base.feature, def.c.plane.base.base.feature
 construction_point_along

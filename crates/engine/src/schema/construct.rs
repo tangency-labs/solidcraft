@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -69,6 +69,65 @@ pub struct AxisEdgeParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a cylinder, cone
     /// or torus face gives its axis).
     pub edge: GeoRefParam,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction axis parallel to another axis or a straight edge, moved square to it.
+///
+/// The directions are right-handed: along `axis`, `across`, `out`. From an origin axis they are
+/// the other two axes: Y and Z from X, Z and X from Y, X and Y from Z. Otherwise `across` lies in
+/// `plane` and `out` leaves it on the side the plane faces.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AxisOffsetParams {
+    /// The axis it is parallel to: X, Y, Z or a construction axis (by name too), a straight edge
+    /// or a sketch line (a circular edge or a cylinder, cone or torus face gives its axis). The
+    /// new axis follows it.
+    pub axis: GeoRefParam,
+    /// The plane or planar face that gives the directions, not square to `axis`. Default: none
+    /// for an origin axis, a sketch line's own plane, a flat face along a straight edge. Required
+    /// for a construction axis and for a round edge or face.
+    #[serde(default)]
+    pub plane: Option<GeoRefParam>,
+    /// How far to move it across itself, in the plane (negative: the other way). Give this, `out`
+    /// or both. Default: 0 mm.
+    #[serde(default)]
+    pub across: Option<LengthExpr>,
+    /// How far to move it out of the plane (negative: the other way). Default: 0 mm.
+    #[serde(default)]
+    pub out: Option<LengthExpr>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction axis that crosses another axis or a straight edge at an angle.
+///
+/// The directions are those of `construct.axis.offset`: `angle` tilts from `axis` towards
+/// `across`, and `turn` turns that tilt about `axis`, at 90 degrees towards `out`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AxisAtAngleParams {
+    /// The axis it crosses, as `construct.axis.offset` takes it.
+    pub axis: GeoRefParam,
+    /// The plane or planar face it tilts in, as `construct.axis.offset` takes it.
+    #[serde(default)]
+    pub plane: Option<GeoRefParam>,
+    /// How far it is tilted from `axis`, in the plane. At 0 degrees it runs along `axis`.
+    pub angle: AngleExpr,
+    /// How far the tilt is turned about `axis`, out of the plane (right-hand rule). Default:
+    /// 0 deg.
+    #[serde(default)]
+    pub turn: Option<AngleExpr>,
+    /// How far along `axis` it crosses (negative: backwards). Default: 0 mm.
+    #[serde(default)]
+    pub distance: Option<LengthExpr>,
+    /// The point `distance` starts from, dropped square onto `axis`: a vertex, a construction
+    /// point, a sketch point or a fixed point. Default: the origin, the start of an edge or
+    /// sketch line, the centre of a circle, the end of a cylinder, or the origin of a
+    /// construction axis.
+    #[serde(default)]
+    pub point: Option<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }

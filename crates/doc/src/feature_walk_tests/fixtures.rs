@@ -211,6 +211,17 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "construction_axis", "def": {"type": "two_planes", "a": geo_plane("axis_a"), "b": geo_plane("axis_b")}}),
         ),
         (
+            "construction_axis_offset",
+            json!({"type": "construction_axis", "def": {"type": "offset", "axis": {"type": "edge", "at": o}, "plane": geo_plane("axis_o"),
+                "facing": [1, 0, 0], "across": "axis_o.across", "out": "axis_o.out"}}),
+        ),
+        (
+            "construction_axis_at_angle",
+            json!({"type": "construction_axis", "def": {"type": "at_angle", "axis": {"type": "edge", "at": o}, "plane": geo_plane("axis_t"),
+                "facing": [1, 0, 0], "point": {"type": "point", "p": o}, "distance": "axis_t.distance", "angle": "axis_t.tilt",
+                "turn": "axis_t.turn"}}),
+        ),
+        (
             "construction_point_planes",
             json!({"type": "construction_point", "def": {"type": "three_planes", "a": geo_plane("pt_a"), "b": geo_plane("pt_b"), "c": geo_plane("pt_c")}}),
         ),

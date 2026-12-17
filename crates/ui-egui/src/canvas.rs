@@ -5,6 +5,9 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+#[path = "canvas_axis.rs"]
+mod axis;
+
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
@@ -951,7 +954,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
-    if let Some((base, dir)) = anchor(app, &d)
+    if axis::applies(&d) {
+        axis::show(app, ui, painter, proj, &mut d);
+    } else if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);

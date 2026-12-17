@@ -1411,6 +1411,8 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
     assert!(apply_commands(&h.app, &d).is_err());
 }
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
+form_case!(axis_offset, "construct.axis.offset", ["ui.axis_distance_in_plane", "ui.axis_distance_from_plane"]);
+form_case!(axis_at_angle, "construct.axis.at_angle", ["Angle", "ui.axis_turn", "Distance"]);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
 form_case!(path_plane, "construct.plane.along_path", ["Position (0 to 1)"]);

@@ -416,3 +416,105 @@ fn a_reference_carried_to_another_method_keeps_what_it_refers_to() {
     h.settle();
     assert!(at(&h).dist(Vec3::new(30.0, 15.0, 25.0)) < 1e-6, "it follows the edge: {:?}", at(&h));
 }
+
+/// The text of the open window's value `key`.
+fn axis_value<'a>(h: &'a mut crate::scenario::Harness, key: &str) -> &'a mut String {
+    let d = h.app.dialog.as_mut().expect("the window is open");
+    let Kind::Construct { values, .. } = &mut d.kind else { panic!("not a construction window") };
+    &mut values.iter_mut().find(|v| v.key == key).unwrap_or_else(|| panic!("no value {key}")).text
+}
+
+fn one_axis(h: &crate::scenario::Harness) -> (cad_values::Vec3, cad_values::Vec3) {
+    let axes = solidcraft_engine::view::construction_axes(&h.app.session);
+    let [(_, _, origin, dir)] = axes.as_slice() else { panic!("{axes:?}") };
+    (*origin, *dir)
+}
+
+/// #33874: Offset Axis from X takes its two expressions with no plane picked, names its distances
+/// after the axes they run along, and opens again with the expressions as typed.
+#[test]
+fn offset_axis_takes_expressions_along_the_other_axes_and_edits_them() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "apothem", "expression": "25 mm"})).unwrap();
+    h.app.start("construct.axis.offset");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    *axis_value(&mut h, "across") = "apothem - 3 mm".into();
+    *axis_value(&mut h, "out") = "4 mm".into();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Construct { values, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    let letter = crate::dialogs::axis_values::origin_letter(d);
+    assert_eq!(values.iter().map(|v| v.label_from(letter)).collect::<Vec<_>>(), ["Y Distance", "Z Distance"]);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let (origin, dir) = one_axis(&h);
+    assert!(origin.dist(Vec3::new(0.0, 22.0, 4.0)) < 1e-9 && dir.dist(Vec3::X) < 1e-12, "{origin:?} {dir:?}");
+    let saved = h.app.session.doc.to_json();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(axis_value(&mut h, "across"), "apothem - 3 mm");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert_eq!(h.app.session.doc.to_json(), saved, "an unchanged edit changes nothing");
+    h.app.edit_feature(id);
+    h.frames(2);
+    *axis_value(&mut h, "out") = "9 mm".into();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert!(one_axis(&h).0.dist(Vec3::new(0.0, 22.0, 9.0)) < 1e-9, "{:?}", one_axis(&h));
+    assert_eq!(h.app.session.doc.features.len(), 1, "edited in place");
+}
+
+/// The handles stand on the axis they make: each arrow's tip is at the distance typed, and a drag
+/// writes the distance it was dragged to.
+#[test]
+fn the_handles_of_an_axis_from_an_axis_drag_its_values() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.settle();
+    h.call("ui.view", json!({"view": "home"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.app.start("construct.axis.offset");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    *axis_value(&mut h, "across") = "20 mm".into();
+    *axis_value(&mut h, "out") = "15 mm".into();
+    h.frames(2);
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [0, 30, 0]}]})).unwrap();
+    let doc = h.app.session.doc.clone();
+    let read = |text: &str| crate::length_input::eval(&doc, text, super::super::ValueKind::Length).unwrap();
+    let across = read(axis_value(&mut h, "across"));
+    assert!((across - 30.0).abs() < 1.0, "dragged along Y: {across}");
+    assert_eq!(read(axis_value(&mut h, "out")), 15.0);
+    h.step(&json!({"drag": [{"handle": "arrow2"}, {"world": [0, across, 25]}]})).unwrap();
+    let out = read(axis_value(&mut h, "out"));
+    assert!((out - 25.0).abs() < 1.0, "dragged along Z: {out}");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.start("construct.axis.at_angle");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    h.frames(2);
+    h.step(&json!({"drag": [{"handle": "axis_tilt"}, {"world": [0, 20, 0]}]})).unwrap();
+    assert_eq!(axis_value(&mut h, "angle"), "90 deg", "towards Y from X");
+    h.step(&json!({"drag": [{"handle": "axis_turn"}, {"world": [0, 0, 20]}]})).unwrap();
+    assert_eq!(axis_value(&mut h, "turn"), "90 deg", "towards Z");
+}
+
+/// A construction axis has no plane to measure from: OK keeps the window open and says what to pick.
+#[test]
+fn offset_axis_from_a_construction_axis_asks_for_a_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 9]}, "name": "Post"})).unwrap();
+    let id = h.app.session.doc.features[0].id;
+    h.app.start("construct.axis.offset");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Axis { name: "Post".into(), feature: Some(id) }];
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let error = h.app.dialog.as_ref().and_then(|d| d.error.clone()).unwrap_or_default();
+    assert!(error.contains("pick a plane"), "{error}");
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+}

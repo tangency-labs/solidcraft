@@ -713,6 +713,11 @@ fn collect_axis_prereqs(def: &AxisDef, prereqs: &mut BTreeSet<u64>, name_to_id: 
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }
+        AxisDef::Offset { .. } | AxisDef::AtAngle { .. } => {
+            for reference in def.refs() {
+                collect_geo_prereqs(reference, prereqs, name_to_id, body_producers);
+            }
+        }
     }
 }
 

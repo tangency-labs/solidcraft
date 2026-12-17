@@ -687,3 +687,40 @@ fn a_plane_through_a_point_keeps_its_frame() {
         Err(Error::Argument)
     );
 }
+
+#[test]
+fn an_axis_is_offset_and_tilted_in_its_frame() {
+    let f = AxisFrame {
+        axis: line([5.0, 0.0, 0.0], [-2.0, 0.0, 0.0]),
+        normal: Z,
+        facing: Some(X),
+    };
+    let [along, across, out] = axis_directions(&f).unwrap();
+    assert_close(along, X, 1e-15);
+    assert_close(across, Y, 1e-15);
+    assert_close(out, Z, 1e-15);
+    let moved = line_offset(&f, 22.0, 3.0).unwrap();
+    assert_close(moved.origin, [5.0, 22.0, 3.0], 1e-12);
+    assert_close(moved.direction, X, 1e-15);
+    let tilted = line_at_angle(&f, &[ORIGIN], 2.0, FRAC_PI_2, FRAC_PI_2).unwrap();
+    assert_close(tilted.origin, [2.0, 0.0, 0.0], 1e-12);
+    assert_close(tilted.direction, Z, 1e-12);
+}
+
+#[test]
+fn an_axis_square_to_its_plane_has_no_frame() {
+    let f = AxisFrame {
+        axis: line(ORIGIN, Z),
+        normal: Z,
+        facing: None,
+    };
+    assert_eq!(
+        axis_directions(&f),
+        Err(Error::Datum(DatumRefusal::LineSquareToPlane))
+    );
+    assert_eq!(line_offset(&f, f64::NAN, 0.0), Err(Error::Argument));
+    assert_eq!(
+        line_at_angle(&f, &[], 0.0, f64::INFINITY, 0.0),
+        Err(Error::Argument)
+    );
+}

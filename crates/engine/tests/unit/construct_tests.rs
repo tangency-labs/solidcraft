@@ -498,6 +498,11 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
         ("construct.axis.two_planes", json!({"a": {"plane": "XZ"}, "b": {"plane": "YZ"}})),
         ("construct.axis.two_points", json!({"a": {"vertex": [0.5, 0.5, 0.5]}, "b": {"point": [30, 30, 30]}})),
         ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+        ("construct.axis.offset", json!({"axis": {"edge": [20, 0, 0]}, "across": 3})),
+        (
+            "construct.axis.at_angle",
+            json!({"axis": {"edge": [20, 0, 0]}, "plane": {"plane": "XY"}, "point": {"point": [10, 0, 0]}, "angle": "30 deg"}),
+        ),
     ] {
         let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
         let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &s.doc.feature(id).unwrap().kind else {
@@ -511,6 +516,9 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
             AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::Edge { edge } => (&["edge"], &[edge]),
+            AxisDef::Offset { axis, plane: Some(plane), .. } => (&["axis", "plane"], &[axis, plane]),
+            AxisDef::AtAngle { axis, plane: Some(plane), point: Some(point), .. } => (&["axis", "plane", "point"], &[axis, plane, point]),
+            AxisDef::Offset { .. } | AxisDef::AtAngle { .. } => panic!("{command}: a pick was not saved: {def:?}"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
@@ -2998,4 +3006,302 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
+}
+
+fn reopen(s: &Session) -> Session {
+    crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap())
+}
+
+fn refusal(s: &mut Session, id: &str, p: Value) -> String {
+    let before = s.doc.to_json();
+    let error = s.execute(id, &p).expect_err(&format!("{id} {p} is refused")).to_string();
+    assert_eq!(s.doc.to_json(), before, "{id} {p}: a refusal leaves the design as it was");
+    error
+}
+
+/// #33874, its real case: the ball-stud axis of a delta printer's effector, parallel to X at
+/// `y = apothem - 3` and `z = plate_thickness / 2`, made of one feature and no plane.
+#[test]
+fn an_offset_axis_is_placed_by_parameters_alone_and_follows_them() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "apothem", "expression": "25 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "plate_thickness", "expression": "6 mm"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": "X", "across": "apothem - 3 mm", "out": "plate_thickness / 2", "name": "Studs"}));
+    let at = |s: &Session, y: f64, z: f64| {
+        let (o, d) = axis(s, "Studs");
+        assert!(near(o, Vec3::new(0.0, y, z)) && near(d, Vec3::X), "{o:?} {d:?}");
+    };
+    assert_eq!(s.doc.features.len(), 1);
+    at(&s, 22.0, 3.0);
+    run(&mut s, "parameters.change", json!({"name": "apothem", "expression": "40 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "plate_thickness", "expression": "10 mm"}));
+    at(&s, 37.0, 5.0);
+    run(&mut s, "parameters.rename", json!({"name": "apothem", "new_name": "reach"}));
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "1 mm"}));
+    at(&s, -2.0, 5.0);
+    run(&mut s, "edit.undo", json!({}));
+    at(&s, 37.0, 5.0);
+    let mut cold = reopen(&s);
+    at(&cold, 37.0, 5.0);
+    run(&mut cold, "parameters.change", json!({"name": "reach", "expression": "25 mm"}));
+    at(&cold, 22.0, 5.0);
+}
+
+/// An origin axis is measured along its two other axes, in the order X, Y, Z, X.
+#[test]
+fn an_origin_axis_is_offset_along_the_two_other_axes() {
+    let mut s = crate::session();
+    for (from, across, out, dir) in [("X", Vec3::Y, Vec3::Z, Vec3::X), ("y", Vec3::Z, Vec3::X, Vec3::Y), ("Z", Vec3::X, Vec3::Y, Vec3::Z)] {
+        let name = format!("From {from}");
+        run(&mut s, "construct.axis.offset", json!({"axis": from, "across": 4, "out": -7, "name": &name}));
+        let (o, d) = axis(&s, &name);
+        assert!(near(o, across * 4.0 - out * 7.0) && near(d, dir), "{from}: {o:?} {d:?}");
+    }
+    // The reference form every other construction command takes is the same axis.
+    run(&mut s, "construct.axis.offset", json!({"axis": {"axis": "X"}, "out": 5, "name": "Up"}));
+    assert!(near(axis(&s, "Up").0, Vec3::Z * 5.0));
+}
+
+#[test]
+fn an_axis_at_an_angle_tilts_in_the_plane_and_turns_out_of_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "spin", "expression": "0 deg"}));
+    run(&mut s, "construct.axis.at_angle", json!({"axis": "X", "angle": "tilt", "turn": "spin", "distance": 10, "name": "Leg"}));
+    let (c, si) = (3.0_f64.sqrt() / 2.0, 0.5);
+    let is = |s: &Session, dir: Vec3| {
+        let (o, d) = axis(s, "Leg");
+        assert!(near(o, Vec3::X * 10.0) && d.dist(dir) < 1e-12, "{o:?} {d:?}");
+    };
+    is(&s, Vec3::new(c, si, 0.0));
+    run(&mut s, "parameters.change", json!({"name": "spin", "expression": "90 deg"}));
+    is(&s, Vec3::new(c, 0.0, si));
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "90 deg"}));
+    is(&s, Vec3::Z);
+    // No angle is a special case: at 0 degrees it runs along the axis, at 180 against it.
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "0 deg"}));
+    is(&s, Vec3::X);
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "180 deg"}));
+    is(&s, -Vec3::X);
+    is(&reopen(&s), -Vec3::X);
+}
+
+/// The plane an edge is measured from is found when the axis is made and saved, so the axis keeps
+/// to that face, and both are found again as the body changes size.
+#[test]
+fn an_axis_from_an_edge_saves_its_face_and_follows_the_body() {
+    let mut s = crate::session();
+    let solid = run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [20, 30, 20]}, "plane": {"face": [20, 15, 20]}, "out": 2, "name": "Above"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [20, 30, 20]}, "out": 2, "name": "Found"}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Found"}));
+    let face = &definition["definition"]["def"]["plane"];
+    assert!(face["type"] == "face" && face["name"].is_string(), "{definition}");
+    let (o, d) = axis(&s, "Above");
+    assert!(parallel(d, Vec3::X) && (o.y - 30.0).abs() < 1e-9 && (o.z - 22.0).abs() < 1e-9, "{o:?} {d:?}");
+    // One of the edge's two faces: 2 above the top, or 2 beyond the back.
+    let off = |o: Vec3, y: f64, z: f64| (o.y - y - 2.0).abs() + (o.z - z).abs() < 1e-9 || (o.y - y).abs() + (o.z - z - 2.0).abs() < 1e-9;
+    assert!(off(axis(&s, "Found").0, 30.0, 20.0), "{:?}", axis(&s, "Found"));
+    run(&mut s, "timeline.edit", json!({"feature": solid, "set": {"width": "50 mm", "height": "35 mm"}}));
+    let (o, _) = axis(&s, "Above");
+    assert!((o.y - 50.0).abs() < 1e-9 && (o.z - 37.0).abs() < 1e-9, "{o:?}");
+    assert!(off(axis(&s, "Found").0, 50.0, 35.0), "{:?}", axis(&s, "Found"));
+}
+
+/// An edge's sense comes from how the kernel made it, so the axis keeps the way it pointed when
+/// it was picked: whichever way that was, the model's edge gives the same axis.
+#[test]
+fn an_axis_from_an_edge_keeps_the_way_it_pointed() {
+    let mut s = part();
+    let offset = json!({"axis": {"edge": [20, 0, 0]}, "plane": {"plane": "XY"}, "across": 5, "name": "Side"});
+    let id = run(&mut s, "construct.axis.offset", offset.clone())["feature"].as_u64().unwrap();
+    let (was_at, was) = axis(&s, "Side");
+    assert!(parallel(was, Vec3::X));
+    // Across is the plane's normal turned onto the axis: Z x d.
+    assert!((was_at.y - 5.0 * was.x).abs() < 1e-9, "{was_at:?} {was:?}");
+    // A design in which the same edge ran the other way when it was picked.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"def.facing": [-was.x, 0.1, 0.0]}}));
+    let (at, dir) = axis(&s, "Side");
+    assert!(near(dir, -was) && (at.y + 5.0 * was.x).abs() < 1e-9, "{at:?} {dir:?}");
+    // Editing another value of it does not turn it back.
+    let mut edit = offset;
+    edit["across"] = json!(8);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.axis.offset", "params": edit}));
+    let (at, dir) = axis(&s, "Side");
+    assert!(near(dir, -was) && (at.y + 8.0 * was.x).abs() < 1e-9, "{at:?} {dir:?}");
+}
+
+/// A distance along an edge starts at the edge's end, not at whatever point its line is stored by,
+/// and along a cylinder at the centre of its end.
+#[test]
+fn a_distance_along_an_axis_starts_where_the_edge_or_cylinder_does() {
+    let mut s = part();
+    run(
+        &mut s,
+        "construct.axis.at_angle",
+        json!({"axis": {"edge": [20, 0, 0]}, "plane": {"plane": "XY"}, "angle": "90 deg", "distance": 10, "name": "Rib"}),
+    );
+    let (o, d) = axis(&s, "Rib");
+    assert!(parallel(d, Vec3::Y), "{d:?}");
+    assert!(near(o, Vec3::X * 10.0) || near(o, Vec3::X * 30.0), "10 from one end of a 40 edge: {o:?}");
+    run(
+        &mut s,
+        "construct.axis.at_angle",
+        json!({"axis": {"face": [65, 0, 5]}, "plane": {"plane": "XZ"}, "angle": "90 deg", "distance": 3, "name": "Pin"}),
+    );
+    let (o, _) = axis(&s, "Pin");
+    assert!(near(o, Vec3::new(60.0, 0.0, 3.0)) || near(o, Vec3::new(60.0, 0.0, 7.0)), "3 from one end of a 10 cylinder: {o:?}");
+    // From a point, dropped square onto the axis.
+    run(
+        &mut s,
+        "construct.axis.at_angle",
+        json!({"axis": "X", "point": {"vertex": [40, 30, 20]}, "angle": "90 deg", "distance": -5, "name": "Level"}),
+    );
+    let (o, d) = axis(&s, "Level");
+    assert!(near(o, Vec3::X * 35.0) && near(d, Vec3::Y), "{o:?} {d:?}");
+}
+
+#[test]
+fn an_axis_from_a_sketch_line_is_measured_in_its_sketch_and_follows_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "Shelf"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "Shelf"}))["sketch"].as_u64().unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 20]]}));
+    let curve = line["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let from = json!({"sketch": sketch, "curve": curve});
+    run(&mut s, "construct.axis.offset", json!({"axis": from.clone(), "across": 3, "out": 1, "name": "Beside"}));
+    run(&mut s, "construct.axis.at_angle", json!({"axis": from, "angle": "90 deg", "distance": 4, "name": "Branch"}));
+    let at = |s: &Session, h: f64| {
+        let (o, d) = axis(s, "Beside");
+        assert!(near(o, Vec3::new(2.0, 0.0, h + 1.0)) && near(d, Vec3::Y), "{o:?} {d:?}");
+        let (o, d) = axis(s, "Branch");
+        assert!(near(o, Vec3::new(5.0, 4.0, h)) && near(d, -Vec3::X), "{o:?} {d:?}");
+    };
+    at(&s, 10.0);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    at(&s, 25.0);
+    at(&reopen(&s), 25.0);
+}
+
+/// An axis from an axis: each follows the one before it, by id, so a rename changes nothing.
+#[test]
+fn axes_built_on_each_other_follow_along_the_chain() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "20 mm"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": "Z", "across": "r", "name": "Column"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": "Column", "plane": "XZ", "out": 5, "name": "Second"}));
+    run(&mut s, "construct.axis.at_angle", json!({"axis": {"axis": "Second"}, "plane": "XZ", "angle": "90 deg", "distance": 8, "name": "Arm"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Column", "name": "Post"}));
+    let at = |s: &Session, r: f64| {
+        assert!(near(axis(s, "Second").0, Vec3::new(r, 5.0, 0.0)), "{:?}", axis(s, "Second"));
+        let (o, d) = axis(s, "Arm");
+        assert!(near(o, Vec3::new(r, 5.0, 8.0)) && near(d, Vec3::X), "{o:?} {d:?}");
+    };
+    at(&s, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "33 mm"}));
+    at(&s, 33.0);
+    at(&reopen(&s), 33.0);
+}
+
+/// What other features take from it: a hole pattern about it and a revolve round it.
+#[test]
+fn an_offset_axis_is_a_reference_other_features_turn_about() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "20 mm"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": "Z", "across": "r", "name": "Hub"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Hub", "angle": "360 deg"}));
+    // Pappus: a 5 x 10 section whose middle is r - 2.5 from the axis.
+    let volume = |r: f64| 50.0 * std::f64::consts::TAU * (r - 2.5);
+    let measured = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let v = measured(&mut s);
+    assert!((v - volume(20.0)).abs() < 1e-6 * v, "{v}");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "30 mm"}));
+    let v = measured(&mut s);
+    assert!((v - volume(30.0)).abs() < 1e-6 * v, "{v}");
+}
+
+/// Made and edited in a component that stands turned and moved, from picks on what is shown.
+#[test]
+fn an_axis_from_an_edge_in_a_moved_component_stays_on_the_edge_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [100, 0, 0]}));
+    // The edge along the part's X at y = 0, z = 0 runs along the world's Y at x = 100.
+    let made =
+        run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [100, 20, 0]}, "plane": {"face": [85, 20, 20]}, "out": 6, "name": "Over"}));
+    let over = |s: &Session, height: f64| {
+        let (o, d) = axis(s, "Over");
+        assert!(parallel(d, Vec3::Y) && (o.x - 100.0).abs() < 1e-9 && (o.z - height).abs() < 1e-9, "{o:?} {d:?}");
+    };
+    // The top face's normal, from the bottom edge.
+    over(&s, 6.0);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": made["feature"], "command": "construct.axis.offset",
+            "params": {"axis": {"edge": [100, 20, 0]}, "plane": {"face": [85, 20, 20]}, "out": 9, "name": "Over"}}),
+    );
+    over(&s, 9.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 50]}));
+    over(&s, 59.0);
+    over(&reopen(&s), 59.0);
+}
+
+#[test]
+fn an_axis_from_an_axis_says_why_it_cannot_be_built() {
+    let mut s = part();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [1, 1, 1]}, "name": "Diagonal"}));
+    let mut says = |id: &str, p: Value, why: &str| {
+        let error = refusal(&mut s, id, p.clone());
+        assert!(error.contains(why), "{id} {p}: {error}");
+    };
+    let (offset, at_angle) = ("construct.axis.offset", "construct.axis.at_angle");
+    says(offset, json!({"axis": "X"}), "how far to move the axis");
+    says(offset, json!({"axis": "X", "across": null, "out": ""}), "how far to move the axis");
+    says(offset, json!({"axis": "Z", "plane": "XY", "across": 5}), "square to the plane");
+    says(at_angle, json!({"axis": "Z", "plane": "XY", "angle": "5 deg"}), "square to the plane");
+    says(offset, json!({"axis": "Diagonal", "across": 5}), "pick a plane");
+    says(offset, json!({"axis": {"face": [65, 0, 5]}, "across": 5}), "pick a plane");
+    says(offset, json!({"axis": {"edge": [65, 0, 10]}, "across": 5}), "pick a plane");
+    says(offset, json!({"axis": "Nothing", "across": 5}), "Nothing");
+    says(offset, json!({"axis": {"plane": "XY"}, "across": 5}), "pick");
+    says(offset, json!({"axis": "X", "across": "nothing + 1"}), "nothing");
+    says(offset, json!({"axis": "X", "across": "30 deg"}), "across");
+    says(at_angle, json!({"axis": "X", "angle": "5 mm"}), "angle");
+    says(at_angle, json!({"axis": "X"}), "angle");
+    says(at_angle, json!({"axis": "X", "angle": "5 deg", "point": {"plane": "XY"}}), "point");
+}
+
+/// Deleting what it is built from leaves an axis that says so, and undo brings both back.
+#[test]
+fn an_axis_whose_reference_is_gone_fails_by_name_rather_than_moving() {
+    let mut s = crate::session();
+    let solid = run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [20, 0, 0]}, "plane": "XY", "out": 5, "name": "Low"}));
+    let was = axis(&s, "Low");
+    run(&mut s, "timeline.suppress", json!({"feature": solid}));
+    assert!(construction_axes(&s).iter().all(|a| a.1 != "Low"), "not left where it was");
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(axis(&s, "Low"), was);
+}
+
+/// The Axis tool, given a value of one of these methods, builds with that method.
+#[test]
+fn the_axis_tool_builds_an_offset_or_an_angle_from_its_values() {
+    let mut s = part();
+    let made = run(&mut s, "construct.axis", json!({"refs": [{"axis": "X"}], "with": {"across": 5, "name": "Moved"}}));
+    assert_eq!(made["method"], "construct.axis.offset");
+    assert!(near(axis(&s, "Moved").0, Vec3::Y * 5.0));
+    let made = run(&mut s, "construct.axis", json!({"refs": [{"axis": "X"}, {"plane": "XZ"}], "with": {"angle": "90 deg", "name": "Tilted"}}));
+    assert_eq!(made["method"], "construct.axis.at_angle");
+    assert!(parallel(axis(&s, "Tilted").1, Vec3::Z));
+    let made = run(&mut s, "construct.axis", json!({"refs": [{"edge": [20, 0, 0]}]}));
+    assert_eq!(made["method"], "construct.axis.edge", "an edge alone is still an axis through it");
 }

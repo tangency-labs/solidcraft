@@ -6442,6 +6442,11 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
         ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})),
         ("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}})),
         ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+        ("construct.axis.offset", json!({"axis": {"edge": [20, 0, 0]}, "across": "3 mm", "out": "1 mm"})),
+        (
+            "construct.axis.at_angle",
+            json!({"axis": {"edge": [20, 0, 0]}, "plane": "XY", "point": {"vertex": [0, 0, 0]}, "angle": "30 deg", "turn": "5 deg", "distance": "2 mm"}),
+        ),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();

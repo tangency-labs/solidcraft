@@ -116,6 +116,38 @@ pub enum AxisDef {
     TwoPoints { a: GeoRef, b: GeoRef },
     /// Along a straight edge (or sketch line).
     Edge { edge: GeoRef },
+    /// Parallel to `axis`, moved `across` it in the plane and `out` of the plane
+    /// ([`axis_frame`] says which way each goes).
+    Offset {
+        axis: GeoRef,
+        /// The plane the two distances are read from; `None` for an origin axis, which has the
+        /// two other axes of its origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<GeoRef>,
+        /// Which way an edge's or face's axis pointed when it was picked ([`axis_facing`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facing: Option<Vec3>,
+        across: crate::Expr,
+        out: crate::Expr,
+    },
+    /// Crossing `axis` at `distance` along it, tilted from it by `angle` in the plane, that tilt
+    /// turned about the axis by `turn`.
+    AtAngle {
+        axis: GeoRef,
+        /// As [`AxisDef::Offset`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<GeoRef>,
+        /// As [`AxisDef::Offset`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facing: Option<Vec3>,
+        /// Where `distance` starts: the point of the axis nearest this one. `None`: where the
+        /// axis itself starts ([`axis_starts`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<GeoRef>,
+        distance: crate::Expr,
+        angle: crate::Expr,
+        turn: crate::Expr,
+    },
 }
 
 /// How a construction point is defined.
@@ -341,6 +373,7 @@ pub(crate) enum Asked {
     Tangent,
     Perpendicular,
     LieAlong,
+    AxisFrame,
 }
 
 /// What `asked` says for `r`, where it has its own words; `None` reads as ops says it.
@@ -381,6 +414,9 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         }
         (Asked::Perpendicular, DatumRefusal::LineSquareToPlane) => {
             "the line is square to the plane: every plane through it is perpendicular; pick a line in or along the plane"
+        }
+        (Asked::AxisFrame, DatumRefusal::LineSquareToPlane) => {
+            "the axis is square to the plane, so the plane gives no direction across it: pick a plane the axis lies in or along"
         }
         _ => return None,
     };
@@ -1892,7 +1928,119 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
             let (p, q) = (point(ctx, a)?, point(ctx, b)?);
             kernel::datum::line_through_points(p, q).map_err(|e| worded(Asked::TwoPoints, e))
         }
+        AxisDef::Offset { axis, plane, facing, across, out } => {
+            let frame = axis_frame(ctx, axis, plane.as_ref(), *facing)?;
+            let across = Document::eval_in(ctx.vals, across, Kind::Length)?;
+            let out = Document::eval_in(ctx.vals, out, Kind::Length)?;
+            kernel::datum::line_offset(&frame, across, out).map_err(|e| worded(Asked::AxisFrame, e))
+        }
+        AxisDef::AtAngle { axis, plane, facing, point: from, distance, angle, turn } => {
+            let frame = axis_frame(ctx, axis, plane.as_ref(), *facing)?;
+            let starts = match from {
+                Some(p) => vec![point(ctx, p)?],
+                None => axis_starts(ctx, axis)?,
+            };
+            let distance = Document::eval_in(ctx.vals, distance, Kind::Length)?;
+            let angle = Document::eval_in(ctx.vals, angle, Kind::Angle)?;
+            let turn = Document::eval_in(ctx.vals, turn, Kind::Angle)?;
+            kernel::datum::line_at_angle(&frame, &starts, distance, angle, turn).map_err(|e| worded(Asked::AxisFrame, e))
+        }
     }
+}
+
+/// What an axis built from `axis` is measured in. Its directions are right-handed: along the
+/// axis, across it in `plane`, and out of the plane on the side the plane faces
+/// ([`kernel::datum::axis_directions`]). An origin axis without a plane has the two other axes of
+/// its origin, in the order X, Y, Z, X: Y and Z for X, Z and X for Y, X and Y for Z.
+fn axis_frame(ctx: &Ctx, axis: &GeoRef, plane_ref: Option<&GeoRef>, facing: Option<Vec3>) -> Result<kernel::datum::AxisFrame> {
+    let normal = match (plane_ref, axis) {
+        (Some(p), _) => plane(ctx, p)?.normal(),
+        (None, GeoRef::World { axis }) => {
+            let out = match axis.to_ascii_uppercase().as_str() {
+                "X" => "Z",
+                "Y" => "X",
+                _ => "Y",
+            };
+            line(ctx, &GeoRef::World { axis: out.into() })?.1
+        }
+        (None, GeoRef::Datum { datum }) => {
+            let out = match datum.item {
+                DatumItem::X => DatumItem::Z,
+                DatumItem::Y => DatumItem::X,
+                _ => DatumItem::Y,
+            };
+            line(ctx, &GeoRef::Datum { datum: DatumRef { item: out, ..datum.clone() } })?.1
+        }
+        (None, _) => return Err(bad("pick a plane: it sets the directions this axis is measured in")),
+    };
+    Ok(kernel::datum::AxisFrame { axis: line(ctx, axis)?, normal, facing })
+}
+
+/// The points a distance along `axis` can start from; it starts at the one furthest back. A
+/// straight edge has its two ends, a cylinder or cone the centres of its ends. Empty where the
+/// axis's own origin is already the place: a circle's centre, a sketch line's first point, an
+/// origin, or where a construction axis was put.
+fn axis_starts(ctx: &Ctx, axis: &GeoRef) -> Result<Vec<Vec3>> {
+    Ok(match axis {
+        GeoRef::Edge { at, name } => {
+            let (b, i, points) = edge_pick(ctx.st, *at, name)?;
+            let ends = || points.first().into_iter().chain(points.last()).copied().collect();
+            if kernel::edge_circle(&b.body, i).is_some() { Vec::new() } else { ends() }
+        }
+        GeoRef::Face { .. } => face_axis_ends(ctx.st, axis).unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// Which way `axis` points now, in the frame of component `component`, for a feature there to
+/// keep ([`AxisDef::Offset`]): an edge's or face's axis takes its sense from the kernel's curve or
+/// surface, and a rebuild that makes the body another way can reverse that. `None` for a
+/// reference whose sense is its own (an origin or construction axis, a sketch line).
+pub fn axis_facing(doc: &Document, st: &ModelState, component: u64, axis: &GeoRef) -> Result<Option<Vec3>> {
+    if !matches!(axis, GeoRef::Edge { .. } | GeoRef::Face { .. }) {
+        return Ok(None);
+    }
+    let state = crate::eval::construction_state(doc, st, component)?;
+    model_line(&state, axis).map(|(_, d)| Some(d))
+}
+
+/// What an axis measured from another one starts from, in the frame of component `component`:
+/// the frame its distances and angles are read in, and the points its distance along the axis can
+/// start at ([`kernel::datum::line_at_angle`]). `None` for an axis of another kind.
+pub fn axis_basis(doc: &Document, st: &ModelState, component: u64, def: &AxisDef) -> Result<Option<(kernel::datum::AxisFrame, Vec<Vec3>)>> {
+    let (AxisDef::Offset { axis, plane, facing, .. } | AxisDef::AtAngle { axis, plane, facing, .. }) = def else { return Ok(None) };
+    let state = crate::eval::construction_state(doc, st, component)?;
+    let vals = doc.evaluation_values();
+    let ctx = Ctx { doc, vals: &vals, st: &state, depth: 0, component };
+    let starts = match def {
+        AxisDef::AtAngle { point: Some(p), .. } => vec![point(&ctx, p)?],
+        _ => axis_starts(&ctx, axis)?,
+    };
+    Ok(Some((axis_frame(&ctx, axis, plane.as_ref(), *facing)?, starts)))
+}
+
+/// The plane an axis built from `axis` is measured from when none is picked: the plane of a
+/// sketch line's sketch, or a flat face along a straight edge, with its name. An origin axis needs
+/// none. An error says to pick one, where nothing singles one out.
+pub fn axis_plane(st: &ModelState, axis: &GeoRef) -> Result<AxisPlane> {
+    let face = match axis {
+        GeoRef::World { .. } | GeoRef::Datum { .. } => return Ok(AxisPlane::Origin),
+        GeoRef::SketchCurve { .. } => return sketch_line_plane(st, axis).map(AxisPlane::Found),
+        GeoRef::Edge { .. } => flat_face_at_edge(st, axis)?,
+        _ => None,
+    };
+    let (body, _, at) = face.ok_or_else(|| bad("pick a plane: it sets the directions this axis is measured in"))?;
+    let mut face = GeoRef::Face { at, name: None, body: None };
+    face.name_picks_on(st, Some(&body));
+    Ok(AxisPlane::Found(face))
+}
+
+/// What [`axis_plane`] finds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxisPlane {
+    /// The axis is an origin's: the origin's other axes are the directions.
+    Origin,
+    Found(GeoRef),
 }
 
 pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
@@ -2217,6 +2365,8 @@ impl AxisDef {
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
+            AxisDef::Offset { axis, plane, .. } => std::iter::once(axis).chain(plane).collect(),
+            AxisDef::AtAngle { axis, plane, point, .. } => std::iter::once(axis).chain(plane).chain(point).collect(),
         }
     }
 
@@ -2226,6 +2376,16 @@ impl AxisDef {
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
+            AxisDef::Offset { axis, plane, .. } => std::iter::once(axis).chain(plane).collect(),
+            AxisDef::AtAngle { axis, plane, point, .. } => std::iter::once(axis).chain(plane).chain(point).collect(),
+        }
+    }
+
+    /// Which way the axis it is built from pointed, where it keeps that ([`axis_facing`]).
+    pub fn facing(&self) -> Option<&Vec3> {
+        match self {
+            AxisDef::Offset { facing, .. } | AxisDef::AtAngle { facing, .. } => facing.as_ref(),
+            _ => None,
         }
     }
 }
