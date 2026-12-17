@@ -1048,6 +1048,36 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         })
     }
 
+    fn source_point_3d_classify(
+        &mut self,
+        k: &Kernel,
+        topo: H,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<Option<PointClassification<H>>> {
+        use crate::topology::proto_topology::p1::proto::are_connected;
+        let faces = match topo.kind {
+            K_FACE => vec![topo],
+            K_EDGE => ProtoTopology::edge_faces(self, topo)?,
+            _ => return Err(invalid("not a face or edge handle")),
+        };
+        // An edge's point is classified on each face of the edge in turn: the first that
+        // finds the edge or one of its ends.
+        for face in faces {
+            let mut pc = PointClassification::new(tolerance);
+            self.face_point_3d_classify(k, face, point, tolerance, true, &mut pc, None)?;
+            let on = match pc.point_class() {
+                PointClassType::Vertex | PointClassType::Edge => true,
+                PointClassType::Face => topo.kind == K_FACE,
+                _ => false,
+            };
+            if on && are_connected(&*self, Some(topo), pc.object())? {
+                return Ok(Some(pc));
+            }
+        }
+        Ok(None)
+    }
+
     fn face_curve_on_classify(
         &self,
         k: &Kernel,
