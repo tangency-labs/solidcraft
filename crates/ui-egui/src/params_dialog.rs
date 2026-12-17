@@ -823,12 +823,15 @@ fn parameter_columns(name_floor: f32, unit_width: f32) -> Vec<ui_kit::GridColumn
     let units = UNITS.iter().map(|u| unit_label(u).to_owned()).collect();
     // Name keeps a larger share and a shared content floor so long identifiers stay readable
     // and every section's columns line up (#8533, #8551 review).
+    // Name, Expression and Value stop growing at about their width in the default card, so a
+    // wider window goes to Comment (#18846). Comment's header divider still sets a width, which
+    // the table keeps with the other dragged widths; a double-click returns it to automatic.
     vec![
         GridColumn::new("favorite", "", 0.0, CellKind::Custom).min_content_width(t.control_height),
-        GridColumn::new("name", "Name", 2.0, CellKind::Text).flex().min_content_width(name_floor),
+        GridColumn::new("name", "Name", 2.0, CellKind::Text).flex().min_content_width(name_floor).max_width(t.form_card_width * 0.75),
         GridColumn::new("unit", "Unit", 0.65, CellKind::Choice(units)).min_content_width(unit_width),
-        GridColumn::new("expression", "Expression", 1.5, CellKind::Expression).flex().edit_on_click(),
-        GridColumn::new("value", "Value", 1.1, CellKind::ReadOnly).flex(),
+        GridColumn::new("expression", "Expression", 1.5, CellKind::Expression).flex().edit_on_click().max_width(t.form_card_width * 0.75),
+        GridColumn::new("value", "Value", 1.1, CellKind::ReadOnly).flex().max_width(t.form_card_width * 0.5),
         GridColumn::new("comment", "Comment", 1.0, CellKind::Text).flex().edit_on_click(),
         GridColumn::new("actions", "Actions", 0.0, CellKind::Custom).icon_only().min_content_width(ui_kit::table_row_height()),
     ]
@@ -5254,6 +5257,144 @@ mod tests {
             assert!(d.error.is_none(), "live={live}: switching views with cleared expression must not error: {:?}", d.error);
             assert!(!d.editing.contains_key("width"), "live={live}: switching views drops empty draft");
             h.app.params = Some(d);
+        }
+    }
+
+    /// The heading of `label` in the shared Parameters table.
+    fn params_heading(label: &str) -> egui::Rect {
+        crate::scenario::rects("dialog:column:parameters:")
+            .into_iter()
+            .find(|(name, _)| name.ends_with(&format!(":{label}")))
+            .map(|(_, rect)| rect)
+            .unwrap_or_else(|| panic!("no {label} heading"))
+    }
+
+    /// Comment's header divider in the Named view's wide column order (Comment is column 5).
+    fn comment_divider() -> egui::Rect {
+        let divider = crate::scenario::rect_of("dialog:column_divider:parameters:5").expect("Comment has a divider");
+        assert!((divider.center().x - params_heading("Comment").right()).abs() < 12.0, "divider 5 is Comment's: {divider:?}");
+        divider
+    }
+
+    /// Points between the last heading and the right edge of the table's viewport: a few when the
+    /// table fills its card.
+    fn params_table_empty() -> f32 {
+        let viewport = crate::scenario::rect_of("dialog:table:parameters:viewport").expect("viewport");
+        let last = crate::scenario::rects("dialog:column:parameters:").into_iter().map(|(_, rect)| rect.right()).fold(f32::MIN, f32::max);
+        viewport.right() - last
+    }
+
+    fn open_params(h: &mut crate::scenario::Harness) {
+        h.app.start("parameters.change");
+        h.frames(6);
+    }
+
+    fn cancel_params(h: &mut crate::scenario::Harness) {
+        let cancel = crate::scenario::handle_at("dialog:Cancel").expect("Cancel");
+        h.step(&json!({"click": [cancel.x, cancel.y]})).unwrap();
+        h.frames(2);
+    }
+
+    /// A Harness with one parameter that has a long comment, the Parameters card opened once to
+    /// measure its default width, then closed. Returns the default card width.
+    fn params_with_comment() -> (crate::scenario::Harness, f32) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+        h.app.run("parameters.add", json!({"name": "wall", "expression": "1.2 mm"})).unwrap();
+        h.app
+            .run("parameters.comment", json!({"name": "wall", "comment": "Wall thickness of the outer shell, measured at the thinnest point"}))
+            .unwrap();
+        open_params(&mut h);
+        let card = crate::scenario::rect_of("dialog:header").expect("card header").width();
+        cancel_params(&mut h);
+        (h, card)
+    }
+
+    /// #18846 (a wider Parameters window widened every column a little and Comment least): past the
+    /// default card, extra width goes to Comment. Its header divider still sets its width, and the
+    /// dialog opens again at that width.
+    #[test]
+    fn a_wider_card_widens_comment_and_a_dragged_comment_width_is_remembered() {
+        let (mut h, card) = params_with_comment();
+        open_params(&mut h);
+        let (comment, name) = (params_heading("Comment"), params_heading("Name"));
+        cancel_params(&mut h);
+
+        // A card dragged much wider than its default: Comment takes nearly all of the extra width.
+        h.ctx.data_mut(|m| m.insert_persisted(egui::Id::unique(SIZE.width), card + 500.0));
+        open_params(&mut h);
+        let wide = params_heading("Comment");
+        assert!(wide.width() > comment.width() + 300.0, "Comment widens with the card: {comment:?} -> {wide:?}");
+        assert!(params_heading("Name").width() < name.width() + 100.0, "Name stops near its default width");
+        assert!(params_table_empty() < 20.0, "the table fills the widened card");
+
+        // Comment's divider sets its width, and the width is kept.
+        let divider = comment_divider();
+        h.step(&json!({"drag": [[divider.center().x, divider.center().y], [divider.center().x - 150.0, divider.center().y]]})).unwrap();
+        h.frames(3);
+        let dragged = params_heading("Comment");
+        assert!(dragged.width() < wide.width() - 100.0, "the drag narrowed Comment: {wide:?} -> {dragged:?}");
+        cancel_params(&mut h);
+        open_params(&mut h);
+        let reopened = params_heading("Comment");
+        assert!((reopened.width() - dragged.width()).abs() < 1.0, "the dialog opens at the dragged width: {dragged:?} -> {reopened:?}");
+    }
+
+    /// #18846 review: Comment dragged narrower at the default size, then the card widened by 500
+    /// points. Comment keeps the dragged width and the other columns take the extra width, as
+    /// they did before the caps, so the table still fills the card.
+    #[test]
+    fn a_dragged_comment_leaves_no_empty_space_in_a_wider_card() {
+        let (mut h, card) = params_with_comment();
+        open_params(&mut h);
+        let divider = comment_divider();
+        h.step(&json!({"drag": [[divider.center().x, divider.center().y], [divider.center().x - 40.0, divider.center().y]]})).unwrap();
+        h.frames(3);
+        let dragged = params_heading("Comment").width();
+        cancel_params(&mut h);
+        h.ctx.data_mut(|m| m.insert_persisted(egui::Id::unique(SIZE.width), card + 500.0));
+        open_params(&mut h);
+        assert!((params_heading("Comment").width() - dragged).abs() < 1.0, "Comment keeps its dragged width");
+        let empty = params_table_empty();
+        assert!(empty < 20.0, "the table fills the widened card, {empty} points left empty");
+    }
+
+    /// A double-click on Comment's divider forgets the dragged width: Comment goes back to taking
+    /// a wide card's spare width, and the Name, Expression and Value caps apply again.
+    #[test]
+    fn a_double_click_returns_comment_to_its_automatic_width() {
+        let (mut h, card) = params_with_comment();
+        h.ctx.data_mut(|m| m.insert_persisted(egui::Id::unique(SIZE.width), card + 500.0));
+        open_params(&mut h);
+        let auto = params_heading("Comment").width();
+        let divider = comment_divider();
+        h.step(&json!({"drag": [[divider.center().x, divider.center().y], [divider.center().x - 200.0, divider.center().y]]})).unwrap();
+        h.frames(3);
+        assert!(params_heading("Comment").width() < auto - 150.0, "the drag narrowed Comment");
+        let divider = comment_divider();
+        h.step(&json!({"click": [divider.center().x, divider.center().y], "double": true})).unwrap();
+        h.frames(3);
+        let reset = params_heading("Comment").width();
+        assert!((reset - auto).abs() < 1.0, "double-click returns Comment to {auto}, got {reset}");
+    }
+
+    /// #18846: the free side edge and the corner, which resize the card, carry a visible mark.
+    #[test]
+    fn the_card_resize_edges_show_a_grip() {
+        let (mut h, _) = params_with_comment();
+        open_params(&mut h);
+        for edge in ["side", "corner"] {
+            let rect = crate::scenario::rect_of(&format!("params:resize:{edge}")).unwrap_or_else(|| panic!("no {edge} edge"));
+            let marks = h
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, .. } => points.iter().all(|p| rect.expand(1.0).contains(*p)),
+                    _ => false,
+                })
+                .count();
+            assert!(marks >= 2, "the {edge} edge shows a grip: {marks} marks in {rect:?}");
         }
     }
 }
