@@ -2712,6 +2712,37 @@ mod tests {
         assert!(!reopened.isolated);
         assert_eq!(reopened.definition(), free);
     }
+    #[test]
+    fn prepared_form_edits_keep_an_isolation_change_made_while_they_computed() {
+        use crate::forms_prototype::FormTargetSpace;
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face"})).unwrap();
+        let isolated = |s: &Session| s.forms_prototype.as_ref().unwrap().isolated;
+        let target = |z: f64| json!({"vertices":[0],"positions":[[-21,-20,z]]});
+        // A prepared transform, whether it moves a point or changes nothing.
+        for (z, edits) in [(1.0, true), (1.0, false)] {
+            let show_only = !isolated(&s);
+            let prepared = s.prepare_form_transform(FormTargetSpace::Control, target(z)).unwrap().compute().unwrap();
+            s.execute("form.prototype.isolate", &json!({"isolated":show_only})).unwrap();
+            let (changed, reply) = s.accept_form_transform(prepared).unwrap();
+            assert_eq!(changed, edits);
+            assert_eq!(reply["isolated"], show_only);
+            assert_eq!(isolated(&s), show_only);
+        }
+        assert!(!isolated(&s));
+        // A computed command.
+        let prepared = s.scratch().compute_commands(&[("form.prototype.set_vertices".into(), target(2.0))], None).unwrap();
+        s.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
+        let replies = s.accept_commands(prepared).unwrap();
+        assert_eq!(replies[0].1["isolated"], true);
+        assert!(isolated(&s));
+        assert_eq!(s.forms_prototype.as_ref().unwrap().control_positions()[0].z, 2.0);
+        // The computed command's own choice is the newer one.
+        let prepared = s.scratch().compute_commands(&[("form.prototype.isolate".into(), json!({"isolated":false}))], None).unwrap();
+        let replies = s.accept_commands(prepared).unwrap();
+        assert_eq!(replies[0].1["isolated"], false);
+        assert!(!isolated(&s));
+    }
 
     #[test]
     fn form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing() {
