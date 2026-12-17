@@ -6666,6 +6666,22 @@ impl Session {
         Session { drawing_scenes: self.drawing_scenes.shown_copy(self.open_drawing), ..self.scratch() }
     }
 
+    /// [`Session::scratch`] to draw a picture of the view from, with what the view shows that a
+    /// scratch copy leaves out: the poses and the joint drag a preview shows, the surface analysis
+    /// and its curves, Surface Types and the components' colours. The section is not copied:
+    /// a picture passes the cut it shows.
+    pub fn drawn_copy(&self) -> Session {
+        let mut copy = self.scratch();
+        copy.pending_poses.clone_from(&self.pending_poses);
+        copy.drag_preview.clone_from(&self.drag_preview);
+        copy.play_preview.clone_from(&self.play_preview);
+        copy.analysis = self.analysis;
+        copy.isocurves.clone_from(&self.isocurves);
+        copy.surface_types = self.surface_types;
+        copy.colored_components = self.colored_components;
+        copy
+    }
+
     /// [`Session::scratch`], with the open drawing's view boxes as its page last drew them, those it would
     /// draw so now ([`drawing_scene::preview_cache`]): the copy a dimension's preview is added on, so it keeps
     /// off the other views as its sheet will.

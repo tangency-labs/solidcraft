@@ -1492,10 +1492,10 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
 }
 
-/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
-/// design in a background tab: the desktop app draws it beside the window. The frames that take
-/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
-/// window gave drawing it itself, and so is its picture.
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not or hidden
+/// for that picture only, and of a design in a background tab: the desktop app draws it beside
+/// the window. The frames that take it answer nothing, the render waiting beside the window; its
+/// answer, once in, is the one the window gave drawing it itself, and so is its picture.
 #[test]
 fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     use std::sync::{Arc, Mutex};
@@ -1511,6 +1511,7 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     h.app.session.settle_feature_checks(true);
     h.frames(1);
     let design = h.app.session.document_id.clone();
+    let undo = h.app.session.undo.len();
     let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1527,7 +1528,13 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     };
     // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
     let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
-    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+    let cases = [
+        ("active", json!({})),
+        ("labelled", json!({"labels": "bodies"})),
+        ("hidden", json!({"hide": ["Body1"]})),
+        ("background", json!({"document": design})),
+    ];
+    for (case, extra) in cases {
         if case == "background" {
             crate::documents::new_tab(&mut h.app);
             h.frames(1);
@@ -1579,6 +1586,12 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
             let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
             assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
             break;
+        }
+        if case == "hidden" {
+            // Left out of that picture only: the design still shows it, with no undo step.
+            let picture = |case: &str| std::fs::read(dir.join(format!("{case}-here.png"))).unwrap();
+            assert!(picture("hidden") != picture("active"), "the hidden body is drawn");
+            assert!(h.app.session.body_visible("Body1") && h.app.session.undo.len() == undo, "{:?}", h.app.session.visibility.hidden_bodies);
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

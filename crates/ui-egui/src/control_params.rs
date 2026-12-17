@@ -405,6 +405,17 @@ pub(crate) struct Render {
     pub grid: Option<bool>,
     pub axes: Option<bool>,
     pub labels: Option<RenderLabels>,
+    /// Bodies shown, hidden or faded in this picture only ([`solidcraft_engine::view::picture_shown`]).
+    pub isolate: Option<Value>,
+    pub hide: Option<Value>,
+    pub opacity: Option<Value>,
+}
+
+impl Render {
+    /// The request's `isolate`, `hide` and `opacity`, as [`solidcraft_engine::view::picture_shown`] reads them.
+    pub fn shown(&self) -> Value {
+        serde_json::json!({"isolate": self.isolate, "hide": self.hide, "opacity": self.opacity})
+    }
 }
 
 #[derive(Deserialize)]
