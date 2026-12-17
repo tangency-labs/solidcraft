@@ -2238,6 +2238,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The notice is painted over the model, not only listed, above the status line that the open or
+    /// the save left there.
+    #[test]
+    fn the_postponed_links_notice_is_painted() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("toast:links_postponed").is_none());
+        h.app.set_status("Saved", false);
+        h.app.links_postponed = Some(h.app.session.uid);
+        h.frames(2);
+        let notice = crate::scenario::rect_of("toast:links_postponed").expect("the notice is drawn");
+        let status = crate::scenario::rect_of("toast").expect("the status line is drawn");
+        assert!(notice.bottom() < status.top(), "{notice:?} over {status:?}");
+        h.app.links_postponed = None;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("toast:links_postponed").is_none());
+    }
+
     #[test]
     fn auto_update_links_postpones_below_headroom_threshold_retries_later_and_never_blocks_requested_updates() {
         const GB: u64 = 1 << 30;
