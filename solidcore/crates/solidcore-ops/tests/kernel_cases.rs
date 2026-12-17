@@ -5,8 +5,10 @@
 //! Each case is one of:
 //! - **pass**: every operation refused or ran as the rig's trace says, and the final bodies'
 //!   count is the rig's, their face, edge and vertex counts are the records' (`outcome.raw_counts`:
-//!   the rig's own merge faces across analytic surfaces), and their volume and area are within the
-//!   case's tolerance (`expected.tolerance`, else the rig's relative 1e-3);
+//!   the rig's own merge faces across analytic surfaces), their volume is within the case's
+//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3), and their area meets the
+//!   case's derived area (`expected.area_mm2`), else the rig's, by SolidCraft's rule
+//!   ([`ExpectedMeasure::admits`]: within `expected.tolerance.rel`, else 1e-3, or in a range);
 //! - **fail**: otherwise, with what differs;
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
@@ -72,6 +74,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use cad_geom::expected_measure::ExpectedMeasure;
+use serde::Deserialize as _;
 use serde_json::Value;
 use solidcore_ops::blend::{
     blend_ordered, chamfer_sides_ordered, edge_faces_along_ordered, fillet_variable_ordered, Blend,
@@ -130,15 +134,15 @@ const PORTED: &[&str] = &[
 ];
 
 /// The relative tolerance the rig grades volume and area with when a case states none.
-const DEFAULT_REL: f64 = 1e-3;
+const DEFAULT_REL: f64 = cad_geom::expected_measure::DEFAULT_REL;
 
 /// The volume's relative accuracy asked of the kernel.
 const VOLUME_ACCURACY: f64 = 1e-9;
 
-/// The finest and the coarsest relative accuracy the replay asks of the kernel for an area
-/// ([`area_accuracy`]): the kernel's own finest (`Body::area` clamps below it), and a hundredth
-/// of [`DEFAULT_REL`].
-const AREA_ACCURACY: [f64; 2] = [1e-8, 1e-5];
+/// The relative accuracy an area is measured at: SolidCraft's kernel rig's (its `measure`, the
+/// kernel's mass properties at the finest accuracy the kernel takes), so the replay measures the
+/// rig's quantity as the rig does.
+const AREA_ACCURACY: f64 = 1e-8;
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -1277,29 +1281,19 @@ fn measure(
     Ok(m)
 }
 
-/// The relative accuracy to measure an area graded as `want` under `tol` at: a hundredth of the
-/// tolerance relative to `want`, within [`AREA_ACCURACY`].
-fn area_accuracy(want: f64, tol: &Value) -> f64 {
-    let rel = match tol["abs_mm"].as_f64() {
-        Some(a) if want != 0.0 => a / want.abs(),
-        Some(_) => 0.0,
-        None => tol["rel"].as_f64().unwrap_or(DEFAULT_REL),
-    };
-    (rel / 100.0).clamp(AREA_ACCURACY[0], AREA_ACCURACY[1])
-}
-
-/// The result bodies' area, summed as their volume is ([`measure`]): every face counted once,
-/// a sheet's included, at `accuracy`.
-fn measured_area(result: &[Slot], accuracy: f64) -> Result<f64, String> {
+/// The result bodies' area as SolidCraft's kernel rig measures it: each body's mass-properties
+/// area (`Body::mass_properties`: a sheet's faces counted, a partition between two material
+/// regions not) at [`AREA_ACCURACY`], summed over the bodies as their volume is ([`measure`]).
+fn measured_area(result: &[Slot]) -> Result<f64, String> {
     result.iter().try_fold(0.0, |sum, s| {
         s.body
-            .area(accuracy)
-            .map(|a| sum + a)
+            .mass_properties(AREA_ACCURACY)
+            .map(|m| sum + m.area)
             .map_err(|x| x.to_string())
     })
 }
 
-/// The case's tolerance on a volume or an area: relative, or absolute.
+/// The case's tolerance on a volume: relative, or absolute (mm³).
 fn within(got: f64, want: f64, tol: &Value) -> bool {
     let d = (got - want).abs();
     if let Some(a) = tol["abs_mm"].as_f64() {
@@ -1693,15 +1687,24 @@ fn run_case_with_records(
             None => diffs.push(format!("volume not measured (rig {v})")),
         }
     }
-    // a sheet's volume is 0 whatever its size: its area is what grades its geometry
-    if let Some(rig) = want["area_mm2"].as_f64() {
-        match measured_area(&result, area_accuracy(rig, tol)) {
-            Ok(g) => {
-                if !within(g, rig, tol) {
-                    diffs.push(format!("area {g} (rig {rig})"));
+    // A sheet's volume is 0 whatever its size: its area is what grades its geometry. The area
+    // graded is the case's own, derived (`expected.area_mm2`, as SolidCraft's rig grades it),
+    // else the rig's; by SolidCraft's rule, at `tolerance.rel` (an `abs_mm` is a length, or here
+    // a volume, never an area).
+    let area = match e["expected"].get("area_mm2").filter(|a| !a.is_null()) {
+        Some(a) => Some((a, "expected")),
+        None => want.get("area_mm2").filter(|a| !a.is_null()).map(|a| (a, "rig")),
+    };
+    if let Some((a, from)) = area {
+        let rel = tol["rel"].as_f64().unwrap_or(DEFAULT_REL);
+        match (ExpectedMeasure::deserialize(a), measured_area(&result)) {
+            (Err(x), _) => diffs.push(format!("{from} area {a} is no value or range: {x}")),
+            (Ok(_), Err(x)) => diffs.push(format!("area not measured ({from} {a}): {x}")),
+            (Ok(w), Ok(g)) => {
+                if !w.admits(g, rel) {
+                    diffs.push(format!("area {g} ({from} {a})"));
                 }
             }
-            Err(x) => diffs.push(format!("area not measured (rig {rig}): {x}")),
         }
     }
     let expected = &e["expected"];
@@ -2273,8 +2276,10 @@ fn relative_volume_expectation_requires_a_positive_bounded_increase() {
 }
 
 /// A sheet's volume is 0 whatever its size, so a wrong size with the right topology shows only
-/// in its area: an L sheet of walls 50 and 80 long and 40 high, 5200 mm², graded both from the
-/// rig's values and from a hand-written case's.
+/// in its area: an L sheet of walls 50 and 80 long and 40 high, (50 + 80) 40 = 5200 mm². It is
+/// graded against the case's derived area where the case states one, else the rig's, by the rule
+/// SolidCraft's rig grades with: within `tolerance.rel` (1e-3 by default, of 5200: 5.2 mm²),
+/// never an `abs_mm`, or in a range.
 #[test]
 fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -2293,23 +2298,43 @@ fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
             {"body_count": 1, "volume_mm3": 0.0, "area_mm2": 5200.0}}
     });
     let run = |e: &Value| run_case_with_records(e, serde_json::Map::new);
+    let fails_with = |e: &Value, end: &str| {
+        matches!(run(e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with(end))
+    };
     assert!(run(&e).is_ok(), "{:?}", run(&e));
 
     // the rig's walls 44 high: 5720, the counts and the volume the same
     e["rig"]["measured"]["area_mm2"] = serde_json::json!(5720.0);
+    assert!(fails_with(&e, "(rig 5720.0)"), "{:?}", run(&e));
+    // an `abs_mm` (a length, or a volume) does not loosen an area
+    e["expected"]["tolerance"] = serde_json::json!({"abs_mm": 1000.0});
+    assert!(fails_with(&e, "(rig 5720.0)"), "{:?}", run(&e));
+
+    // the case's derived area is graded where it states one, not the rig's
+    e["expected"]["area_mm2"] = serde_json::json!(5200.0);
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    // 5210 is 10 off: past 1e-3 (5.21), within 2e-3 (10.42)
+    e["expected"]["area_mm2"] = serde_json::json!(5210.0);
+    assert!(fails_with(&e, "(expected 5210.0)"), "{:?}", run(&e));
+    e["expected"]["tolerance"] = serde_json::json!({"rel": 2e-3});
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    // a range holds its ends, and is not widened by the tolerance
+    e["expected"]["area_mm2"] = serde_json::json!([5200.0, 5300.0]);
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    e["expected"]["area_mm2"] = serde_json::json!([5201.0, 5300.0]);
+    assert!(fails_with(&e, "(expected [5201.0,5300.0])"), "{:?}", run(&e));
+    e["expected"]["area_mm2"] = serde_json::json!("5200");
     assert!(
-        matches!(run(&e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with("(rig 5720)")),
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("expected area \"5200\" is no value or range")),
         "{:?}",
         run(&e)
     );
 
-    // a hand-written case grades its own expected area, with its own tolerance
+    // a hand-written case, with no rig, grades its own expected values
     e.as_object_mut().unwrap().remove("rig");
     e["expected"] = serde_json::json!({"body_count": 1, "area_mm2": 5210.0});
-    assert!(
-        matches!(run(&e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with("(rig 5210)"))
-    );
-    e["expected"]["tolerance"] = serde_json::json!({"abs_mm": 10.0});
+    assert!(fails_with(&e, "(expected 5210.0)"), "{:?}", run(&e));
+    e["expected"]["tolerance"] = serde_json::json!({"rel": 2e-3});
     assert!(run(&e).is_ok(), "{:?}", run(&e));
 }
 

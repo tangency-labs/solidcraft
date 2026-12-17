@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use crate::spatial::{self, Tri};
 use crate::{read_json, recipe};
 
-/// Default relative tolerance for volume and area (our curved-face tessellation is within ~2e-4).
-pub const REL_TOL: f64 = 1e-3;
+/// Default relative tolerance for volume and area (our curved-face tessellation is within ~2e-4):
+/// the kernel cases' ([`cad_geom::expected_measure::DEFAULT_REL`]).
+pub const REL_TOL: f64 = cad_geom::expected_measure::DEFAULT_REL;
 /// Default tolerance for centre of mass and bounding box, as a fraction of the bbox diagonal.
 pub(crate) const ABS_FRAC: f64 = 1e-3;
 /// Chord tolerance used to triangulate our part for the surface-distance check (mm).
@@ -69,7 +70,7 @@ impl Checks {
         self.list.push(json!({"check": what, "got": got, "want": want, "ok": ok}));
     }
     pub(crate) fn rel(&mut self, what: &str, g: f64, w: Option<f64>, rel: f64) {
-        let ok = w.is_some_and(|w| g.is_finite() && (g - w).abs() <= rel * w.abs().max(1.0));
+        let ok = w.is_some_and(|w| cad_geom::expected_measure::ExpectedMeasure::Value(w).admits(g, rel));
         self.push(what, json!(g), json!(w), ok);
     }
     pub(crate) fn vec(&mut self, what: &str, g: [f64; 3], w: Option<[f64; 3]>, tol: f64) {
