@@ -27630,7 +27630,7 @@ mod pinched_floor {
             bot + top
         };
 
-        for r in [2.0_f64, 2.9, 3.5, 4.0, 5.0] {
+        for r in [2.0_f64, 2.9, 3.0, 3.5, 4.0, 5.0] {
             let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 3.0]).unwrap();
             let edges = [
                 edge_at(&b, [5.0, 0.0, 3.0]),
@@ -27645,8 +27645,43 @@ mod pinched_floor {
             let got = volume(&b);
             let want = exact_volume(10.0, 3.0, r);
             assert!(
-                rel(got, want) < 1e-6,
+                rel(got, want) < 1e-8,
                 "r={r}: volume {got:.9} differs from exact {want:.9}"
+            );
+        }
+
+        // All four top edges and all four upright edges of the same thin block at r = 3.5.
+        {
+            let r = 3.5_f64;
+            let b = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 3.0]).unwrap();
+            let edges = [
+                edge_at(&b, [5.0, 0.0, 3.0]),
+                edge_at(&b, [10.0, 5.0, 3.0]),
+                edge_at(&b, [5.0, 10.0, 3.0]),
+                edge_at(&b, [0.0, 5.0, 3.0]),
+                edge_at(&b, [0.0, 0.0, 1.5]),
+                edge_at(&b, [10.0, 0.0, 1.5]),
+                edge_at(&b, [10.0, 10.0, 1.5]),
+                edge_at(&b, [0.0, 10.0, 1.5]),
+            ];
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "all-4-corners r={r}: invalid body: {}",
+                report.text
+            );
+            assert_eq!(b.solid_count().unwrap(), 1);
+            let a = r - 3.0;
+            let int_r = 0.5 * (r * r * (PI / 2.0 - (a / r).asin()) - a * (r * r - a * a).sqrt());
+            let int_r2 = r * r * 3.0 - (r * r * r - a * a * a) / 3.0;
+            let want = 3.0 * (10.0 - 2.0 * r) * (10.0 - 2.0 * r)
+                + 4.0 * (10.0 - 2.0 * r) * int_r
+                + PI * int_r2;
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-8,
+                "all-4-corners r={r}: volume {got:.9} differs from exact {want:.9}"
             );
         }
     }
