@@ -867,7 +867,10 @@ fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
 /// each station's map; a sample is `(span, share, map)`: the map `share` of the way from coarse
 /// station `span` to the next.
 pub(crate) fn sweep_station_miss(profile: &[Profile], loops: &[usize], coarse: &[Affine], samples: &[(usize, f64, Affine)]) -> Result<f64> {
-    if !(2..=MAX_STATIONS).contains(&coarse.len()) || samples.len() > MAX_STATIONS || loops.iter().sum::<usize>() != profile.len() {
+    if !(2..=MAX_STATIONS).contains(&coarse.len())
+        || samples.len() > MAX_STATIONS
+        || loops.iter().try_fold(0usize, |a, &n| a.checked_add(n)) != Some(profile.len())
+    {
         return Err(Error::Argument);
     }
     let points = run("smlib_sweep_station_points", |k| {
@@ -885,10 +888,17 @@ pub(crate) fn sweep_station_miss(profile: &[Profile], loops: &[usize], coarse: &
         let mut curves = curves.iter();
         for &count in loops {
             let before = points.len();
+            let mut degree: Option<usize> = None;
             for c in curves.by_ref().take(count) {
                 let Some(b) = bspline(c)? else { return Ok(Err(Error::Argument)) };
                 let Ok(can) = b.canonical() else { return Ok(Err(Error::Argument)) };
                 if can.dim != 3 {
+                    return Ok(Err(Error::Argument));
+                }
+                // Joining raises the lower degrees of a loop to the highest, adding controls
+                // that move the shared parameters: such a loop is not measured here, so its
+                // station count stays as it was.
+                if *degree.get_or_insert(can.degree) != can.degree {
                     return Ok(Err(Error::Argument));
                 }
                 let mut next = can.control_points.iter().map(|p| [p.x, p.y, p.z]);
