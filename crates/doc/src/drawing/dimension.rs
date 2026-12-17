@@ -2740,7 +2740,7 @@ impl<'a> Lookup<'a> {
         let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let ends = found.pieces.first().and_then(|&(e, _)| straight_ends(b, e, &found.frame));
         let ends = ends.ok_or_else(|| Status::Unmeasurable(format!("edge `{name}` isn't straight: a midpoint is of a straight edge")))?;
-        let at = solidcraft_kernel::polyline_point_at(&ends, 0.5).ok_or_else(|| Status::lost(format!("edge `{name}` has no length")))?;
+        let at = cad_geom::polyline::polyline_point_at(&ends, 0.5).ok_or_else(|| Status::lost(format!("edge `{name}` has no length")))?;
         Ok((at, found.exact))
     }
 
