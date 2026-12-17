@@ -768,6 +768,8 @@ pub enum NavigateAction {
     Home,
     /// Frame the whole model.
     Fit,
+    /// Level the camera (roll 0).
+    Level,
 }
 
 /// A direct manipulation of the camera.
