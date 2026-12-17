@@ -704,6 +704,14 @@ fn pput(
 /// Errors with `InvalidInput` for knot vectors upstream cannot decompose (no
 /// non-zero span, or more breakpoints than spans).
 pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
+    decompose_to_bez_with_poll(sur, || Ok(()))
+}
+
+/// Also spends caller work or stops for cancellation while extracting patches.
+pub(crate) fn decompose_to_bez_with_poll(
+    sur: &Surface,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<Surface>>> {
     const OP: &str = "nurbs::srf_tool::p1::decompose_to_bez";
     let Local {
         m,
@@ -729,7 +737,17 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
         u: zeros1(succ(twice(p, OP)?, OP)?, OP)?,
         v: zeros1(succ(twice(q, OP)?, OP)?, OP)?,
     };
-    let mut sur_a: Vec<Vec<Patch>> = vec![vec![blank; ix(nsv, OP)?]; ix(nsu, OP)?];
+    let rows = ix(nsu, OP)?;
+    let cols = ix(nsv, OP)?;
+    let mut sur_a = Vec::new();
+    for _ in 0..rows {
+        let mut row = Vec::new();
+        for _ in 0..cols {
+            poll()?;
+            row.push(blank.clone());
+        }
+        sur_a.push(row);
+    }
 
     let mut bw: Net = zeros2(p, m, OP)?;
     let mut nbw: Net = zeros2(p, m, OP)?;
@@ -754,6 +772,7 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
 
     // Decompose in u-direction into Bezier strips.
     while ieu < r {
+        poll()?;
         iq += 1;
 
         // Get knot multiplicity.
@@ -812,6 +831,7 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
 
         // Decompose in v-direction into Bezier patches.
         while iev < s {
+            poll()?;
             jq += 1;
             let qw = (iq, jq);
             if jq < nsv - 1 {
@@ -908,7 +928,10 @@ pub fn decompose_to_bez(sur: &Surface) -> Result<Vec<Vec<Surface>>> {
         .into_iter()
         .map(|row| {
             row.into_iter()
-                .map(|pt| surface(pt.net, p, q, pt.u, pt.v, OP))
+                .map(|pt| {
+                    poll()?;
+                    surface(pt.net, p, q, pt.u, pt.v, OP)
+                })
                 .collect()
         })
         .collect()
@@ -1555,6 +1578,14 @@ mod tests {
         assert_eq!(b.u_knots(), &[0.4, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(b.v_knots(), &[0.5, 0.5, 0.5, 1.0, 1.0, 1.0]);
         assert_eq!(b.cpt(3, 2).unwrap(), s.cpt(4, 3).unwrap());
+    }
+
+    #[test]
+    fn decomposition_can_stop_before_allocating_all_patches() {
+        let token = crate::kernel::CancelToken::after_polls(3);
+        let result = decompose_to_bez_with_poll(&sample(), || token.check("test decomposition"));
+        assert!(matches!(result, Err(error) if error.is_cancelled()));
+        assert_eq!(token.polls(), Some(3));
     }
 
     #[test]

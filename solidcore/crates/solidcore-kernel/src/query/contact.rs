@@ -184,7 +184,7 @@ fn nurb_boxes(
 ) -> Result<Option<Vec<[f64; 4]>>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
-    for seg in c.decompose_bez()? {
+    for seg in c.decompose_bez_with_poll(&poll)? {
         poll()?;
         let pts: Vec<[f64; 3]> = seg
             .cpts()
@@ -449,7 +449,7 @@ impl Prepared {
                 .as_ref()
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
                 .clone();
-            let patches = BezierPatches::of(k, &surface)?;
+            let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
             let trims = trim_boxes_impl(k, b, f, keep_patches, poll)?;

@@ -302,6 +302,14 @@ impl Curve {
     /// Errors with `InvalidInput` for a curve without a non-zero-length span or with
     /// a malformed (e.g. unclamped) knot vector.
     pub fn decompose_bez(&self) -> Result<Vec<Curve>> {
+        self.decompose_bez_with_poll(|| Ok(()))
+    }
+
+    /// Also spends caller work or stops for cancellation while extracting spans.
+    pub(crate) fn decompose_bez_with_poll(
+        &self,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<Vec<Curve>> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::decompose_bez";
         let pw = self.cpts();
         let up = self.knots();
@@ -318,6 +326,7 @@ impl Curve {
         }
         let mut segs: Vec<(Vec<CPoint>, Vec<f64>)> = Vec::new();
         for _ in 0..nsp {
+            poll()?;
             segs.push((storage(p, OP)?, storage(2 * p + 1, OP)?));
         }
         let mut alfs: Vec<f64> = storage(p, OP)?;
@@ -347,6 +356,7 @@ impl Curve {
 
         // Loop through the knot vector and extract each segment.
         while ie < m {
+            poll()?;
             iq += 1;
             if iq >= nsp {
                 // Upstream NL_QUIT without an error number.
@@ -427,7 +437,10 @@ impl Curve {
         }
 
         segs.into_iter()
-            .map(|(qw, uq)| curve(qw, pu, uq, OP))
+            .map(|(qw, uq)| {
+                poll()?;
+                curve(qw, pu, uq, OP)
+            })
             .collect()
     }
 
