@@ -14975,6 +14975,38 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     assert!(!built.scene.fonts.is_empty());
 }
 
+#[test]
+fn managed_config_sign_verify_rejects_tampering_and_wrong_key() {
+    use crate::config_signing::{hex, sign, verify};
+    let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[18; 32]);
+    let document = br#"{"Policies":{"CheckForUpdates":1}}"#;
+    let signature = sign(document, &hex(&key.to_bytes())).unwrap();
+    assert!(verify(document, &signature, &hex(&key.verifying_key().to_bytes())).is_ok());
+    assert!(verify(b"{}", &signature, &hex(&key.verifying_key().to_bytes())).is_err());
+    assert!(verify(document, &signature, &hex(&other.verifying_key().to_bytes())).is_err());
+    assert!(verify(document, "junk", &hex(&key.verifying_key().to_bytes())).is_err());
+}
+
+#[test]
+fn managed_config_signing_commands_have_schemas_and_verify_public_key_only() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-config-signing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let private = dir.join("key");
+    let doc = dir.join("document.json");
+    std::fs::write(&doc, br#"{"Policies":{"CheckForUpdates":1}}"#).unwrap();
+    let mut session = crate::Session::default();
+    let made = session.execute("config.keygen", &serde_json::json!({"out":private})).unwrap();
+    let public = made["public_key"].as_str().unwrap();
+    session.execute("config.sign", &serde_json::json!({"key":private,"document":doc})).unwrap();
+    std::fs::remove_file(&private).unwrap();
+    assert!(session.execute("config.verify", &serde_json::json!({"public_key":public,"document":doc})).is_ok());
+    std::fs::write(&doc, b"{}").unwrap();
+    assert!(session.execute("config.verify", &serde_json::json!({"public_key":public,"document":doc})).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The constraint a drag lets go on takes its `params` as an object too.
 #[test]
 fn a_drag_end_constraint_whose_params_are_not_an_object_is_refused() {

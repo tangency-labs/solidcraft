@@ -1,0 +1,32 @@
+{
+  "ar": {
+    "cmd.config.keygen": "إنشاء مفتاح توقيع التكوين",
+    "cmd.config.sign": "توقيع التكوين",
+    "cmd.config.verify": "التحقق من التكوين"
+  },
+  "en": {
+    "cmd.config.keygen": "Create Configuration Signing Key",
+    "cmd.config.sign": "Sign Configuration",
+    "cmd.config.verify": "Verify Configuration"
+  },
+  "he": {
+    "cmd.config.keygen": "יצירת מפתח חתימה לתצורה",
+    "cmd.config.sign": "חתימה על תצורה",
+    "cmd.config.verify": "אימות תצורה"
+  },
+  "ja": {
+    "cmd.config.keygen": "構成署名キーを作成",
+    "cmd.config.sign": "構成に署名",
+    "cmd.config.verify": "構成を検証"
+  },
+  "vi": {
+    "cmd.config.keygen": "Tạo khóa ký cấu hình",
+    "cmd.config.sign": "Ký cấu hình",
+    "cmd.config.verify": "Xác minh cấu hình"
+  },
+  "zh": {
+    "cmd.config.keygen": "创建配置签名密钥",
+    "cmd.config.sign": "签署配置",
+    "cmd.config.verify": "验证配置"
+  }
+}

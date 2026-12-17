@@ -187,6 +187,11 @@ const COMMANDS: &[Command] = &[
     Command { name: "fuzz-one", usage: USAGE_FUZZ_ONE, listed: false },
     Command { name: "mcp", usage: USAGE_MCP, listed: true },
     Command { name: "plugin", usage: USAGE_PLUGIN, listed: true },
+    Command {
+        name: "config",
+        usage: "  solidcraft-cli config keygen <out> | sign --key <private-key-file> <doc.json> | verify --public-key <hex-key> <doc.json>\n",
+        listed: true,
+    },
     Command { name: "crashes", usage: USAGE_CRASHES, listed: true },
     Command { name: "licences", usage: USAGE_LICENCES, listed: true },
     Command { name: "licenses", usage: USAGE_LICENCES, listed: false },
@@ -555,6 +560,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
             result
         }
         Some("plugin") => plugin::run(&args[1..]),
+        Some("config") => config_run(&args[1..]),
         Some("crashes") => crashes::run(&args[1..]),
         Some("icon") => cmd_icon(&args[1..]),
         Some("licences" | "licenses") => {
@@ -3220,4 +3226,21 @@ mod dispatch_tests {
         assert!(late.contains("after the kernel router started"), "{late}");
         assert!(!names().contains(&"late"));
     }
+}
+
+fn config_run(args: &[String]) -> Result<(), String> {
+    let usage = || command_usage("config", &[]);
+    let (id, params) = match args {
+        [action, out] if action == "keygen" => ("config.keygen", serde_json::json!({"out": out})),
+        [action, flag, key, document] if action == "sign" && flag == "--key" => {
+            ("config.sign", serde_json::json!({"key": key, "document": document}))
+        }
+        [action, flag, public_key, document] if action == "verify" && flag == "--public-key" => {
+            ("config.verify", serde_json::json!({"public_key": public_key, "document": document}))
+        }
+        _ => return Err(usage()),
+    };
+    let result = Session::default().execute(id, &params).map_err(|e| e.to_string())?;
+    println!("{}", pretty(&result));
+    Ok(())
 }

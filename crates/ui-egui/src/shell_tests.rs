@@ -2073,7 +2073,7 @@ fn an_organizations_policy_says_managed_by_in_the_bar_preferences_and_about() {
     assert!(!crate::help::diagnostics(&h.app).contains("Policy"));
     h.app.help.about = false;
 
-    h.app.policy = crate::policy::Policy::from_json(r#"{"OrganizationName": "ACME"}"#);
+    h.app.policy = crate::policy::Policy::from_json(r#"{"OrganizationName": "ACME", "ShowManagedIndicator": 1}"#);
     h.settle();
     let badge = rect_of("titlebar:managed").expect("the bar says it is managed");
     let report = rect_of("titlebar:report").unwrap();

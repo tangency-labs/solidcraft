@@ -542,6 +542,19 @@ mod feed {
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 
+    #[test]
+    fn managed_config_cannot_disable_sha256sums() {
+        // Unknown policy values cannot create a switch around package verification.
+        let policy = crate::policy::Policy::from_json(
+            r#"{"UpdateFeedUrl":"https://updates.example.org/solidcraft/latest.json","VerifyChecksums":0,"SHA256SUMS":false}"#,
+        );
+        assert_eq!(policy.update_feed_url(), Some(FEED));
+        let (result, _, _, target) = update(Ok(feed_json(true)), format!("{}  {NAME}\n", hex(b"unapproved package")), "managed-config-checksums");
+        assert!(result.unwrap_err().contains("doesn't match"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
     fn updating(
         shown: &Release,
         get: impl Fn(&str) -> Result<Vec<u8>, FetchError> + Send + Sync + 'static,
