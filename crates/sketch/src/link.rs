@@ -2170,6 +2170,12 @@ impl Sketch {
             Some(order) => order.iter().filter_map(|j| Some((geom.get(*j)?.clone(), names.get(*j)?.clone()))).unzip(),
             None => (geom.to_vec(), names.to_vec()),
         };
+        // The edges the pieces' ends lie on go with the pieces when they are reordered.
+        if let (Some(order), Some(link)) = (&by_name, self.links.iter_mut().find(|l| l.id == id))
+            && link.fresh_ends.len() == order.len()
+        {
+            link.fresh_ends = order.iter().filter_map(|j| link.fresh_ends.get(*j).cloned()).collect();
+        }
         // A missing or split neighbour does not erase another edge's identity.
         // Only a name occurring once in each reading covers one whole edge.
         let indices = |names: &[String]| {
@@ -2199,7 +2205,12 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let done = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked);
+        // The edges of the ends were for this reading only.
+        if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
+            link.fresh_ends.clear();
+        }
+        let (update, read) = done?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),

@@ -58,7 +58,7 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
 ///
 /// # Errors
 /// As [`axial_face_section`].
-pub fn revolved_face_section_edges(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<(AxialPiece, [Option<usize>; 2])>>> {
+pub fn revolved_face_section_edges(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<(AxialPiece, [Vec<usize>; 2])>>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.revolved_face_section_edges(body, face, plane),

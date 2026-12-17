@@ -3623,6 +3623,8 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
+                    // Which edge each end of the pieces lies on, for the ends the link saved ([`Link::end_edges`]).
+                    sk.set_link_fresh_ends(&l.id, if r.end_edges.len() == geom.len() { r.end_edges.clone() } else { Vec::new() });
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
@@ -5384,8 +5386,17 @@ fn section_end_edges(body: &crate::ModelBody, plane: &Plane, face: u32, pieces: 
         return Vec::new();
     }
     let names = crate::naming::edge_name_index(body);
-    let name = |edge: Option<usize>| edge.and_then(|e| names.names.get(e).cloned()).unwrap_or_default();
-    owned.iter().map(|(_, ends)| [name(ends[0]), name(ends[1])]).collect()
+    // An end at a corner is named by every edge that meets there, so the same corner read again
+    // has the same name; an end with an edge no name follows has none.
+    let name = |edges: &[usize]| {
+        let mut named: Vec<&str> = edges.iter().filter_map(|e| names.names.get(*e).map(String::as_str)).collect();
+        if edges.is_empty() || named.len() != edges.len() || named.iter().any(|n| n.is_empty()) {
+            return String::new();
+        }
+        named.sort_unstable();
+        named.join("+")
+    };
+    owned.iter().map(|(_, ends)| [name(&ends[0]), name(&ends[1])]).collect()
 }
 
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is

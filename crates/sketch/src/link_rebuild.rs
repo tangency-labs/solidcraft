@@ -602,6 +602,42 @@ impl Sketch {
         }
     }
 
+    /// What the edges the ends of link `id` lie on prove about its points, for the reading now
+    /// made as `lay`: the old points (positions in `points`) whose saved end finds an end of the
+    /// same edge, rank and count in the new reading, with that new point; and the old points
+    /// whose saved end finds none, which are matched to nothing (their lines stay, and the tie to
+    /// them is reported). Both are empty for a link that saved no ends, and every saved end is
+    /// unproved when the reading says nothing of its ends ([`Link::fresh_ends`]).
+    fn proved_ends(&self, id: &str, points: &[usize], lay: &Layout) -> (BTreeMap<usize, usize>, BTreeSet<usize>) {
+        let Some(link) = self.links.iter().find(|l| l.id == id).filter(|l| !l.end_edges.is_empty()) else {
+            return (BTreeMap::new(), BTreeSet::new());
+        };
+        let pieces: Vec<Option<(usize, usize)>> = lay
+            .curves
+            .iter()
+            .map(|c| match *c {
+                LCurve::Line(a, b) | LCurve::Arc(_, a, b) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        let named = if link.fresh_ends.len() == pieces.len() { named_ends(&pieces, &link.fresh_ends) } else { BTreeMap::new() };
+        let fresh: BTreeMap<(String, u32, u32), usize> = end_keys(&named, &|p| lay.pts.get(p).copied()).into_iter().map(|(p, k)| (k, p)).collect();
+        let mut proved = BTreeMap::new();
+        let mut unproved = BTreeSet::new();
+        for end in &link.end_edges {
+            let Some(k) = points.iter().position(|p| self.points.get(*p).is_some_and(|q| q.id == end.point)) else { continue };
+            match fresh.get(&(end.edge.clone(), end.rank, end.of)) {
+                Some(j) => {
+                    proved.insert(k, *j);
+                }
+                None => {
+                    unproved.insert(k);
+                }
+            }
+        }
+        (proved, unproved)
+    }
+
     /// Say which edge each end of the pieces of the reading the next update of link `id` is made
     /// from lies on ([`Link::fresh_ends`]), one pair per piece in the order they are given.
     pub fn set_link_fresh_ends(&mut self, id: &str, ends: Vec<[String; 2]>) {
@@ -689,10 +725,32 @@ impl Sketch {
             Some(cur) => {
                 let old_kind = point_kinds(cur, points.len(), depths.map(|d| d.0.as_slice()));
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
-                let held: Vec<usize> = needed.iter().copied().collect();
+                // Ends whose edge says where they are, and ends whose edge says they are nowhere.
+                let (proved, unproved) = self.proved_ends(id, points, lay);
+                for j in proved.values() {
+                    if let Some(kind) = new_kind.get_mut(*j) {
+                        *kind = u8::MAX;
+                    }
+                }
+                let held: Vec<usize> = needed.iter().copied().filter(|k| !proved.contains_key(k) && !unproved.contains(k)).collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
                 if by_face {
                     face_points(&mut map, cur, lay, &identities);
+                }
+                for slot in &mut map {
+                    if slot.is_some_and(|j| proved.values().any(|p| *p == j)) {
+                        *slot = None;
+                    }
+                }
+                for k in &unproved {
+                    if let Some(slot) = map.get_mut(*k) {
+                        *slot = None;
+                    }
+                }
+                for (k, j) in &proved {
+                    if let Some(slot) = map.get_mut(*k) {
+                        *slot = Some(*j);
+                    }
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.

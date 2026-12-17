@@ -381,11 +381,12 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     Ok(revolved_face_section_edges(b, face, plane)?.map(|found| found.into_iter().map(|(piece, _)| piece).collect()))
 }
 
-/// The edge of the body (an index into its record's edges) an end of a section piece lies on:
-/// the one edge of the face the plane crosses at that end. `None` for an end no single edge
-/// owns: where two edges of the face meet at a corner, one the plane crosses twice there, an end
-/// made by something else, and every end of a whole circle.
-pub type SectionEnd = Option<usize>;
+/// The edges of the body (indices into its record's edges, sorted, each once) an end of a section
+/// piece lies on: the edges of the face the plane crosses at that end, one where it is crossed on
+/// one edge and several where edges of the face meet at a corner. Empty for an end no crossing
+/// made (a cone's base, every end of a whole circle) and for an end an edge lying in the plane
+/// meets, which the crossings do not tell of.
+pub type SectionEnd = Vec<usize>;
 
 /// [`revolved_face_section`] with, for each piece, the edge each of its two ends lies on
 /// ([`SectionEnd`]), in the order `[start, end]`. A line or an arc has both ends; a circle has
@@ -452,13 +453,10 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
     // is a rival for the ends within a few tolerances of its own ends: that only refuses.
     let reach = SECTION_WELD * tol;
     let owner = |end: [f64; 3], made_of: &[usize]| {
-        let edges: Option<Vec<usize>> = made_of.iter().map(|c| cut_edges.get(*c).copied()).collect();
-        let first = *edges.as_ref()?.first()?;
-        if edges.as_ref()?.iter().any(|e| *e != first) {
-            return None;
-        }
+        let edges: Option<std::collections::BTreeSet<usize>> = made_of.iter().map(|c| cut_edges.get(*c).copied()).collect();
+        let edges = edges.unwrap_or_default();
         let near = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]).dist(Vec3::new(end[0], end[1], end[2])) <= reach;
-        (!rivals.iter().any(|(p, _)| near(p))).then_some(first)
+        if rivals.iter().any(|(p, _)| near(p)) { Vec::new() } else { edges.into_iter().collect() }
     };
     Ok(Some(
         pieces
@@ -466,7 +464,7 @@ pub fn revolved_face_section_edges(b: &Body, face: usize, plane: &solidcore_reco
             .map(|(piece, made)| {
                 let ends = match piece {
                     AxialPiece::Line { start, end } | AxialPiece::Arc { start, end, .. } => [owner(start, &made[0]), owner(end, &made[1])],
-                    AxialPiece::Circle { .. } => [None, None],
+                    AxialPiece::Circle { .. } => [Vec::new(), Vec::new()],
                 };
                 (piece, ends)
             })
@@ -895,7 +893,8 @@ mod tests {
         assert_eq!(plain, found.iter().map(|(p, _)| *p).collect::<Vec<_>>());
         let wall_edges = face_edge_indices(&tube, wall);
         for (piece, [a, b]) in &found {
-            let (Some(a), Some(b)) = (*a, *b) else { panic!("an end has no edge: {piece:?}") };
+            let ([a], [b]) = (a.as_slice(), b.as_slice()) else { panic!("an end has not one edge: {piece:?}") };
+            let (a, b) = (*a, *b);
             assert_ne!(a, b, "the two ends are on different rims");
             for e in [a, b] {
                 assert!(wall_edges.contains(&e), "edge {e} bounds the wall");
@@ -936,7 +935,7 @@ mod tests {
         let found = revolved_face_section_edges(&block, bottom, &plane).unwrap().expect("a plane face the plane holds the normal of");
         assert!(!found.is_empty(), "the section runs along the edge");
         for (piece, ends) in &found {
-            assert_eq!(*ends, [None, None], "{piece:?}");
+            assert_eq!(*ends, [Vec::<usize>::new(), Vec::new()], "{piece:?}");
         }
     }
 
@@ -953,7 +952,7 @@ mod tests {
         let found = revolved_face_section_edges(&sheet, 0, &cut).unwrap().expect("a plane face the plane holds the normal of");
         assert!(!found.is_empty(), "the section runs along the free edge");
         for (piece, ends) in &found {
-            assert_eq!(*ends, [None, None], "{piece:?}");
+            assert_eq!(*ends, [Vec::<usize>::new(), Vec::new()], "{piece:?}");
         }
     }
 
