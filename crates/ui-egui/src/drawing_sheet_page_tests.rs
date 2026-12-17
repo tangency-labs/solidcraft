@@ -3579,9 +3579,10 @@ fn a_drag_of_a_view_and_a_note_moves_the_views_lined_up_as_the_move_does() {
     }
 }
 
-/// A view dragged as the pointer goes marks again only what the move changes (#30731): the moved view
-/// and what moves with it. The sheet's borders, its title block and a note away from the view keep
-/// the marks they had on every frame of the drag. Work counted, not timed.
+/// A view dragged across the sheet marks again only what the move changes (#30731): the moved view
+/// and what moves with it. The pointer rests halfway, so the view moves there mid-drag as a resting
+/// drag does, and again on release. The sheet's borders, its title block and a note away from the
+/// view keep the marks they had on every frame of the drag. Work counted, not timed.
 #[test]
 fn a_live_view_drag_marks_again_only_what_the_move_changes() {
     use solidcraft_engine::Sel;
@@ -3614,12 +3615,16 @@ fn a_live_view_drag_marks_again_only_what_the_move_changes() {
     let (mut last, mut marked) = (generation(&h), 0);
     for k in 1..=30 {
         h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / 30.0))]);
+        if k == 15 {
+            // A rest: the way so far moves in the drag's one undo step.
+            h.frames(3);
+        }
         assert_eq!(still(&h), before, "frame {k}: the borders, title block and note keep their marks");
         let now = generation(&h);
         marked += usize::from(now != last);
         last = now;
     }
-    assert!(marked > 0 && centre(&h) != was, "the view moved during the drag");
+    assert!(marked > 0 && centre(&h) != was, "the rest moved the view during the drag");
     release(&mut h, from + by);
     assert_eq!(still(&h), before, "and after the release");
 }
